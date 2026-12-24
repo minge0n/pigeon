@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-070"
+type = "criterion"
+title = "Headless Loopback PKCE OAuth2, Auto-Refreshing CalDAV v2 Bearer Transport, and Keychain Persistence Pass"
+description = "start_loopback_flow binds 127.0.0.1:0, generates cryptographic PKCE S256 verifier/challenge and CSRF state, ignores /favicon.ico, rejects mismatched state, handles ?error= and CancellationToken cleanly, serves a self-contained HTML completion page, and exchanges the authorization code (including client_secret when present) for GoogleCalendarOAuthTokens. CalDavTransport::discover() succeeds against apidata.googleusercontent.com when /.well-known/caldav returns 401 while /caldav/v2/<encoded_email>/user succeeds with Bearer auth. GoogleOAuthTokenSource deduplicates concurrent refreshes in single flight, refreshes tokens expiring within 60s, retries once on HTTP 401, and maps invalid_grant/unauthorized_client to ConnectorError::AuthRevoked. CredentialVault persists, loads, and cleans up per-account CalDavOAuthCredentials under <account_id>:caldav-oauth. Packaging and release workflow optionally pass through PIGEON_GOOGLE_CALENDAR_CLIENT_ID and PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET without requiring them."
+status = "active"
+created_at = 2026-12-24T23:15:00+09:00
+updated_at = 2026-12-24T23:15:00+09:00

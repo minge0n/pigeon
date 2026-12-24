@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-029"
+type = "requirement"
+title = "Folder Tree, Spam View, Move to Folder, Mark as Spam, Delete Forever & Empty Trash / Spam"
+description = "The sidebar shows each account's folders as a nested tree with decoded names (REQ-022), including Spam, and a combined Spam view covers all accounts. A thread or a selection can be moved to any folder with the v picker, the context menu, or by dragging it onto the sidebar; ! marks it as spam, and Not Spam moves it back to the Inbox; Delete Forever permanently removes it from Trash or Spam; Empty Trash and Empty Spam clear the folder. Moves are optimistic and undoable. Permanent deletes cannot be undone and ask first."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+audit = ["P1-3 (UI)", "P1-4"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-018"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-022"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-029"
+type = "has_criterion"

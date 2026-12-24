@@ -1,0 +1,208 @@
+schema = 1
+id = "TSK-022"
+type = "task"
+title = "Frontend UI, Primary Sign-in-with-Google Loopback OAuth UI (with App-Password Fallback), 120 Hz Spring Motion Transitions, Sync Progress Bar, 4-Way Inbox Filter & Copy De-Slop (Claude)"
+description = "Frontend Wave 7B implementation for PHS-007 & PHS-008 (routed strictly to Claude per AGENTS.md §2): render 'Sign in with Google' (local loopback browser login connecting Mail + Calendar together via MailUiBackend) as the primary action for Gmail & Google Workspace (including custom domains matched via DNS MX), with 'Use App Password instead' right below as the fallback, plus 'Connect Google Calendar' / 'Connected' / 'Reconnect Google Account' and optional custom Desktop Client ID/Secret disclosure in Settings -> Accounts; fix Gmail preset CalDAV default and wire live async DNS MX/SRV auto-matching in account setup via MailUiBackend::autodiscover_domain; apply exact owner copy replacements and de-slop helper strings; add 120 Hz spring-animated sliding active pill and hover transitions to noon::SegmentedControl and noon::TabList; render live determinate SyncProgress in chrome.rs sidebar footer; and wire the 4-segment Active | Done | Inline | All Inbox filter UI and D cycle shortcut."
+status = "resolved"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T00:40:00+09:00
+
+[metadata]
+acceptance = ["Gmail & Google Workspace (including custom domains matched via DNS MX) render 'Sign in with Google' (local loopback Mail + Calendar OAuth via MailUiBackend) as the primary action, with 'Use App Password instead' directly below as the fallback.", "Settings -> Accounts exposes 'Connect Google Calendar…' / 'connected' / 'Reconnect Google…' / 'Switch to App Password…', a reconnect accepts only the same Google address, and optional custom Desktop Client ID/Secret disclosure when has_default_google_calendar_oauth_client() is false.", "Gmail App-Password fallback sets caldav_url: None with OAuth/.ics note, and unknown domains in account_setup.rs auto-match via MailUiBackend::autodiscover_domain.", "Onboarding Step 1 subtitle is 'Enter your email address to start.', Step 1 default helper is 'Pigeon automatically tries to find the servers for your email.', Settings -> General -> Thread list description is None, and wordy AI-sounding helper strings are tightened.", "noon::SegmentedControl and noon::TabList animate active pills at 120 Hz with smooth hover transitions and pass all Noon House-Rules lint gates.", "chrome.rs sidebar footer renders noon::ProgressBar and folder/message counts from SyncState::Syncing { progress: Some(SyncProgress) }.", "thread_list.rs, D shortcut, and Settings -> General expose Active | Done | Inline | All."]
+instructions = ["Render 'Sign in with Google' (primary local loopback Mail + Calendar OAuth using MailUiBackend::start_google_calendar_oauth with GoogleOAuthScopes::MailAndCalendar and add_google_oauth_account) and 'Use App Password instead' (fallback directly below) for Gmail & Google Workspace in Onboarding and Add Account, plus 'Connect Google Calendar' / 'Connected' / 'Reconnect Google Account' and optional custom Desktop Client ID/Secret disclosure in Settings -> Accounts.", "Update crates/pim-ui/src/mail_provider.rs Gmail preset (caldav_url: None + clear OAuth/.ics note) and wire async DNS autodiscovery in crates/pim-ui/src/account_setup.rs via MailUiBackend::autodiscover_domain.", "Apply exact owner copy replacements in onboarding.rs, account_setup.rs, and settings.rs, and tighten remaining wordy helper strings.", "Implement 120 Hz spring-animated sliding active pill and smooth hover transitions on noon::SegmentedControl and noon::TabList.", "Render live determinate sync progress UI (noon::ProgressBar + folder/message counts) in chrome.rs sidebar footer.", "Expose 4-segment Active | Done | Inline | All Inbox filter UI in thread_list.rs, D cycle shortcut, and Settings -> General."]
+must_not = ["Do not edit non-frontend backend crates unless strictly required for a frontend interface.", "Pass Noon House-Rules lint gates (no raw hex colors outside tokens.rs, no emoji glyphs, no <11px fonts)."]
+order = 2.0
+qa = [{command = "cargo test -p noon --test house_rules_lint && cargo test -p pim-ui --test noon_house_rules_gate", evidence = ".spec-graph/evidence/TSK-022-house-rules.txt", expected = "Noon and pim-ui house-rules lint gates pass"}, {command = "cargo test -p noon --test segmented_motion && cargo check --example storybook -p noon", evidence = ".spec-graph/evidence/TSK-022-motion.txt", expected = "The highlight slides, turns around, follows layout and respects Reduce Motion; hover eases; the storybook builds"}, {command = "cargo test -p pim-ui --lib && cargo test -p pim-ui --test app_windows --test google_sign_in --test copy --test sync_progress --test inbox_filter --test preferences --test workspace_seams", evidence = ".spec-graph/evidence/TSK-022-ui-tests.txt", expected = "DNS autodiscovery, Google sign-in with app-password fallback, owner copy, sync progress and four-way inbox filter tests pass"}, {command = "Off-screen renders of the new screens in light and dark, and mutations that the new tests must catch", evidence = ".spec-graph/evidence/TSK-022-visual-qa.txt", expected = "Every screen reads correctly, no window opens, and every mutation fails a test"}, {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-022-check.txt", expected = "Full workspace gate passes including spec-graph validate (0 issues) and doctor (11/11)"}]
+references = [".spec-graph/entities/task/TSK-023.toml", ".spec-graph/entities/task/TSK-025.toml", "crates/pim-ui/src/mail_provider.rs", "crates/pim-ui/src/account_setup.rs", "crates/pim-ui/src/account_settings.rs", "crates/pim-ui/src/google_sign_in.rs", "crates/pim-ui/src/sync_problem.rs", "crates/pim-ui/src/onboarding.rs", "crates/pim-ui/src/settings.rs", "crates/pim-ui/src/chrome.rs", "crates/pim-ui/src/thread_list.rs", "crates/pim-ui/src/bridge.rs", "crates/noon/src/components/segmented.rs", "crates/noon/src/components/tabs.rs", "AGENTS.md"]
+
+[[relations]]
+to = "PHS-007"
+type = "belongs_to"
+
+[[relations]]
+to = "TSK-021"
+type = "task_depends_on"
+
+[[relations]]
+to = "REQ-049"
+type = "covers"
+
+[[relations]]
+to = "REQ-050"
+type = "covers"
+
+[[relations]]
+to = "REQ-051"
+type = "covers"
+
+[[relations]]
+to = "REQ-052"
+type = "covers"
+
+[[relations]]
+to = "REQ-053"
+type = "covers"
+
+[[relations]]
+to = "REQ-054"
+type = "covers"
+
+[[relations]]
+to = "ACT-049"
+type = "covers"
+
+[[relations]]
+to = "ACT-050"
+type = "covers"
+
+[[relations]]
+to = "ACT-051"
+type = "covers"
+
+[[relations]]
+to = "ACT-052"
+type = "covers"
+
+[[relations]]
+to = "ACT-053"
+type = "covers"
+
+[[relations]]
+to = "ACT-054"
+type = "covers"
+
+[[relations]]
+to = "API-061"
+type = "covers"
+
+[[relations]]
+to = "API-062"
+type = "covers"
+
+[[relations]]
+to = "API-063"
+type = "covers"
+
+[[relations]]
+to = "API-064"
+type = "covers"
+
+[[relations]]
+to = "API-065"
+type = "covers"
+
+[[relations]]
+to = "TST-053"
+type = "covers"
+
+[[relations]]
+to = "TST-054"
+type = "covers"
+
+[[relations]]
+to = "TST-055"
+type = "covers"
+
+[[relations]]
+to = "TST-056"
+type = "covers"
+
+[[relations]]
+to = "TST-057"
+type = "covers"
+
+[[relations]]
+to = "REQ-049"
+type = "delivers"
+
+[[relations]]
+to = "REQ-050"
+type = "delivers"
+
+[[relations]]
+to = "REQ-051"
+type = "delivers"
+
+[[relations]]
+to = "REQ-052"
+type = "delivers"
+
+[[relations]]
+to = "REQ-053"
+type = "delivers"
+
+[[relations]]
+to = "REQ-054"
+type = "delivers"
+
+[[relations]]
+to = "ACT-049"
+type = "delivers"
+
+[[relations]]
+to = "ACT-050"
+type = "delivers"
+
+[[relations]]
+to = "ACT-051"
+type = "delivers"
+
+[[relations]]
+to = "ACT-052"
+type = "delivers"
+
+[[relations]]
+to = "ACT-053"
+type = "delivers"
+
+[[relations]]
+to = "ACT-054"
+type = "delivers"
+
+[[relations]]
+to = "API-061"
+type = "delivers"
+
+[[relations]]
+to = "API-062"
+type = "delivers"
+
+[[relations]]
+to = "API-063"
+type = "delivers"
+
+[[relations]]
+to = "API-064"
+type = "delivers"
+
+[[relations]]
+to = "API-065"
+type = "delivers"
+
+[[relations]]
+to = "TST-053"
+type = "delivers"
+
+[[relations]]
+to = "TST-054"
+type = "delivers"
+
+[[relations]]
+to = "TST-055"
+type = "delivers"
+
+[[relations]]
+to = "TST-056"
+type = "delivers"
+
+[[relations]]
+to = "TST-057"
+type = "delivers"
+
+[[relations]]
+to = "DEC-021"
+type = "covers"
+
+[[relations]]
+to = "DEC-021"
+type = "delivers"

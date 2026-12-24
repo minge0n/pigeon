@@ -1,0 +1,71 @@
+# Pigeon (`gpui-mail`) Agent Instructions
+
+Rules below cover non-discoverable workflow, routing, linting, and macOS QA constraints.
+
+## 1. Plan in `spec-graph` Before Coding
+
+Before writing implementation code for any feature, bugfix wave, or architectural change:
+
+1. Update `.spec-graph/` first:
+   - `arch` entities: `REQ`, `ACT`, `API`, `TST`, `DEC`, `STT`, `RSK`, `XCT`. `spec-graph` has no module type, so a crate or module is an `API` entity whose `metadata.paths` lists its real repository paths; a `TST` lists its test files the same way.
+   - `exec` entities: `PLN`, `PHS`, `TSK`. Statuses are `draft`, `active`, `deprecated`, `resolved`. Planned work stays `draft`; start a phase with `spec-graph phase next --activate`.
+   - `mapping` layer: `covers` and `delivers` edges from each `TSK` to the `arch` entities it changes.
+2. Validate the graph before editing source files (`spec-graph` may be in `~/.local/bin/spec-graph`):
+   ```bash
+   spec-graph validate --layer all   # must report 0 issues; rebuilds gitignored graph.db on fresh worktrees
+   spec-graph doctor                 # must pass 11/11 checks
+   ```
+3. After implementation, save raw command outputs under `.spec-graph/evidence/` for each completed deliverable, with local paths and signing identities redacted (`.spec-graph/evidence/README.md`).
+4. Never mark a `TSK` or `PHS` resolved while deliverables fail checks, lack `delivers` edges, or have an empty `qa[].evidence`.
+5. An acceptance test must drive the production path (for sync, the `AccountCoordinator`). A test of a helper that production never calls does not count (`DEC-010`).
+
+## 2. Model Routing — Strict 3-Way Split
+
+- **Frontend UI -> Claude** (`claudeAgent`, e.g. `claude-opus-5-6`): all GPUI components, layout, styling, animations, design-system, and interaction work in `crates/noon`, `crates/pim-ui`, and windowing/menus/native chrome in `crates/gpui-mail`.
+- **All non-frontend work -> Gemini** (`antigravity` `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`): `crates/pim-core`, `crates/pim-store`, `crates/pim-connector`, `crates/pim-updater`, CLI/bootstrap, `.spec-graph/` planning and merges, CI workflows, `scripts/`, packaging/signing/notarization, GitHub/repo ops, and backend/protocol debugging. Never route ordinary non-frontend implementation or merge tasks to Claude Opus.
+- **Verification / Audit (`verifier`) -> Claude Fable** (`claudeAgent` `claude-fable-5-2`): mandatory independent read-only verification and audit before any phase, milestone, or release is marked complete or shipped.
+
+## 3. Linting & Verification Gates
+
+Run the workspace gate before completing work:
+
+```bash
+./scripts/check.sh               # full gate (pre-commit checks + cargo test --workspace)
+./scripts/check.sh --pre-commit  # fast incremental gate
+```
+
+**Mandatory Claude Fable Verification Gate**:
+- No phase, milestone, or release may be marked complete or shipped until `./scripts/check.sh` passes **AND** an independent read-only **Claude Fable (`claude-fable-5-2`)** verification audit returns `CLEAN_PASS`.
+- Any findings from the Fable audit must be planned in `.spec-graph/`, fixed by the appropriate Frontend (Claude) or Non-Frontend (Gemini) builder, and re-audited by a fresh Claude Fable verifier run.
+
+One-time local git hook setup (wires `.githooks/pre-commit` to `./scripts/check.sh --pre-commit`):
+
+```bash
+./scripts/install-git-hooks.sh
+```
+
+Enforced layers:
+- **Formatting**: `cargo fmt --all -- --check` (`rustfmt.toml`, Rust 2024).
+- **Clippy & Rust lints**: `cargo clippy --workspace --all-targets -- -D warnings` + `cargo check --example storybook -p noon`. Root `Cargo.toml` denies `unused_must_use`, `clippy::dbg_macro`, `clippy::todo`, `clippy::unimplemented`, `clippy::await_holding_lock`, and `clippy::undocumented_unsafe_blocks`.
+- **`unsafe` containment**: `#![forbid(unsafe_code)]` in `noon`, `pim-core`, `pim-store`, `pim-connector`, `pim-updater`; `#![deny(unsafe_code)]` in `pim-ui` and `gpui-mail` where every `#[allow(unsafe_code)]` FFI block requires a `// SAFETY:` justification.
+- **Noon House-Rules UI linter**: `cargo test -p noon --test house_rules_lint` and `cargo test -p pim-ui --test noon_house_rules_gate` scan UI crates for raw hex colors (outside `crates/noon/src/tokens.rs`), emoji glyphs, fractional or `<11px` font sizes, left-edge colored card stripes, and icons `>24px`.
+- **Main-thread macOS harnesses**: `crates/pim-ui/tests/webview_sandbox.rs` (`WKWebView`) and `crates/gpui-mail/tests/platform_text_rendering.rs` (CoreText) use `harness = false` because `libtest` worker threads abort `MainThreadMarker` / AppKit calls. Keep AppKit/WebKit/CoreText tests in `harness = false` targets and covered by `cargo test --workspace`.
+
+## 4. macOS Live QA & Zero-Focus-Theft
+
+Never steal keyboard or window focus from the user on macOS:
+- Default to headless `#[gpui::test]` or offscreen verification.
+- When launching the app for visual QA (e.g. `./scripts/capture-window-screenshot.sh`), pass `--qa-background` or set `PIGEON_QA_BACKGROUND=1` so windows open on a secondary monitor with `WindowOptions { focus: false, .. }`.
+- Never call `cx.activate(true)` in QA flows, never run `open` without `-g`, and never inject global `.cghidEventTap` events.
+
+## 5. Workspace Crate Map
+
+| Crate | Boundary | `unsafe` Policy | Model Routing |
+| --- | --- | --- | --- |
+| `crates/pim-core` | Pure domain models, MIME/HTML sanitization, iCal/iTIP, recurrence, JWZ threading | `forbid` | **Gemini** |
+| `crates/pim-store` | SQLite store, FTS/queries, outbox, blob store, macOS Keychain vault | `forbid` | **Gemini** |
+| `crates/pim-connector` | IMAP/SMTP, CalDAV, image proxy, sync coordinator, account verification | `forbid` | **Gemini** |
+| `crates/pim-updater` | Signed release manifest verification, staged updates, `pigeon-release-signer` CLI | `forbid` | **Gemini** |
+| `crates/noon` | Design tokens, GPUI component library, SVG icons, House-Rules linter, `storybook` | `forbid` | **Claude** |
+| `crates/pim-ui` | Mail/Calendar/Composer GPUI views, `WKWebView` sandbox (`NativeView`), shortcuts | `deny` (`// SAFETY:`) | **Claude** |
+| `crates/gpui-mail` | `pigeon` binary, app bootstrap, menus/windowing, Quick Look, notifications, power events | `deny` (`// SAFETY:`) | **Claude** (UI/windowing/menus) / **Gemini** (CLI/bootstrap) |

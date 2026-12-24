@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-018"
+type = "requirement"
+title = "Folder-Scoped Done / Reopen / Trash / Move With COPYUID Integrity"
+description = "Mark Done moves only the thread's messages that are in INBOX to Archive (or All Mail) and never touches Sent or Drafts; Reopen moves them from Archive / All Mail back to INBOX; Trash, Move to Folder and Mark as Spam are folder-scoped the same way. UIDs are batched per source folder into one UID MOVE. Every [COPYUID] pair is returned in MutationReceipt and re-binds that message's folder and UID; without COPYUID the connector finds the new UID with UID SEARCH HEADER Message-ID. Without UIDPLUS it never issues a plain EXPUNGE. Permanent delete and Empty Trash / Empty Spam use UID EXPUNGE only. Threads that exist only in Sent are excluded from the Done filter."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00
+
+[metadata]
+audit = ["P0-2", "P1-4 (backend)", "P2 EXPUNGE guard", "P2 Sent-only threads in Done"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-003"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-009"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-018"
+type = "has_criterion"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-023"
+type = "criterion"
+title = "SMTP and IMAP Accept the Same Trusted Certificate; message/rfc822 Parts Appear as Attachments; No Outgoing 'gpui-mail' Identifier"
+description = "A loopback server certificate is accepted by both IMAP and SMTP when its CA is trusted and rejected by both when it is not, through AccountCoordinator (DEC-010); lettre no longer enables webpki-roots. Parsing a message with a message/rfc822 part yields an .eml attachment entry that can be saved. Generated Message-ID and PRODID values contain 'pigeon' and no 'gpui-mail'."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T17:15:44+09:00

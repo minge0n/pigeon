@@ -1,0 +1,39 @@
+schema = 1
+id = "API-054"
+type = "interface"
+title = "Snooze-Wake Notification & Immediate Dock Badge Refresh"
+description = "AccountCoordinator already wakes due snoozes without a server (wake_due_snoozes) and announces them as changed threads. This interface lets the UI tell a due wake apart from a manual reopen, adds a snooze-wake kind to pim-ui::notifications::DesktopNotification with a thread tag of API-052, and refreshes the badge in the same step."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T22:45:00+09:00
+
+[metadata]
+paths = ["crates/pim-ui/src/notifications.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-core/src/model.rs", "crates/pim-connector/src/coordinator.rs", "crates/pim-store/src/writer.rs"]
+
+[[relations]]
+to = "DEC-010"
+type = "constrained_by"
+
+[[relations]]
+to = "API-003"
+type = "depends_on"
+
+[[relations]]
+to = "API-013"
+type = "depends_on"
+
+[[relations]]
+to = "API-023"
+type = "depends_on"
+
+[[relations]]
+to = "API-052"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-046"
+type = "implements"
+
+[[relations]]
+to = "STT-001"
+type = "triggers"

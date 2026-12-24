@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-023"
+type = "requirement"
+title = "Protocol Hygiene: One Native TLS Trust Store, Attached Emails Listed & Pigeon-Branded Identifiers"
+description = "SMTP and IMAP verify server certificates against the same macOS trust store through rustls-platform-verifier, so a certificate the Mac trusts works for both and webpki-roots is no longer a second source of truth. An attached email (a message/rfc822 part) is listed as an attachment instead of being dropped. Outgoing Message-ID values and the iCalendar PRODID identify the product as Pigeon, not gpui-mail."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T17:15:44+09:00
+
+[metadata]
+audit = ["P2 TLS roots", "P2 message/rfc822", "P2 Message-ID/PRODID"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "ACT-023"
+type = "has_criterion"

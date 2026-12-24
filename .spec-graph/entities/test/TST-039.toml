@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-039"
+type = "test"
+title = "pim-updater Team-ID Transition & Trust Policy Suite"
+description = "cargo test -p pim-updater: the dedicated team-A-to-team-B transition test under me.mingeon.pigeon, each refusal case (signature, key, hash, version, codesign, identifier, ad-hoc over signed), the explicit team pin, and the ad-hoc development case."
+status = "active"
+created_at = 2026-12-24T17:15:48+09:00
+updated_at = 2026-12-24T17:15:48+09:00
+
+[metadata]
+command = "cargo test -p pim-updater"
+paths = ["crates/pim-updater/tests/update_flow.rs", "crates/pim-updater/tests/support/mod.rs"]
+
+[[relations]]
+to = "ACT-039"
+type = "verifies"
+
+[[relations]]
+to = "API-047"
+type = "verifies"

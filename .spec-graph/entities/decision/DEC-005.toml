@@ -1,0 +1,12 @@
+schema = 1
+id = "DEC-005"
+type = "decision"
+title = "Native Gmail REST v1, Single-Flight AccountTokenManager & Crash-Safe Send Dedup"
+description = "Always use Gmail REST v1 + Google Calendar REST v3 over one HTTP/2 reqwest 0.13 (rustls / aws-lc-rs) pool, base64 0.22 URL_SAFE_NO_PAD MIME encoding, and oauth2 5.0 (default-features=false) adapter, sharing one per-account single-flight tokio::sync::Mutex AccountTokenManager (Desktop client_secret + PKCE S256 + state check, 60s expiry skew margin). Probe rfc822msgid: before retrying interrupted Gmail sends, and document GCP 'In Production' / 'Internal' mode to avoid 7-day refresh token expiry."
+status = "deprecated"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-24T14:40:09+09:00
+
+[[relations]]
+to = "RSK-003"
+type = "mitigates"

@@ -1,0 +1,12 @@
+schema = 1
+id = "REQ-015"
+type = "requirement"
+title = "Guided Onboarding & Verified Account Setup"
+description = "With no account, Pigeon opens an onboarding window instead of an empty workspace. Adding or editing an account picks server settings from the address (provider presets or manual entry), verifies IMAP, SMTP and CalDAV against the real servers before anything is saved, names the failing field, can be cancelled, falls back to a mail-only account when the provider has no calendar, and applies edits to the running coordinator without a restart."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[[relations]]
+to = "ACT-015"
+type = "has_criterion"

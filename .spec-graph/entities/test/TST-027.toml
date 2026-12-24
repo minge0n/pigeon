@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-027"
+type = "test"
+title = "pim-store Search Suite: Prefix, Hangul Substring, Operators, Ordering & 50k Benchmark"
+description = "cargo test -p pim-store --test search --test mail_and_cal_queries --test schema_and_plans --test concurrency_and_benchmarks: the audit's two failing cases, phrase and escaping cases, operator combinations, order stability, index migration, and the latency budget."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T21:30:00+09:00
+
+[metadata]
+command = "cargo test -p pim-store --test search --test mail_and_cal_queries --test schema_and_plans --test concurrency_and_benchmarks"
+paths = ["crates/pim-store/tests/search.rs", "crates/pim-store/tests/mail_and_cal_queries.rs", "crates/pim-store/tests/schema_and_plans.rs", "crates/pim-store/tests/concurrency_and_benchmarks.rs"]
+
+[[relations]]
+to = "ACT-027"
+type = "verifies"
+
+[[relations]]
+to = "API-035"
+type = "verifies"

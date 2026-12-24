@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-042"
+type = "requirement"
+title = "Explicit Alpha -> Stable Switch Installs the Latest Verified Stable, Even When Its Version Is Lower"
+description = "A user who runs a prerelease (-alpha.*) build and switches the target channel to Stable is offered the latest Stable release even when stable_version < current_alpha_version, so nobody is stuck on Alpha. The switch keeps every other check: Ed25519, SHA-256 and size, codesign, bundle identifier and team rules. It is the only case in which pim-updater installs a lower version (DEC-015). It never installs a Stable that cannot open the mailbox on disk (RSK-011)."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+audit = ["Owner addition: Alpha -> Stable switch"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "REQ-039"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-041"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-042"
+type = "has_criterion"

@@ -1,0 +1,31 @@
+schema = 1
+id = "API-024"
+type = "interface"
+title = "Release Packaging, Codesign, CI & Lint Harness (scripts, bundle, workflows, git hooks)"
+description = "Repository tooling: scripts/package-macos-app.sh (release build, Pigeon.app assembly from bundle/Info.plist, bundle identifier and update settings, codesign and AMFI smoke test), scripts/package-update-release.sh (signed update archive + latest.json, optional notarization), .github/workflows/release.yml (only a notarized Developer ID build becomes the latest release that the update feed serves; any other build is a prerelease) and ci.yml, scripts/check.sh with .githooks/pre-commit and scripts/install-git-hooks.sh (rustfmt, storybook check, clippy -D warnings, House-Rules lint, spec-graph validate and doctor), scripts/capture-window-screenshot.sh (background QA captures without focus theft), scripts/generate-macos-icon.swift, and the workspace lint configuration."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T18:30:00+09:00
+
+[metadata]
+paths = ["scripts/package-macos-app.sh", "scripts/package-update-release.sh", "scripts/check.sh", "scripts/install-git-hooks.sh", "scripts/capture-window-screenshot.sh", "scripts/generate-macos-icon.swift", "bundle/Info.plist", ".github/workflows/ci.yml", ".github/workflows/release.yml", ".githooks/pre-commit", "Cargo.toml", "clippy.toml", "rustfmt.toml", "rust-toolchain.toml", "AGENTS.md"]
+
+[[relations]]
+to = "DEC-011"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-006"
+type = "constrained_by"
+
+[[relations]]
+to = "API-014"
+type = "depends_on"
+
+[[relations]]
+to = "API-017"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-013"
+type = "implements"

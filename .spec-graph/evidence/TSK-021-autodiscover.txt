@@ -1,0 +1,14 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+     Running tests/autodiscover_tests.rs (target/debug/build/pim-connector/2f59e3e932c55219/out/autodiscover_tests-2f59e3e932c55219)
+
+running 7 tests
+test resolv_conf_and_rfc1035_wire_parsers_decode_mx_txt_and_srv ... ok
+test spf_txt_fallback_detects_provider_when_mx_is_generic ... ok
+test untrusted_dns_srv_targets_are_rejected ... ok
+test generic_srv_discovery_prefers_submissions_and_discovers_caldavs ... ok
+test mx_records_map_every_hosted_provider_and_respect_lowest_preference ... ok
+test system_dns_resolver_roundtrips_mx_over_loopback_udp ... ok
+test autodiscover_enforces_timeout_and_rejects_invalid_domains ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

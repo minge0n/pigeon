@@ -1,0 +1,15 @@
+schema = 1
+id = "API-064"
+type = "interface"
+title = "Sidebar Footer Determinate Sync Progress UI"
+description = "crates/pim-ui/src/chrome.rs names the folder and its message count (Syncing Inbox · 420 / 2,140), or the folder count when no message total is known (Syncing Inbox (2/6)), above a thin noon::ProgressBar. The footer keeps its height and its label keeps its line in every state. crates/pim-ui/src/workspace.rs refreshes only the sync state for progress events."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T00:05:00+09:00
+
+[metadata]
+paths = ["crates/pim-ui/src/chrome.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/account_settings.rs"]
+
+[[relations]]
+to = "REQ-051"
+type = "implements"

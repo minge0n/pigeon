@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-070"
+type = "test"
+title = "Google Calendar Loopback PKCE OAuth2 & CalDAV v2 Bearer Integration Suite"
+description = "cargo test -p pim-connector --test google_cal_oauth_tests: headless loopback PKCE S256 flow (ignoring /favicon.ico, rejecting state mismatch, exchanging code with client_secret), cancellation and ?error=access_denied handling, CalDavTransport::discover() succeeding when /.well-known/caldav returns 401 on a non-root base URL, single-flight token refresh and 401 retry-once, invalid_grant mapping to ConnectorError::AuthRevoked, verify_google_caldav_oauth, and CredentialVault OAuth credential persistence and cleanup."
+status = "active"
+created_at = 2026-12-24T23:15:00+09:00
+updated_at = 2026-12-24T23:15:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test google_cal_oauth_tests"
+paths = ["crates/pim-connector/tests/google_cal_oauth_tests.rs"]
+
+[[relations]]
+to = "ACT-070"
+type = "verifies"
+
+[[relations]]
+to = "API-070"
+type = "verifies"

@@ -1,0 +1,60 @@
+schema = 1
+id = "TSK-006"
+type = "task"
+title = "Implement Recycled 6-Point Sandboxed WKWebView Escape Hatch (Stock gpui::NativeView) & Privacy Image Proxy"
+description = "Add the V-key recycled macOS WKWebView reading slot composited via stock gpui::NativeView with generation-stamped WKURLSchemeHandler, main-thread harness=false sandbox tests, and wiremock-tested privacy image proxy."
+status = "resolved"
+created_at = 2026-12-21T03:13:58+09:00
+updated_at = 2026-12-21T05:45:00+09:00
+
+[metadata]
+acceptance = ["wiremock image_proxy tests prove 0 cookies, 0 Referer, generic User-Agent, strict Content-Type: image/* enforcement, and byte-size cap.", "Main-thread [[test]] name=\"webview_sandbox\" harness=false macOS WKWebView integration tests AND #[gpui::test] gpui::NativeView tests prove 0 page-JS execution, 0 unapproved tracker egress, 0 Objective-C exceptions when WKURLSchemeTask stops mid-fetch, and automatic unpainted hiding on Cmd+2 Calendar or V-key switch.", "Stock gpui::NativeView composites live GPUI overlays (Cmd+K, Popover, ContextMenu) directly above WKWebView with zero z-order occlusion, and NativeView::reserve_action + WKScriptMessageHandler route j/k/e/h/r/v/Cmd+K and mailto:->Composer cleanly."]
+instructions = ["Implement pim-connector::image_proxy using cookie-disabled reqwest 0.13 without Referer, generic User-Agent, strict Content-Type: image/* validation, and byte size cap.", "Implement pim-ui::webview managing a single recycled WKWebView per window (objc2-web-kit 0.3.2 + block2 0.6) wrapped in stock gpui 0.3.0's built-in gpui::NativeView (configured with drawsBackground=false and NativeView::set_background, leaving frame/hidden/superview ownership strictly to gpui::NativeView), plus clean removeAllScriptMessageHandlers() teardown and webViewWebContentProcessDidTerminate: reload recovery.", "Enforce all 6 sandbox controls: allowsContentJavaScript=false (setDefaultWebpagePreferences(Some(&prefs))), isolated WKContentWorld (gpui-mail-bridge), strict CSP header+meta, generation-stamped cancellable WKURLSchemeHandler (gpui-mail://, cid:, default-blocked gpui-remote: cancelling tokens on webView(_:stop:) to prevent NSInternalInconsistencyException), nonPersistentDataStore WKWebsiteDataStore, and locked WKNavigationDelegate routing http(s) to NSWorkspace.openURL and mailto: to pim-ui::composer.", "Register reserved GPUI shortcuts (Cmd+K, Cmd+1/2, Cmd+W, j, k, e, h, r, v, Escape) via NativeView::reserve_action (supplemented by WKContentWorld key bridge), wire V-key toggle and sender_preferences persistence, and add both #[gpui::test] NativeView tests and a [[test]] name=\"webview_sandbox\" harness=false integration target in crates/pim-ui/Cargo.toml so live WKWebView sandbox assertions run on the macOS main thread (MainThreadMarker::new())."]
+must_not = ["Do not load email HTML via file://, enable allowsContentJavaScript, or manually mutate setFrame:, setHidden:, or superview on a WKWebView owned by gpui::NativeView.", "Do not invoke WKURLSchemeTask callbacks after webView(_:stop:) has fired or allocate a new WKWebView per message navigation."]
+order = 2.0
+qa = [{command = "cargo test -p pim-connector -p pim-ui", evidence = ".spec-graph/evidence/PHS-002-cargo-test-workspace.txt", expected = "All wiremock image_proxy, #[gpui::test] gpui::NativeView, and harness=false main-thread WKWebView 6-point sandbox & stopped-task cancellation tests pass"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/PHS-002-cargo-clippy.txt", expected = "Zero clippy warnings across workspace and test targets"}]
+references = ["docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "PHS-002"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-005"
+type = "covers"
+
+[[relations]]
+to = "API-007"
+type = "covers"
+
+[[relations]]
+to = "REQ-005"
+type = "covers"
+
+[[relations]]
+to = "RSK-001"
+type = "covers"
+
+[[relations]]
+to = "TST-005"
+type = "covers"
+
+[[relations]]
+to = "ACT-005"
+type = "delivers"
+
+[[relations]]
+to = "API-007"
+type = "delivers"
+
+[[relations]]
+to = "REQ-005"
+type = "delivers"
+
+[[relations]]
+to = "TST-005"
+type = "delivers"
+
+[[relations]]
+to = "TSK-005"
+type = "task_depends_on"

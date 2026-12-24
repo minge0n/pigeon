@@ -1,0 +1,143 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/noon",
+    "crates/pim-core",
+    "crates/pim-store",
+    "crates/pim-connector",
+    "crates/pim-updater",
+    "crates/pim-ui",
+    "crates/gpui-mail",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/minge0n/pigeon"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+# GPUI idiomatically writes `Context<Self>` without an explicit anonymous lifetime.
+elided_lifetimes_in_paths = "allow"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+undocumented_unsafe_blocks = "deny"
+print_stdout = "allow"
+
+[workspace.lints.cargo]
+# Root pins all 4-phase dependencies upfront so parallel worktrees activate member deps without root Cargo.toml conflicts.
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+# Workspace crates
+noon = { path = "crates/noon" }
+pim-core = { path = "crates/pim-core" }
+pim-store = { path = "crates/pim-store" }
+pim-connector = { path = "crates/pim-connector" }
+pim-updater = { path = "crates/pim-updater" }
+pim-ui = { path = "crates/pim-ui" }
+
+# GPUI Core & macOS Platform
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+# Async Runtime & Bridge
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+tokio-util = "0.7"
+futures = "0.3"
+async-trait = "0.1"
+async-channel = "2.5"
+
+# Storage & Compression
+rusqlite = { version = "0.44", features = ["bundled"] }
+zstd = "0.14"
+
+# Credentials & Memory Hygiene
+apple-native-keyring-store = { version = "1.0", default-features = false, features = ["keychain"] }
+keyring-core = "1.1"
+zeroize = { version = "1.9", features = ["derive"] }
+
+# Update signing (Ed25519), release CLI & macOS process/filesystem checks
+aws-lc-rs = { version = "1.20", default-features = false, features = ["alloc", "aws-lc-sys"] }
+clap = { version = "4.6", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
+hex = "0.4"
+rustix = { version = "1.1", features = ["fs", "process"] }
+semver = { version = "1", features = ["serde"] }
+
+# MIME, Markdown & Unicode
+mail-parser = "1.0"
+mail-builder = "2.0"
+pulldown-cmark = "0.13"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.12"
+regex = "1.13"
+
+# HTML Sanitization & AST
+ammonia = "4.2"
+lol_html = "3.0"
+html5ever = "0.40"
+
+# IMAP / SMTP & Unified TLS (aws-lc-rs)
+imap-next = { version = "0.3.4", features = ["ext_condstore_qresync", "stream"] }
+imap-codec = { version = "2.0.0-alpha.10", features = ["ext_condstore_qresync", "ext_namespace", "quirk"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
+rustls-platform-verifier = "0.7"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "rustls-platform-verifier", "aws-lc-rs", "smtp-transport", "builder"] }
+
+# HTTP
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream"] }
+http = "1"
+base64 = "0.22"
+url = "2.5"
+
+# Calendar / iTIP / CalDAV
+calcard-next = "3.0"
+rrule = "0.14"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+libdav = "0.12"
+hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "http2", "tls12", "aws-lc-rs"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+tower-http = { version = "0.6", features = ["auth"] }
+roxmltree = "0.21"
+quick-xml = "0.42"
+
+# macOS Native FFI
+objc2 = "0.6"
+block2 = "0.6"
+objc2-app-kit = "0.3.2"
+objc2-foundation = "=0.3.2"
+objc2-web-kit = "0.3.2"
+objc2-quick-look-ui = "0.3.2"
+objc2-user-notifications = "0.3.2"
+raw-window-handle = "0.6"
+
+# Core Utilities
+uuid = { version = "1", features = ["v7", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sha2 = "0.10"
+
+# Dev & Test Harness
+wiremock = "0.6"
+proptest = "1"
+tempfile = "3"
+insta = { version = "1", features = ["json"] }
+rcgen = "0.14"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

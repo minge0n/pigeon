@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-049"
+type = "criterion"
+title = "DNS MX/SRV/SPF Autodiscovery Maps Hosted Providers, Discovers Generic SRV Servers Safely, and Handles Timeouts"
+description = "Deterministic offline tests with an injected DNS resolver prove MX preference ordering and provider mapping for Google Workspace, iCloud+ Custom Domain, Fastmail, Zoho, Migadu, Purelymail, Microsoft 365, Naver Works, Naver, Kakao/Daum, and Proton Mail; SPF TXT fallback when MX is absent or generic; RFC 6186/6764 SRV discovery (_imaps._tcp, _submissions._tcp, _submission._tcp, _caldavs._tcp); rejection of localhost, private IP literals, and malformed DNS hostnames; and clean timeout/error handling."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00

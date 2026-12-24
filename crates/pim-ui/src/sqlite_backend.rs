@@ -1,0 +1,3966 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex, RwLock};
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use futures::future::BoxFuture;
+use gpui::SharedString;
+use pim_connector::caldav::{CalDavConfig, CalDavConnector};
+use pim_connector::coordinator::{
+    AccountCoordinator, CoordinatorCalendar, CoordinatorConfig, CoordinatorConnection,
+    CoordinatorHandle, PowerFocusState,
+};
+use pim_connector::driver::{
+    AccountSyncDriver, ConnectorError, RemoteAttachmentRef, RemoteSearchQuery,
+};
+use pim_connector::google_cal_oauth::{
+    BearerTokenProvider, GOOGLE_OAUTH_USERINFO_ENDPOINT, GoogleCalendarOAuthTokens,
+    GoogleOAuthClientConfig, GoogleOAuthScopes, GoogleOAuthTokenSource, fetch_google_userinfo_from,
+    google_caldav_v2_principal_url, resolve_google_oauth_client, start_loopback_flow_with_scopes,
+};
+use pim_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
+use pim_connector::imap_smtp::{
+    ImapAuth, ImapSmtpConfig, ImapSmtpConnector, ImapTlsMode, SmtpTlsMode,
+};
+use pim_connector::{
+    AccountConnection, ConnectionProbeError, ConnectionProbeReport, DEFAULT_AUTODISCOVER_TIMEOUT,
+    DetectedProvider, DnsError, InviteAnswer, InviteAnswerError, PimStoreCalendarAdapter,
+    PimStoreMailAdapter, ProbeTimeouts, answer_invite, autodiscover_domain, normalize_app_password,
+    verify_google_oauth_account_for_services, verify_imap_smtp_caldav_connection,
+};
+use pim_core::email_ast::{CalendarInviteBanner, EmailAst, EmailBodyInput, build_email_ast};
+use pim_core::ical::{
+    AlarmTrigger, EventAlarms, Tz, expand_events_in_window, read_event_alarms,
+    resolve_display_timezone,
+};
+use pim_core::markdown_mime::compile_markdown_to_mime;
+use pim_core::mime::{OutgoingAttachment, parse_mime_message};
+use pim_core::model::{
+    Account, AccountId, AccountSettings, AttachmentId, AttachmentMeta, BackfillRequest,
+    BodyCacheState, Calendar, CalendarCapabilities, CalendarEvent, CalendarId, CalendarOccurrence,
+    Collection, CollectionId, ContactFrecency, DirtyEvent, EmailAddress, EventAttendee, EventId,
+    EventStatus, GoogleSignInServices, InboxFilterMode, InviteLink, Message, MessageId, MutationId,
+    OutboxOp, ProviderCapabilities, ProviderKind, RecurrenceScope, RsvpStatus, SenderPreference,
+    SyncCursor, SyncState, SystemRole, ThreadId, ThreadSummary, normalize_filename_nfc,
+};
+use pim_core::recurrence::{EventSeries, NewEventIds, SeriesError};
+use pim_store::{
+    CalDavOAuthCredentials, CalendarRangeQuery, CalendarRsvpRequest, CalendarSeriesKey,
+    ConflictQuery, DraftSaveRequest, FolderScope, InviteKey, MailboxFolderCounts, OutboxPause,
+    ParsedSearchQuery, PimStore, SearchFolder, SendHoldRequest, StoreError, ThreadListPage,
+    ThreadListQuery as StoreThreadListQuery, ThreadPageCursor, caldav_password_key, get_vault_json,
+    imap_password_key, parse_search_query, set_vault_json, smtp_password_key,
+};
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::bridge::{
+    AbortOnDrop, AccountServers, AccountSyncDetails, AccountVerificationError, BackendError,
+    CalendarConflictVm, CalendarEventCardVm, CalendarEventUpsertRequest, CalendarRsvpAction,
+    ComposerDraftPayload, ConnectionProbe, ConnectionVerifier, CorrelatedInviteVm,
+    DraftSavedReceipt, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
+    GoogleCalendarOAuthSession, ImapCalDavAccountRequest, ImapCalDavRegistrationHook,
+    InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail, SearchChip, SendQueuedReceipt,
+    StagedAttachmentPreview, ThreadDetail, ThreadListQuery, UndoAction, UndoReceipt,
+    reject_duplicate_account, rejected,
+};
+use crate::calendar_recurrence::summarize_rrule;
+use crate::calendar_series::{
+    CalendarEventRef, CalendarUndoReceipt, delete_in_scope, edit_in_scope, event_draft, is_stored,
+    occurrence_card, stored_occurrence_window,
+};
+use crate::folder_tree::folder_name;
+use crate::mail_provider::{AddressDomain, MailProvider};
+use crate::reminders::OccurrenceAlarms;
+use crate::sync_problem::{google_connection_problem, google_sign_in_problem};
+use crate::webview::InlineCidResource;
+
+const THREAD_PAGE_SIZE: usize = 500;
+const MAX_SEARCH_RESULTS: usize = 500;
+/// How many older messages scrolling past the end of a list asks for.
+const SCROLL_BACKFILL_MESSAGES: u32 = 200;
+/// How long typing has to rest before the servers are searched.
+const REMOTE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+const REMOTE_SEARCH_RESULTS: usize = 100;
+const REMEMBERED_SEARCHES: usize = 32;
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const ACCOUNT_ACCENT_PALETTE: [u32; 4] = [0x3b82f6, 0x10b981, 0xf59e0b, 0x8b5cf6];
+
+fn endpoints_key(account_id: AccountId) -> String {
+    format!("imap_caldav_endpoints:{account_id}")
+}
+
+/// Everything needed to sign in, for both the first check and every later sync.
+fn account_connection(
+    email: &str,
+    display_name: &str,
+    servers: AccountServers,
+    password: Zeroizing<String>,
+) -> AccountConnection {
+    let username = servers.username.unwrap_or_else(|| email.to_string());
+    let caldav = servers.caldav_url.map(|url| {
+        let config = CalDavConfig::basic(url, username.clone(), password.as_str());
+        let display_name = Some(display_name.to_string()).filter(|name| !name.is_empty());
+        config.with_display_name(display_name)
+    });
+    let mut imap_smtp = ImapSmtpConfig::standard(email, servers.imap_host, servers.smtp_host);
+    imap_smtp.imap_port = servers.imap_port;
+    imap_smtp.imap_tls = ImapTlsMode::for_port(servers.imap_port);
+    imap_smtp.smtp_port = servers.smtp_port;
+    imap_smtp.smtp_tls = SmtpTlsMode::for_port(servers.smtp_port);
+    AccountConnection {
+        imap_smtp,
+        auth: ImapAuth::Login { username, password },
+        caldav,
+    }
+}
+
+fn live_connection_verifier(tokio_handle: tokio::runtime::Handle) -> ConnectionVerifier {
+    Arc::new(move |req| {
+        let connection = account_connection(
+            req.email.trim(),
+            req.display_name.trim(),
+            req.servers(),
+            Zeroizing::new(req.app_password),
+        );
+        let mut check = AbortOnDrop(tokio_handle.spawn(async move {
+            verify_imap_smtp_caldav_connection(&connection, ProbeTimeouts::default()).await
+        }));
+        Box::pin(async move {
+            match (&mut check.0).await {
+                Ok(outcome) => outcome.map_err(AccountVerificationError::Connection),
+                Err(err) => {
+                    tracing::error!(error = %err, "connection check did not finish");
+                    Err(AccountVerificationError::Backend(BackendError::Failed(
+                        "The connection check stopped. Try again".to_string(),
+                    )))
+                }
+            }
+        })
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RemoteSearchKey {
+    account_id: Option<AccountId>,
+    query: RemoteSearchQuery,
+}
+
+/// What the servers found for recent searches. Local search cannot match text that was never
+/// downloaded, so these threads are remembered by the search that found them.
+#[derive(Debug, Default)]
+struct RemoteSearches {
+    found: HashMap<RemoteSearchKey, Vec<ThreadId>>,
+    running: Option<RemoteSearchKey>,
+}
+
+/// Asks DNS who hosts the mail of a domain.
+pub type DomainLookup = Arc<
+    dyn Fn(String) -> BoxFuture<'static, Result<Option<DetectedProvider>, DnsError>> + Send + Sync,
+>;
+
+/// An account that just signed in to Google, before anything is saved.
+pub struct GoogleAccountCheck {
+    pub email: String,
+    pub display_name: Option<String>,
+    pub scopes: GoogleOAuthScopes,
+    pub token_source: Arc<dyn BearerTokenProvider>,
+}
+
+pub type GoogleAccountVerifier = Arc<
+    dyn Fn(
+            GoogleAccountCheck,
+        ) -> BoxFuture<'static, Result<ConnectionProbeReport, ConnectionProbeError>>
+        + Send
+        + Sync,
+>;
+
+/// What a Google sign-in talks to, apart from the browser.
+#[derive(Clone)]
+pub struct GoogleServices {
+    /// The OAuth client of this build or its environment, when it has one.
+    pub client: Option<GoogleOAuthClientConfig>,
+    pub userinfo_endpoint: String,
+    pub verifier: GoogleAccountVerifier,
+}
+
+impl GoogleServices {
+    pub fn live() -> Self {
+        Self {
+            client: resolve_google_oauth_client(None),
+            userinfo_endpoint: GOOGLE_OAUTH_USERINFO_ENDPOINT.to_string(),
+            verifier: Arc::new(|check| Box::pin(verify_google_account(check))),
+        }
+    }
+}
+
+async fn verify_google_account(
+    check: GoogleAccountCheck,
+) -> Result<ConnectionProbeReport, ConnectionProbeError> {
+    let GoogleAccountCheck {
+        email,
+        display_name,
+        scopes,
+        token_source,
+    } = check;
+    verify_google_oauth_account_for_services(
+        &email,
+        display_name,
+        token_source,
+        scopes.services(),
+        ProbeTimeouts::default(),
+    )
+    .await
+}
+
+struct SavedAccountConnection {
+    email: String,
+    mail: Option<(ImapSmtpConfig, ImapAuth)>,
+    caldav: Option<CalDavConfig>,
+}
+
+#[derive(Clone)]
+pub struct SqliteMailUiBackend {
+    store: PimStore,
+    tokio_handle: tokio::runtime::Handle,
+    image_proxy: Option<RemoteImageProxy>,
+    coordinators: Arc<RwLock<HashMap<AccountId, CoordinatorHandle>>>,
+    sync_states: Arc<RwLock<HashMap<AccountId, SyncState>>>,
+    last_synced_at: Arc<RwLock<HashMap<AccountId, DateTime<Utc>>>>,
+    connection_verifier: ConnectionVerifier,
+    domain_lookup: DomainLookup,
+    google: GoogleServices,
+    power_focus: Arc<RwLock<PowerFocusState>>,
+    coord_dirty_tx: async_channel::Sender<DirtyEvent>,
+    imap_caldav_hook: Arc<RwLock<Option<ImapCalDavRegistrationHook>>>,
+    sleep_wake_senders: Arc<RwLock<Vec<async_channel::Sender<()>>>>,
+    display_tz_override: Option<Tz>,
+    occurrences_extended_on: Arc<Mutex<Option<NaiveDate>>>,
+    remote_searches: Arc<Mutex<RemoteSearches>>,
+    downloads: Arc<Mutex<HashSet<MessageId>>>,
+    /// The alarms in each calendar file. A file never changes, because its name is its hash.
+    alarm_files: Arc<Mutex<HashMap<String, Arc<Vec<EventAlarms>>>>>,
+}
+
+impl SqliteMailUiBackend {
+    pub fn new(store: PimStore, tokio_handle: tokio::runtime::Handle) -> Self {
+        let mut initial_states = HashMap::new();
+        if let Ok(accounts) = store.list_accounts() {
+            for account in accounts {
+                initial_states.insert(account.id, SyncState::Idle);
+            }
+        }
+
+        let sync_states = Arc::new(RwLock::new(initial_states));
+        let (coord_dirty_tx, coord_dirty_rx) = async_channel::bounded::<DirtyEvent>(1024);
+
+        let store_for_dirty = store.clone();
+        let sync_states_for_dirty = Arc::clone(&sync_states);
+        let last_synced_at = Arc::new(RwLock::new(HashMap::new()));
+        let last_synced_at_for_dirty = Arc::clone(&last_synced_at);
+        tokio_handle.spawn(async move {
+            while let Ok(event) = coord_dirty_rx.recv().await {
+                match &event {
+                    DirtyEvent::SyncStatusChanged { account_id, state } => {
+                        // A removed account's coordinator can still report once while it stops.
+                        if let Ok(mut guard) = sync_states_for_dirty.write()
+                            && let Some(current) = guard.get_mut(account_id)
+                        {
+                            *current = state.clone();
+                            if *state == SyncState::Idle
+                                && let Ok(mut guard) = last_synced_at_for_dirty.write()
+                            {
+                                guard.insert(*account_id, Utc::now());
+                            }
+                        }
+                    }
+                    DirtyEvent::SnoozesEnded { .. } => {}
+                    // The store tells about what it stored itself.
+                    _ => continue,
+                }
+                store_for_dirty.publish_dirty(event);
+            }
+        });
+
+        let image_proxy = RemoteImageProxy::new(ImageProxyConfig::default()).ok();
+
+        Self {
+            store,
+            connection_verifier: live_connection_verifier(tokio_handle.clone()),
+            domain_lookup: Arc::new(|domain| {
+                Box::pin(
+                    async move { autodiscover_domain(&domain, DEFAULT_AUTODISCOVER_TIMEOUT).await },
+                )
+            }),
+            google: GoogleServices::live(),
+            tokio_handle,
+            image_proxy,
+            coordinators: Arc::new(RwLock::new(HashMap::new())),
+            sync_states,
+            last_synced_at,
+            power_focus: Arc::new(RwLock::new(PowerFocusState::Focused)),
+            coord_dirty_tx,
+            imap_caldav_hook: Arc::new(RwLock::new(None)),
+            sleep_wake_senders: Arc::new(RwLock::new(Vec::new())),
+            display_tz_override: None,
+            occurrences_extended_on: Arc::new(Mutex::new(None)),
+            remote_searches: Arc::new(Mutex::new(RemoteSearches::default())),
+            downloads: Arc::new(Mutex::new(HashSet::new())),
+            alarm_files: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_display_timezone(mut self, tz: Tz) -> Self {
+        self.display_tz_override = Some(tz);
+        self
+    }
+
+    pub fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.tokio_handle.clone()
+    }
+
+    pub fn subscribe_sleep_wake(&self) -> async_channel::Receiver<()> {
+        let (tx, rx) = async_channel::bounded(4);
+        if let Ok(mut guard) = self.sleep_wake_senders.write() {
+            guard.push(tx);
+        }
+        rx
+    }
+
+    pub fn with_imap_caldav_hook(self, hook: ImapCalDavRegistrationHook) -> Self {
+        if let Ok(mut guard) = self.imap_caldav_hook.write() {
+            *guard = Some(hook);
+        }
+        self
+    }
+
+    pub fn with_connection_verifier(mut self, verifier: ConnectionVerifier) -> Self {
+        self.connection_verifier = verifier;
+        self
+    }
+
+    pub fn with_domain_lookup(mut self, lookup: DomainLookup) -> Self {
+        self.domain_lookup = lookup;
+        self
+    }
+
+    pub fn with_google_services(mut self, google: GoogleServices) -> Self {
+        self.google = google;
+        self
+    }
+
+    pub fn with_image_proxy(mut self, proxy: RemoteImageProxy) -> Self {
+        self.image_proxy = Some(proxy);
+        self
+    }
+
+    pub fn store(&self) -> &PimStore {
+        &self.store
+    }
+
+    pub fn dirty_sender(&self) -> async_channel::Sender<DirtyEvent> {
+        self.coord_dirty_tx.clone()
+    }
+
+    pub fn register_coordinator(&self, account_id: AccountId, handle: CoordinatorHandle) {
+        if let Ok(mut guard) = self.coordinators.write() {
+            guard.insert(account_id, handle);
+        }
+        if let Ok(mut guard) = self.sync_states.write() {
+            guard.entry(account_id).or_insert(SyncState::Idle);
+        }
+    }
+
+    pub fn remove_coordinator(&self, account_id: AccountId) {
+        if let Ok(mut guard) = self.coordinators.write() {
+            guard.remove(&account_id);
+        }
+    }
+
+    pub fn spawn_imap_caldav_coordinator(
+        &self,
+        account_id: AccountId,
+        imap_config: ImapSmtpConfig,
+        imap_auth: ImapAuth,
+        caldav_config: Option<CalDavConfig>,
+        coordinator_config: CoordinatorConfig,
+    ) -> Result<CoordinatorHandle, BackendError> {
+        let email = imap_config.account_email.clone();
+        let connection = self.coordinator_connection(
+            account_id,
+            SavedAccountConnection {
+                email,
+                mail: Some((imap_config, imap_auth)),
+                caldav: caldav_config,
+            },
+        )?;
+        self.spawn_coordinator_connection(account_id, connection, coordinator_config)
+    }
+
+    pub fn spawn_saved_imap_caldav_coordinator(
+        &self,
+        account: &Account,
+        coordinator_config: CoordinatorConfig,
+    ) -> Result<CoordinatorHandle, BackendError> {
+        let saved = self.saved_connection(account)?;
+        let connection = self.coordinator_connection(account.id, saved)?;
+        self.spawn_coordinator_connection(account.id, connection, coordinator_config)
+    }
+
+    fn spawn_coordinator_connection(
+        &self,
+        account_id: AccountId,
+        connection: CoordinatorConnection,
+        coordinator_config: CoordinatorConfig,
+    ) -> Result<CoordinatorHandle, BackendError> {
+        let _enter = self.tokio_handle.enter();
+        let (handle, _join) = AccountCoordinator::spawn_connection(
+            account_id,
+            connection,
+            Arc::new(PimStoreMailAdapter::new(self.store.clone())),
+            self.coord_dirty_tx.clone(),
+            coordinator_config,
+        );
+        self.register_coordinator(account_id, handle.clone());
+        let power_focus = self.power_focus();
+        if power_focus != PowerFocusState::Focused {
+            let handle = handle.clone();
+            self.tokio_handle.spawn(async move {
+                let _ = handle.set_power_focus(power_focus).await;
+            });
+        }
+        Ok(handle)
+    }
+
+    /// Shows an account that could not start as needing a sign-in, not as up to date.
+    pub fn require_sign_in(&self, account_id: AccountId, reason: impl Into<String>) {
+        self.set_sync_state(
+            account_id,
+            SyncState::AuthRequired {
+                reason: reason.into(),
+            },
+        );
+    }
+
+    fn set_sync_state(&self, account_id: AccountId, state: SyncState) {
+        if let Ok(mut guard) = self.sync_states.write() {
+            guard.insert(account_id, state.clone());
+        }
+        self.store
+            .publish_dirty(DirtyEvent::SyncStatusChanged { account_id, state });
+    }
+
+    fn coordinator_connection(
+        &self,
+        account_id: AccountId,
+        connection: SavedAccountConnection,
+    ) -> Result<CoordinatorConnection, BackendError> {
+        let driver = connection.mail.map(|(imap_smtp, auth)| {
+            Box::new(
+                ImapSmtpConnector::new(imap_smtp, auth)
+                    .with_sleep_wake_receiver(self.subscribe_sleep_wake()),
+            ) as Box<dyn AccountSyncDriver>
+        });
+        let calendar = match connection.caldav {
+            Some(config) => {
+                let store = Arc::new(PimStoreCalendarAdapter::new(self.store.clone()));
+                let connector = CalDavConnector::new(config, account_id, connection.email)
+                    .map_err(|err| BackendError::Failed(err.detail()))?
+                    .with_pim_store_adapter(Arc::clone(&store));
+                Some(CoordinatorCalendar {
+                    connector: Box::new(connector),
+                    store,
+                })
+            }
+            None => None,
+        };
+        Ok(CoordinatorConnection {
+            driver,
+            calendar,
+            forgets_sync_cursor: false,
+        })
+    }
+
+    fn saved_password(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Option<Zeroizing<String>>, BackendError> {
+        self.store
+            .vault()
+            .get_password(&imap_password_key(account_id))
+            .map_err(map_store_err)
+    }
+
+    fn saved_servers(&self, account_id: AccountId) -> Result<Option<AccountServers>, BackendError> {
+        get_vault_json(self.store.vault().as_ref(), &endpoints_key(account_id))
+            .map_err(map_store_err)
+    }
+
+    fn saved_google_client(&self, account_id: AccountId) -> Option<GoogleOAuthClientConfig> {
+        let credentials = self.store.vault().get_caldav_oauth(account_id).ok()??;
+        Some(GoogleOAuthClientConfig::new(
+            credentials.client_id.clone(),
+            credentials.client_secret.clone(),
+        ))
+    }
+
+    fn saved_connection(&self, account: &Account) -> Result<SavedAccountConnection, BackendError> {
+        let Some(servers) = self.saved_servers(account.id)? else {
+            return Err(BackendError::NotFound(
+                "The Keychain has no saved server settings for this account.".to_string(),
+            ));
+        };
+        let oauth_creds = self
+            .store
+            .vault()
+            .get_caldav_oauth(account.id)
+            .map_err(map_store_err)?;
+
+        if let Some(oauth_creds) = oauth_creds {
+            let client_config = GoogleOAuthClientConfig::new(
+                oauth_creds.client_id.clone(),
+                oauth_creds.client_secret.clone(),
+            );
+            let token_source = Arc::new(
+                GoogleOAuthTokenSource::new(
+                    client_config,
+                    oauth_creds.refresh_token.as_str(),
+                    oauth_creds.access_token.clone(),
+                    oauth_creds.expires_at,
+                )
+                .map_err(|err| BackendError::Failed(err.detail()))?,
+            );
+            let display_name = Some(account.display_name.clone()).filter(|name| !name.is_empty());
+            let caldav = servers.caldav_url.clone().map(|caldav_url| {
+                CalDavConfig::dynamic_bearer(
+                    caldav_url,
+                    Arc::clone(&token_source) as Arc<dyn BearerTokenProvider>,
+                )
+                .with_display_name(display_name.clone())
+            });
+
+            let mail = if !account.settings.mail_enabled {
+                None
+            } else if oauth_creds.mail_xoauth2 {
+                let username = servers
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| account.primary_email.clone());
+                let mut imap_smtp = ImapSmtpConfig::standard(
+                    &account.primary_email,
+                    servers.imap_host,
+                    servers.smtp_host,
+                );
+                imap_smtp.imap_port = servers.imap_port;
+                imap_smtp.imap_tls = ImapTlsMode::for_port(servers.imap_port);
+                imap_smtp.smtp_port = servers.smtp_port;
+                imap_smtp.smtp_tls = SmtpTlsMode::for_port(servers.smtp_port);
+                Some((imap_smtp, ImapAuth::dynamic_xoauth2(username, token_source)))
+            } else {
+                let Some(password) = self.saved_password(account.id)? else {
+                    return Err(BackendError::NotFound(
+                        "The Keychain has no saved password for this account.".to_string(),
+                    ));
+                };
+                let conn = account_connection(
+                    &account.primary_email,
+                    &account.display_name,
+                    servers,
+                    password,
+                );
+                Some((conn.imap_smtp, conn.auth))
+            };
+
+            if mail.is_none() && caldav.is_none() {
+                return Err(BackendError::Failed(
+                    "This account has neither Mail nor Calendar enabled.".to_string(),
+                ));
+            }
+            return Ok(SavedAccountConnection {
+                email: account.primary_email.clone(),
+                mail,
+                caldav,
+            });
+        }
+
+        let Some(password) = self.saved_password(account.id)? else {
+            return Err(BackendError::NotFound(
+                "The Keychain has no saved password for this account.".to_string(),
+            ));
+        };
+        let conn = account_connection(
+            &account.primary_email,
+            &account.display_name,
+            servers,
+            password,
+        );
+        Ok(SavedAccountConnection {
+            email: account.primary_email.clone(),
+            mail: account
+                .settings
+                .mail_enabled
+                .then_some((conn.imap_smtp, conn.auth)),
+            caldav: conn.caldav,
+        })
+    }
+
+    /// A blank password leaves the saved one in place.
+    fn save_sign_in(
+        &self,
+        account_id: AccountId,
+        servers: &AccountServers,
+        app_password: &str,
+    ) -> Result<(), BackendError> {
+        let vault = self.store.vault();
+        if !app_password.is_empty() {
+            let imap_pw = normalize_app_password(&servers.imap_host, app_password);
+            let smtp_pw = normalize_app_password(&servers.smtp_host, app_password);
+            vault
+                .set_password(&imap_password_key(account_id), &imap_pw)
+                .map_err(map_store_err)?;
+            vault
+                .set_password(&smtp_password_key(account_id), &smtp_pw)
+                .map_err(map_store_err)?;
+            vault
+                .set_password(&caldav_password_key(account_id), app_password)
+                .map_err(map_store_err)?;
+        }
+        set_vault_json(vault.as_ref(), &endpoints_key(account_id), servers).map_err(map_store_err)
+    }
+
+    pub fn flush_outbox(&self, account_id: Option<AccountId>) {
+        let handles = self.coordinator_handles(account_id);
+        for handle in handles {
+            self.tokio_handle.spawn(async move {
+                let _ = handle.flush_outbox().await;
+            });
+        }
+    }
+
+    pub fn power_focus(&self) -> PowerFocusState {
+        self.power_focus
+            .read()
+            .map(|guard| *guard)
+            .unwrap_or(PowerFocusState::Focused)
+    }
+
+    pub fn shutdown_coordinators(&self) {
+        let handles: Vec<CoordinatorHandle> = self
+            .coordinators
+            .write()
+            .map(|mut guard| guard.drain().map(|(_, handle)| handle).collect())
+            .unwrap_or_default();
+        for handle in handles {
+            self.tokio_handle.spawn(async move {
+                let _ = handle.shutdown().await;
+            });
+        }
+    }
+
+    /// Checks the account behind fresh Google tokens. An account that signs in again gets them right
+    /// away. A new account is only added by [`MailUiBackend::add_google_oauth_account`].
+    async fn finish_google_sign_in(
+        &self,
+        account_id: Option<AccountId>,
+        email_hint: String,
+        scopes: GoogleOAuthScopes,
+        client: GoogleOAuthClientConfig,
+        tokens: GoogleCalendarOAuthTokens,
+    ) -> Result<GoogleCalendarOAuthOutcome, BackendError> {
+        let userinfo =
+            fetch_google_userinfo_from(&self.google.userinfo_endpoint, &tokens.access_token).await;
+        let (signed_in_as, display_name) = match userinfo {
+            Ok(info) => (Some(info.email), info.display_name),
+            Err(err) if email_hint.is_empty() => return Err(google_sign_in_error(&err)),
+            Err(err) => {
+                tracing::warn!(error = %err, "Google did not say which account signed in");
+                (None, None)
+            }
+        };
+        let is_other_account = account_id.is_some()
+            && !email_hint.is_empty()
+            && signed_in_as
+                .as_ref()
+                .is_some_and(|email| !same_google_account(email, &email_hint));
+        let other_account_error = || {
+            BackendError::Failed(format!(
+                "You signed in to Google as {}. Choose {email_hint} in the browser.",
+                signed_in_as.as_deref().unwrap_or("another account")
+            ))
+        };
+        if is_other_account && (scopes.includes_mail() || account_id.is_some()) {
+            return Err(other_account_error());
+        }
+        let email = match (account_id, &signed_in_as) {
+            (None, Some(email)) => email.clone(),
+            (Some(_), _) if !email_hint.is_empty() => email_hint.clone(),
+            (_, Some(email)) => email.clone(),
+            (_, None) => email_hint.clone(),
+        };
+
+        let services = scopes.services();
+        let token_source = GoogleOAuthTokenSource::from_tokens(client.clone(), &tokens)
+            .map_err(|err| google_sign_in_error(&err))?;
+        let report = (self.google.verifier)(GoogleAccountCheck {
+            email: email.clone(),
+            display_name: display_name.clone(),
+            scopes,
+            token_source: Arc::new(token_source),
+        })
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, "Google accepted the sign-in, but a service did not");
+            if is_other_account {
+                other_account_error()
+            } else {
+                google_connection_error(&err)
+            }
+        })?;
+
+        let credentials = CalDavOAuthCredentials {
+            client_id: client.client_id,
+            client_secret: client.client_secret,
+            refresh_token: tokens.refresh_token.to_string(),
+            access_token: Some(tokens.access_token.to_string()),
+            expires_at: Some(tokens.expires_at),
+            mail_xoauth2: services.mail,
+        };
+        if let Some(account_id) = account_id {
+            self.attach_google_oauth_services(account_id, credentials.clone(), services)?;
+        }
+        Ok(GoogleCalendarOAuthOutcome {
+            caldav_url: if services.calendar {
+                google_caldav_v2_principal_url(&email)
+            } else {
+                String::new()
+            },
+            services,
+            email,
+            display_name,
+            mailbox_count: services.mail.then_some(report.mailbox_count),
+            calendar_count: report.calendar_count.unwrap_or(0),
+            credentials,
+        })
+    }
+
+    fn run_registration_hook(
+        &self,
+        account: &Account,
+        req: &ImapCalDavAccountRequest,
+    ) -> Result<(), BackendError> {
+        match self.imap_caldav_hook.read().ok().as_deref() {
+            Some(Some(hook)) => hook(account, req),
+            _ => Ok(()),
+        }
+    }
+
+    fn coordinator_handles(&self, account_id: Option<AccountId>) -> Vec<CoordinatorHandle> {
+        let Ok(guard) = self.coordinators.read() else {
+            return Vec::new();
+        };
+        match account_id {
+            Some(id) => guard.get(&id).cloned().into_iter().collect(),
+            None => guard.values().cloned().collect(),
+        }
+    }
+
+    fn store_draft(&self, draft: ComposerDraftPayload) -> Result<DraftSavedReceipt, BackendError> {
+        let account = self
+            .store
+            .get_account(draft.account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound(draft.account_id.to_string()))?;
+        if !account.settings.mail_enabled {
+            return Err(BackendError::Failed(
+                "Mail is not connected for this account.".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let compiled = compile_markdown_to_mime(&draft.compose_request(&account, now))
+            .map_err(|e| BackendError::Failed(e.to_string()))?;
+        let superseded = match draft.draft_message_id {
+            Some(id) => self.store.raw_eml_relpath(id).map_err(map_store_err)?,
+            None => None,
+        };
+
+        let blob = self
+            .store
+            .blobs()
+            .write_raw_eml(account.id, &compiled.raw_rfc5322)
+            .map_err(map_store_err)?;
+
+        let snippet: String = draft.markdown_body.chars().take(160).collect();
+        let saved = self
+            .store
+            .save_draft(DraftSaveRequest {
+                account_id: account.id,
+                draft_message_id: draft.draft_message_id,
+                thread_id: draft.thread_id,
+                remote_draft_id: None,
+                from: EmailAddress::new(Some(account.display_name), account.primary_email),
+                to: draft.to,
+                cc: draft.cc,
+                bcc: draft.bcc,
+                subject: draft.subject,
+                snippet,
+                raw_eml_relpath: blob.relpath.clone(),
+                now,
+            })
+            .map_err(map_store_err)?;
+        self.list_composed_attachments(saved.draft_message_id, &draft.attachments);
+
+        if let Some(superseded) = superseded.filter(|relpath| *relpath != blob.relpath)
+            && let Err(err) = self.store.delete_unreferenced_raw_eml(&superseded)
+        {
+            tracing::warn!(error = %err, "failed deleting the previous version of a draft");
+        }
+        Ok(DraftSavedReceipt {
+            draft_message_id: saved.draft_message_id,
+            thread_id: saved.thread_id,
+        })
+    }
+
+    /// The message itself is already stored, so a failure here only costs the attachment list.
+    fn list_composed_attachments(&self, message_id: MessageId, files: &[OutgoingAttachment]) {
+        let attachments = files
+            .iter()
+            .map(|file| AttachmentMeta {
+                id: AttachmentId::new_v7(),
+                message_id,
+                thread_id: ThreadId::new_v7(),
+                remote_part_id: String::new(),
+                filename: normalize_filename_nfc(&file.filename),
+                mime_type: file.mime_type.clone(),
+                byte_size: file.bytes.len() as u64,
+                content_id: None,
+                is_inline: false,
+                is_calendar_invite: false,
+                sha256_hex: None,
+                local_cache_relpath: None,
+            })
+            .collect();
+        if let Err(err) = self
+            .store
+            .replace_message_attachments(message_id, attachments)
+        {
+            tracing::warn!(error = %err, "failed listing the attachments of a composed message");
+        }
+    }
+
+    fn list_scope(
+        &self,
+        scope: MailboxScope,
+        inbox_filter: InboxFilterMode,
+        limit: usize,
+        cursor: Option<&ThreadPageCursor>,
+    ) -> ThreadListPage {
+        let list_inbox = |account_id, filter_mode| {
+            self.store.list_threads(&StoreThreadListQuery {
+                account_id,
+                filter_mode,
+                limit,
+                cursor: cursor.cloned(),
+            })
+        };
+        let list_folder = |folder| self.store.list_folder_threads(folder, None, limit, cursor);
+        match scope {
+            MailboxScope::UnifiedInbox => list_inbox(None, inbox_filter),
+            MailboxScope::AccountInbox(account_id) => list_inbox(Some(account_id), inbox_filter),
+            MailboxScope::UnifiedDone => list_inbox(None, InboxFilterMode::DoneOnly),
+            MailboxScope::UnifiedSnoozed => list_folder(FolderScope::Snoozed),
+            MailboxScope::UnifiedSent => list_folder(FolderScope::Role(SystemRole::Sent)),
+            MailboxScope::UnifiedDrafts => list_folder(FolderScope::Role(SystemRole::Drafts)),
+            MailboxScope::UnifiedSpam => list_folder(FolderScope::Role(SystemRole::Spam)),
+            MailboxScope::UnifiedTrash => list_folder(FolderScope::Trash),
+            MailboxScope::AccountCollection(_, collection_id) => {
+                list_folder(FolderScope::Collection(collection_id))
+            }
+        }
+        .unwrap_or_else(|err| {
+            tracing::error!(error = %err, "could not list threads");
+            ThreadListPage {
+                items: Vec::new(),
+                next_cursor: None,
+            }
+        })
+    }
+
+    /// Asks the servers for older mail of the folders behind `scope`.
+    fn request_older_mail(&self, scope: MailboxScope) {
+        let role = match scope {
+            MailboxScope::UnifiedInbox | MailboxScope::AccountInbox(_) => Some(SystemRole::Inbox),
+            MailboxScope::UnifiedDone => Some(SystemRole::Archive),
+            MailboxScope::UnifiedSent => Some(SystemRole::Sent),
+            MailboxScope::UnifiedDrafts => Some(SystemRole::Drafts),
+            MailboxScope::UnifiedSpam => Some(SystemRole::Spam),
+            MailboxScope::UnifiedTrash => Some(SystemRole::Trash),
+            MailboxScope::AccountCollection(..) => None,
+            MailboxScope::UnifiedSnoozed => return,
+        };
+        let is_in_scope = |folder: &Collection| match scope {
+            MailboxScope::AccountInbox(account_id) if account_id != folder.account_id => false,
+            MailboxScope::AccountCollection(_, collection_id) => folder.id == collection_id,
+            _ => folder.system_role == role,
+        };
+        for account in self.accounts() {
+            let SyncCursor::Imap { folders } = &account.mail_sync_cursor else {
+                continue;
+            };
+            let Some(handle) = self.coordinator_handles(Some(account.id)).pop() else {
+                continue;
+            };
+            let folder = self
+                .store
+                .list_collections(account.id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(is_in_scope)
+                .filter(|folder| {
+                    folders
+                        .get(&folder.remote_id)
+                        .and_then(|cursor| cursor.min_synced_uid)
+                        .is_some_and(|uid| uid > 1)
+                });
+            let Some(folder) = folder else {
+                continue;
+            };
+            self.tokio_handle.spawn(async move {
+                let request = BackfillRequest {
+                    collection_remote_id: Some(folder.remote_id),
+                    since: None,
+                    max_messages: SCROLL_BACKFILL_MESSAGES,
+                    page_token: None,
+                };
+                let _ = handle.request_backfill(request).await;
+            });
+        }
+    }
+
+    fn search_query(&self, query: &ThreadListQuery) -> ParsedSearchQuery {
+        let mut parsed = parse_search_query(query.free_text.trim());
+        for chip in &query.search_chips {
+            match chip {
+                SearchChip::From(sender) => parsed.from.push(sender.to_ascii_lowercase()),
+                SearchChip::IsDone => parsed.is_done = Some(true),
+                SearchChip::IsUnread => parsed.is_unread = Some(true),
+                SearchChip::HasAttachment => parsed.has_attachment = Some(true),
+                SearchChip::HasInvite => parsed.has_invite = Some(true),
+            }
+        }
+        match query.scope {
+            MailboxScope::AccountInbox(aid) | MailboxScope::AccountCollection(aid, _) => {
+                parsed.account_id = Some(aid);
+            }
+            MailboxScope::UnifiedDone => parsed.is_done = Some(true),
+            MailboxScope::UnifiedSnoozed => parsed.is_snoozed = Some(true),
+            MailboxScope::UnifiedSent => parsed.folders.push(SearchFolder::Sent),
+            MailboxScope::UnifiedDrafts => parsed.folders.push(SearchFolder::Drafts),
+            MailboxScope::UnifiedSpam => parsed.folders.push(SearchFolder::Spam),
+            MailboxScope::UnifiedTrash => {
+                parsed.folders.push(SearchFolder::Trash);
+                parsed.includes_trash = true;
+            }
+            MailboxScope::UnifiedInbox => {}
+        }
+        parsed
+    }
+
+    fn search_threads(&self, query: &ThreadListQuery) -> Vec<ThreadSummary> {
+        let parsed = self.search_query(query);
+        let mut results = self
+            .store
+            .search_threads(&parsed, MAX_SEARCH_RESULTS)
+            .unwrap_or_default();
+        let known: HashSet<ThreadId> = results.iter().map(|thread| thread.id).collect();
+        results.extend(
+            self.remote_matches(&parsed)
+                .into_iter()
+                .filter(|thread| !known.contains(&thread.id)),
+        );
+
+        results.retain(|thread| parsed.includes_trash || !thread.in_trash_only);
+        if let MailboxScope::AccountCollection(_, collection_id) = query.scope {
+            let in_folder: HashSet<ThreadId> = self
+                .store
+                .list_folder_threads(
+                    FolderScope::Collection(collection_id),
+                    None,
+                    usize::MAX,
+                    None,
+                )
+                .map(|page| page.items.into_iter().map(|thread| thread.id).collect())
+                .unwrap_or_default();
+            results.retain(|thread| in_folder.contains(&thread.id));
+        }
+        results
+    }
+
+    /// What the servers found for a search. The first time, this starts the search, and the
+    /// threads show up as changed when it is done.
+    fn remote_matches(&self, parsed: &ParsedSearchQuery) -> Vec<ThreadSummary> {
+        let query = RemoteSearchQuery {
+            from: parsed.from.clone(),
+            to: parsed.to.clone(),
+            text: parsed.free_text_terms.clone(),
+            is_unread: parsed.is_unread,
+            is_starred: parsed.is_starred,
+        };
+        if query.from.is_empty() && query.to.is_empty() && query.text.is_empty() {
+            return Vec::new();
+        }
+        let key = RemoteSearchKey {
+            account_id: parsed.account_id,
+            query,
+        };
+        let found = {
+            let Ok(mut searches) = self.remote_searches.lock() else {
+                return Vec::new();
+            };
+            match searches.found.get(&key) {
+                Some(found) => found.clone(),
+                None => {
+                    if searches.running.as_ref() != Some(&key) {
+                        searches.running = Some(key.clone());
+                        self.start_remote_search(key);
+                    }
+                    return Vec::new();
+                }
+            }
+        };
+        self.store
+            .matching_all_but_text(parsed, &found)
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not check what the servers found");
+                Vec::new()
+            })
+    }
+
+    fn start_remote_search(&self, key: RemoteSearchKey) {
+        let accounts: Vec<(AccountId, CoordinatorHandle)> = self
+            .accounts()
+            .into_iter()
+            .filter(|account| key.account_id.is_none_or(|id| id == account.id))
+            .filter(|account| {
+                self.store
+                    .has_unsearchable_mail(account.id)
+                    .unwrap_or(false)
+            })
+            .filter_map(|account| {
+                let handle = self.coordinator_handles(Some(account.id)).pop()?;
+                Some((account.id, handle))
+            })
+            .collect();
+        let searches = Arc::clone(&self.remote_searches);
+        let store = self.store.clone();
+        self.tokio_handle.spawn(async move {
+            tokio::time::sleep(REMOTE_SEARCH_DELAY).await;
+            let is_current = searches
+                .lock()
+                .is_ok_and(|searches| searches.running.as_ref() == Some(&key));
+            if !is_current {
+                return;
+            }
+            let answers = futures::future::join_all(accounts.iter().map(|(_, handle)| {
+                handle.search_remote_threads(key.query.clone(), REMOTE_SEARCH_RESULTS)
+            }))
+            .await;
+
+            let mut found = Vec::new();
+            let mut is_complete = true;
+            let mut changed = Vec::new();
+            for ((account_id, _), answer) in accounts.iter().zip(answers) {
+                match answer {
+                    Ok(thread_ids) if !thread_ids.is_empty() => {
+                        found.extend(thread_ids.iter().copied());
+                        changed.push(DirtyEvent::ThreadsChanged {
+                            account_id: *account_id,
+                            thread_ids,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(%account_id, error = %err, "could not search the server");
+                        is_complete = false;
+                    }
+                }
+            }
+            if let Ok(mut searches) = searches.lock() {
+                if searches.running.as_ref() == Some(&key) {
+                    searches.running = None;
+                }
+                if is_complete || !found.is_empty() {
+                    if searches.found.len() >= REMEMBERED_SEARCHES {
+                        searches.found.clear();
+                    }
+                    searches.found.insert(key, found);
+                }
+            }
+            for event in changed {
+                store.publish_dirty(event);
+            }
+        });
+    }
+
+    fn download_in_background(&self, account_id: AccountId, message_id: MessageId) {
+        let Some(handle) = self.coordinator_handles(Some(account_id)).pop() else {
+            return;
+        };
+        let is_new = self
+            .downloads
+            .lock()
+            .is_ok_and(|mut downloads| downloads.insert(message_id));
+        if !is_new {
+            return;
+        }
+        let downloads = Arc::clone(&self.downloads);
+        self.tokio_handle.spawn(async move {
+            if let Err(err) = handle.hydrate_message(message_id).await {
+                tracing::warn!(%message_id, error = %err, "could not download a message");
+            }
+            if let Ok(mut downloads) = downloads.lock() {
+                downloads.remove(&message_id);
+            }
+        });
+    }
+
+    /// Runs a request on the account's connection and waits for it. Not for the main thread,
+    /// unless what it asks for is usually on this Mac.
+    fn ask_server<T, F>(
+        &self,
+        account_id: AccountId,
+        request: impl FnOnce(CoordinatorHandle) -> F,
+    ) -> Result<T, BackendError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ConnectorError>> + Send + 'static,
+    {
+        let handle = self
+            .coordinator_handles(Some(account_id))
+            .pop()
+            .ok_or_else(|| BackendError::Failed("This account is not connected".to_string()))?;
+        let request = request(handle);
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        self.tokio_handle.spawn(async move {
+            let _ = answer_tx.send(request.await);
+        });
+        answer_rx
+            .recv_timeout(DOWNLOAD_TIMEOUT)
+            .map_err(|_| BackendError::Failed("The server did not answer in time".to_string()))?
+            .map_err(|err| BackendError::Failed(err.detail()))
+    }
+
+    fn account_of(&self, message_id: MessageId) -> Result<AccountId, BackendError> {
+        let thread_id = self
+            .store
+            .get_message_thread_id(message_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound(message_id.to_string()))?;
+        Ok(self.load_thread_or_not_found(thread_id)?.account_id)
+    }
+
+    fn collection_with_role(&self, account_id: AccountId, role: SystemRole) -> Option<Collection> {
+        self.store
+            .list_collections(account_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|folder| folder.system_role == Some(role))
+    }
+
+    /// The folder an undo puts a thread back in.
+    fn home_of(&self, thread: &ThreadSummary) -> Result<CollectionId, BackendError> {
+        let home = self
+            .store
+            .home_collection(thread.id)
+            .map_err(map_store_err)?;
+        let inbox = || self.collection_with_role(thread.account_id, SystemRole::Inbox);
+        home.or_else(|| inbox().map(|inbox| inbox.id))
+            .ok_or_else(|| BackendError::NotFound("This account has no inbox".to_string()))
+    }
+
+    /// Undoes a change that has not been sent. Returns `false` when it takes another change.
+    fn take_back(&self, receipt: &UndoReceipt) -> Result<bool, BackendError> {
+        self.store
+            .cancel_waiting_mutation(receipt.mutation_id)
+            .map_err(map_store_err)
+    }
+
+    fn empty_system_folder(
+        &self,
+        role: SystemRole,
+        account_id: Option<AccountId>,
+    ) -> Result<usize, BackendError> {
+        let mut emptied = 0;
+        for account in self.accounts() {
+            if account_id.is_some_and(|id| id != account.id) {
+                continue;
+            }
+            let Some(folder) = self.collection_with_role(account.id, role) else {
+                continue;
+            };
+            emptied += self
+                .store
+                .empty_collection(account.id, folder.id)
+                .map_err(map_store_err)?;
+            self.flush_outbox(Some(account.id));
+        }
+        Ok(emptied)
+    }
+
+    fn load_thread_or_not_found(&self, thread_id: ThreadId) -> Result<ThreadSummary, BackendError> {
+        self.store
+            .get_thread_summary(thread_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound(thread_id.to_string()))
+    }
+}
+
+struct StoredAttachment {
+    filename: String,
+    mime_type: String,
+    local_cache_relpath: Option<String>,
+    account_id: String,
+    raw_eml_relpath: Option<String>,
+    part_id: String,
+    message_id: String,
+}
+
+/// The rows behind one stored occurrence.
+struct OccurrenceSource {
+    event: CalendarEvent,
+    attendees: Vec<EventAttendee>,
+    master: Option<CalendarEvent>,
+}
+
+impl SqliteMailUiBackend {
+    /// The alarms in the calendar file of an event. An occurrence that was changed here and is not
+    /// in the file yet has the alarms of its series.
+    fn event_alarms(&self, event_id: EventId) -> Vec<AlarmTrigger> {
+        let Some(event) = self.store.get_calendar_event(event_id).ok().flatten() else {
+            return Vec::new();
+        };
+        let Some(relpath) = &event.raw_ics_relpath else {
+            return Vec::new();
+        };
+        let known = self
+            .alarm_files
+            .lock()
+            .ok()
+            .and_then(|files| files.get(relpath).cloned());
+        let read = || {
+            let raw_ics = self.store.blobs().read_ics(relpath, None);
+            let alarms = raw_ics
+                .map_err(|err| err.to_string())
+                .and_then(|raw_ics| read_event_alarms(&raw_ics).map_err(|err| err.to_string()));
+            let file = match alarms {
+                Ok(alarms) => Arc::new(alarms),
+                Err(err) => {
+                    tracing::warn!(error = %err, "could not read the alarms of an event");
+                    return None;
+                }
+            };
+            if let Ok(mut files) = self.alarm_files.lock() {
+                files.insert(relpath.clone(), Arc::clone(&file));
+            }
+            Some(file)
+        };
+        let Some(file) = known.or_else(read) else {
+            return Vec::new();
+        };
+        let find = |recurrence_id_utc| {
+            file.iter().find(|alarms| {
+                alarms.uid == event.ical_uid && alarms.recurrence_id_utc == recurrence_id_utc
+            })
+        };
+        find(event.recurrence_id_utc)
+            .or_else(|| find(None))
+            .map(|alarms| alarms.triggers.clone())
+            .unwrap_or_default()
+    }
+
+    fn occurrence_source(&self, occurrence: &CalendarOccurrence) -> Option<OccurrenceSource> {
+        let event = self
+            .store
+            .get_calendar_event(occurrence.event_id)
+            .ok()
+            .flatten()?;
+        let attendees = self.store.get_event_attendees(event.id).unwrap_or_default();
+        let master = if event.recurrence_id_utc.is_none() {
+            Some(event.clone())
+        } else {
+            self.store
+                .list_calendar_events_for_uid_in_calendar(event.calendar_id, &event.ical_uid)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|other| other.recurrence_id_utc.is_none())
+        };
+        Some(OccurrenceSource {
+            event,
+            attendees,
+            master,
+        })
+    }
+
+    fn expand_occurrences<'a>(
+        &self,
+        calendar_ids: impl Iterator<Item = &'a CalendarId>,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        tz: Tz,
+    ) -> Vec<CalendarOccurrence> {
+        let events: Vec<CalendarEvent> = calendar_ids
+            .flat_map(|id| self.store.list_calendar_events(*id).unwrap_or_default())
+            .collect();
+        expand_events_in_window(&events, window_start, window_end, tz).unwrap_or_default()
+    }
+
+    /// Stored occurrences reach about a year ahead of the sync that wrote them.
+    fn extend_occurrences_daily(&self, tz: Tz) {
+        let today = Utc::now().date_naive();
+        let is_due = self
+            .occurrences_extended_on
+            .lock()
+            .map(|mut extended_on| extended_on.replace(today) != Some(today))
+            .unwrap_or(false);
+        if !is_due {
+            return;
+        }
+        let store = self.store.clone();
+        self.tokio_handle.spawn_blocking(move || {
+            if let Err(err) = store.extend_occurrences(stored_occurrence_window(tz)) {
+                tracing::warn!(error = %err, "failed extending calendar occurrences");
+            }
+        });
+    }
+}
+
+impl MailUiBackend for SqliteMailUiBackend {
+    fn accounts(&self) -> Vec<Account> {
+        self.store.list_accounts().unwrap_or_default()
+    }
+
+    fn collections(&self, account_id: Option<AccountId>) -> Vec<Collection> {
+        match account_id {
+            Some(aid) => {
+                if !self
+                    .store
+                    .get_account(aid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|account| account.settings.mail_enabled)
+                {
+                    return Vec::new();
+                }
+                self.store.list_collections(aid).unwrap_or_default()
+            }
+            None => {
+                let mut all = Vec::new();
+                for account in self.accounts() {
+                    if !account.settings.mail_enabled {
+                        continue;
+                    }
+                    if let Ok(cols) = self.store.list_collections(account.id) {
+                        all.extend(cols);
+                    }
+                }
+                all
+            }
+        }
+    }
+
+    fn folder_counts(&self) -> MailboxFolderCounts {
+        self.store.count_mailbox_folders().unwrap_or_default()
+    }
+
+    fn image_proxy(&self) -> Option<RemoteImageProxy> {
+        self.image_proxy.clone()
+    }
+
+    fn load_message_cid_resources(
+        &self,
+        message_id: MessageId,
+    ) -> HashMap<String, InlineCidResource> {
+        let mut map = HashMap::new();
+        let Some(thread_id) = self.store.get_message_thread_id(message_id).ok().flatten() else {
+            return map;
+        };
+
+        if let Ok(Some(detail)) = self.store.get_thread_detail(thread_id) {
+            for att in detail.attachments {
+                if att.message_id != message_id {
+                    continue;
+                }
+                if let (Some(cid), Some(relpath)) = (&att.content_id, &att.local_cache_relpath)
+                    && let Ok(bytes) = self.store.blobs().read_attachment(relpath, None)
+                {
+                    let key = cid
+                        .trim()
+                        .trim_matches(|c| c == '<' || c == '>')
+                        .to_ascii_lowercase();
+                    map.insert(
+                        key,
+                        InlineCidResource {
+                            mime_type: att.mime_type,
+                            bytes,
+                        },
+                    );
+                }
+            }
+            if map.is_empty()
+                && let Some(msg) = detail.messages.iter().find(|m| m.id == message_id)
+                && let Some(raw_relpath) = &msg.raw_eml_relpath
+                && let Ok(raw) = self.store.blobs().read_raw_eml(raw_relpath, None)
+                && let Ok(parsed) = parse_mime_message(&raw)
+            {
+                for (cid, res) in parsed.cid_map {
+                    map.insert(
+                        cid.to_ascii_lowercase(),
+                        InlineCidResource {
+                            mime_type: res.mime_type,
+                            bytes: res.bytes,
+                        },
+                    );
+                }
+            }
+        }
+        map
+    }
+
+    fn load_original_html(&self, message_id: MessageId) -> Option<String> {
+        let relpath = self.store.raw_eml_relpath(message_id).ok().flatten()?;
+        let raw = self.store.blobs().read_raw_eml(&relpath, None).ok()?;
+        parse_mime_message(&raw).ok()?.text_html
+    }
+
+    fn calendars(&self) -> Vec<Calendar> {
+        self.store.list_calendars(None).unwrap_or_default()
+    }
+
+    fn set_calendar_visible(
+        &self,
+        calendar_id: CalendarId,
+        visible: bool,
+    ) -> Result<(), BackendError> {
+        self.store
+            .set_calendar_visible(calendar_id, visible)
+            .map_err(map_store_err)
+    }
+
+    fn list_calendar_occurrences(
+        &self,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        visible_only: bool,
+    ) -> Vec<CalendarEventCardVm> {
+        let tz = self.display_timezone();
+        self.extend_occurrences_daily(tz);
+        let calendars: HashMap<CalendarId, Calendar> = self
+            .store
+            .list_calendars(None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|calendar| calendar.is_visible || !visible_only)
+            .map(|calendar| (calendar.id, calendar))
+            .collect();
+        let occurrences = if is_stored(window_start, window_end, tz) {
+            self.store
+                .list_calendar_occurrences(&CalendarRangeQuery {
+                    window_start,
+                    window_end,
+                    visible_only,
+                })
+                .unwrap_or_default()
+        } else {
+            self.expand_occurrences(calendars.keys(), window_start, window_end, tz)
+        };
+
+        let mut events: HashMap<EventId, Option<OccurrenceSource>> = HashMap::new();
+        occurrences
+            .into_iter()
+            .filter_map(|occurrence| {
+                let source = events
+                    .entry(occurrence.event_id)
+                    .or_insert_with(|| self.occurrence_source(&occurrence))
+                    .as_ref()?;
+                let calendar = calendars.get(&occurrence.calendar_id);
+                Some(occurrence_card(
+                    occurrence,
+                    &source.event,
+                    source.attendees.clone(),
+                    source.master.as_ref(),
+                    calendar,
+                    tz,
+                ))
+            })
+            .collect()
+    }
+
+    fn list_occurrence_alarms(
+        &self,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+    ) -> Vec<OccurrenceAlarms> {
+        let mut alarms_of: HashMap<EventId, Vec<AlarmTrigger>> = HashMap::new();
+        self.list_calendar_occurrences(window_start, window_end, true)
+            .into_iter()
+            .map(|event| {
+                let alarms = alarms_of
+                    .entry(event.event_id)
+                    .or_insert_with(|| self.event_alarms(event.event_id))
+                    .clone();
+                OccurrenceAlarms { event, alarms }
+            })
+            .collect()
+    }
+
+    fn find_calendar_conflicts(
+        &self,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        exclude_ical_uid: Option<&str>,
+    ) -> Vec<CalendarConflictVm> {
+        self.store
+            .find_calendar_conflicts(&ConflictQuery {
+                window_start,
+                window_end,
+                exclude_ical_uid: exclude_ical_uid.map(ToString::to_string),
+                exclude_declined: true,
+                visible_only: true,
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|hit| CalendarConflictVm {
+                event_id: hit.occurrence.event_id,
+                calendar_id: hit.occurrence.calendar_id,
+                account_id: hit.occurrence.account_id,
+                ical_uid: hit.occurrence.ical_uid,
+                summary: hit.summary,
+                start_utc: hit.occurrence.occurrence_start,
+                end_utc: hit.occurrence.occurrence_end,
+                calendar_color_hex: hit.calendar_color_hex,
+                location: hit.location,
+                conference_url: hit.conference_url,
+            })
+            .collect()
+    }
+
+    fn upsert_calendar_event(
+        &self,
+        req: CalendarEventUpsertRequest,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        let tz = self.display_timezone();
+        let window = stored_occurrence_window(tz);
+        let now = Utc::now();
+        let account = self
+            .store
+            .get_account(req.account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound(req.account_id.to_string()))?;
+        let self_address = EmailAddress::new(Some(account.display_name), account.primary_email);
+        let draft = event_draft(&req, tz, self_address);
+        let target = |ical_uid: String| CalendarSeriesKey {
+            account_id: req.account_id,
+            calendar_id: req.calendar_id,
+            ical_uid,
+        };
+
+        let changes = match &req.existing {
+            None => {
+                let ids = NewEventIds {
+                    event_id: EventId::new_v7(),
+                    calendar_id: req.calendar_id,
+                    account_id: req.account_id,
+                };
+                let created = EventSeries::new_event(ids, &draft, now).map_err(rejected)?;
+                let ical_uid = created
+                    .members()
+                    .next()
+                    .map(|member| member.event.ical_uid.clone())
+                    .ok_or_else(|| rejected(SeriesError::EventNotFound))?;
+                self.store
+                    .change_calendar_series(target(ical_uid), window, move |_| Ok(created))
+                    .map(|receipt| vec![receipt])
+            }
+            Some(existing) if existing.calendar_id == req.calendar_id => {
+                let (recurrence_id, scope) = (existing.recurrence_id_utc, req.scope);
+                self.store
+                    .change_calendar_series(existing.series_key(), window, move |series| {
+                        edit_in_scope(series, recurrence_id, scope, &draft, now)
+                    })
+                    .map(|receipt| vec![receipt])
+            }
+            Some(existing) => {
+                let (recurrence_id, scope) = (existing.recurrence_id_utc, req.scope);
+                self.store.move_calendar_series(
+                    existing.series_key(),
+                    target(existing.ical_uid.clone()),
+                    window,
+                    move |series| edit_in_scope(series, recurrence_id, scope, &draft, now),
+                )
+            }
+        }
+        .map_err(map_store_err)?;
+        for change in &changes {
+            self.flush_outbox(Some(change.key.account_id));
+        }
+        Ok(CalendarUndoReceipt { changes })
+    }
+
+    fn delete_calendar_event(
+        &self,
+        event: &CalendarEventRef,
+        scope: RecurrenceScope,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        let window = stored_occurrence_window(self.display_timezone());
+        let recurrence_id = event.recurrence_id_utc;
+        let change = self
+            .store
+            .change_calendar_series(event.series_key(), window, move |series| {
+                delete_in_scope(series, recurrence_id, scope, Utc::now())
+            })
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(event.account_id));
+        Ok(CalendarUndoReceipt {
+            changes: vec![change],
+        })
+    }
+
+    fn undo_calendar_change(&self, receipt: &CalendarUndoReceipt) -> Result<(), BackendError> {
+        let window = stored_occurrence_window(self.display_timezone());
+        for change in receipt.changes.iter().rev() {
+            self.store
+                .undo_calendar_series_change(change, window)
+                .map_err(map_store_err)?;
+            self.flush_outbox(Some(change.key.account_id));
+        }
+        Ok(())
+    }
+
+    fn respond_calendar_rsvp(&self, req: CalendarRsvpAction) -> Result<RsvpStatus, BackendError> {
+        let series = self
+            .store
+            .calendar_series(req.calendar_id, &req.ical_uid)
+            .map_err(map_store_err)?;
+        let master_id = series
+            .members()
+            .find(|member| member.event.recurrence_id_utc.is_none())
+            .map(|member| member.event.id);
+        let event_id = match req.scope {
+            RecurrenceScope::EntireSeries => master_id.unwrap_or(req.event_id),
+            RecurrenceScope::SingleOccurrence { .. } => req.event_id,
+        };
+        let queued = self.store.enqueue_calendar_rsvp(CalendarRsvpRequest {
+            account_id: req.account_id,
+            calendar_id: req.calendar_id,
+            event_id,
+            ical_uid: req.ical_uid.clone(),
+            sequence: req.sequence,
+            scope: req.scope,
+            response: req.response,
+            comment: None,
+            source_message_id: req.source_message_id,
+        });
+        if let (Err(StoreError::ReadOnlyCalendar), Some(message_id)) =
+            (&queued, req.source_message_id)
+        {
+            return self.respond_to_invite(InviteRsvpAction {
+                account_id: req.account_id,
+                message_id,
+                ical_uid: req.ical_uid,
+                response: req.response,
+            });
+        }
+        queued.map_err(map_store_err)?;
+        self.flush_outbox(Some(req.account_id));
+        Ok(req.response)
+    }
+
+    fn respond_to_invite(&self, req: InviteRsvpAction) -> Result<RsvpStatus, BackendError> {
+        let answer = InviteAnswer {
+            account_id: req.account_id,
+            message_id: req.message_id,
+            ical_uid: req.ical_uid,
+            response: req.response,
+        };
+        answer_invite(&self.store, &answer, Utc::now()).map_err(|err| match err {
+            InviteAnswerError::Store(err) => map_store_err(err),
+            other => BackendError::Failed(other.to_string()),
+        })?;
+        self.flush_outbox(Some(req.account_id));
+        Ok(req.response)
+    }
+
+    fn list_threads(&self, query: &ThreadListQuery) -> Vec<ThreadSummary> {
+        self.list_threads_page(query, None).items
+    }
+
+    fn list_threads_page(
+        &self,
+        query: &ThreadListQuery,
+        cursor: Option<&ThreadPageCursor>,
+    ) -> ThreadListPage {
+        if !query.search_chips.is_empty() || !query.free_text.trim().is_empty() {
+            return ThreadListPage {
+                items: match cursor {
+                    Some(_) => Vec::new(),
+                    None => self.search_threads(query),
+                },
+                next_cursor: None,
+            };
+        }
+        self.list_scope(query.scope, query.inbox_filter, THREAD_PAGE_SIZE, cursor)
+    }
+
+    fn load_older_mail(&self, query: &ThreadListQuery) {
+        self.request_older_mail(query.scope);
+    }
+
+    fn thread_summary(&self, thread_id: ThreadId) -> Option<ThreadSummary> {
+        self.store.get_thread_summary(thread_id).ok().flatten()
+    }
+
+    fn home_folder(&self, thread_id: ThreadId) -> Option<CollectionId> {
+        self.store.home_collection(thread_id).ok().flatten()
+    }
+
+    fn load_thread_detail(&self, thread_id: ThreadId) -> Option<ThreadDetail> {
+        let stored = self.store.get_thread_detail(thread_id).ok().flatten()?;
+        for message in &stored.messages {
+            if message.body_cache_state != BodyCacheState::BodyCached {
+                self.download_in_background(message.account_id, message.id);
+            }
+        }
+        let invite_by_msg: HashMap<MessageId, &InviteLink> = stored
+            .invite_links
+            .iter()
+            .map(|link| (link.message_id, link))
+            .collect();
+
+        let correlated_invite = stored.invite_links.first().map(|link| {
+            let mut cal_events = self
+                .store
+                .get_events_by_ical_uid(link.account_id, &link.ical_uid)
+                .unwrap_or_default();
+            let calendars = self
+                .store
+                .list_calendars(Some(link.account_id))
+                .unwrap_or_default();
+            cal_events.sort_by_key(|ev| {
+                !calendars
+                    .iter()
+                    .any(|calendar| calendar.id == ev.calendar_id && calendar.is_writable)
+            });
+            let status = self
+                .store
+                .invite_status(&InviteKey::of(link))
+                .unwrap_or_default();
+            let matched = cal_events
+                .iter()
+                .find(|ev| ev.recurrence_id_utc == link.recurrence_id_utc)
+                .or_else(|| cal_events.first());
+
+            let (
+                start_utc,
+                end_utc,
+                updated_on_calendar,
+                calendar_sequence,
+                location,
+                conference_url,
+                organizer,
+                rrule_summary,
+                is_recurring,
+                is_cancelled,
+                event_id,
+                calendar_id,
+                attendees,
+            ) = if let Some(ev) = matched {
+                let attendees = self.store.get_event_attendees(ev.id).unwrap_or_default();
+                let updated = ev.sequence > link.sequence
+                    || ev.start_utc != link.snapshot_start
+                    || ev.end_utc != link.snapshot_end;
+                (
+                    ev.start_utc,
+                    ev.end_utc,
+                    updated,
+                    Some(ev.sequence),
+                    ev.location.clone(),
+                    ev.conference_url.clone(),
+                    ev.organizer.clone().or_else(|| {
+                        link.organizer_email
+                            .as_ref()
+                            .map(|email| EmailAddress::new(None::<String>, email.clone()))
+                    }),
+                    ev.rrule
+                        .as_deref()
+                        .map(|rule| summarize_rrule(rule, self.display_timezone())),
+                    ev.rrule.is_some(),
+                    status.is_cancelled || ev.status == EventStatus::Cancelled,
+                    Some(ev.id),
+                    Some(ev.calendar_id),
+                    attendees,
+                )
+            } else {
+                (
+                    link.snapshot_start,
+                    link.snapshot_end,
+                    false,
+                    None,
+                    None,
+                    None,
+                    link.organizer_email
+                        .as_ref()
+                        .map(|email| EmailAddress::new(None::<String>, email.clone())),
+                    None,
+                    false,
+                    status.is_cancelled,
+                    None,
+                    None,
+                    Vec::new(),
+                )
+            };
+
+            let conflicts = self.find_calendar_conflicts(start_utc, end_utc, Some(&link.ical_uid));
+            CorrelatedInviteVm {
+                ical_uid: link.ical_uid.clone(),
+                summary: link.snapshot_summary.clone(),
+                start_utc,
+                end_utc,
+                invite_snapshot_start: link.snapshot_start,
+                invite_snapshot_end: link.snapshot_end,
+                updated_on_calendar,
+                calendar_sequence,
+                invite_sequence: link.sequence,
+                location,
+                conference_url,
+                organizer,
+                rrule_summary,
+                is_recurring,
+                self_rsvp: status.rsvp.or(stored.thread.invite_rsvp_status),
+                is_cancelled,
+                is_reply_waiting: self
+                    .store
+                    .is_invite_reply_waiting(&InviteKey::of(link))
+                    .unwrap_or(false),
+                event_id,
+                calendar_id,
+                account_id: link.account_id,
+                source_message_id: Some(link.message_id),
+                attendees,
+                conflicts,
+            }
+        });
+
+        let messages = stored
+            .messages
+            .into_iter()
+            .map(|message| {
+                let banner = invite_by_msg
+                    .get(&message.id)
+                    .map(|link| invite_link_to_banner(link, stored.thread.invite_rsvp_status));
+                let ast = load_message_ast(&self.store, &message, banner);
+                MessageDetail { message, ast }
+            })
+            .collect();
+
+        Some(ThreadDetail {
+            summary: stored.thread,
+            messages,
+            attachments: stored.attachments,
+            correlated_invite,
+        })
+    }
+
+    fn set_thread_done(
+        &self,
+        thread_id: ThreadId,
+        is_done: bool,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        let outcome = if is_done {
+            self.store
+                .mark_done_archive(account_id, thread_id)
+                .map_err(map_store_err)?
+        } else {
+            self.store
+                .reopen_to_inbox(account_id, thread_id)
+                .map_err(map_store_err)?
+        };
+        self.flush_outbox(Some(account_id));
+
+        Ok(UndoReceipt {
+            mutation_id: outcome.mutation_id,
+            label: if is_done {
+                SharedString::from("Marked Done (Archived)")
+            } else {
+                SharedString::from("Reopened to Inbox")
+            },
+            action: UndoAction::SetDone { is_done },
+            op: OutboxOp::SetThreadsDone {
+                thread_ids: vec![thread_id],
+                is_done,
+            },
+            previous_summary,
+        })
+    }
+
+    fn set_thread_pinned(
+        &self,
+        thread_id: ThreadId,
+        is_pinned: bool,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        self.store
+            .pin_thread(previous_summary.account_id, thread_id, is_pinned)
+            .map_err(map_store_err)?;
+
+        Ok(UndoReceipt {
+            mutation_id: MutationId::new_v7(),
+            label: if is_pinned {
+                SharedString::from("Pinned thread")
+            } else {
+                SharedString::from("Unpinned thread")
+            },
+            action: UndoAction::SetPinned {
+                previous_pinned: previous_summary.is_pinned,
+            },
+            op: OutboxOp::MoveThreads {
+                thread_ids: vec![thread_id],
+                add_collections: Vec::new(),
+                remove_collections: Vec::new(),
+            },
+            previous_summary,
+        })
+    }
+
+    fn set_thread_starred(
+        &self,
+        thread_id: ThreadId,
+        is_starred: bool,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        let outcome = self
+            .store
+            .set_starred(account_id, thread_id, is_starred)
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+
+        Ok(UndoReceipt {
+            mutation_id: outcome.mutation_id,
+            label: if is_starred {
+                SharedString::from("Starred thread")
+            } else {
+                SharedString::from("Removed star")
+            },
+            action: UndoAction::SetStarred { is_starred },
+            op: OutboxOp::SetStarredState {
+                message_ids: Vec::new(),
+                is_starred,
+            },
+            previous_summary,
+        })
+    }
+
+    fn set_thread_unread(
+        &self,
+        thread_id: ThreadId,
+        is_unread: bool,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        let outcome = self
+            .store
+            .set_unread(account_id, thread_id, is_unread)
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+
+        Ok(UndoReceipt {
+            mutation_id: outcome.mutation_id,
+            label: if is_unread {
+                SharedString::from("Marked unread")
+            } else {
+                SharedString::from("Marked read")
+            },
+            action: UndoAction::SetUnread { is_unread },
+            op: OutboxOp::SetReadState {
+                message_ids: Vec::new(),
+                is_unread,
+            },
+            previous_summary,
+        })
+    }
+
+    fn snooze_thread(
+        &self,
+        thread_id: ThreadId,
+        wake_at: DateTime<Utc>,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        let inbox_collections: Vec<_> = self
+            .store
+            .list_collections(account_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.system_role == Some(SystemRole::Inbox))
+            .map(|c| c.id)
+            .collect();
+        self.store
+            .snooze_thread(
+                account_id,
+                thread_id,
+                wake_at,
+                inbox_collections,
+                Utc::now(),
+            )
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+
+        Ok(UndoReceipt {
+            mutation_id: MutationId::new_v7(),
+            label: SharedString::from("Snoozed thread"),
+            action: UndoAction::Snooze,
+            op: OutboxOp::MoveThreads {
+                thread_ids: vec![thread_id],
+                add_collections: Vec::new(),
+                remove_collections: Vec::new(),
+            },
+            previous_summary,
+        })
+    }
+
+    fn set_thread_muted(
+        &self,
+        thread_id: ThreadId,
+        is_muted: bool,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        self.store
+            .mute_thread(account_id, thread_id, is_muted)
+            .map_err(map_store_err)?;
+        if is_muted && previous_summary.in_inbox {
+            let _ = self.store.mark_done_archive(account_id, thread_id);
+            self.flush_outbox(Some(account_id));
+        }
+
+        Ok(UndoReceipt {
+            mutation_id: MutationId::new_v7(),
+            label: if is_muted {
+                SharedString::from("Muted thread (archived)")
+            } else {
+                SharedString::from("Unmuted thread")
+            },
+            action: UndoAction::SetMuted {
+                previous_muted: previous_summary.is_muted,
+                restore_to_inbox: previous_summary.in_inbox,
+            },
+            op: OutboxOp::MoveThreads {
+                thread_ids: vec![thread_id],
+                add_collections: Vec::new(),
+                remove_collections: Vec::new(),
+            },
+            previous_summary,
+        })
+    }
+
+    fn trash_thread(&self, thread_id: ThreadId) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        let outcome = self
+            .store
+            .move_to_trash(account_id, thread_id)
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+
+        Ok(UndoReceipt {
+            mutation_id: outcome.mutation_id,
+            label: SharedString::from("Moved to Trash"),
+            action: UndoAction::Trash {
+                restore_to_inbox: previous_summary.in_inbox,
+            },
+            op: OutboxOp::TrashThreads {
+                thread_ids: vec![thread_id],
+            },
+            previous_summary,
+        })
+    }
+
+    fn move_thread(
+        &self,
+        thread_id: ThreadId,
+        collection_id: CollectionId,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        let folder = self
+            .store
+            .list_collections(account_id)
+            .map_err(map_store_err)?
+            .into_iter()
+            .find(|folder| folder.id == collection_id)
+            .ok_or_else(|| {
+                BackendError::NotFound("This folder is not in the same account".to_string())
+            })?;
+        let from = self.home_of(&previous_summary)?;
+        let outcome = self
+            .store
+            .move_thread(account_id, thread_id, collection_id, None)
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+
+        Ok(UndoReceipt {
+            mutation_id: outcome.mutation_id,
+            label: SharedString::from(format!("Moved to {}", folder_name(&folder))),
+            action: UndoAction::Refile {
+                from,
+                to: Some(collection_id),
+            },
+            op: OutboxOp::MoveThreads {
+                thread_ids: vec![thread_id],
+                add_collections: vec![collection_id],
+                remove_collections: Vec::new(),
+            },
+            previous_summary,
+        })
+    }
+
+    fn set_thread_spam(
+        &self,
+        thread_id: ThreadId,
+        is_spam: bool,
+    ) -> Result<UndoReceipt, BackendError> {
+        let previous_summary = self.load_thread_or_not_found(thread_id)?;
+        let account_id = previous_summary.account_id;
+        let from = self.home_of(&previous_summary)?;
+        let role = if is_spam {
+            SystemRole::Spam
+        } else {
+            SystemRole::Inbox
+        };
+        let to = self
+            .collection_with_role(account_id, role)
+            .map(|folder| folder.id);
+        let outcome = self
+            .store
+            .set_thread_spam(account_id, thread_id, is_spam)
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+
+        Ok(UndoReceipt {
+            mutation_id: outcome.mutation_id,
+            label: SharedString::from(if is_spam {
+                "Moved to Spam"
+            } else {
+                "Moved to Inbox"
+            }),
+            action: UndoAction::Refile { from, to },
+            op: OutboxOp::SetThreadsSpam {
+                thread_ids: vec![thread_id],
+                is_spam,
+            },
+            previous_summary,
+        })
+    }
+
+    fn delete_thread_forever(&self, thread_id: ThreadId) -> Result<(), BackendError> {
+        let account_id = self.load_thread_or_not_found(thread_id)?.account_id;
+        self.store
+            .delete_thread_forever(account_id, thread_id)
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+        Ok(())
+    }
+
+    fn empty_trash(&self, account_id: Option<AccountId>) -> Result<usize, BackendError> {
+        self.empty_system_folder(SystemRole::Trash, account_id)
+    }
+
+    fn empty_spam(&self, account_id: Option<AccountId>) -> Result<usize, BackendError> {
+        self.empty_system_folder(SystemRole::Spam, account_id)
+    }
+
+    fn outbox_pause(&self, account_id: AccountId) -> Option<OutboxPause> {
+        self.store.outbox_pause(account_id).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not read the state of the outbox");
+            None
+        })
+    }
+
+    fn undo_mutation(&self, receipt: &UndoReceipt) -> Result<(), BackendError> {
+        let thread_id = receipt.previous_summary.id;
+        let account_id = receipt.previous_summary.account_id;
+
+        match receipt.action {
+            UndoAction::SetDone { is_done } => {
+                if is_done {
+                    self.store
+                        .reopen_to_inbox(account_id, thread_id)
+                        .map_err(map_store_err)?;
+                } else {
+                    self.store
+                        .mark_done_archive(account_id, thread_id)
+                        .map_err(map_store_err)?;
+                }
+                self.flush_outbox(Some(account_id));
+            }
+            UndoAction::SetPinned { previous_pinned } => {
+                self.store
+                    .pin_thread(account_id, thread_id, previous_pinned)
+                    .map_err(map_store_err)?;
+            }
+            UndoAction::SetStarred { is_starred } => {
+                self.store
+                    .set_starred(account_id, thread_id, !is_starred)
+                    .map_err(map_store_err)?;
+                self.flush_outbox(Some(account_id));
+            }
+            UndoAction::SetUnread { is_unread } => {
+                self.store
+                    .set_unread(account_id, thread_id, !is_unread)
+                    .map_err(map_store_err)?;
+                self.flush_outbox(Some(account_id));
+            }
+            UndoAction::Snooze => {
+                self.store
+                    .unsnooze_thread(account_id, thread_id)
+                    .map_err(map_store_err)?;
+                self.flush_outbox(Some(account_id));
+            }
+            UndoAction::SetMuted {
+                previous_muted,
+                restore_to_inbox,
+            } => {
+                self.store
+                    .mute_thread(account_id, thread_id, previous_muted)
+                    .map_err(map_store_err)?;
+                if restore_to_inbox {
+                    self.store
+                        .reopen_to_inbox(account_id, thread_id)
+                        .map_err(map_store_err)?;
+                    self.flush_outbox(Some(account_id));
+                }
+            }
+            UndoAction::Trash { restore_to_inbox } => {
+                if !self.take_back(receipt)? {
+                    self.store
+                        .untrash_thread(account_id, thread_id, restore_to_inbox)
+                        .map_err(map_store_err)?;
+                    self.flush_outbox(Some(account_id));
+                }
+            }
+            UndoAction::Refile { from, to } => {
+                if !self.take_back(receipt)? {
+                    self.store
+                        .move_thread(account_id, thread_id, from, to)
+                        .map_err(map_store_err)?;
+                    self.flush_outbox(Some(account_id));
+                }
+            }
+            UndoAction::Untrash => {
+                self.store
+                    .move_to_trash(account_id, thread_id)
+                    .map_err(map_store_err)?;
+                self.flush_outbox(Some(account_id));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn search_contacts(&self, prefix: &str, limit: usize) -> Vec<ContactFrecency> {
+        self.store
+            .search_contacts_frecency(prefix, limit)
+            .unwrap_or_default()
+    }
+
+    fn save_draft(&self, draft: ComposerDraftPayload) -> Result<DraftSavedReceipt, BackendError> {
+        let account_id = draft.account_id;
+        let receipt = self.store_draft(draft)?;
+        self.flush_outbox(Some(account_id));
+        Ok(receipt)
+    }
+
+    /// The upload waits for the next sync tick, so a long writing session does not send the whole
+    /// message to the server every few seconds.
+    fn autosave_draft(
+        &self,
+        draft: ComposerDraftPayload,
+    ) -> Result<DraftSavedReceipt, BackendError> {
+        self.store_draft(draft)
+    }
+
+    fn mark_scope_all_read(&self, scope: MailboxScope) -> Result<Vec<UndoReceipt>, BackendError> {
+        self.list_scope(scope, InboxFilterMode::ActiveOnly, usize::MAX, None)
+            .items
+            .into_iter()
+            .filter(|thread| thread.unread_count > 0)
+            .map(|thread| self.set_thread_unread(thread.id, false))
+            .collect()
+    }
+
+    fn load_raw_message(&self, message_id: MessageId) -> Result<Vec<u8>, BackendError> {
+        let mut relpath = self
+            .store
+            .raw_eml_relpath(message_id)
+            .map_err(map_store_err)?;
+        if relpath.is_none() {
+            self.ask_server(self.account_of(message_id)?, move |handle| async move {
+                handle.hydrate_message(message_id).await
+            })?;
+            relpath = self
+                .store
+                .raw_eml_relpath(message_id)
+                .map_err(map_store_err)?;
+        }
+        let relpath = relpath.ok_or_else(|| {
+            BackendError::NotFound("this message has not been downloaded yet".to_string())
+        })?;
+        self.store
+            .blobs()
+            .read_raw_eml(&relpath, None)
+            .map_err(map_store_err)
+    }
+
+    fn delete_draft(
+        &self,
+        account_id: AccountId,
+        draft_message_id: MessageId,
+    ) -> Result<(), BackendError> {
+        self.store
+            .delete_draft(account_id, draft_message_id, None)
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(account_id));
+        Ok(())
+    }
+
+    fn enqueue_send(
+        &self,
+        draft: ComposerDraftPayload,
+        hold_duration_secs: Option<u16>,
+    ) -> Result<SendQueuedReceipt, BackendError> {
+        let account = self
+            .store
+            .get_account(draft.account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound(draft.account_id.to_string()))?;
+        if !account.settings.mail_enabled {
+            return Err(BackendError::Failed(
+                "Mail is not connected for this account.".to_string(),
+            ));
+        }
+        let delay = match hold_duration_secs {
+            Some(0) => 0,
+            Some(secs) => secs.clamp(5, 30),
+            None => account.settings.undo_send_delay_secs.clamp(5, 30),
+        };
+        let now = Utc::now();
+
+        let compiled = compile_markdown_to_mime(&draft.compose_request(&account, now))
+            .map_err(|e| BackendError::Failed(e.to_string()))?;
+
+        let blob = self
+            .store
+            .blobs()
+            .write_raw_eml(account.id, &compiled.raw_rfc5322)
+            .map_err(map_store_err)?;
+
+        let associated_remote_draft_id = draft
+            .draft_message_id
+            .and_then(|mid| self.store.resolve_draft_remote_id(mid).ok().flatten());
+
+        let associated_draft_message_id = draft.draft_message_id;
+        let snippet: String = draft.markdown_body.chars().take(160).collect();
+        let outcome = self
+            .store
+            .enqueue_send_with_hold_and_draft(
+                SendHoldRequest {
+                    account_id: account.id,
+                    thread_id: draft.thread_id,
+                    from: EmailAddress::new(Some(account.display_name), account.primary_email),
+                    to: draft.to.clone(),
+                    subject: draft.subject.clone(),
+                    snippet,
+                    rfc_message_id: compiled.rfc_message_id.clone(),
+                    raw_eml_relpath: blob.relpath,
+                    associated_remote_draft_id,
+                    hold_duration_secs: delay,
+                    now,
+                },
+                associated_draft_message_id,
+            )
+            .map_err(map_store_err)?;
+        if !draft.attachments.is_empty()
+            && let Ok(Some(message_id)) = self.store.message_id_for_rfc_id(&compiled.rfc_message_id)
+        {
+            self.list_composed_attachments(message_id, &draft.attachments);
+        }
+
+        self.flush_outbox(Some(account.id));
+
+        Ok(SendQueuedReceipt {
+            mutation_id: outcome.mutation_id,
+            account_id: account.id,
+            rfc_message_id: compiled.rfc_message_id,
+            not_before: now + Duration::seconds(i64::from(delay)),
+            hold_duration_secs: delay,
+            draft,
+        })
+    }
+
+    fn cancel_undo_send(&self, mutation_id: MutationId) -> Result<bool, BackendError> {
+        self.store
+            .cancel_undo_send(mutation_id)
+            .map_err(map_store_err)
+    }
+
+    fn flush_due_sends(&self) -> Result<usize, BackendError> {
+        let promoted = self
+            .store
+            .flush_due_holds(Utc::now())
+            .map_err(map_store_err)?;
+        if !promoted.is_empty() {
+            self.flush_outbox(None);
+        }
+        Ok(promoted.len())
+    }
+
+    fn has_pending_hold_sends(&self) -> bool {
+        self.store.has_pending_hold_sends().unwrap_or(false)
+    }
+
+    fn has_pending_or_active_sends(&self) -> bool {
+        self.store.has_pending_or_active_sends().unwrap_or(false)
+    }
+
+    fn unsent_message_count(&self) -> usize {
+        self.store.count_unsent_messages().unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not count unsent messages");
+            0
+        })
+    }
+
+    fn finish_sending(&self) -> BoxFuture<'static, ()> {
+        let store = self.store.clone();
+        let handles = self.coordinator_handles(None);
+        Box::pin(async move {
+            if let Err(err) = store.flush_all_holds_now() {
+                tracing::warn!(error = %err, "could not release held mail");
+            }
+            futures::future::join_all(handles.into_iter().map(|handle| async move {
+                let _ = handle.flush_all_holds_and_drain().await;
+            }))
+            .await;
+        })
+    }
+
+    fn flush_all_holds_on_quit(&self) -> Result<usize, BackendError> {
+        let promoted = self.store.flush_all_holds_now().map_err(map_store_err)?;
+        let handles = self.coordinator_handles(None);
+        if !handles.is_empty() {
+            let tokio_handle = self.tokio_handle.clone();
+            tokio_handle.block_on(async move {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    futures::future::join_all(handles.into_iter().map(|handle| async move {
+                        let _ = handle.flush_all_holds_and_drain().await;
+                    })),
+                )
+                .await;
+            });
+        }
+        Ok(promoted.len())
+    }
+
+    fn sender_preference(&self, sender_email_or_domain: &str) -> SenderPreference {
+        let normalized = sender_email_or_domain.trim().to_ascii_lowercase();
+        self.store
+            .resolve_sender_preference(&normalized)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| SenderPreference {
+                sender_email_or_domain: normalized,
+                prefer_original_html: false,
+                allow_remote_images: false,
+                updated_at: Utc::now(),
+            })
+    }
+
+    fn set_sender_preference(&self, pref: SenderPreference) -> Result<(), BackendError> {
+        self.store
+            .upsert_sender_preference(&pref)
+            .map_err(map_store_err)
+    }
+
+    fn trigger_sync(&self, account_id: Option<AccountId>) -> Result<(), BackendError> {
+        let handles = self.coordinator_handles(account_id);
+        for handle in handles {
+            self.tokio_handle.spawn(async move {
+                let _ = handle.sync_now().await;
+            });
+        }
+        Ok(())
+    }
+
+    fn remove_account(&self, account_id: AccountId) -> Result<(), BackendError> {
+        if self.has_pending_or_active_sends() {
+            return Err(BackendError::Failed(
+                "A message is still sending. Try again in a moment".to_string(),
+            ));
+        }
+        let handles = self.coordinator_handles(Some(account_id));
+        self.remove_coordinator(account_id);
+        for handle in handles {
+            self.tokio_handle.spawn(async move {
+                if let Err(err) = handle.shutdown().await {
+                    tracing::warn!(error = %err, "removed account's coordinator did not stop cleanly");
+                }
+            });
+        }
+        if let Ok(mut guard) = self.sync_states.write() {
+            guard.remove(&account_id);
+        }
+        if let Ok(mut guard) = self.last_synced_at.write() {
+            guard.remove(&account_id);
+        }
+
+        let vault = self.store.vault();
+        for key in [
+            imap_password_key(account_id),
+            smtp_password_key(account_id),
+            caldav_password_key(account_id),
+            endpoints_key(account_id),
+        ] {
+            vault.delete_secret(&key).map_err(map_store_err)?;
+        }
+        vault
+            .delete_caldav_oauth(account_id)
+            .map_err(map_store_err)?;
+        self.store.delete_account(account_id).map_err(map_store_err)
+    }
+
+    fn add_imap_caldav_account(
+        &self,
+        req: ImapCalDavAccountRequest,
+    ) -> Result<Account, BackendError> {
+        crate::account_setup::validate_imap_caldav_request(&req)
+            .map_err(|err| BackendError::Failed(err.message.to_string()))?;
+
+        let connected = self.store.list_accounts().map_err(map_store_err)?;
+        reject_duplicate_account(&connected, &req.email)?;
+        let accent = ACCOUNT_ACCENT_PALETTE[connected.len() % ACCOUNT_ACCENT_PALETTE.len()];
+        let account_id = AccountId::new_v7();
+        let account = Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: req.email.trim().to_string(),
+            display_name: req.display_name.trim().to_string(),
+            accent_color_hex: accent,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        };
+
+        self.save_sign_in(account_id, &req.servers(), &req.app_password)?;
+        self.store.upsert_account(&account).map_err(map_store_err)?;
+        if let Ok(mut guard) = self.sync_states.write() {
+            guard.insert(account_id, SyncState::Idle);
+        }
+
+        self.run_registration_hook(&account, &req)?;
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(account)
+    }
+
+    fn verify_account_connection(
+        &self,
+        mut req: ImapCalDavAccountRequest,
+        existing: Option<AccountId>,
+    ) -> ConnectionProbe {
+        if existing.is_some_and(|account_id| self.has_google_calendar_oauth(account_id)) {
+            // The password is for mail alone. The calendar signs in with Google.
+            req.caldav_url = None;
+        }
+        if req.app_password.is_empty()
+            && let Some(account_id) = existing
+        {
+            match self.saved_password(account_id) {
+                Ok(Some(password)) => req.app_password = password.to_string(),
+                Ok(None) => {
+                    return Box::pin(std::future::ready(Err(AccountVerificationError::Backend(
+                        BackendError::NotFound(
+                            "The Keychain has no saved password for this account. Enter an app password.".to_string(),
+                        ),
+                    ))));
+                }
+                Err(err) => {
+                    return Box::pin(std::future::ready(Err(AccountVerificationError::Backend(
+                        err,
+                    ))));
+                }
+            }
+        }
+        (self.connection_verifier)(req)
+    }
+
+    fn update_imap_caldav_account(
+        &self,
+        account_id: AccountId,
+        req: ImapCalDavAccountRequest,
+    ) -> Result<Account, BackendError> {
+        crate::account_setup::validate_account_servers(&req)
+            .map_err(|err| BackendError::Failed(err.message.to_string()))?;
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+
+        let servers = req.servers();
+        let is_new_mail_server = self
+            .saved_servers(account_id)?
+            .is_none_or(|saved| saved.imap_host != servers.imap_host);
+        self.save_sign_in(account_id, &servers, &req.app_password)?;
+        if !req.app_password.is_empty()
+            && let Some(mut oauth_creds) = self
+                .store
+                .vault()
+                .get_caldav_oauth(account_id)
+                .map_err(map_store_err)?
+            && oauth_creds.mail_xoauth2
+        {
+            oauth_creds.mail_xoauth2 = false;
+            self.store
+                .vault()
+                .set_caldav_oauth(account_id, &oauth_creds)
+                .map_err(map_store_err)?;
+        }
+        account.display_name = req.display_name.trim().to_string();
+        self.store
+            .set_account_display_name(account_id, &account.display_name)
+            .map_err(map_store_err)?;
+
+        let mut connection =
+            self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
+        connection.forgets_sync_cursor = is_new_mail_server;
+        self.set_sync_state(account_id, SyncState::Idle);
+
+        let has_calendars = connection.calendar.is_some();
+        match self.coordinator_handles(Some(account_id)).pop() {
+            Some(handle) => {
+                let store = self.store.clone();
+                self.tokio_handle.spawn(async move {
+                    if let Err(err) = handle.reconfigure(connection).await {
+                        tracing::error!(error = %err, "could not switch the account to its new servers");
+                    }
+                    if !has_calendars
+                        && let Err(err) = store.delete_account_calendars(account_id)
+                    {
+                        tracing::error!(error = %err, "could not remove calendars");
+                    }
+                });
+            }
+            None => {
+                if !has_calendars {
+                    self.store
+                        .delete_account_calendars(account_id)
+                        .map_err(map_store_err)?;
+                }
+                self.run_registration_hook(&account, &req)?;
+            }
+        }
+        Ok(account)
+    }
+
+    fn account_servers(&self, account_id: AccountId) -> Option<AccountServers> {
+        self.saved_servers(account_id).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "could not read the account's servers");
+            None
+        })
+    }
+
+    fn autodiscover_domain(
+        &self,
+        domain: String,
+    ) -> BoxFuture<'static, Result<Option<DetectedProvider>, BackendError>> {
+        let mut lookup = AbortOnDrop(self.tokio_handle.spawn((self.domain_lookup)(domain)));
+        Box::pin(async move {
+            match (&mut lookup.0).await {
+                Ok(Ok(detected)) => Ok(detected),
+                Ok(Err(err)) => Err(BackendError::Failed(err.to_string())),
+                Err(_) => Err(BackendError::Failed(
+                    "Domain lookup was cancelled".to_string(),
+                )),
+            }
+        })
+    }
+
+    fn has_default_google_calendar_oauth_client(&self) -> bool {
+        self.google.client.is_some()
+    }
+
+    fn has_google_calendar_oauth(&self, account_id: AccountId) -> bool {
+        self.store
+            .vault()
+            .get_caldav_oauth(account_id)
+            .ok()
+            .flatten()
+            .is_some()
+            && self
+                .saved_servers(account_id)
+                .ok()
+                .flatten()
+                .is_some_and(|servers| servers.caldav_url.is_some())
+    }
+
+    fn has_google_mail_oauth(&self, account_id: AccountId) -> bool {
+        self.store
+            .vault()
+            .get_caldav_oauth(account_id)
+            .ok()
+            .flatten()
+            .is_some_and(|creds| creds.mail_xoauth2)
+            && self
+                .store
+                .get_account(account_id)
+                .ok()
+                .flatten()
+                .is_some_and(|account| account.settings.mail_enabled)
+    }
+
+    fn start_google_calendar_oauth(
+        &self,
+        request: GoogleCalendarOAuthRequest,
+    ) -> BoxFuture<'static, Result<GoogleCalendarOAuthSession, BackendError>> {
+        let account_id = request.account_id;
+        let email_hint = {
+            let trimmed = request.email.trim().to_string();
+            if trimmed.is_empty()
+                && let Some(id) = account_id
+                && let Ok(Some(account)) = self.store.get_account(id)
+            {
+                account.primary_email
+            } else {
+                trimmed
+            }
+        };
+        let saved_client =
+            || account_id.and_then(|account_id| self.saved_google_client(account_id));
+        let Some(client_config) = request
+            .custom_client
+            .or_else(|| self.google.client.clone())
+            .or_else(saved_client)
+        else {
+            return Box::pin(std::future::ready(Err(BackendError::Failed(
+                "Google OAuth client ID is not configured.".to_string(),
+            ))));
+        };
+        let tokio_handle = self.tokio_handle.clone();
+        let backend = self.clone();
+        let scopes = request.scopes;
+        let mut start_task = AbortOnDrop(tokio_handle.spawn(async move {
+            let hint_opt = (!email_hint.is_empty()).then_some(email_hint.as_str());
+            let (authorize_url, pending_flow) =
+                start_loopback_flow_with_scopes(client_config.clone(), hint_opt, scopes)
+                    .await
+                    .map_err(|err| google_sign_in_error(&err))?;
+            let cancel = CancellationToken::new();
+            let cancel_for_task = cancel.clone();
+            let completion_handle = backend.tokio_handle.clone();
+            let mut completion_task = AbortOnDrop(completion_handle.spawn(async move {
+                let tokens = pending_flow
+                    .wait_and_exchange(cancel_for_task, std::time::Duration::from_secs(300))
+                    .await
+                    .map_err(|err| google_sign_in_error(&err))?;
+                backend
+                    .finish_google_sign_in(account_id, email_hint, scopes, client_config, tokens)
+                    .await
+            }));
+            let completion = Box::pin(async move {
+                match (&mut completion_task.0).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(BackendError::Failed(
+                        "Google sign-in was cancelled".to_string(),
+                    )),
+                }
+            });
+            Ok(GoogleCalendarOAuthSession {
+                authorize_url,
+                cancel,
+                completion,
+            })
+        }));
+        Box::pin(async move {
+            match (&mut start_task.0).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(BackendError::Failed(
+                    "Google sign-in was cancelled".to_string(),
+                )),
+            }
+        })
+    }
+
+    fn add_google_oauth_account_with_services(
+        &self,
+        display_name: String,
+        email: String,
+        mut credentials: CalDavOAuthCredentials,
+        services: GoogleSignInServices,
+    ) -> Result<Account, BackendError> {
+        if services.is_empty() {
+            return Err(BackendError::Failed(
+                "Choose at least Mail or Calendar to connect.".to_string(),
+            ));
+        }
+        let email = email.trim().to_string();
+        if email.is_empty() {
+            return Err(BackendError::Failed(
+                "Enter a Google email address.".to_string(),
+            ));
+        }
+        let connected = self.store.list_accounts().map_err(map_store_err)?;
+        reject_duplicate_account(&connected, &email)?;
+        let accent = ACCOUNT_ACCENT_PALETTE[connected.len() % ACCOUNT_ACCENT_PALETTE.len()];
+        let account_id = AccountId::new_v7();
+        let display_name = {
+            let trimmed = display_name.trim();
+            if trimmed.is_empty() {
+                email.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let account = Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: email.clone(),
+            display_name: display_name.clone(),
+            accent_color_hex: accent,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings {
+                mail_enabled: services.mail,
+                ..AccountSettings::default()
+            },
+            created_at: Utc::now(),
+        };
+        credentials.mail_xoauth2 = services.mail;
+        let servers = AccountServers {
+            caldav_url: services
+                .calendar
+                .then(|| google_caldav_v2_principal_url(&email)),
+            ..gmail_servers()
+        };
+        let vault = self.store.vault();
+        vault
+            .set_caldav_oauth(account_id, &credentials)
+            .map_err(map_store_err)?;
+        set_vault_json(vault.as_ref(), &endpoints_key(account_id), &servers)
+            .map_err(map_store_err)?;
+        self.store.upsert_account(&account).map_err(map_store_err)?;
+        if let Ok(mut guard) = self.sync_states.write() {
+            guard.insert(account_id, SyncState::Idle);
+        }
+        self.run_registration_hook(&account, &password_free_request(&account, servers))?;
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(account)
+    }
+
+    fn attach_google_oauth_services(
+        &self,
+        account_id: AccountId,
+        mut credentials: CalDavOAuthCredentials,
+        services: GoogleSignInServices,
+    ) -> Result<(), BackendError> {
+        if services.is_empty() {
+            return Err(BackendError::Failed(
+                "Choose at least Mail or Calendar to connect.".to_string(),
+            ));
+        }
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        let vault = self.store.vault();
+        let existing_oauth = vault.get_caldav_oauth(account_id).map_err(map_store_err)?;
+        let mut servers = self
+            .saved_servers(account_id)?
+            .unwrap_or_else(gmail_servers);
+        if services.mail && servers.imap_host.is_empty() {
+            let defaults = gmail_servers();
+            servers.imap_host = defaults.imap_host;
+            servers.imap_port = defaults.imap_port;
+            servers.smtp_host = defaults.smtp_host;
+            servers.smtp_port = defaults.smtp_port;
+        }
+        if services.calendar {
+            servers.caldav_url = Some(google_caldav_v2_principal_url(&account.primary_email));
+        }
+
+        let keep_mail_xoauth2 = existing_oauth
+            .as_ref()
+            .is_some_and(|existing| existing.mail_xoauth2);
+        credentials.mail_xoauth2 = services.mail || keep_mail_xoauth2;
+
+        if services.mail && !account.settings.mail_enabled {
+            account.settings.mail_enabled = true;
+            self.store
+                .set_account_settings(account_id, &account.settings)
+                .map_err(map_store_err)?;
+        }
+
+        vault
+            .set_caldav_oauth(account_id, &credentials)
+            .map_err(map_store_err)?;
+        set_vault_json(vault.as_ref(), &endpoints_key(account_id), &servers)
+            .map_err(map_store_err)?;
+        self.set_sync_state(account_id, SyncState::Idle);
+        match self.coordinator_handles(Some(account_id)).pop() {
+            Some(handle) => {
+                let connection =
+                    self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
+                self.tokio_handle.spawn(async move {
+                    if let Err(err) = handle.reconfigure(connection).await {
+                        tracing::error!(error = %err, "could not reconfigure account with Google OAuth");
+                    }
+                });
+            }
+            // An account whose saved sign-in was unusable at launch never started.
+            None => {
+                self.run_registration_hook(&account, &password_free_request(&account, servers))?
+            }
+        }
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(())
+    }
+
+    fn disconnect_google_calendar_oauth(&self, account_id: AccountId) -> Result<(), BackendError> {
+        let account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        if !account.settings.mail_enabled {
+            return Err(BackendError::Failed(
+                "Remove the account instead, or connect Mail first.".to_string(),
+            ));
+        }
+        let vault = self.store.vault();
+        let keeps_oauth_for_mail = vault
+            .get_caldav_oauth(account_id)
+            .map_err(map_store_err)?
+            .is_some_and(|creds| creds.mail_xoauth2);
+        if !keeps_oauth_for_mail {
+            vault
+                .delete_caldav_oauth(account_id)
+                .map_err(map_store_err)?;
+        }
+        if let Some(mut servers) = self.saved_servers(account_id)? {
+            servers.caldav_url = None;
+            set_vault_json(vault.as_ref(), &endpoints_key(account_id), &servers)
+                .map_err(map_store_err)?;
+        }
+        match self.coordinator_handles(Some(account_id)).pop() {
+            Some(handle) => {
+                let connection =
+                    self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
+                let store = self.store.clone();
+                self.tokio_handle.spawn(async move {
+                    if let Err(err) = handle.reconfigure(connection).await {
+                        tracing::error!(error = %err, "could not disconnect Google Calendar OAuth");
+                    }
+                    if let Err(err) = store.delete_account_calendars(account_id) {
+                        tracing::error!(error = %err, "could not remove calendars");
+                    }
+                });
+            }
+            None => {
+                self.store
+                    .delete_account_calendars(account_id)
+                    .map_err(map_store_err)?;
+            }
+        }
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(())
+    }
+
+    fn disconnect_google_mail_oauth(&self, account_id: AccountId) -> Result<(), BackendError> {
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        let has_calendar = self
+            .saved_servers(account_id)?
+            .is_some_and(|servers| servers.caldav_url.is_some());
+        if !has_calendar {
+            return Err(BackendError::Failed(
+                "Remove the account instead, or connect Calendar first.".to_string(),
+            ));
+        }
+        let pending_mail = self
+            .store
+            .list_pending_mail_outbox(account_id)
+            .map_err(map_store_err)?;
+        if !pending_mail.is_empty() {
+            return Err(BackendError::Failed(
+                "A message is still sending. Try again in a moment".to_string(),
+            ));
+        }
+
+        let vault = self.store.vault();
+        if let Some(mut creds) = vault.get_caldav_oauth(account_id).map_err(map_store_err)?
+            && creds.mail_xoauth2
+        {
+            creds.mail_xoauth2 = false;
+            vault
+                .set_caldav_oauth(account_id, &creds)
+                .map_err(map_store_err)?;
+        }
+        account.settings.mail_enabled = false;
+        self.store
+            .set_account_settings(account_id, &account.settings)
+            .map_err(map_store_err)?;
+        self.store
+            .delete_account_mail(account_id)
+            .map_err(map_store_err)?;
+
+        if let Some(handle) = self.coordinator_handles(Some(account_id)).pop() {
+            let connection =
+                self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
+            let store = self.store.clone();
+            self.tokio_handle.spawn(async move {
+                if let Err(err) = handle.reconfigure(connection).await {
+                    tracing::error!(error = %err, "could not disconnect Google Mail OAuth");
+                }
+                if store
+                    .get_account(account_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|acc| !acc.settings.mail_enabled)
+                    && let Err(err) = store.delete_account_mail(account_id)
+                {
+                    tracing::error!(error = %err, "could not purge disconnected account mail");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn account_sync_details(&self) -> HashMap<AccountId, AccountSyncDetails> {
+        let last_synced_at = self
+            .last_synced_at
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        self.accounts()
+            .into_iter()
+            .map(|account| {
+                let mail = self.store.list_pending_mail_outbox(account.id);
+                let calendar = self.store.list_pending_calendar_outbox(account.id);
+                let details = AccountSyncDetails {
+                    last_synced_at: last_synced_at.get(&account.id).copied(),
+                    pending_changes: mail.map_or(0, |changes| changes.len())
+                        + calendar.map_or(0, |changes| changes.len()),
+                };
+                (account.id, details)
+            })
+            .collect()
+    }
+
+    fn unread_inbox_count(&self) -> usize {
+        self.store
+            .count_unread_inbox_threads()
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not count unread threads");
+                0
+            })
+    }
+
+    fn stage_attachment_for_preview(
+        &self,
+        attachment_id: AttachmentId,
+    ) -> Result<StagedAttachmentPreview, BackendError> {
+        let att_id_str = attachment_id.to_string();
+        let row = self
+            .store
+            .read_pool()
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT a.filename, a.mime_type, a.local_cache_relpath, m.account_id, m.raw_eml_relpath, a.remote_part_id, m.id
+                     FROM attachments a
+                     JOIN messages m ON m.id = a.message_id
+                     WHERE a.id = ?1",
+                )?;
+                let mut rows = stmt.query([&att_id_str])?;
+                let Some(r) = rows.next()? else {
+                    return Ok(None);
+                };
+                Ok(Some(StoredAttachment {
+                    filename: r.get(0)?,
+                    mime_type: r.get(1)?,
+                    local_cache_relpath: r.get(2)?,
+                    account_id: r.get(3)?,
+                    raw_eml_relpath: r.get(4)?,
+                    part_id: r.get(5)?,
+                    message_id: r.get(6)?,
+                }))
+            })
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound(attachment_id.to_string()))?;
+        let corrupt = |id: &str| BackendError::Failed(format!("invalid id {id}"));
+        let account_id: AccountId = row
+            .account_id
+            .parse()
+            .map_err(|_| corrupt(&row.account_id))?;
+        let message_id: MessageId = row
+            .message_id
+            .parse()
+            .map_err(|_| corrupt(&row.message_id))?;
+        let nfc_filename = normalize_filename_nfc(&row.filename);
+        let preview = |local_path| StagedAttachmentPreview {
+            attachment_id,
+            nfc_filename: nfc_filename.clone(),
+            mime_type: row.mime_type.clone(),
+            local_path,
+        };
+
+        let stored_file = row
+            .local_cache_relpath
+            .as_deref()
+            .and_then(|relpath| self.store.blobs().resolve_path(relpath).ok())
+            .filter(|path| path.exists());
+        if let Some(path) = &stored_file {
+            let name_is_nfc = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == nfc_filename);
+            if name_is_nfc {
+                return Ok(preview(path.clone()));
+            }
+        }
+
+        let from_file = stored_file.and_then(|path| std::fs::read(path).ok());
+        let from_source = || {
+            let raw = self
+                .store
+                .blobs()
+                .read_raw_eml(row.raw_eml_relpath.as_deref()?, None)
+                .ok()?;
+            let parsed = parse_mime_message(&raw).ok()?;
+            let found = parsed.find_attachment(&row.part_id, &nfc_filename)?;
+            Some(found.bytes.clone())
+        };
+        let bytes = match from_file.or_else(from_source) {
+            Some(bytes) => bytes,
+            None => {
+                let part = RemoteAttachmentRef {
+                    part_id: row.part_id.clone(),
+                    filename: nfc_filename.clone(),
+                };
+                self.ask_server(account_id, move |handle| async move {
+                    handle.fetch_attachment(message_id, part).await
+                })?
+            }
+        };
+        let file = self
+            .store
+            .blobs()
+            .write_attachment(account_id, &nfc_filename, &bytes)
+            .map_err(map_store_err)?;
+        self.store
+            .record_attachment_file(attachment_id, &file.relpath)
+            .map_err(map_store_err)?;
+        let path = self
+            .store
+            .blobs()
+            .resolve_path(&file.relpath)
+            .map_err(map_store_err)?;
+        Ok(preview(path))
+    }
+
+    fn display_timezone(&self) -> Tz {
+        if let Some(tz) = self.display_tz_override {
+            return tz;
+        }
+        let primary_tz = self
+            .store
+            .list_calendars(None)
+            .ok()
+            .and_then(|cals| cals.into_iter().find(|c| c.is_primary))
+            .map(|c| c.timezone_iana);
+        resolve_display_timezone(primary_tz.as_deref())
+    }
+
+    fn set_power_focus(&self, state: PowerFocusState) {
+        if let Ok(mut guard) = self.power_focus.write() {
+            *guard = state;
+        }
+        for handle in self.coordinator_handles(None) {
+            self.tokio_handle.spawn(async move {
+                let _ = handle.set_power_focus(state).await;
+            });
+        }
+    }
+
+    fn notify_system_wake(&self) {
+        if let Ok(mut guard) = self.sleep_wake_senders.write() {
+            guard.retain(|tx| match tx.try_send(()) {
+                Ok(()) | Err(async_channel::TrySendError::Full(_)) => true,
+                Err(async_channel::TrySendError::Closed(_)) => false,
+            });
+        }
+        for handle in self.coordinator_handles(None) {
+            self.tokio_handle.spawn(async move {
+                let _ = handle.sync_now().await;
+            });
+        }
+    }
+
+    fn sync_states(&self) -> HashMap<AccountId, SyncState> {
+        self.sync_states
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn subscribe_dirty(&self) -> async_channel::Receiver<DirtyEvent> {
+        self.store.subscribe_dirty()
+    }
+}
+
+fn gmail_servers() -> AccountServers {
+    MailProvider::Gmail.servers("", AddressDomain::ProviderOwned)
+}
+
+fn password_free_request(account: &Account, servers: AccountServers) -> ImapCalDavAccountRequest {
+    ImapCalDavAccountRequest {
+        display_name: account.display_name.clone(),
+        email: account.primary_email.clone(),
+        username: servers.username,
+        imap_host: servers.imap_host,
+        imap_port: servers.imap_port,
+        smtp_host: servers.smtp_host,
+        smtp_port: servers.smtp_port,
+        caldav_url: servers.caldav_url,
+        app_password: String::new(),
+    }
+}
+
+fn canonical_google_email(raw: &str) -> String {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let Some((local, domain)) = normalized.split_once('@') else {
+        return normalized;
+    };
+    if matches!(domain, "gmail.com" | "googlemail.com") {
+        let nodots: String = local.chars().filter(|ch| *ch != '.').collect();
+        format!("{nodots}@gmail.com")
+    } else {
+        normalized
+    }
+}
+
+fn same_google_account(a: &str, b: &str) -> bool {
+    canonical_google_email(a) == canonical_google_email(b)
+}
+
+fn google_sign_in_error(err: &ConnectorError) -> BackendError {
+    tracing::warn!(error = %err, "Google sign-in did not finish");
+    BackendError::Failed(google_sign_in_problem(err))
+}
+
+fn google_connection_error(err: &ConnectionProbeError) -> BackendError {
+    BackendError::Failed(google_connection_problem(err))
+}
+
+fn map_store_err(err: StoreError) -> BackendError {
+    match err {
+        StoreError::NotFound { kind, id } => BackendError::NotFound(format!("{kind} {id}")),
+        StoreError::Series(err) => rejected(err),
+        other => BackendError::Failed(other.to_string()),
+    }
+}
+
+fn invite_link_to_banner(
+    link: &InviteLink,
+    self_rsvp: Option<pim_core::model::RsvpStatus>,
+) -> CalendarInviteBanner {
+    CalendarInviteBanner {
+        ical_uid: link.ical_uid.clone(),
+        summary: link.snapshot_summary.clone(),
+        start_utc: link.snapshot_start,
+        end_utc: link.snapshot_end,
+        organizer: link
+            .organizer_email
+            .as_ref()
+            .map(|email| EmailAddress::new(None::<String>, email.clone())),
+        location: None,
+        conference_url: None,
+        method: link.itip_method,
+        self_rsvp,
+    }
+}
+
+fn load_message_ast(
+    store: &PimStore,
+    message: &Message,
+    banner: Option<CalendarInviteBanner>,
+) -> EmailAst {
+    if let Some(relpath) = &message.sanitized_html_relpath
+        && relpath.ends_with(".ast.json")
+        && let Ok(mut ast) = store.blobs().read_email_ast(relpath)
+    {
+        if ast.calendar_banner.is_none() {
+            ast.calendar_banner = banner;
+        }
+        return ast;
+    }
+
+    if let Some(raw_relpath) = &message.raw_eml_relpath
+        && let Ok(raw_bytes) = store.blobs().read_raw_eml(raw_relpath, None)
+        && let Ok(parsed) = parse_mime_message(&raw_bytes)
+    {
+        let known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+        return build_email_ast(&EmailBodyInput {
+            html: parsed.text_html.as_deref(),
+            plain_text: parsed.text_plain.as_deref(),
+            known_cids: &known_cids,
+            calendar_banner: banner,
+        });
+    }
+
+    let fallback_text = if !message.plain_search_text.is_empty() {
+        message.plain_search_text.as_str()
+    } else {
+        message.novel_snippet.as_str()
+    };
+    build_email_ast(&EmailBodyInput {
+        html: None,
+        plain_text: Some(fallback_text),
+        known_cids: &BTreeSet::new(),
+        calendar_banner: banner,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pim_connector::caldav::CalDavAuth;
+    use pim_store::MemoryCredentialVault;
+
+    fn test_backend() -> (
+        SqliteMailUiBackend,
+        tokio::runtime::Runtime,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let vault: Arc<dyn pim_store::CredentialVault> = Arc::new(MemoryCredentialVault::new());
+        let config =
+            pim_store::StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+        let store = PimStore::open(config, vault).expect("open store");
+        let backend = SqliteMailUiBackend::new(store, rt.handle().clone());
+        (backend, rt, dir)
+    }
+
+    #[test]
+    fn google_calendar_oauth_attach_startup_and_disconnect() {
+        let (backend, _rt, _dir) = test_backend();
+        let account = backend
+            .add_imap_caldav_account(ImapCalDavAccountRequest {
+                display_name: "Ada".to_string(),
+                email: "ada@gmail.com".to_string(),
+                username: None,
+                imap_host: "imap.gmail.com".to_string(),
+                imap_port: 993,
+                smtp_host: "smtp.gmail.com".to_string(),
+                smtp_port: 465,
+                caldav_url: None,
+                app_password: "abcd efgh ijkl mnop".to_string(),
+            })
+            .expect("add account");
+
+        assert!(!backend.has_google_calendar_oauth(account.id));
+        assert!(
+            backend
+                .saved_connection(&account)
+                .expect("saved connection")
+                .caldav
+                .is_none()
+        );
+
+        backend
+            .attach_google_calendar_oauth(
+                account.id,
+                CalDavOAuthCredentials {
+                    client_id: "test-google-desktop-client-id".to_string(),
+                    client_secret: Some("test-desktop-secret".to_string()),
+                    refresh_token: "refresh-token-123".to_string(),
+                    access_token: Some("access-token-123".to_string()),
+                    expires_at: Some(Utc::now() + Duration::hours(1)),
+                    mail_xoauth2: false,
+                },
+            )
+            .expect("attach oauth");
+
+        assert!(backend.has_google_calendar_oauth(account.id));
+        assert!(!backend.has_google_mail_oauth(account.id));
+        let servers = backend.account_servers(account.id).expect("servers");
+        assert_eq!(
+            servers.caldav_url.as_deref(),
+            Some("https://apidata.googleusercontent.com/caldav/v2/ada%40gmail.com/user")
+        );
+
+        let startup_conn = backend
+            .saved_connection(&account)
+            .expect("startup connection");
+        assert!(matches!(
+            startup_conn.mail.expect("mail connection").1,
+            ImapAuth::Login { .. }
+        ));
+        let caldav = startup_conn.caldav.expect("dynamic bearer caldav config");
+        assert_eq!(
+            caldav.base_url,
+            "https://apidata.googleusercontent.com/caldav/v2/ada%40gmail.com/user"
+        );
+        assert!(matches!(caldav.auth, CalDavAuth::DynamicBearer { .. }));
+
+        backend
+            .disconnect_google_calendar_oauth(account.id)
+            .expect("disconnect oauth");
+        assert!(!backend.has_google_calendar_oauth(account.id));
+        assert!(
+            backend
+                .account_servers(account.id)
+                .expect("servers")
+                .caldav_url
+                .is_none()
+        );
+        assert!(
+            backend
+                .saved_connection(&account)
+                .expect("saved connection")
+                .caldav
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn full_google_oauth_startup_reconstructs_shared_xoauth2_and_caldav_with_app_password_fallback()
+    {
+        let (backend, _rt, _dir) = test_backend();
+        let account = backend
+            .add_google_oauth_account(
+                "Grace Hopper".to_string(),
+                "grace@gmail.com".to_string(),
+                CalDavOAuthCredentials {
+                    client_id: "test-google-desktop-client-id".to_string(),
+                    client_secret: Some("test-desktop-secret".to_string()),
+                    refresh_token: "refresh-token-full".to_string(),
+                    access_token: Some("access-token-full".to_string()),
+                    expires_at: Some(Utc::now() + Duration::hours(1)),
+                    mail_xoauth2: true,
+                },
+            )
+            .expect("add full google oauth account");
+
+        assert!(backend.has_google_calendar_oauth(account.id));
+        assert!(backend.has_google_mail_oauth(account.id));
+
+        let startup_conn = backend
+            .saved_connection(&account)
+            .expect("startup connection without app password");
+        assert!(matches!(
+            startup_conn.mail.expect("mail connection").1,
+            ImapAuth::DynamicXOAuth2 { ref username, .. } if username == "grace@gmail.com"
+        ));
+        let caldav = startup_conn.caldav.expect("caldav config");
+        assert!(matches!(caldav.auth, CalDavAuth::DynamicBearer { .. }));
+
+        backend
+            .update_imap_caldav_account(
+                account.id,
+                ImapCalDavAccountRequest {
+                    display_name: "Grace Hopper".to_string(),
+                    email: "grace@gmail.com".to_string(),
+                    username: None,
+                    imap_host: "imap.gmail.com".to_string(),
+                    imap_port: 993,
+                    smtp_host: "smtp.gmail.com".to_string(),
+                    smtp_port: 465,
+                    caldav_url: Some(
+                        "https://apidata.googleusercontent.com/caldav/v2/grace%40gmail.com/user"
+                            .to_string(),
+                    ),
+                    app_password: "abcd efgh ijkl mnop".to_string(),
+                },
+            )
+            .expect("fallback to app password");
+
+        assert!(!backend.has_google_mail_oauth(account.id));
+        assert!(backend.has_google_calendar_oauth(account.id));
+        let fallback_conn = backend
+            .saved_connection(&account)
+            .expect("fallback connection");
+        assert!(matches!(
+            fallback_conn.mail.expect("mail connection").1,
+            ImapAuth::Login { .. }
+        ));
+        assert!(matches!(
+            fallback_conn.caldav.expect("caldav still oauth").auth,
+            CalDavAuth::DynamicBearer { .. }
+        ));
+    }
+
+    #[test]
+    fn start_google_calendar_oauth_starts_loopback_and_cancels_cleanly() {
+        let (backend, rt, _dir) = test_backend();
+        let session = rt
+            .block_on(
+                backend.start_google_calendar_oauth(GoogleCalendarOAuthRequest {
+                    account_id: None,
+                    email: "ada@gmail.com".to_string(),
+                    custom_client: Some(GoogleOAuthClientConfig::new(
+                        "test-google-desktop-client-id",
+                        Some("test-desktop-secret".to_string()),
+                    )),
+                    scopes: GoogleOAuthScopes::MailAndCalendar,
+                }),
+            )
+            .expect("start loopback flow");
+
+        assert!(session.authorize_url.contains("code_challenge_method=S256"));
+        assert!(
+            session
+                .authorize_url
+                .contains("https%3A%2F%2Fmail.google.com%2F")
+        );
+        assert!(
+            session
+                .authorize_url
+                .contains("https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar")
+        );
+        assert!(session.authorize_url.contains("login_hint=ada%40gmail.com"));
+
+        session.cancel.cancel();
+        let err = rt
+            .block_on(session.completion)
+            .expect_err("cancelled flow should return error");
+        assert!(err.message().contains("cancelled"), "got: {err}");
+    }
+
+    #[test]
+    fn google_service_modes_upgrades_and_disconnects_preserve_tokens() {
+        let (backend, rt, _dir) = test_backend();
+        let sample_creds = |mail_xoauth2| CalDavOAuthCredentials {
+            client_id: "test-google-desktop-client-id".to_string(),
+            client_secret: Some("test-desktop-secret".to_string()),
+            refresh_token: "refresh-token-service".to_string(),
+            access_token: Some("access-token-service".to_string()),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            mail_xoauth2,
+        };
+
+        // Empty selection is rejected for both sign-in start and account creation.
+        let empty = GoogleSignInServices {
+            mail: false,
+            calendar: false,
+        };
+        assert!(
+            rt.block_on(backend.begin_google_sign_in(Some("a@gmail.com".to_string()), empty))
+                .is_err()
+        );
+        assert!(
+            backend
+                .add_google_oauth_account_with_services(
+                    "Empty".to_string(),
+                    "empty@gmail.com".to_string(),
+                    sample_creds(false),
+                    empty,
+                )
+                .is_err()
+        );
+
+        // 1) Mail-only Google account -> upgrade to Mail+Calendar -> disconnect Calendar without breaking Gmail XOAUTH2.
+        let mail_only = backend
+            .add_google_oauth_account_with_services(
+                "Mail Only".to_string(),
+                "mailonly@gmail.com".to_string(),
+                sample_creds(true),
+                GoogleSignInServices::MAIL_ONLY,
+            )
+            .expect("add mail-only account");
+        let status = backend.account_services(mail_only.id);
+        assert!(status.mail_enabled);
+        assert!(!status.calendar_enabled);
+        assert!(status.mail_uses_google_oauth);
+        assert!(!status.calendar_uses_google_oauth);
+        assert_eq!(
+            backend.google_reconnect_scopes(mail_only.id),
+            GoogleOAuthScopes::MailOnly
+        );
+        let conn = backend
+            .saved_connection(&mail_only)
+            .expect("mail-only conn");
+        assert!(matches!(
+            conn.mail,
+            Some((_, ImapAuth::DynamicXOAuth2 { .. }))
+        ));
+        assert!(conn.caldav.is_none());
+        assert!(backend.disconnect_google_mail_oauth(mail_only.id).is_err());
+
+        // Upgrade Mail-only -> Mail+Calendar
+        backend
+            .attach_google_calendar_oauth(mail_only.id, sample_creds(false))
+            .expect("attach calendar to mail-only oauth account");
+        let upgraded = backend.account_services(mail_only.id);
+        assert!(upgraded.mail_uses_google_oauth);
+        assert!(upgraded.calendar_uses_google_oauth);
+        assert_eq!(
+            backend.google_reconnect_scopes(mail_only.id),
+            GoogleOAuthScopes::MailAndCalendar
+        );
+
+        // Disconnect Calendar -> Gmail XOAUTH2 token MUST remain intact in vault!
+        backend
+            .disconnect_google_calendar_oauth(mail_only.id)
+            .expect("disconnect calendar on unified oauth account");
+        let after_cal_dc = backend.account_services(mail_only.id);
+        assert!(after_cal_dc.mail_enabled);
+        assert!(after_cal_dc.mail_uses_google_oauth);
+        assert!(!after_cal_dc.calendar_enabled);
+        assert!(!after_cal_dc.calendar_uses_google_oauth);
+        let mail_still_works = backend
+            .saved_connection(&mail_only)
+            .expect("gmail xoauth2 must remain usable after disconnecting calendar");
+        assert!(matches!(
+            mail_still_works.mail,
+            Some((_, ImapAuth::DynamicXOAuth2 { .. }))
+        ));
+        assert!(mail_still_works.caldav.is_none());
+
+        // 2) Calendar-only Google account -> excluded from mail_accounts, rejects mail sends, upgrades to Mail+Calendar, then disconnects Mail cleanly.
+        let cal_only = backend
+            .add_google_oauth_account_with_services(
+                "Cal Only".to_string(),
+                "calonly@gmail.com".to_string(),
+                sample_creds(false),
+                GoogleSignInServices::CALENDAR_ONLY,
+            )
+            .expect("add calendar-only account");
+        assert!(!cal_only.settings.mail_enabled);
+        assert!(
+            !backend
+                .mail_accounts()
+                .iter()
+                .any(|acc| acc.id == cal_only.id)
+        );
+        let cal_status = backend.account_services(cal_only.id);
+        assert!(!cal_status.mail_enabled);
+        assert!(cal_status.calendar_enabled);
+        assert!(!cal_status.mail_uses_google_oauth);
+        assert!(cal_status.calendar_uses_google_oauth);
+        assert_eq!(
+            backend.google_reconnect_scopes(cal_only.id),
+            GoogleOAuthScopes::CalendarOnly
+        );
+        let cal_conn = backend.saved_connection(&cal_only).expect("cal-only conn");
+        assert!(cal_conn.mail.is_none());
+        assert!(matches!(
+            cal_conn.caldav.expect("caldav").auth,
+            CalDavAuth::DynamicBearer { .. }
+        ));
+        assert!(
+            backend
+                .disconnect_google_calendar_oauth(cal_only.id)
+                .is_err()
+        );
+        let draft = ComposerDraftPayload {
+            account_id: cal_only.id,
+            draft_message_id: None,
+            thread_id: None,
+            mode: pim_core::markdown_mime::ComposeMode::New,
+            to: vec![EmailAddress::new(None::<String>, "bob@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Blocked".to_string(),
+            in_reply_to: None,
+            references: Vec::new(),
+            markdown_body: "Hi".to_string(),
+            quoted_context: None,
+            attachments: Vec::new(),
+        };
+        assert!(backend.save_draft(draft.clone()).is_err());
+        assert!(backend.enqueue_send(draft, Some(0)).is_err());
+
+        // Upgrade Calendar-only -> Mail+Calendar
+        backend
+            .attach_google_mail_oauth(cal_only.id, sample_creds(true))
+            .expect("attach mail to calendar-only account");
+        assert!(
+            backend
+                .mail_accounts()
+                .iter()
+                .any(|acc| acc.id == cal_only.id)
+        );
+        let both = backend.account_services(cal_only.id);
+        assert!(both.mail_enabled && both.calendar_enabled);
+        assert!(both.mail_uses_google_oauth && both.calendar_uses_google_oauth);
+
+        // Disconnect Mail -> reverts cleanly to Calendar-only while keeping OAuth refresh token.
+        backend
+            .disconnect_google_mail_oauth(cal_only.id)
+            .expect("disconnect mail keeping calendar");
+        let reverted = backend.account_services(cal_only.id);
+        assert!(!reverted.mail_enabled);
+        assert!(!reverted.mail_uses_google_oauth);
+        assert!(reverted.calendar_enabled);
+        assert!(reverted.calendar_uses_google_oauth);
+        let cal_account = backend
+            .store()
+            .get_account(cal_only.id)
+            .expect("get account")
+            .expect("exists");
+        let reverted_conn = backend
+            .saved_connection(&cal_account)
+            .expect("calendar-only connection after mail disconnect");
+        assert!(reverted_conn.mail.is_none());
+        assert!(reverted_conn.caldav.is_some());
+    }
+
+    #[test]
+    fn disconnect_google_mail_oauth_clears_badge_counts_and_purges_mail_keeping_calendar() {
+        use pim_core::model::{
+            Calendar, CalendarEvent, CollectionKind, EventId, EventStatus, ImapFolderCursor,
+            Message, SyncCursor,
+        };
+        use pim_store::CalDavOAuthCredentials;
+        use pim_store::writer::{
+            CalendarSyncBatch, IngestCalendarEvent, IngestMessage, MailSyncBatch,
+        };
+        use std::collections::BTreeMap;
+
+        let (backend, _rt, _dir) = test_backend();
+        let account = backend
+            .add_google_oauth_account_with_services(
+                "Mingeon".to_string(),
+                "min@gmail.com".to_string(),
+                CalDavOAuthCredentials {
+                    client_id: "client-id".to_string(),
+                    client_secret: Some("client-secret".to_string()),
+                    refresh_token: "1//refresh".to_string(),
+                    access_token: Some("ya29.test".to_string()),
+                    expires_at: Some(Utc::now() + Duration::hours(1)),
+                    mail_xoauth2: true,
+                },
+                GoogleSignInServices::ALL,
+            )
+            .expect("add mail+calendar google account");
+
+        let mk_col = |remote: &str, role: SystemRole| {
+            let col = Collection {
+                id: CollectionId::new_v7(),
+                account_id: account.id,
+                remote_id: remote.to_string(),
+                display_name: remote.to_string(),
+                kind: CollectionKind::ImapFolder,
+                system_role: Some(role),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: Some(1),
+                imap_uid_next: Some(10),
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            };
+            backend.store().upsert_collection(&col).expect("collection");
+            col.id
+        };
+        let inbox = mk_col("INBOX", SystemRole::Inbox);
+        let sent = mk_col("[Gmail]/Sent Mail", SystemRole::Sent);
+        let mut folders = BTreeMap::new();
+        folders.insert(
+            "INBOX".to_string(),
+            ImapFolderCursor {
+                uid_validity: 1,
+                uid_next: 5,
+                highest_modseq: None,
+                min_synced_uid: Some(1),
+            },
+        );
+        let now = Utc::now();
+        let mk_msg = |remote_id: &str, unread: bool, col: CollectionId| {
+            let thread_id = ThreadId::new_v7();
+            IngestMessage {
+                message: Message {
+                    id: MessageId::new_v7(),
+                    thread_id,
+                    account_id: account.id,
+                    remote_id: remote_id.to_string(),
+                    rfc_message_id: Some(format!("<{remote_id}@gmail.com>")),
+                    header_fingerprint: format!("fp-{remote_id}"),
+                    orphaned_at: None,
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: vec![EmailAddress::new(Some("Alice"), "alice@example.com")],
+                    to: vec![EmailAddress::new(None::<String>, "min@gmail.com")],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    subject: format!("Subject {remote_id}"),
+                    novel_snippet: "Hello".to_string(),
+                    plain_search_text: "Hello".to_string(),
+                    sent_at: now,
+                    received_at: now,
+                    is_unread: unread,
+                    is_starred: false,
+                    is_draft: false,
+                    is_optimistic_send: false,
+                    body_cache_state: BodyCacheState::BodyCached,
+                    sanitized_html_relpath: None,
+                    quoted_html_relpath: None,
+                    raw_eml_relpath: None,
+                },
+                remote_thread_id: Some(format!("rt-{thread_id}")),
+                collection_ids: vec![(col, None)],
+                attachments: Vec::new(),
+                invite_links: Vec::new(),
+            }
+        };
+        backend
+            .store()
+            .apply_mail_sync_batch(
+                account.id,
+                MailSyncBatch {
+                    upserted_messages: vec![
+                        mk_msg("m-inbox", true, inbox),
+                        mk_msg("m-sent", false, sent),
+                    ],
+                    updated_cursor: Some(SyncCursor::Imap { folders }),
+                    ..Default::default()
+                },
+            )
+            .expect("seed synced mail");
+
+        let calendar = Calendar {
+            id: CalendarId::new_v7(),
+            account_id: account.id,
+            remote_id_or_href:
+                "https://apidata.googleusercontent.com/caldav/v2/min@gmail.com/events/".to_string(),
+            display_name: "Personal".to_string(),
+            color_hex: 0x0A84FF,
+            timezone_iana: "UTC".to_string(),
+            is_primary: true,
+            is_writable: true,
+            is_visible: true,
+            sync_token_or_ctag: Some("ctag-personal".to_string()),
+        };
+        let event = CalendarEvent {
+            id: EventId::new_v7(),
+            calendar_id: calendar.id,
+            account_id: account.id,
+            remote_id_or_href:
+                "https://apidata.googleusercontent.com/caldav/v2/min@gmail.com/events/e1.ics"
+                    .to_string(),
+            remote_etag: Some("\"etag-1\"".to_string()),
+            ical_uid: "e1@gmail.com".to_string(),
+            recurrence_id_utc: None,
+            sequence: 0,
+            summary: "Standup".to_string(),
+            description: String::new(),
+            location: None,
+            conference_url: None,
+            start_utc: now,
+            end_utc: now + chrono::Duration::hours(1),
+            timezone_iana: "UTC".to_string(),
+            is_all_day: false,
+            all_day_start_date: None,
+            all_day_end_date: None,
+            rrule: None,
+            rdates_utc: Vec::new(),
+            exdates_utc: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: None,
+            organizer_dtstamp_utc: None,
+            self_rsvp: None,
+            raw_ics_relpath: None,
+        };
+        backend
+            .store()
+            .apply_calendar_sync_batch(
+                account.id,
+                CalendarSyncBatch {
+                    calendars: vec![calendar.clone()],
+                    upserted_events: vec![IngestCalendarEvent {
+                        event,
+                        attendees: Vec::new(),
+                        occurrences: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("upsert calendar and event");
+
+        assert_eq!(backend.unread_inbox_count(), 1);
+        let counts_before = backend.folder_counts();
+        assert_eq!(counts_before.active_inbox, 1);
+        assert_eq!(counts_before.sent, 1);
+        assert_eq!(backend.collections(None).len(), 2);
+
+        backend
+            .disconnect_google_mail_oauth(account.id)
+            .expect("disconnect mail");
+
+        assert_eq!(backend.unread_inbox_count(), 0);
+        assert_eq!(backend.folder_counts(), MailboxFolderCounts::default());
+        assert!(backend.list_threads(&ThreadListQuery::default()).is_empty());
+        assert!(backend.collections(None).is_empty());
+        assert!(
+            backend
+                .store()
+                .list_collections(account.id)
+                .expect("list collections")
+                .is_empty()
+        );
+        let updated_account = backend
+            .store()
+            .get_account(account.id)
+            .expect("get account")
+            .expect("account preserved");
+        assert!(!updated_account.settings.mail_enabled);
+        assert_eq!(updated_account.mail_sync_cursor, SyncCursor::None);
+        assert_eq!(backend.calendars().len(), 1);
+        assert_eq!(
+            backend
+                .store()
+                .list_calendar_events(calendar.id)
+                .expect("events")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn google_account_matching_normalizes_gmail_dots_and_googlemail_but_not_workspace() {
+        assert!(same_google_account(
+            "min.kim@gmail.com",
+            "minkim@googlemail.com"
+        ));
+        assert!(same_google_account("Min.Kim@Gmail.com", "minkim@gmail.com"));
+        assert!(same_google_account("Me@Acme.com", "me@acme.com"));
+        assert!(!same_google_account("m.e@acme.com", "me@acme.com"));
+        assert!(!same_google_account("alice@gmail.com", "bob@gmail.com"));
+    }
+}

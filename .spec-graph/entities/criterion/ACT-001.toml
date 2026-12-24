@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-001"
+type = "criterion"
+title = "SQLite WAL Concurrency, contentless_delete=1 FTS5 Trigger, Shadowing Outbox & Keychain Integrity"
+description = "All 20 STRICT/FTS5 tables and 32 explicit indexes (7 thread partial indexes covering Unified & Per-Account Active/Done/Inline + Snooze, child FK/attachment indexes, dual calendar partial unique indexes, idx_occurrences_long_span) and messages_fts (content='', contentless_delete=1 + AFTER DELETE trigger) migrate cleanly; concurrent StoreReadPool + StoreWriter stress tests hit 0 SQLITE_BUSY; 50k-thread Unified & Per-Account Active/Done/Inline queries run in <0.5ms; outbox mutation_seq shadows stale sync deltas; zero credentials ever appear in SQLite or logs (stored via keyring-core 1.1 + apple-native-keyring-store keychain)."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T21:00:00+09:00

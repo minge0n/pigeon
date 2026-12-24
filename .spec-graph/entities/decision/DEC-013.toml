@@ -1,0 +1,16 @@
+schema = 1
+id = "DEC-013"
+type = "decision"
+title = "Updater Trust Follows the Ed25519 Key and the Bundle Identifier, Not the Apple Team (Sparkle 2 Key-Continuity Model)"
+description = "The long-lived root of trust for updates is the Ed25519 release key (DEC-011). An update is authorized by a valid Ed25519 signature, SHA-256 and a greater SemVer (one exception: the explicit Alpha -> Stable switch of DEC-015), plus codesign --verify --deep --strict with a non-ad-hoc Apple signature whenever the running app has one and Identifier == me.mingeon.pigeon. The Apple TeamIdentifier may change, because the owner will move from a temporary development team to a personal Apple Developer team; an explicit team pin remains available as an opt-in override (owner decision, 2026-12-24)."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[[relations]]
+to = "RSK-008"
+type = "mitigates"
+
+[[relations]]
+to = "RSK-009"
+type = "mitigates"

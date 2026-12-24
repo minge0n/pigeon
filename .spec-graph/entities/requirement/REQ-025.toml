@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-025"
+type = "requirement"
+title = "Invitation Replies Without a Calendar: SMTP-Only METHOD:REPLY & Local RSVP State"
+description = "An account with no CalDAV calendar (Naver, Kakao, Daum, Zoho, Outlook and other mail-only setups), or an invitation whose event has not synced, can still answer. Pigeon builds the RFC 5546 METHOD:REPLY from the .ics in the mail, sends it over SMTP through the mail outbox, and stores the answer locally against the invite (UID, SEQUENCE, RECURRENCE-ID) so the card shows it after a restart and a later REQUEST with a higher SEQUENCE resets it to NeedsAction."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00
+
+[metadata]
+audit = ["P1-10 (backend)"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-011"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-025"
+type = "has_criterion"

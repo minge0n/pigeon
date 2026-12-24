@@ -1,0 +1,8 @@
+schema = 1
+id = "DEC-020"
+type = "decision"
+title = "Zero-Backend Desktop Loopback PKCE OAuth2 & Non-Root Well-Known Fallback for Google CalDAV v2"
+description = "Pigeon connects to Google Calendar using RFC 8252 loopback redirection (http://127.0.0.1:<ephemeral_port>/oauth2callback) and RFC 7636 PKCE S256 with only the Sensitive scope https://www.googleapis.com/auth/calendar (never Gmail Restricted scopes), requiring zero backend server. Because Google's /token endpoint requires client_secret for Desktop app OAuth clients even when PKCE is used, token exchange and refresh include client_secret whenever configured. In CalDavTransport::discover(), when base_url already specifies an explicit non-root path (such as /caldav/v2/<encoded_email>/user), a 401/403/404 response from /.well-known/caldav falls through to PROPFIND on base_url instead of aborting discovery, because apidata.googleusercontent.com returns 401 on /.well-known/caldav even for valid Calendar Bearer tokens. OAuth client credentials are optional at build and runtime so open-source builds compile and run without secrets."
+status = "active"
+created_at = 2026-12-24T23:15:00+09:00
+updated_at = 2026-12-24T23:15:00+09:00

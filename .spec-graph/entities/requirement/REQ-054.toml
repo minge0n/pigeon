@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-054"
+type = "requirement"
+title = "120 Hz Spring-Animated SegmentedControl & TabList Active Pill Transitions"
+description = "noon::SegmentedControl and noon::TabList animate active pill transitions with a 120 Hz spring and smooth hover transitions across Mail/Calendar mode switches, Inbox filter segments, Calendar views, Settings tabs, Composer tabs, and Update channel selectors."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00
+
+[metadata]
+audit = ["Live QA feedback: segmented control and tab list motion polish"]
+source = "PHS-007 (2026-12-24)"
+
+[[relations]]
+to = "ACT-054"
+type = "has_criterion"

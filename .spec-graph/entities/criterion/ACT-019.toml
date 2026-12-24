@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-019"
+type = "criterion"
+title = "A 260-Message INBOX Fully Syncs, the List Pages Past 500 Threads, Bodies Hydrate on Open, and Search Finds Unsynced Mail"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): against the loopback server, a folder with 260 messages holds 260 locally after backfill; min_synced_uid survives a restart and backfill resumes without refetching; backfill reports exhausted only when UID 1 is reached. The list returns a second page through ThreadPageCursor beyond 500 threads. Opening a header-only message hydrates its body once, and an attachment downloads on first open. A query that matches only a message not yet backfilled returns it through remote UID SEARCH."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00

@@ -1,0 +1,56 @@
+schema = 1
+id = "TSK-020"
+type = "task"
+title = "DMG Installer Packaging, Separate Updater Artifacts & App Store Connect API Key Notarization"
+description = "Produce a signed, notarized and stapled UDZO .dmg installer alongside separate auto-updater .zip and latest.json artifacts for both Stable and Alpha releases, and support App Store Connect API Key notarization (APPLE_NOTARY_KEY_P8 / APPLE_NOTARY_KEY_PATH, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID) as primary with Apple ID fallback."
+status = "resolved"
+created_at = 2026-12-24T22:00:00+09:00
+updated_at = 2026-12-24T22:15:00+09:00
+
+[metadata]
+acceptance = ["ACT-048: package-update-release.sh produces headless UDZO Pigeon-<version>-<target>.dmg alongside Pigeon-<version>-<target>.zip and latest.json targeting .zip; Developer ID builds sign, notarize, staple and verify the .dmg; Stable and Alpha publish both tracks and Alpha prunes superseded .dmg and .zip assets; App Store Connect API Key notarization is primary with Apple ID fallback.", "ACT-040 still holds.", "./scripts/check.sh passes with spec-graph validate at 0 issues and doctor at 11/11."]
+instructions = ["Add scripts/notarize-macos.sh for App Store Connect API Key (primary) and Apple ID (fallback) notarization and credential checks.", "Update scripts/package-update-release.sh to create headless UDZO .dmg (Pigeon.app + Applications symlink via hdiutil create) alongside .zip + latest.json targeting .zip, and sign/notarize/staple/verify .dmg on Developer ID builds.", "Update scripts/publish-alpha-release.sh and .github/workflows/release.yml to accept API Key notarization secrets, validate stapled .dmg, upload .dmg + .zip before latest.json, and prune superseded .dmg and .zip assets on alpha.", "Extend crates/pim-updater/tests/release_signer.rs for headless .dmg packaging, dual-artifact alpha publishing/pruning, and API Key notarization/alpha-secrets validation.", "Save redacted QA evidence under .spec-graph/evidence/TSK-020-*.txt and run ./scripts/check.sh."]
+must_not = ["Do not touch crates/pim-ui, crates/noon, or crates/gpui-mail.", "Never mount a disk image in Finder or steal window focus (use hdiutil create -srcfolder and hdiutil imageinfo).", "Never trigger a Keychain prompt in automated tests (use PIGEON_CODESIGN_IDENTITY=-).", "Do not commit or log private keys, certificates, or local paths in evidence."]
+order = 7.0
+qa = [{command = "cargo test -p pim-updater --test release_signer", evidence = ".spec-graph/evidence/TSK-020-release-signer.txt", expected = "Headless DMG packaging, dual-artifact alpha publishing/pruning, and API Key notarization tests pass with 0 failures"}, {command = "uvx --from shellcheck-py shellcheck scripts/notarize-macos.sh scripts/package-update-release.sh scripts/publish-alpha-release.sh && uvx --from actionlint-py actionlint .github/workflows/release.yml .github/workflows/ci.yml", evidence = ".spec-graph/evidence/TSK-020-workflow-lint.txt", expected = "Release scripts and workflows pass shellcheck and actionlint with 0 findings"}, {command = "PIGEON_RELEASE_CHANNEL=alpha PIGEON_CODESIGN_IDENTITY=- ./scripts/package-update-release.sh", evidence = ".spec-graph/evidence/TSK-020-package-alpha.txt", expected = "Produces Pigeon-<version>-macos-aarch64.dmg (valid UDZO), Pigeon-<version>-macos-aarch64.zip, and latest.json targeting .zip"}, {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-020-check.txt", expected = "Full workspace gate passes including spec-graph validate (0 issues) and doctor (11/11)"}]
+references = ["scripts/notarize-macos.sh", "scripts/package-update-release.sh", "scripts/publish-alpha-release.sh", ".github/workflows/release.yml", "crates/pim-updater/tests/release_signer.rs", "AGENTS.md"]
+
+[[relations]]
+to = "PHS-006"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-048"
+type = "covers"
+
+[[relations]]
+to = "API-056"
+type = "covers"
+
+[[relations]]
+to = "REQ-048"
+type = "covers"
+
+[[relations]]
+to = "TST-048"
+type = "covers"
+
+[[relations]]
+to = "ACT-048"
+type = "delivers"
+
+[[relations]]
+to = "API-056"
+type = "delivers"
+
+[[relations]]
+to = "REQ-048"
+type = "delivers"
+
+[[relations]]
+to = "TST-048"
+type = "delivers"
+
+[[relations]]
+to = "TSK-019"
+type = "task_depends_on"

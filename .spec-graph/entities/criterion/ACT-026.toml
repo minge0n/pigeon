@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-026"
+type = "criterion"
+title = "A Read-Only or Non-VEVENT Calendar Is Marked Not Writable and Rejects Edits Locally With No PUT or DELETE Sent"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): against wiremock CalDAV, a calendar whose privilege set lacks write / write-content and a VTODO-only collection sync with is_writable = false; create, update and delete on them return a typed read-only error, enqueue nothing and send no PUT or DELETE; a calendar with write privileges stays writable."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00

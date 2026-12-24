@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-033"
+type = "requirement"
+title = "App Lifecycle Resilience: Focus-Aware Sync Cadence, Graceful Quit During Sends & Startup Failure Alerts"
+description = "Three lifecycle gaps close. The window-active and system power state reach the coordinators through set_power_focus, so sync is fast in front and slow in the background. Quitting while a send or other outbox work is in flight waits until it finishes, or asks the user, instead of cutting it off after 3 seconds. When the mail database cannot be opened, or the Keychain is unavailable and Pigeon would fall back to an in-memory vault, an alert window explains the problem instead of a silent exit or a silent fallback."
+status = "active"
+created_at = 2026-12-24T17:15:46+09:00
+updated_at = 2026-12-24T17:15:46+09:00
+
+[metadata]
+audit = ["UI P2 set_power_focus hook", "UI P2 graceful quit", "UI P2 startup error alert"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-001"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-021"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-033"
+type = "has_criterion"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-014"
+type = "criterion"
+title = "First Launch Under a New Identifier Shows the Same Mailbox and Needs No Password Re-Entry"
+description = "With data and Keychain items under a legacy identifier, the first launch under the new one copies a settled database (retrying while another instance still writes), never presents an empty mailbox after a failed copy, leaves the legacy folder in place, and reads passwords from the legacy Keychain service."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00

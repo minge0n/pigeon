@@ -1,0 +1,12 @@
+schema = 1
+id = "TST-004"
+type = "test"
+title = "wiremock Single-Flight OAuth2, GmailConnector Bootstrap/Delta/404/Backoff & Send-Retry Dedup Suite"
+description = "Automated cargo test -p pim-connector (wiremock loopback HTTP server) verifying 10-way concurrent AccountTokenManager refresh issues exactly 1 /token POST, <2s bootstrap order, zero-body-fetch label deltas, non-destructive 404 stub reconciliation, 429 Retry-After backoff, and rfc822msgid: send-retry deduplication."
+status = "deprecated"
+created_at = 2026-12-21T03:13:47+09:00
+updated_at = 2026-12-24T14:40:09+09:00
+
+[[relations]]
+to = "ACT-004"
+type = "verifies"

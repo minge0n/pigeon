@@ -1,0 +1,12 @@
+schema = 1
+id = "DEC-007"
+type = "decision"
+title = "Superset SQLite WAL Schema, contentless_delete=1 FTS5, Shadowing Outbox & Nullable-Safe Calendar Uniqueness"
+description = "Run one dedicated OS thread StoreWriter (wal_autocheckpoint=0 + idle PASSIVE checkpoint) + read-only StoreReadPool (query_only=ON) over 20 STRICT/FTS5 tables and 32 explicit indexes: 7 partial thread indexes (Unified & Per-Account Active/Done/Inline + Snooze in ~0.02ms), child FK/attachment indexes, messages_fts (content='', contentless_delete=1 + AFTER DELETE trigger + RETURNING rowid) with its unstemmed companion message_words_fts, mutation_seq shadowing on both outbox_mutations and calendar_outbox, dual partial unique indexes + rdates_json + floating YYYY-MM-DD all-day dates + idx_occurrences_long_span (<0.3ms bounded overlap queries), event_attendees.attendee_dtstamp_ms, sender_preferences, contacts_frecency, and keyring-core 1.1 + apple-native-keyring-store 1.0 (keychain)."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-24T21:00:00+09:00
+
+[[relations]]
+to = "RSK-006"
+type = "mitigates"

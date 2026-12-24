@@ -1,0 +1,48 @@
+schema = 1
+id = "API-011"
+type = "interface"
+title = "Sans-I/O ImapSmtpConnector (imap-next 0.3.4 / imap-codec 2.0.0-alpha.10) & Sent Dedup"
+description = "Module pim-connector::imap_smtp::{client, config, connector, folders, protocol, sent_dedup, smtp, smtp_transport}: imap-next 0.3.4 + imap-codec 2.0.0-alpha.10 (ext_condstore_qresync + ext_namespace + stream + quirk) over unified aws-lc-rs rustls 0.23 / tokio-rustls 0.26 / rustls-platform-verifier 0.7 (SPECIAL-USE, UIDVALIDITY reset, QRESYNC/CONDSTORE/UID sync, UID MOVE) + lettre 0.11 two-phase SMTP with Auto-Saved Sent dedup. One logged-in session is kept between pulls, IDLE and outbox runs; API-025..API-031 describe two-way sync, moves, backfill, push, folder names and trust."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[metadata]
+crate = "pim-connector"
+paths = ["crates/pim-connector/src/imap_smtp/mod.rs", "crates/pim-connector/src/imap_smtp/client.rs", "crates/pim-connector/src/imap_smtp/config.rs", "crates/pim-connector/src/imap_smtp/connector.rs", "crates/pim-connector/src/imap_smtp/protocol.rs", "crates/pim-connector/src/imap_smtp/sent_dedup.rs", "crates/pim-connector/src/imap_smtp/smtp.rs", "crates/pim-connector/src/imap_smtp/smtp_transport.rs", "crates/pim-connector/src/imap_smtp/folders.rs"]
+
+[[relations]]
+to = "DEC-006"
+type = "constrained_by"
+
+[[relations]]
+to = "DEC-009"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-002"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-005"
+type = "constrained_by"
+
+[[relations]]
+to = "API-003"
+type = "depends_on"
+
+[[relations]]
+to = "API-010"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-010"
+type = "implements"
+
+[[relations]]
+to = "STT-002"
+type = "triggers"
+
+[[relations]]
+to = "STT-003"
+type = "triggers"

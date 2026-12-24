@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-039"
+type = "criterion"
+title = "A Team-ID Transition Under me.mingeon.pigeon Installs; a Bad Signature, Wrong Identifier, Downgrade or Ad-Hoc Candidate Over a Signed App Is Refused"
+description = "A dedicated test simulates the transition: the running app is signed by team A with Identifier me.mingeon.pigeon, and an update signed by team B with the same Identifier, a valid Ed25519 signature, a matching SHA-256 and a higher SemVer is accepted and installed. The same update is refused when the Ed25519 signature is invalid or made with another key, when the hash differs, when the version is not greater (except for the explicit Alpha -> Stable switch of DEC-015), when codesign --verify --deep --strict fails, when the Identifier is not me.mingeon.pigeon, or when the candidate is ad-hoc or unsigned while the running app is non-ad-hoc signed. With an explicit team pin configured, a team outside the pin is refused. An ad-hoc running build may install an ad-hoc candidate."
+status = "active"
+created_at = 2026-12-24T17:15:48+09:00
+updated_at = 2026-12-24T20:20:00+09:00

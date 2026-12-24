@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-009"
+type = "criterion"
+title = "Cross-Folder JWZ Permutation Invariance, 14-Day Subject Guard & [COPYUID]/Soft-Orphan UID MOVE Re-Bind"
+description = "Any arrival permutation of cross-folder INBOX/Archive/Sent messages converges to one ThreadId via forward references and atomic merge_threads; unrelated 'Invoice' subjects >14d apart never merge; the store re-binds UIDs after UID MOVE via [COPYUID] or 7-day soft-orphan rfc_message_id retention with 0 redundant body downloads. ACT-017 and ACT-018 verify the same through AccountCoordinator."
+status = "active"
+created_at = 2026-12-21T03:13:47+09:00
+updated_at = 2026-12-24T18:40:00+09:00

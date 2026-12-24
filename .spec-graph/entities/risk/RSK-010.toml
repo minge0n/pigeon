@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-010"
+type = "risk"
+title = "A Late Alpha Run Overwrites a Newer Build, or an Alpha Reaches the Stable Feed"
+description = "CI runs finish in any order, and rerunning an old workflow is one click. Without serialization and a version check an older commit could replace a newer latest.json. A release published without the prerelease flag would become /releases/latest and reach every Stable user. A shallow checkout or rewritten history changes the commit count and breaks the version order."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00

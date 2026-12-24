@@ -1,0 +1,72 @@
+schema = 1
+id = "TSK-001"
+type = "task"
+title = "Scaffold 5-Crate Workspace & Implement pim-core Domain, Hangul TextBuffer & Email AST Pipeline"
+description = "Create rust-toolchain.toml (1.100.1) and the 5-crate Cargo workspace with empirically compiled pinned dependencies (gpui =0.3.0, gpui_platform runtime_shaders, keyring-core 1.1, unified aws-lc-rs TLS, libdav 0.12) and implement pure-Rust pim-core::{model, text_buffer, mime, email_ast}. Historical note: the workspace has since grown to 7 crates (noon and pim-updater joined; DEC-002)."
+status = "resolved"
+created_at = 2026-12-21T03:13:55+09:00
+updated_at = 2026-12-24T17:16:08+09:00
+completion_forced = true
+completion_reason = "Completed TSK-001 workspace scaffold and pim-core foundation; REQ-001 and REQ-003 are jointly delivered by TSK-002 and TSK-004"
+amendment_forced = true
+amendment_reason = "spec-graph reconciliation at 192db62: the product pivoted to IMAP/SMTP + CalDAV in a 7-crate workspace; record that this entry describes the first build"
+
+[metadata]
+acceptance = ["rust-toolchain.toml (1.100.1) and 5-crate workspace resolve and compile cleanly with zero GPUI fork, zero cargo::unused_dependencies manifest warnings, and strict crate dependency DAG (pim-core has zero SQLite/network/GPUI deps).", "proptest UTF-16 <-> UTF-8 TextBuffer fuzzing passes 0 panics across Hangul syllables, jamo sequences, and surrogate-pair emoji.", "insta Email AST golden snapshot tests pass for 1:1 personal threads, dev transactional alerts, simple newsletters, malformed HTML, and tracker stripping, and workspace clippy passes with 0 warnings."]
+instructions = ["Create rust-toolchain.toml (channel = \"1.100.1\", components = [\"clippy\", \"rustfmt\"]) and initialize the 5-crate Cargo workspace (pim-core, pim-store, pim-connector, pim-ui, gpui-mail; edition = \"2024\", resolver = \"2\") pinning all [workspace.dependencies] in root Cargo.toml (gpui =0.3.0, gpui_platform =0.3.0 w/ runtime_shaders, keyring-core 1.1 + apple-native-keyring-store 1.0 keychain, unified aws-lc-rs rustls 0.23 / tokio-rustls 0.26 / rustls-native-certs 0.8 / lettre 0.11 tokio1-rustls+webpki-roots+aws-lc-rs / reqwest 0.13 rustls / hyper-rustls 0.27 native-tokio+aws-lc-rs, hyper-util 0.1 client-legacy+http1+http2+tokio, tower-http 0.6 auth, oauth2 5.0 default-features=false, base64 0.22, url 2.5, futures 0.3, mail-parser 1.0, mail-builder 2.0, pulldown-cmark 0.13, unicode-normalization 0.1, unicode-segmentation 1.12, ammonia 4.2, lol_html 3.0, html5ever 0.40, imap-next 0.3.4 + imap-codec 2.0.0-alpha.10 w/ ext_condstore_qresync, libdav 0.12, calcard-next 3.0, rrule 0.14, rusqlite 0.44 bundled, zstd 0.14, objc2 0.6, block2 0.6, objc2-* 0.3.2, dev-deps gpui test-support, wiremock 0.6, proptest 1, tempfile 3, insta 1, rcgen 0.14), while wiring member crates/*/Cargo.toml dependencies incrementally per task so Cargo 1.100.1 cargo::unused_dependencies stays at 0 warnings.", "Implement pim-core::model (UUIDv7 IDs, ThreadSummary, InboxFilterMode, MailMutationOp, CalendarEvent with rdates & floating YYYY-MM-DD all-day dates, CalendarMutation, ProviderCapabilities, CalendarCapabilities) and pim-core::text_buffer (shared UTF-16 <-> UTF-8 char-boundary converter & marked_range invariants).", "Implement pim-core::mime using mail-parser 1.0 (single-pass MIME tree, cid: map, text/calendar .ics extraction) and mail-builder 2.0.", "Implement pim-core::email_ast using lol_html 3.0 + ammonia 4.2: strip scripts/styles/iframes/forms/MSO comments/1x1 trackers, unwrap single-cell wrapper tables, extract trailing quotes/signatures behind ... chips, emit EmailAst, and flag complex visual HTML."]
+must_not = ["Do not add Blitz/Stylo, gpui-fast, gpui_macos 0.1.1, keyring 4.2 with default-features=false, or any network/SQLite/GPUI dependency into pim-core.", "Do not implement Smart Inbox categorization heuristics or algorithmic inbox buckets."]
+order = 1.0
+qa = [{command = "cargo test -p pim-core", evidence = ".spec-graph/evidence/TSK-001-cargo-test.txt", expected = "All domain, proptest UTF-16/UTF-8 TextBuffer, MIME, quote-collapse, and insta EmailAst golden tests pass with 0 failures"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/TSK-001-cargo-clippy.txt", expected = "Zero clippy warnings across workspace and test targets"}]
+references = ["docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "PHS-001"
+type = "belongs_to"
+
+[[relations]]
+to = "API-001"
+type = "covers"
+
+[[relations]]
+to = "DEC-001"
+type = "covers"
+
+[[relations]]
+to = "DEC-002"
+type = "covers"
+
+[[relations]]
+to = "DEC-003"
+type = "covers"
+
+[[relations]]
+to = "REQ-001"
+type = "covers"
+
+[[relations]]
+to = "REQ-003"
+type = "covers"
+
+[[relations]]
+to = "TST-003"
+type = "covers"
+
+[[relations]]
+to = "API-001"
+type = "delivers"
+
+[[relations]]
+to = "DEC-001"
+type = "delivers"
+
+[[relations]]
+to = "DEC-002"
+type = "delivers"
+
+[[relations]]
+to = "DEC-003"
+type = "delivers"
+
+[[relations]]
+to = "TST-003"
+type = "delivers"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-003"
+type = "criterion"
+title = "Optimistic <0.5ms Active/Done Archive Triage & Zero Smart Inbox Buckets"
+description = "Pressing e or clicking row checkmark toggles Active <-> Done in 1 frame with Undo toast, persists Archive/Reopen to outbox, switches ActiveOnly/DoneOnly/Inline via d, and never auto-categorizes inbox buckets."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T03:13:46+09:00

@@ -1,0 +1,25 @@
+$ cargo test -p pim-connector --test google_cal_oauth_tests
+running 8 tests
+test credential_vault_persists_redacts_and_cleans_up_caldav_oauth_credentials ... ok
+test oauth_client_resolution_precedence_and_unconfigured_none ... ok
+test loopback_flow_handles_cancellation_and_access_denied ... ok
+test mail_and_calendar_scope_and_userinfo_endpoint ... ok
+test loopback_pkce_s256_handshake_ignores_favicon_rejects_bad_state_and_exchanges_code ... ok
+test dynamic_bearer_auto_refreshes_single_flight_retries_401_and_maps_invalid_grant ... ok
+test unified_google_oauth_xoauth2_imap_smtp_caldav_refresh_and_app_password_fallback ... ok
+test google_caldav_v2_discover_succeeds_when_well_known_returns_401_and_verify_passes ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+$ cargo test -p pim-updater --test public_repo_hygiene
+running 3 tests
+test every_kind_of_leak_is_recognized ... ok
+test no_private_key_or_certificate_is_tracked ... ok
+test no_tracked_file_leaks_an_identity_a_local_path_or_an_abandoned_design ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+
+$ cargo test -p pim-ui --lib sqlite_backend::tests
+running 3 tests
+test sqlite_backend::tests::google_calendar_oauth_attach_startup_and_disconnect ... ok
+test sqlite_backend::tests::start_google_calendar_oauth_starts_loopback_and_cancels_cleanly ... ok
+test sqlite_backend::tests::full_google_oauth_startup_reconstructs_shared_xoauth2_and_caldav_with_app_password_fallback ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out

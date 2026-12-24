@@ -1,0 +1,52 @@
+schema = 1
+id = "TSK-009"
+type = "task"
+title = "Implement Cross-Folder Incremental JWZ Threading & [COPYUID]/Soft-Orphan IMAP UID MOVE Reconciliation"
+description = "Build pim-core::jwz and pim-store::writer cross-folder threading, [COPYUID] atomic re-binding, and 7-day soft-orphan retention so IMAP Archive/Reopen moves preserve threads and cached bodies."
+status = "resolved"
+created_at = 2026-12-21T03:14:00+09:00
+updated_at = 2026-12-21T06:41:44+09:00
+
+[metadata]
+acceptance = ["proptest arrival-order permutation tests prove any arrival permutation of an N-message cross-folder conversation (INBOX, Archive, Sent) converges to the exact same ThreadId and Active/Done flags.", "Unrelated emails sharing short (<12 char) or >14-day-apart subjects (e.g., 'Invoice') never merge.", "Both [COPYUID] responses and VANISHED-before-arrival UID MOVE sequences preserve MessageId, cached .eml.zst body, ThreadId, pin, and snooze state via 7-day orphaned_at_ms retention with 0 redundant body downloads."]
+instructions = ["Implement pim-core::jwz maintaining account-wide thread_references across all non-spam/non-trash folders with normalized <id@domain> extraction from Message-ID, In-Reply-To, and References.", "Insert forward-reference rows for unseen ancestor IDs and implement atomic merge_threads(primary_tid, secondary_tids) recomputing in_inbox and is_done_archived aggregates.", "Implement bounded subject fallback ONLY when In-Reply-To and References are absent, normalized subject >= 12 chars, participants overlap, and timestamps fall within 14 days.", "Implement pim-store::writer UID MOVE reconciliation: apply single-transaction UID re-binding when RFC 4315 [COPYUID] is present, and otherwise mark 0-collection messages with orphaned_at_ms (retaining bodies/threads for 7 days) so subsequent target-folder sync re-binds (collection_id, imap_uid) by rfc_message_id + header_fingerprint without body re-fetch."]
+must_not = ["Do not rely on single-folder server-side IMAP THREAD=REFERENCES or immediately purge messages when INBOX VANISHED arrives ahead of Archive sync.", "Do not merge threads by subject alone when headers exist or timestamps exceed 14 days."]
+order = 1.0
+qa = [{command = "cargo test -p pim-core -p pim-store", evidence = ".spec-graph/evidence/PHS-004-cargo-test-workspace.txt", expected = "All proptest JWZ permutation-invariance, 14-day subject-guard, [COPYUID], and soft-orphan UID MOVE re-bind tests pass"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/PHS-004-cargo-clippy.txt", expected = "Zero clippy warnings across workspace and test targets"}]
+references = ["docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "PHS-003"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-009"
+type = "covers"
+
+[[relations]]
+to = "API-010"
+type = "covers"
+
+[[relations]]
+to = "REQ-009"
+type = "covers"
+
+[[relations]]
+to = "TST-009"
+type = "covers"
+
+[[relations]]
+to = "ACT-009"
+type = "delivers"
+
+[[relations]]
+to = "API-010"
+type = "delivers"
+
+[[relations]]
+to = "REQ-009"
+type = "delivers"
+
+[[relations]]
+to = "TST-009"
+type = "delivers"

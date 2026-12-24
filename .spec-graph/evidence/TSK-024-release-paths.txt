@@ -1,0 +1,30 @@
+$ PIGEON_ALLOW_ADHOC_SIGN=1 ./scripts/package-macos-app.sh
+==> Building release binary (pigeon 0.0.1, me.mingeon.pigeon)...
+    Finished `release` profile [optimized] target(s) in 1m 08s
+==> Assembling <REPO_ROOT>/target/release/bundle/Pigeon.app...
+==> Signing <REPO_ROOT>/target/release/bundle/Pigeon.app with identity: <REDACTED_IDENTITY>
+==> Verifying code signature...
+<REPO_ROOT>/target/release/bundle/Pigeon.app: valid on disk
+<REPO_ROOT>/target/release/bundle/Pigeon.app: satisfies its Designated Requirement
+Identifier=me.mingeon.pigeon
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 flags=0x10000(runtime)
+Authority=<REDACTED_AUTHORITY>
+TeamIdentifier=<REDACTED_TEAM_ID>
+==> Smoke-testing signed bundle launch under AMFI...
+Pigeon 0.0.1
+bundle_id = Some("me.mingeon.pigeon")
+data_identity = "me.mingeon.pigeon"
+==> Successfully built, signed, and verified <REPO_ROOT>/target/release/bundle/Pigeon.app
+
+$ (strings target/release/pigeon | grep '/Users/' || true) | wc -l
+       0
+
+$ grep -n "^### " THIRD_PARTY_NOTICES.md
+36:### MIT License
+64:### Apache License, Version 2.0
+245:### BSD 2-Clause License
+274:### BSD 3-Clause License
+309:### ISC License
+333:### Mozilla Public License Version 2.0 (MPL-2.0)
+711:### Unicode License v3 (Unicode-3.0)

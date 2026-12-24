@@ -1,0 +1,12 @@
+schema = 1
+id = "REQ-013"
+type = "requirement"
+title = "Signed Self-Update Without an Update Server"
+description = "Pigeon updates itself from a static release feed with no server of its own: it reads latest.json, verifies its Ed25519 signature against the public key baked into the app, downloads the archive under a size cap with a SHA-256 check, verifies the new bundle with codesign against trusted bundle and team identifiers, stages it, swaps Pigeon.app with rollback, and relaunches. Checks run automatically and from Settings. At 192db62 the engine is complete but no production key is baked in (audit P1-8) and an update signed by another Apple team is refused; REQ-036 activates the key and REQ-039 replaces the team rule with key continuity."
+status = "active"
+created_at = 2026-12-24T17:15:41+09:00
+updated_at = 2026-12-24T17:15:41+09:00
+
+[[relations]]
+to = "ACT-013"
+type = "has_criterion"

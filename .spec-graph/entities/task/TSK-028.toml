@@ -1,0 +1,85 @@
+schema = 1
+id = "TSK-028"
+type = "task"
+title = "Google CalDAV v2 Post-Auth Fix, SMTP XOAUTH2 334 Retry & Selectable Mail/Calendar Backend"
+description = "Root-cause and fix Google CalDAV v2 discovery/propstat parsing and truthful CalDAV error diagnostics; implement Gmail SMTP XOAUTH2 334 challenge-abort refresh retry; apply Fable Round-3 P3 hardening (loopback state-before-error, Gmail dot/googlemail reconnect matching, DNS per-nameserver timeout & random tx IDs); and deliver end-to-end backend support for selectable Mail/Calendar Google OAuth services (Mail+Calendar, Mail only, Calendar only) including Calendar-only AccountCoordinator and safe per-service connect/disconnect."
+status = "resolved"
+created_at = 2026-12-25T01:06:00+09:00
+updated_at = 2026-12-25T01:25:00+09:00
+
+[metadata]
+acceptance = [
+  "CalDavTransport::discover and find_calendars handle Google CalDAV v2 207 Multi-Status mixed 200/404 propstats, unencoded '@' or padded hrefs, missing current-user-principal on explicit paths without falling back to PROPFIND /, OPTIONS 404/405 on calendar-home-set with fallback to principal, and /events/ fallback.",
+  "google_connection_problem reports truthful HTTP status codes (401, 403, 404, 5xx), NoCalendarService, and TLS failures without falsely blaming internet connectivity.",
+  "Gmail SMTP XOAUTH2 334 challenge aborts/refreshes/retries once to 235 Accepted in both probe_smtp and send_raw_smtp.",
+  "GoogleSignInServices (Mail+Calendar, Mail only, Calendar only) works across GoogleOAuthScopes, verify_google_oauth_account_for_services, AccountSettings.mail_enabled, Calendar-only AccountCoordinator, and SqliteMailUiBackend connect/disconnect/reconnect without breaking unified Gmail XOAUTH2 tokens.",
+  "Fable Round-3 P3 hardening items (loopback state-before-error, Gmail dot/googlemail reconnect normalization, per-nameserver DNS timeout and randomized tx IDs) are implemented and tested.",
+  "Full ./scripts/check.sh passes with 0 spec-graph issues and 11/11 doctor checks.",
+]
+instructions = [
+  "Plan TSK-028 and TSK-029 under PHS-008 and validate spec-graph.",
+  "Fix CalDavTransport discovery, FindCalendarsWithAccess XML propstat parsing, and truthful google_connection_problem diagnostics.",
+  "Implement Gmail SMTP XOAUTH2 334 challenge-abort refresh retry and P3 hardening in google_cal_oauth.rs, sqlite_backend.rs, and autodiscover.rs.",
+  "Implement GoogleSignInServices, AccountSettings.mail_enabled, Calendar-only AccountCoordinator, and MailUiBackend per-service connect/disconnect APIs.",
+  "Add falsifiable unit and integration tests, run ./scripts/check.sh, save redacted evidence, and resolve TSK-028.",
+]
+must_not = [
+  "Do not edit GPUI visual view layout files in crates/noon/** or crates/pim-ui/src/{account_setup.rs, account_settings.rs, google_sign_in.rs} beyond minimal compile-safe shims if required.",
+  "Never steal macOS focus or trigger interactive Keychain popups.",
+]
+order = 5.0
+qa = [
+  {command = "cargo test -p pim-connector --test google_cal_oauth_tests --test coordinator_tests --test autodiscover_tests", evidence = ".spec-graph/evidence/TSK-028-connector-tests.txt", expected = "All Google CalDAV v2, SMTP 334 retry, Calendar-only coordinator, and DNS hardening tests pass"},
+  {command = "cargo test -p pim-ui --lib sync_problem && cargo test -p pim-ui --lib sqlite_backend && cargo test -p pim-ui --test google_sign_in", evidence = ".spec-graph/evidence/TSK-028-ui-backend-tests.txt", expected = "All truthful error diagnostic, service selection, upgrade/disconnect, and Google sign-in tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-028-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues and 11/11 doctor checks"},
+]
+references = [
+  "crates/pim-core/src/model.rs",
+  "crates/pim-connector/src/caldav/client.rs",
+  "crates/pim-connector/src/caldav/xml.rs",
+  "crates/pim-connector/src/google_cal_oauth.rs",
+  "crates/pim-connector/src/imap_smtp/smtp.rs",
+  "crates/pim-connector/src/imap_smtp/smtp_transport.rs",
+  "crates/pim-connector/src/verify.rs",
+  "crates/pim-connector/src/coordinator.rs",
+  "crates/pim-connector/src/autodiscover.rs",
+  "crates/pim-ui/src/bridge.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pim-ui/src/sync_problem.rs",
+]
+
+[[relations]]
+to = "PHS-008"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-075"
+type = "covers"
+
+[[relations]]
+to = "ACT-075"
+type = "covers"
+
+[[relations]]
+to = "API-075"
+type = "covers"
+
+[[relations]]
+to = "TST-075"
+type = "covers"
+
+[[relations]]
+to = "REQ-075"
+type = "delivers"
+
+[[relations]]
+to = "ACT-075"
+type = "delivers"
+
+[[relations]]
+to = "API-075"
+type = "delivers"
+
+[[relations]]
+to = "TST-075"
+type = "delivers"

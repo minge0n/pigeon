@@ -1,0 +1,220 @@
+schema = 1
+id = "TSK-018"
+type = "task"
+title = "Production Ed25519 Auto-Updater Key Activation & Public Open-Source Release Hygiene"
+description = "Activate self-update with a persistent production signing key kept outside the repository, sign Developer ID builds with the hardened runtime, switch the active bundle and service identifier to me.mingeon.pigeon with automatic migration from com.fastractive.pigeon, let updates cross an Apple team change under Ed25519 key continuity, and scrub personal and organization identity, local paths and stale Google design from the tracked files before the public push. Closes audit P1-8 and the public-repository P2 items, plus the owner's two additions of 2026-12-24 (identifier switch, cross-team updater continuity). Non-frontend work in pim-updater, scripts, bundle, docs and README (model routing: unrestricted)."
+status = "resolved"
+created_at = 2026-12-24T17:16:21+09:00
+updated_at = 2026-12-24T18:30:00+09:00
+
+[metadata]
+acceptance = ["ACT-036: a default build carries the public key; a mismatched private key fails the release; Developer ID signing uses the hardened runtime; the key file is outside the repository with mode 0600 and no key material is tracked.", "ACT-037: a repository-wide scan finds no personal identifier, certificate hash, local path or stale Google design; packaging works with no personal default.", "ACT-038: a default build identifies as me.mingeon.pigeon everywhere, and an existing com.fastractive.pigeon install keeps its mailbox and passwords.", "ACT-039: a team-ID transition under me.mingeon.pigeon installs; a bad signature, wrong identifier, downgrade, or ad-hoc candidate over a signed app is refused.", "ACT-013 and ACT-014 still hold: the update flow tests and the identity migration tests pass.", "./scripts/check.sh passes (full gate) with spec-graph validate at 0 issues and doctor at 11/11."]
+instructions = ["Before editing source, re-read this task's entities with `spec-graph phase context PHS-006`; if scope changes, update the graph first and keep `spec-graph validate --layer all` at 0 issues and `spec-graph doctor` at 11/11.", "P1-8 (REQ-036, API-044): during execution, generate the persistent signing key outside the repository at ~/.config/pigeon/updater-signing.key with mode 0600 (pigeon-release-signer keygen); never commit it and never print it.", "Bake the public half in as DEFAULT_UPDATER_PUBLIC_KEY in pim-updater and as the default of the packaging scripts.", "Make package-update-release.sh verify that the private key matches the public key and stop on a mismatch.", "Add the --options runtime hardened-runtime flag when signing with a Developer ID Application identity.", "Public-repo P2 (REQ-037, API-045): scrub the organization name, its email addresses, the hardcoded personal certificate SHA-1, team ids, local /Users/ paths and the stale Google OAuth documents from docs/, README.md, scripts/package-macos-app.sh, bundle/Info.plist and test fixtures; when PIGEON_CODESIGN_IDENTITY is unset, pick a Developer ID Application certificate, then an Apple Development one, by class only, and sign ad-hoc only with PIGEON_ALLOW_ADHOC_SIGN=1.", "Correct README to the pinned toolchain and to what production runs, and give Info.plist an MIT-consistent copyright line.", "Identity switch (REQ-038, API-046, DEC-012): flip DEFAULT_BUNDLE_ID in crates/pim-core/src/app_identity.rs and CFBundleIdentifier in bundle/Info.plist to me.mingeon.pigeon now, which also moves the Keychain service to me.mingeon.pigeon.credentials and the data folder to ~/Library/Application Support/me.mingeon.pigeon; keep LEGACY_BUNDLE_IDS = [\"com.fastractive.pigeon\"] so existing data and Keychain credentials migrate forward automatically.", "Cross-team updater continuity (REQ-039, API-047, DEC-013): make pim-updater authorize an update by a valid Ed25519 signature under DEFAULT_UPDATER_PUBLIC_KEY + SHA-256 + SemVer greater than current, and by codesign --verify --deep --strict (a real Apple Developer, non-ad-hoc signature whenever the running app is non-ad-hoc signed) with Identifier == me.mingeon.pigeon, without rejecting a different Apple TeamIdentifier unless an explicit team pin is configured; add the dedicated test that simulates a team-ID transition under me.mingeon.pigeon.", "Back up the signing key through a channel the owner chooses before the first release that carries its public half (RSK-008).", "Save the raw output of every qa command under .spec-graph/evidence/ with <repo> / <home> path redaction and no signing identity (XCT-006), then fill each qa[].evidence path before resolving."]
+must_not = ["Do not commit, log, echo or copy the private signing key or any certificate into the repository, evidence files or CI logs (DEC-011, XCT-006).", "Do not regenerate the signing key once a release carries its public half (RSK-008).", "Do not remove the legacy bundle identifier from LEGACY_BUNDLE_IDS / TRUSTED_BUNDLE_IDS; installed copies need it to migrate and to update (REQ-014).", "Do not rewrite published git history or push anything; pushing is the owner's decision.", "Do not weaken manifest signature, hash, size, version or codesign verification in pim-updater; dropping the team match (DEC-013) must not let an unsigned or ad-hoc candidate replace a Developer-signed app."]
+order = 5.0
+qa = [{command = "cargo test -p pim-updater", evidence = ".spec-graph/evidence/TSK-018-cargo-test-pim-updater.txt", expected = "Update flow and release signer tests pass with 0 failures, including the default-key fallback and the real-key round trip"}, {command = "PIGEON_CODESIGN_IDENTITY=- ./scripts/package-macos-app.sh", evidence = ".spec-graph/evidence/TSK-018-package-macos-app.txt", expected = "An ad-hoc signed Pigeon.app is built whose Info.plist carries PigeonUpdaterPublicKey equal to DEFAULT_UPDATER_PUBLIC_KEY"}, {command = "cargo test -p pim-core -p pim-store --test identity_migration --test blobs_and_keychain", evidence = ".spec-graph/evidence/TSK-018-cargo-test-identity.txt", expected = "Default identifier is me.mingeon.pigeon and the com.fastractive.pigeon data folder and Keychain service migrate forward, with 0 failures"}, {command = "cargo test -p pim-updater --test public_repo_hygiene", evidence = ".spec-graph/evidence/TSK-018-public-repo-hygiene.txt", expected = "The scan of the tracked files finds the legacy organization name only in the legacy-identifier constant, its migration test and the graph entities, and finds no certificate hash, team id, local path or stale Google design term"}, {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-018-check.txt", expected = "Full gate passes including spec-graph validate (0 issues) and doctor (11/11)"}, {command = "PIGEON_UPDATER_SIGNING_KEY_FILE=<another key> ./scripts/package-update-release.sh; ./scripts/package-update-release.sh; packaging with a simulated Developer ID certificate", evidence = ".spec-graph/evidence/TSK-018-release-checks.txt", expected = "A foreign private key stops the release before the build, the production key signs it, a Developer ID identity adds the runtime flag, and the key file is 0600 and untracked"}]
+references = ["crates/pim-updater/src/updater.rs", "crates/pim-updater/src/signature.rs", "crates/pim-updater/src/bundle.rs", "crates/pim-updater/tests/update_flow.rs", "crates/pim-store/src/keychain.rs", "crates/pim-updater/src/bin/pigeon-release-signer.rs", "crates/pim-core/src/app_identity.rs", "scripts/package-macos-app.sh", "scripts/package-update-release.sh", ".github/workflows/release.yml", "bundle/Info.plist", "README.md", "docs", ".env.example", ".gitignore", "AGENTS.md", "crates/pim-updater/tests/public_repo_hygiene.rs"]
+
+[[relations]]
+to = "PHS-006"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-036"
+type = "covers"
+
+[[relations]]
+to = "ACT-037"
+type = "covers"
+
+[[relations]]
+to = "ACT-038"
+type = "covers"
+
+[[relations]]
+to = "ACT-039"
+type = "covers"
+
+[[relations]]
+to = "API-014"
+type = "covers"
+
+[[relations]]
+to = "API-017"
+type = "covers"
+
+[[relations]]
+to = "API-024"
+type = "covers"
+
+[[relations]]
+to = "API-044"
+type = "covers"
+
+[[relations]]
+to = "API-045"
+type = "covers"
+
+[[relations]]
+to = "API-046"
+type = "covers"
+
+[[relations]]
+to = "API-047"
+type = "covers"
+
+[[relations]]
+to = "DEC-011"
+type = "covers"
+
+[[relations]]
+to = "DEC-012"
+type = "covers"
+
+[[relations]]
+to = "DEC-013"
+type = "covers"
+
+[[relations]]
+to = "REQ-013"
+type = "covers"
+
+[[relations]]
+to = "REQ-014"
+type = "covers"
+
+[[relations]]
+to = "REQ-036"
+type = "covers"
+
+[[relations]]
+to = "REQ-037"
+type = "covers"
+
+[[relations]]
+to = "REQ-038"
+type = "covers"
+
+[[relations]]
+to = "REQ-039"
+type = "covers"
+
+[[relations]]
+to = "RSK-008"
+type = "covers"
+
+[[relations]]
+to = "RSK-009"
+type = "covers"
+
+[[relations]]
+to = "TST-036"
+type = "covers"
+
+[[relations]]
+to = "TST-037"
+type = "covers"
+
+[[relations]]
+to = "TST-038"
+type = "covers"
+
+[[relations]]
+to = "TST-039"
+type = "covers"
+
+[[relations]]
+to = "ACT-036"
+type = "delivers"
+
+[[relations]]
+to = "ACT-037"
+type = "delivers"
+
+[[relations]]
+to = "ACT-038"
+type = "delivers"
+
+[[relations]]
+to = "ACT-039"
+type = "delivers"
+
+[[relations]]
+to = "API-014"
+type = "delivers"
+
+[[relations]]
+to = "API-017"
+type = "delivers"
+
+[[relations]]
+to = "API-024"
+type = "delivers"
+
+[[relations]]
+to = "API-044"
+type = "delivers"
+
+[[relations]]
+to = "API-045"
+type = "delivers"
+
+[[relations]]
+to = "API-046"
+type = "delivers"
+
+[[relations]]
+to = "API-047"
+type = "delivers"
+
+[[relations]]
+to = "DEC-011"
+type = "delivers"
+
+[[relations]]
+to = "DEC-012"
+type = "delivers"
+
+[[relations]]
+to = "DEC-013"
+type = "delivers"
+
+[[relations]]
+to = "REQ-013"
+type = "delivers"
+
+[[relations]]
+to = "REQ-014"
+type = "delivers"
+
+[[relations]]
+to = "REQ-036"
+type = "delivers"
+
+[[relations]]
+to = "REQ-037"
+type = "delivers"
+
+[[relations]]
+to = "REQ-038"
+type = "delivers"
+
+[[relations]]
+to = "REQ-039"
+type = "delivers"
+
+[[relations]]
+to = "TST-036"
+type = "delivers"
+
+[[relations]]
+to = "TST-037"
+type = "delivers"
+
+[[relations]]
+to = "TST-038"
+type = "delivers"
+
+[[relations]]
+to = "TST-039"
+type = "delivers"

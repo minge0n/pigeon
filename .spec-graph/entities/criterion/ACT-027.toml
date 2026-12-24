@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-027"
+type = "criterion"
+title = "Prefix and Hangul Substring Queries Match, Ordering Is Stable, Operators Filter, and Search Stays Interactive at 50k Threads"
+description = "Against the SQLite store with the production tokenizer: 'archit' matches 'architecture'; '회의록' matches a body that contains '회의록을'; quoted phrases still match exactly; FTS5 syntax characters in user input are escaped; identical queries return identical order; subject:, before:, after: and in: each restrict results and combine; search over the 50k-thread benchmark corpus stays within the existing interactive budget; the migration rebuilds the index for mail that is already stored. The UI reaches the query only through the production MailUiBackend path."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00

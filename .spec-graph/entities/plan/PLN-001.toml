@@ -1,0 +1,10 @@
+schema = 1
+id = "PLN-001"
+type = "plan"
+title = "Pigeon v1.0 Solo Build Plan (Phases 1-5, Completed)"
+description = "Completed build plan for Pigeon v1.0 (repository gpui-mail; macOS-first Rust + GPUI 0.3.0 Mail & Calendar client with the Active/Done workflow): four dogfoodable phases plus Phase 5, the Noon design-system port. Historical note: Phases 1-2 shipped Gmail REST and Google Calendar REST connectors that the IMAP/SMTP + CalDAV pivot later removed (DEC-009). Work merged after Phase 5 without graph entries (mail composer and reader, repeating-event edits, signed auto-updater, bundle identity migration, onboarding and account validation) is modeled as REQ-013..REQ-016 and API-014..API-024. PLN-002 continues from here."
+status = "resolved"
+created_at = 2026-12-21T03:13:54+09:00
+updated_at = 2026-12-24T17:16:07+09:00
+amendment_forced = true
+amendment_reason = "spec-graph reconciliation at 192db62: the product pivoted to IMAP/SMTP + CalDAV in a 7-crate workspace; record that this entry describes the first build"

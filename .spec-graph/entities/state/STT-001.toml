@@ -1,0 +1,8 @@
+schema = 1
+id = "STT-001"
+type = "state"
+title = "Thread Triage State Machine (Active <-> Done / Snoozed / Muted / Trashed)"
+description = "Tracks in_inbox, is_done_archived, is_pinned, is_starred, is_muted, snoozed_until_ms, and in_trash_only invariants across IMAP folders, ensuring Active and Done partial indexes stay exact under optimistic updates and rollbacks."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T17:15:41+09:00

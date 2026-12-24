@@ -1,0 +1,56 @@
+[package]
+name = "pim-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+noon.workspace = true
+pim-core.workspace = true
+pim-store.workspace = true
+pim-connector.workspace = true
+pim-updater.workspace = true
+semver.workspace = true
+gpui.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-channel.workspace = true
+futures.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+url.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+objc2-web-kit.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+gpui = { version = "=0.3.0", features = ["test-support"] }
+proptest.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+unicode-normalization.workspace = true
+wiremock.workspace = true
+base64.workspace = true
+
+[[test]]
+name = "webview_sandbox"
+harness = false

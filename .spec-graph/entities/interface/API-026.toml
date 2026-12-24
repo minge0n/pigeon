@@ -1,0 +1,43 @@
+schema = 1
+id = "API-026"
+type = "interface"
+title = "Folder-Scoped Move Mutations, Batched UID MOVE, Multi-Pair COPYUID MutationReceipt & UIDPLUS-Guarded Expunge"
+description = "pim-store::{folder_copies, outbox} select source messages by folder membership for Archive, Reopen, Trash, Untrash, Spam / Not Spam, move to any folder, delete forever and empty folder; RemoteMutation carries (source folder, UID set, target folder) and several pending mutations of one kind merge into one; ImapSmtpConnector sends one UID MOVE per source folder, parses every [COPYUID] pair, falls back to UID SEARCH HEADER Message-ID, never expunges without UIDPLUS, and returns all pairs in MutationReceipt; pim-store::outbox commits the receipt and re-binds each copy (API-010). pim-store::mail_queries leaves Sent-only threads out of Done. MailUiBackend exposes move_thread, set_thread_spam, delete_thread_forever, empty_trash and empty_spam; their UI is API-037 (TSK-017)."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[metadata]
+paths = ["crates/pim-store/src/writer.rs", "crates/pim-store/src/outbox.rs", "crates/pim-store/src/mail_queries.rs", "crates/pim-store/src/imap_reconcile.rs", "crates/pim-connector/src/imap_smtp/connector.rs", "crates/pim-connector/src/imap_smtp/protocol.rs", "crates/pim-connector/src/driver.rs", "crates/pim-connector/src/coordinator.rs", "crates/pim-store/src/folder_copies.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs"]
+
+[[relations]]
+to = "DEC-010"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-005"
+type = "constrained_by"
+
+[[relations]]
+to = "API-010"
+type = "depends_on"
+
+[[relations]]
+to = "API-011"
+type = "depends_on"
+
+[[relations]]
+to = "API-025"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-018"
+type = "implements"
+
+[[relations]]
+to = "STT-001"
+type = "triggers"
+
+[[relations]]
+to = "STT-002"
+type = "triggers"

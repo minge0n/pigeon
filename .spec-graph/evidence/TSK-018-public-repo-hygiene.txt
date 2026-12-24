@@ -1,0 +1,12 @@
+$ cargo test -p pim-updater --test public_repo_hygiene
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running tests/public_repo_hygiene.rs (target/debug/build/pim-updater/307050c76c72ebab/out/public_repo_hygiene-307050c76c72ebab)
+
+running 3 tests
+test every_kind_of_leak_is_recognized ... ok
+test no_private_key_or_certificate_is_tracked ... ok
+test no_tracked_file_leaks_an_identity_a_local_path_or_an_abandoned_design ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+exit code: 0

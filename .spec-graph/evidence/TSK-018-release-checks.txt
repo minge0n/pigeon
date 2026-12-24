@@ -1,0 +1,53 @@
+# Signing identity choice, with a list of fake certificates in place of the Keychain
+both certificates -> CD34CD34 (hardened runtime)
+only Apple Development -> AB12AB12 (no hardened runtime)
+both, explicit name -> Apple De (no hardened runtime)
+both, explicit Developer ID hash -> CD34CD34 (hardened runtime)
+both, explicit ad-hoc -> - (no hardened runtime)
+ERROR: No Apple signing certificate found. Set PIGEON_CODESIGN_IDENTITY, or PIGEON_ALLOW_ADHOC_SIGN=1 for a build that runs only on this Mac.
+none -> exit 1
+none, ad-hoc allowed -> - (no hardened runtime)
+
+# A full packaging run with a fake Developer ID certificate: `security` lists it, and `codesign`
+# signs ad-hoc in its place but keeps the options that the script passed
+==> Building release binary (pigeon 1.0.0, me.mingeon.pigeon)...
+==> Assembling <repo>/target/release/bundle/Pigeon.app...
+==> Signing <repo>/target/release/bundle/Pigeon.app with identity: <signing-identity-sha1>
+==> Verifying code signature...
+Identifier=me.mingeon.pigeon
+CodeDirectory v=20500 size=89170 flags=0x10002(adhoc,runtime) hashes=2780+3 location=embedded
+Signature=adhoc
+==> Smoke-testing signed bundle launch under AMFI...
+bundle_id = Some("me.mingeon.pigeon")
+data_identity = "me.mingeon.pigeon"
+==> Successfully built, signed, and verified <repo>/target/release/bundle/Pigeon.app
+
+# package-update-release.sh with a private key that does not belong to the app
+==> Building the release signer...
+    Finished `release` profile [optimized] target(s) in 6.18s
+==> Checking the update signing key...
+error: this private key does not belong to the public key in the app
+ERROR: Installed copies would refuse this release: it needs the private key of cNmo7rAYgWp0Ixdwka0ykGT87D7H6LAzTkgMZJ13sIo=.
+exit code 1
+
+# package-update-release.sh with the production key
+==> Building the release signer...
+==> Checking the update signing key...
+==> Building release binary (pigeon 1.0.0, me.mingeon.pigeon)...
+==> Assembling <repo>/target/release/bundle/Pigeon.app...
+==> Signing <repo>/target/release/bundle/Pigeon.app with identity: -
+==> Verifying code signature...
+==> Smoke-testing signed bundle launch under AMFI...
+==> Successfully built, signed, and verified <repo>/target/release/bundle/Pigeon.app
+==> Skipping notarization: APPLE_ID, APPLE_TEAM_ID and APPLE_APP_SPECIFIC_PASSWORD are not all set.
+==> Creating <repo>/target/release/update/Pigeon-1.0.0-macos-aarch64.zip...
+==> Signing the update...
+signed 1.0.0 macos-aarch64 (16260699 bytes) in <repo>/target/release/update/latest.json
+==> Upload both files to https://github.com/minge0n/pigeon/releases/download/v1.0.0, the archive first:
+exit code 0
+
+# The production key file, and tracked key material
+drwx------ <home>/.config/pigeon
+-rw------- <home>/.config/pigeon/updater-signing.key
+tracked files that contain the private key: 0
+key files in any commit: 0

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-018"
+type = "criterion"
+title = "Done -> Reopen -> Trash Round Trip Leaves Server Folders Exact and Later Mutations Effective"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): against the loopback server, starting at INBOX=2, Sent=1 for one thread, Mark Done yields INBOX=0, Archive=2, Sent=1 and Reopen yields INBOX=2, Archive=0, Sent=1. A bulk move of several threads issues one UID MOVE per source folder. After any move, read / star / Trash and Undo still change the server, because bindings were rebound from every COPYUID pair or from the Message-ID search. Move to a custom folder, Mark as Spam, Delete Forever and Empty Trash reach the server. On a server without UIDPLUS, other \\Deleted messages survive. A Sent-only thread is absent from the Done list."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00

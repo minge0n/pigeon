@@ -1,0 +1,39 @@
+schema = 1
+id = "API-013"
+type = "interface"
+title = "macOS Quick Look Bridge, Native Notifications, Dock Badge & Sleep/Wake Observer"
+description = "Modules gpui-mail::{quicklook, notifications, macos_events} + pim-ui::notifications: Spacebar / Cmd+Y QLPreviewPanel (objc2-quick-look-ui) over NFC-normalized staged attachments, NSBundle-guarded UNUserNotificationCenter delivery (objc2-user-notifications) and the Dock badge gated by mute, Active state and preferences, meeting reminders, the NSWorkspace sleep/wake observer (SystemPowerEvent), the About panel, and reduced-motion detection. No GPUI fork or [patch.crates-io] exists (DEC-001)."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T17:15:41+09:00
+
+[metadata]
+paths = ["crates/gpui-mail/src/quicklook.rs", "crates/gpui-mail/src/notifications.rs", "crates/gpui-mail/src/macos_events.rs", "crates/pim-ui/src/notifications.rs"]
+
+[[relations]]
+to = "DEC-001"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-001"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-004"
+type = "constrained_by"
+
+[[relations]]
+to = "API-004"
+type = "depends_on"
+
+[[relations]]
+to = "API-007"
+type = "depends_on"
+
+[[relations]]
+to = "API-009"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-012"
+type = "implements"

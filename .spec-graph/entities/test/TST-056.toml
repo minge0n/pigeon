@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-056"
+type = "test"
+title = "Sidebar Footer Determinate Sync Progress UI Suite"
+description = "The sidebar footer goes from Up to date to folder progress, message progress and back to Up to date. The label, the bar and the footer height are checked at each step."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T00:05:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --lib chrome && cargo test -p pim-ui --test sync_progress"
+paths = ["crates/pim-ui/src/chrome.rs", "crates/pim-ui/tests/sync_progress.rs"]
+
+[[relations]]
+to = "ACT-051"
+type = "verifies"
+
+[[relations]]
+to = "API-064"
+type = "verifies"

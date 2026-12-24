@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-044"
+type = "criterion"
+title = "Clicking a Mail, Reminder or Snooze Banner Selects Exactly That Thread or Event"
+description = "#[gpui::test]s send a notification response through cx.on_system_notification_response, the path that production uses: a mail tag selects its thread, also when it is now in Done or another folder; a meeting tag opens the calendar at the day of that occurrence and selects the event, also one occurrence of a repeating event; a hidden or closed main window is opened first; a tag whose thread or event is gone opens the app without an error. GPUI's UNUserNotificationCenterDelegate stays the only delegate. Unbundled test binaries do not touch UNUserNotificationCenter."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00

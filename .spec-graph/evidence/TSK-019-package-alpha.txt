@@ -1,0 +1,475 @@
+$ PIGEON_RELEASE_CHANNEL=alpha PIGEON_CODESIGN_IDENTITY=- ./scripts/package-update-release.sh   (with a throwaway update key)
+==> Building the release signer...
+    Finished `release` profile [optimized] target(s) in 0.10s
+==> Checking the update signing key...
+==> Building release binary (pigeon 1.0.1-alpha.68, me.mingeon.pigeon)...
+   Compiling serde_core v1.0.230
+   Compiling memchr v2.8.4
+   Compiling smallvec v1.16.7
+   Compiling stable_deref_trait v1.2.1
+   Compiling objc2-encode v4.1.0
+   Compiling foldhash v0.2.0
+   Compiling objc2 v0.6.5
+   Compiling fastrand v2.5.0
+   Compiling allocator-api2 v0.2.22
+   Compiling siphasher v1.0.5
+   Compiling once_cell v1.21.4
+   Compiling writeable v0.6.4
+   Compiling syn v2.0.119
+   Compiling libm v0.2.16
+   Compiling serde v1.0.230
+   Compiling zerofrom v0.1.8
+   Compiling num-traits v0.2.19
+   Compiling litemap v0.8.3
+   Compiling yoke v0.8.4
+   Compiling scopeguard v1.2.0
+   Compiling serde_json v1.0.157
+   Compiling futures-channel v0.3.34
+   Compiling getrandom v0.4.4
+   Compiling rand_core v0.10.1
+   Compiling futures-macro v0.3.34
+   Compiling futures-io v0.3.34
+   Compiling hashbrown v0.17.2
+   Compiling zerovec v0.11.9
+   Compiling zerotrie v0.2.5
+   Compiling zerocopy v0.8.66
+   Compiling futures-task v0.3.34
+   Compiling lock_api v0.4.14
+   Compiling simd-adler32 v0.3.10
+   Compiling parking_lot_core v0.9.12
+   Compiling crossbeam-utils v0.8.23
+   Compiling bytemuck_derive v1.12.1
+   Compiling adler2 v2.0.1
+   Compiling form_urlencoded v1.2.3
+   Compiling equivalent v1.0.3
+   Compiling miniz_oxide v0.9.1
+   Compiling futures-util v0.3.34
+   Compiling semver v1.0.28
+   Compiling indexmap v2.15.0
+   Compiling crc32fast v1.5.6
+   Compiling tracing-core v0.1.37
+   Compiling rustc_version v0.4.1
+   Compiling tinystr v0.8.5
+   Compiling potential_utf v0.1.6
+   Compiling parking_lot v0.12.5
+   Compiling aho-corasick v1.1.5
+   Compiling icu_locale_core v2.4.0
+   Compiling icu_collections v2.4.0
+   Compiling bytemuck v1.25.2
+   Compiling crossbeam-epoch v0.9.21
+   Compiling objc2-core-foundation v0.3.2
+   Compiling block2 v0.6.2
+   Compiling regex-syntax v0.8.12
+   Compiling sha1_smol v1.0.1
+   Compiling arrayvec v0.7.9
+   Compiling unicode-segmentation v1.14.0
+   Compiling phf_shared v0.14.0
+   Compiling phf_shared v0.13.1
+   Compiling rustc-hash v2.1.5
+   Compiling tinyvec v1.13.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling dispatch2 v0.3.1
+   Compiling slotmap v1.1.1
+   Compiling convert_case v0.10.0
+   Compiling phf_generator v0.13.1
+   Compiling phf_generator v0.14.0
+   Compiling new_debug_unreachable v1.0.6
+   Compiling getrandom v0.3.4
+   Compiling rayon-core v1.13.0
+   Compiling font-types v0.12.7
+   Compiling miniz_oxide v0.8.9
+   Compiling icu_provider v2.4.0
+   Compiling log v0.4.35
+   Compiling uuid v1.29.3
+   Compiling flate2 v1.1.11
+   Compiling tracing v0.1.45
+   Compiling objc2-foundation v0.3.2
+   Compiling icu_properties v2.4.0
+   Compiling icu_normalizer v2.4.0
+   Compiling precomputed-hash v0.1.1
+   Compiling winnow v1.0.5
+   Compiling rustversion v1.0.23
+   Compiling chrono v0.4.46
+   Compiling jiff-core v0.1.8
+   Compiling parking v2.2.1
+   Compiling rustls v0.23.49
+   Compiling jiff-tzdb v0.1.10
+   Compiling float-cmp v0.9.0
+   Compiling regex-automata v0.4.19
+   Compiling strict-num v0.1.1
+   Compiling event-listener v5.4.2
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling read-fonts v0.41.0
+   Compiling string_cache_codegen v0.11.2
+   Compiling zerocopy-derive v0.8.66
+   Compiling zeroize_derive v1.5.0
+   Compiling idna_adapter v1.2.2
+   Compiling derive_more-impl v2.1.1
+   Compiling phf_codegen v0.14.0
+   Compiling idna v1.1.0
+   Compiling jiff v0.2.46
+   Compiling toml_datetime v1.1.3+spec-1.1.0
+   Compiling serde_spanned v1.1.3
+   Compiling polycool v0.4.0
+   Compiling zeroize v1.9.2
+   Compiling fdeflate v0.3.7
+   Compiling url v2.5.9
+   Compiling rustls-pki-types v1.16.0
+   Compiling aws-lc-rs v1.20.0
+   Compiling roxmltree v0.21.3
+   Compiling icu_locale_fallback_data v2.4.0
+   Compiling either v1.19.0
+   Compiling simdutf8 v0.1.5
+   Compiling zune-core v0.5.5
+   Compiling quick-error v2.0.1
+   Compiling rustix v1.1.6
+   Compiling ref-cast v1.0.27
+   Compiling arrayref v0.3.9
+   Compiling derive_more v2.1.1
+   Compiling dtoa v1.0.11
+   Compiling weezl v0.1.12
+   Compiling toml_writer v1.2.0+spec-1.1.0
+   Compiling anyhow v1.0.105
+   Compiling byteorder v1.5.1
+   Compiling toml v1.2.3+spec-1.1.0
+   Compiling dtoa-short v0.3.5
+   Compiling tiny-skia-path v0.12.0
+   Compiling zune-jpeg v0.5.17
+   Compiling png v0.18.1
+   Compiling kurbo v0.13.2
+   Compiling web_atoms v0.3.0
+   Compiling enumn v0.1.14
+   Compiling rand_core v0.9.5
+   Compiling event-listener-strategy v0.5.4
+   Compiling rustls-webpki v0.103.17
+   Compiling futures-executor v0.3.34
+   Compiling euclid v0.22.14
+   Compiling concurrent-queue v2.5.0
+   Compiling ref-cast-impl v1.0.27
+   Compiling serde_derive_internals v0.30.0
+   Compiling memmap2 v0.9.12
+   Compiling color_quant v1.1.0
+   Compiling icu_segmenter_data v2.4.0
+   Compiling heapless v0.9.4
+   Compiling gimli v0.34.1
+   Compiling encodify v1.0.3
+   Compiling byteorder-lite v0.1.0
+   Compiling mime v0.3.18
+   Compiling h2 v0.4.21
+   Compiling schemars_derive v1.2.3
+   Compiling svgtypes v0.16.2
+   Compiling image-webp v0.2.5
+   Compiling regex v1.13.2
+   Compiling gif v0.14.2
+   Compiling fontdb v0.24.0
+   Compiling async-channel v2.5.0
+   Compiling encoding_rs v0.8.44
+   Compiling futures v0.3.34
+   Compiling embed-resource v3.0.12
+   Compiling accesskit v0.24.1
+   Compiling hash32 v0.3.1
+   Compiling rayon v1.12.0
+   Compiling string_cache v0.11.0
+   Compiling phf v0.14.0
+   Compiling toml_datetime v0.6.11
+   Compiling serde_spanned v0.6.9
+   Compiling phf_macros v0.13.1
+   Compiling objc2-core-graphics v0.3.2
+   Compiling simplecss v0.2.2
+   Compiling phf_codegen v0.13.1
+   Compiling spin v0.9.9
+   Compiling ppv-lite86 v0.2.21
+   Compiling half v2.7.1
+   Compiling addr2line v0.27.1
+   Compiling zune-inflate v0.2.55
+   Compiling object v0.40.0
+   Compiling rand_chacha v0.9.0
+   Compiling phf_shared v0.12.1
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling errno v0.3.15
+   Compiling zmij v1.0.23
+   Compiling winnow v0.7.15
+   Compiling rustc-demangle v0.1.28
+   Compiling unicode-vo v0.1.0
+   Compiling pxfm v0.2.2
+   Compiling lebe v0.5.3
+   Compiling ryu v1.0.23
+   Compiling toml_write v0.1.2
+   Compiling pico-args v0.5.0
+   Compiling bitflags v2.13.2
+   Compiling unicode-bidi v0.3.18
+   Compiling bit_field v0.10.4
+   Compiling xmlwriter v0.1.0
+   Compiling cfg-if v1.0.5
+   Compiling objc-sys v0.3.5
+   Compiling unicode-script v0.5.9
+   Compiling dyn-clone v1.0.20
+   Compiling data-url v0.3.2
+   Compiling fax v0.2.7
+   Compiling imagesize v0.15.0
+   Compiling chrono-tz v0.10.4
+   Compiling tiff v0.11.3
+   Compiling schemars v1.2.3
+   Compiling exr v1.74.3
+   Compiling serde_urlencoded v0.7.1
+   Compiling toml_edit v0.22.27
+   Compiling phf v0.12.1
+   Compiling moxcms v0.8.2
+   Compiling phf v0.13.1
+   Compiling rand v0.9.5
+   Compiling flume v0.12.0
+   Compiling skrifa v0.44.0
+   Compiling harfrust v0.12.0
+   Compiling hyper v1.13.1
+   Compiling tokio-rustls v0.26.6
+   Compiling selectors v0.37.0
+   Compiling icu_locale_fallback v2.4.0
+   Compiling gpui v0.3.0
+   Compiling tiny-skia v0.12.0
+   Compiling lyon_geom v1.0.20
+   Compiling gpui_derive_refineable v0.3.0
+   Compiling profiling-procmacros v1.0.18
+   Compiling strum_macros v0.28.0
+   Compiling cssparser-macros v0.6.1
+   Compiling objc2-core-text v0.3.2
+   Compiling smol_str v0.3.7
+   Compiling tendril v0.5.1
+   Compiling qoi v0.4.1
+   Compiling rgb v0.8.53
+   Compiling pathfinder_simd v0.5.7
+   Compiling pin-project-internal v1.2.0
+   Compiling usvg v0.49.0
+   Compiling backtrace v0.3.77
+   Compiling foreign-types-macros v0.2.4
+   Compiling ahash v0.8.17
+   Compiling web-time v1.1.0
+   Compiling cbindgen v0.28.0
+   Compiling async-task v4.8.0
+   Compiling svg_fmt v0.4.5
+   Compiling itoa v1.0.19
+   Compiling vcpkg v0.2.15
+   Compiling multiversion_no_op v1.0.0
+   Compiling foreign-types-shared v0.3.1
+   Compiling pin-project v1.2.0
+   Compiling foreign-types v0.5.0
+   Compiling libsqlite3-sys v0.41.0
+   Compiling tempfile v3.27.0
+   Compiling etagere v0.2.15
+   Compiling gpui_scheduler v0.3.0
+   Compiling strum v0.28.0
+   Compiling image v0.25.10
+   Compiling markup5ever v0.40.0
+   Compiling gpui_shared_string v0.3.0
+   Compiling cssparser v0.36.0
+   Compiling profiling v1.0.18
+   Compiling resvg v0.49.0
+   Compiling gpui_refineable v0.3.0
+   Compiling objc2-metal v0.3.2
+   Compiling objc2-core-data v0.3.2
+   Compiling objc2-core-image v0.3.2
+   Compiling objc2-cloud-kit v0.3.2
+   Compiling objc2-uniform-type-identifiers v0.3.2
+   Compiling lyon_path v1.0.19
+   Compiling icu_segmenter v2.4.0
+   Compiling gpui_sum_tree v0.3.0
+   Compiling toml v0.8.23
+   Compiling gpui_http_client v0.3.0
+   Compiling gpui_util v0.3.0
+   Compiling itertools v0.14.0
+   Compiling taffy v0.16.1
+   Compiling objc2-core-video v0.3.2
+   Compiling objc2-quartz-core v0.3.2
+   Compiling hashify v0.2.9
+   Compiling gpui-macros v0.3.0
+   Compiling core-graphics-types v0.2.0
+   Compiling spin v0.10.1
+   Compiling servo_arc v0.4.3
+   Compiling hashify v0.3.2
+   Compiling num_cpus v1.17.0
+   Compiling ttf-parser v0.25.1
+   Compiling zstd-safe v8.4.0
+   Compiling option-ext v0.2.0
+   Compiling raw-window-handle v0.6.2
+   Compiling heck v0.4.1
+   Compiling unicode-width v0.2.3
+   Compiling seahash v4.1.0
+   Compiling inventory v0.3.27
+   Compiling pulldown-cmark v0.13.6
+   Compiling waker-fn v1.2.0
+   Compiling lazy_static v1.5.1
+   Compiling pollster v0.4.0
+   Compiling minimal-lexical v0.2.1
+   Compiling tower v0.5.3
+   Compiling getopts v0.2.24
+   Compiling nom v7.1.3
+   Compiling hyper-util v0.1.22
+   Compiling dirs-sys v0.5.0
+   Compiling jmap-tools v0.1.8
+   Compiling core-graphics v0.24.0
+   Compiling objc2-app-kit v0.3.2
+   Compiling objc2 v0.5.3
+   Compiling html5ever v0.40.1
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling gethostname v1.1.0
+   Compiling cssparser v0.38.0
+   Compiling rustls-native-certs v0.8.5
+   Compiling bounded-static-derive v0.8.0
+   Compiling objc2-security v0.3.2
+   Compiling chacha20 v0.10.2
+   Compiling bounded-static v0.8.0
+   Compiling same-file v1.0.6
+   Compiling zed-font-kit v0.3.0
+   Compiling pulldown-cmark-escape v0.11.0
+   Compiling jiff-core v1.1.1
+   Compiling unicase v2.10.0
+   Compiling maplit v1.0.2
+   Compiling ammonia v4.2.6
+   Compiling gpui_platform_apple v0.3.0
+   Compiling tower-http v0.6.11
+   Compiling rand v0.10.5
+   Compiling imap-types v2.0.0-alpha.8
+   Compiling walkdir v2.5.1
+   Compiling hyper-rustls v0.27.11
+   Compiling mail-builder v2.0.2
+   Compiling rrule v0.14.0
+   Compiling pathfinder_geometry v0.5.1
+   Compiling jiff v1.1.1
+   Compiling calcard-next v3.0.1
+   Compiling objc2-foundation v0.2.2
+   Compiling abnf-core v0.6.1
+   Compiling lol_html v3.0.3
+   Compiling core-text v21.0.0
+   Compiling dirs v6.0.0
+   Compiling mail-parser v1.0.6
+   Compiling keyring-core v1.1.0
+   Compiling unicode-normalization v0.1.26
+   Compiling hashlink v0.12.3
+   Compiling octseq v0.6.1
+   Compiling hashbrown v0.16.1
+   Compiling fallible-iterator v0.3.0
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling float-ord v0.3.2
+   Compiling domain v0.13.1
+   Compiling apple-native-keyring-store v1.0.3
+   Compiling objc2-app-kit v0.2.2
+   Compiling accesskit_consumer v0.38.0
+   Compiling imap-codec v2.0.0-alpha.10
+   Compiling reqwest v0.13.5
+   Compiling zstd v0.14.5
+   Compiling objc2-core-location v0.3.2
+   Compiling email-encoding v0.4.4
+   Compiling nom v8.0.0
+   Compiling async-trait v0.1.92
+   Compiling httpdate v1.0.4
+   Compiling quoted_printable v0.5.2
+   Compiling linktime-proc-macro v0.2.3
+   Compiling mach2 v0.6.0
+   Compiling email_address v0.2.10
+   Compiling link-section v0.19.5
+   Compiling imap-next v0.3.4
+   Compiling objc2-user-notifications v0.3.2
+   Compiling accesskit_macos v0.26.3
+   Compiling ctor v1.0.15
+   Compiling objc2-javascript-core v0.3.2
+   Compiling quick-xml v0.42.0
+   Compiling pim-updater v1.0.0 (<repo>/crates/pim-updater)
+   Compiling sharded-slab v0.1.7
+   Compiling objc2-pdf-kit v0.3.2
+   Compiling matchers v0.2.0
+   Compiling tracing-log v0.2.0
+   Compiling thread_local v1.1.10
+   Compiling nu-ansi-term v0.50.3
+   Compiling tracing-subscriber v0.3.24
+   Compiling lettre v0.11.26
+   Compiling pim-core v1.0.0 (<repo>/crates/pim-core)
+   Compiling libdav v0.12.0
+   Compiling noon v1.0.0 (<repo>/crates/noon)
+   Compiling objc2-web-kit v0.3.2
+   Compiling gpui_platform_macos v0.3.0
+   Compiling objc2-quick-look-ui v0.3.2
+   Compiling gpui_platform v0.3.0
+   Compiling rusqlite v0.44.0
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+   Compiling pim-connector v1.0.0 (<repo>/crates/pim-connector)
+   Compiling pim-ui v1.0.0 (<repo>/crates/pim-ui)
+   Compiling gpui-mail v1.0.0 (<repo>/crates/gpui-mail)
+    Finished `release` profile [optimized] target(s) in 1m 16s
+==> Assembling <repo>/target/release/bundle/Pigeon.app...
+==> Signing <repo>/target/release/bundle/Pigeon.app with identity: -
+<repo>/target/release/bundle/Pigeon.app: replacing existing signature
+==> Verifying code signature...
+<repo>/target/release/bundle/Pigeon.app: valid on disk
+<repo>/target/release/bundle/Pigeon.app: satisfies its Designated Requirement
+Executable=<repo>/target/release/bundle/Pigeon.app/Contents/MacOS/pigeon
+Identifier=me.mingeon.pigeon
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20400 size=91370 flags=0x2(adhoc) hashes=2849+3 location=embedded
+Hash type=sha256 size=32
+CandidateCDHash sha256=f83115f077046de75fecf7c70f163646f8884933
+CandidateCDHashFull sha256=f83115f077046de75fecf7c70f163646f888493398c41e31515f85b048e9e1d5
+Hash choices=sha256
+CMSDigest=f83115f077046de75fecf7c70f163646f888493398c41e31515f85b048e9e1d5
+CMSDigestType=2
+CDHash=f83115f077046de75fecf7c70f163646f8884933
+Signature=adhoc
+Info.plist entries=22
+TeamIdentifier=not set
+Sealed Resources version=2 rules=13 files=3
+Internal requirements count=0 size=12
+Total signatures=1
+Chosen signature=1
+==> Smoke-testing signed bundle launch under AMFI...
+Pigeon 1.0.1-alpha.68
+bundle_id = Some("me.mingeon.pigeon")
+data_identity = "me.mingeon.pigeon"
+==> Successfully built, signed, and verified <repo>/target/release/bundle/Pigeon.app
+==> Skipping notarization: APPLE_ID, APPLE_TEAM_ID and APPLE_APP_SPECIFIC_PASSWORD are not all set.
+==> Creating <repo>/target/release/update/Pigeon-1.0.1-alpha.68-macos-aarch64.zip...
+==> Signing the update...
+signed 1.0.1-alpha.68 macos-aarch64 (16594771 bytes) in <repo>/target/release/update/latest.json
+==> Upload both files to https://github.com/minge0n/pigeon/releases/download/alpha, the archive first:
+    <repo>/target/release/update/Pigeon-1.0.1-alpha.68-macos-aarch64.zip
+    <repo>/target/release/update/latest.json
+
+$ git rev-list --count HEAD
+68
+CFBundleShortVersionString = 1.0.1-alpha.68
+CFBundleVersion = 1.0.1-alpha.68
+CFBundleIdentifier = me.mingeon.pigeon
+PigeonMaxSchemaVersion = 3
+PigeonUpdateFeedURL = https://github.com/minge0n/pigeon/releases/latest/download/latest.json
+PigeonAlphaUpdateFeedURL = https://github.com/minge0n/pigeon/releases/download/alpha/latest.json
+$ grep SCHEMA_VERSION crates/pim-store/src/schema.rs
+pub const SCHEMA_VERSION: i32 = 3;
+$ ls target/release/update
+latest.json
+Pigeon-1.0.1-alpha.68-macos-aarch64.zip
+$ cat target/release/update/latest.json
+{
+  "version": "1.0.1-alpha.68",
+  "pub_date": "2026-12-24T11:34:43Z",
+  "notes": "",
+  "min_macos_version": "14.0",
+  "max_schema_version": 3,
+  "artifacts": {
+    "macos-aarch64": {
+      "url": "https://github.com/minge0n/pigeon/releases/download/alpha/Pigeon-1.0.1-alpha.68-macos-aarch64.zip",
+      "sha256": "1834ce36b74999af9986f7a25e3ecd4ca5fabd0f263883193da2ac31fbfa8ccd",
+      "size_bytes": 16594771,
+      "ed25519_signature": "dORbCnxO0nCuV3waZtBGYQZhjFngpJS/U+MSh3+fUlPCpzgdS0Qb4lr6Ly1XXDpM5bQ+d6A6Z4520e1XkjqUDA=="
+    }
+  }
+}
+$ Pigeon.app/Contents/MacOS/pigeon --verify-bundle
+Pigeon 1.0.1-alpha.68
+bundle_id = Some("me.mingeon.pigeon")
+data_identity = "me.mingeon.pigeon"
+$ PIGEON_CURRENT_VERSION=0.9.0 Pigeon.app/Contents/MacOS/pigeon --version
+Pigeon 0.9.0
+bundle_id = Some("me.mingeon.pigeon")
+data_identity = "me.mingeon.pigeon"
+$ target/release/pigeon --version   (outside the bundle)
+Pigeon 1.0.0
+bundle_id = None
+data_identity = "me.mingeon.pigeon"
+exit code: 0

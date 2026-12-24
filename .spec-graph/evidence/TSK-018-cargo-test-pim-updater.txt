@@ -1,0 +1,74 @@
+$ cargo test -p pim-updater
+   Compiling pim-updater v1.0.0 (<repo>/crates/pim-updater)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.62s
+     Running unittests src/lib.rs (target/debug/build/pim-updater/eb321f8c54dcc4dc/out/pim_updater-eb321f8c54dcc4dc)
+
+running 2 tests
+test install::tests::a_failed_swap_puts_the_installed_app_back ... ok
+test relaunch::tests::the_new_app_opens_only_after_the_old_process_is_gone ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+
+     Running unittests src/bin/pigeon-release-signer.rs (target/debug/build/pim-updater/e6e4c4754702b25a/out/pigeon_release_signer-e6e4c4754702b25a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/public_repo_hygiene.rs (target/debug/build/pim-updater/307050c76c72ebab/out/public_repo_hygiene-307050c76c72ebab)
+
+running 3 tests
+test every_kind_of_leak_is_recognized ... ok
+test no_private_key_or_certificate_is_tracked ... ok
+test no_tracked_file_leaks_an_identity_a_local_path_or_an_abandoned_design ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+     Running tests/release_signer.rs (target/debug/build/pim-updater/85f54b1becbbeefb/out/release_signer-85f54b1becbbeefb)
+
+running 7 tests
+test the_default_public_key_accepts_releases_signed_with_the_production_key ... ok
+test ci_can_pass_the_key_in_the_environment ... ok
+test a_new_version_starts_a_new_manifest_and_an_older_one_is_refused ... ok
+test a_private_key_for_another_app_is_reported_before_a_release_is_built ... ok
+test keygen_protects_the_private_key_and_never_replaces_one ... ok
+test a_signed_manifest_is_offered_by_the_updater ... ok
+test unsafe_signing_requests_are_refused ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+     Running tests/update_flow.rs (target/debug/build/pim-updater/62241172338c4961/out/update_flow-62241172338c4961)
+
+running 22 tests
+test a_copy_that_cannot_replace_itself_says_why ... ok
+test every_update_url_must_use_https ... ok
+test a_packaged_app_carries_its_feed_key_and_pinned_teams ... ok
+test a_release_for_a_newer_macos_is_reported_but_not_offered ... ok
+test a_universal_archive_serves_macs_without_a_native_one ... ok
+test leftovers_of_a_dead_process_are_deleted_and_nothing_else ... ok
+test a_read_only_app_is_never_downloaded_over ... ok
+test a_download_without_a_length_stops_at_the_signed_size ... ok
+test an_unusable_feed_is_an_error_not_an_update ... ok
+test releases_that_are_not_newer_are_ignored ... ok
+test a_manifest_that_the_trusted_key_did_not_sign_is_rejected ... ok
+test github_style_redirects_work_and_insecure_ones_do_not ... ok
+test a_staged_app_that_changed_while_waiting_is_not_installed ... ok
+test an_app_signed_by_team_a_updates_to_a_release_signed_by_team_b ... ok
+test a_team_change_does_not_excuse_a_wrong_identifier_or_a_wrong_release_key ... ok
+test an_archive_that_differs_from_its_signed_hash_is_never_unpacked ... ok
+test cancelling_a_download_leaves_nothing_behind ... ok
+test pinned_teams_are_the_only_ones_that_may_sign_an_update ... ok
+test a_newer_release_is_downloaded_verified_and_swapped_in ... ok
+test an_archive_without_a_usable_pigeon_app_is_rejected ... ok
+test an_app_without_a_trusted_code_signature_is_rejected ... ok
+test an_app_signed_by_apple_never_accepts_a_release_without_an_apple_signature ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+
+   Doc-tests pim_updater
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+exit code: 0

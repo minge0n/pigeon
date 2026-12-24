@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-008"
+type = "risk"
+title = "Updater Signing Key Loss, Leak or Mismatch Strands Installed Apps"
+description = "An app shipped with one public key can never accept an update signed by another. A lost or regenerated private key, a key committed to the public repository, or a release packaged without the matching public key leaves installed copies unable to update, or lets a third party sign updates."
+status = "active"
+created_at = 2026-12-24T17:15:41+09:00
+updated_at = 2026-12-24T17:15:41+09:00

@@ -1,0 +1,24 @@
+$ cargo test -p pim-core --test ical_tests
+   Compiling pim-core v1.0.0 (<repo>/crates/pim-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.37s
+     Running tests/ical_tests.rs (target/debug/build/pim-core/e29c650b28c169ef/out/ical_tests-e29c650b28c169ef)
+
+running 13 tests
+test rfc5546_sequence_and_dtstamp_ordering_accepts_same_sequence_newer_dtstamp ... ok
+test sweep_line_layout_separates_touching_intervals_and_packs_overlaps ... ok
+test maps_windows_cldr_tzids_and_iana_names_accurately ... ok
+test extracts_zoom_meet_and_teams_urls_from_conference_location_or_description ... ok
+test floating_value_date_all_day_events_are_timezone_invariant ... ok
+test parses_custom_vtimezone_x_lic_location_and_conference_property ... ok
+test parses_lossless_itip_request_with_attendees_conference_and_preserves_unknown_x_props ... ok
+test alarms_are_read_per_occurrence_and_email_alarms_are_left_to_the_server ... ok
+test detached_rescheduled_and_cancelled_exceptions_suppress_master_ghost_occurrences ... ok
+test recurring_all_day_series_across_dst_suppresses_cancelled_exception_and_stays_date_aligned ... ok
+test expands_dst_crossing_rrule_with_rdate_and_exdate_preserving_local_wall_clock ... ok
+test fall_back_dst_and_floating_until_and_rdate_only_series_expand_accurately ... ok
+test proptest_sweep_line_overlapping_events_never_share_column ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+exit code: 0

@@ -1,0 +1,12 @@
+schema = 1
+id = "DEC-012"
+type = "decision"
+title = "Ship as me.mingeon.pigeon; com.fastractive.pigeon Is a Legacy Identifier Only"
+description = "The active bundle identifier, Keychain service prefix and data-folder name are me.mingeon.pigeon from Phase 6 on (owner decision, 2026-12-24). com.fastractive.pigeon stays in LEGACY_BUNDLE_IDS and TRUSTED_BUNDLE_IDS of pim-core::app_identity only, so existing installs migrate their data and Keychain credentials and can update into the renamed app. The identifier does not change again when the signing team changes (DEC-013)."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00
+
+[[relations]]
+to = "XCT-006"
+type = "constrained_by"

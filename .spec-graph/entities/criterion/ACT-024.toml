@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-024"
+type = "criterion"
+title = "Create / Edit / Delete With Guests Emits Exactly One Correct REQUEST or CANCEL Without Auto-Schedule and Zero Mails With It"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): against wiremock CalDAV and loopback SMTP, creating an event with two guests sends one METHOD:REQUEST (SEQUENCE 0) to both; a time change sends REQUEST with SEQUENCE+1; removing a guest sends that guest a CANCEL; deleting the event sends METHOD:CANCEL with SEQUENCE+1; an occurrence edit carries RECURRENCE-ID. With calendar-auto-schedule advertised, no SMTP mail leaves. A send made offline stays queued (REQ-020)."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T17:15:44+09:00

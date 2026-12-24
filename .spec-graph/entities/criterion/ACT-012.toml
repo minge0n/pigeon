@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-012"
+type = "criterion"
+title = "Quick Look Preview, Ultra-Dense Toggle, Unmuted Active Alerts & Zero-Fork Gate Record"
+description = "Spacebar / Cmd+Y opens macOS QLPreviewPanel on NFC-normalized cached attachments; Ultra-Dense 1-line mode runs at 120 Hz; bundle-guarded UNUserNotificationCenter alerts fire for new unmuted Active mail and upcoming meetings without crashing bare cargo run/test binaries; docs/05-gpui-fork-gate-decision.md records the zero-fork verdict."
+status = "active"
+created_at = 2026-12-21T03:13:47+09:00
+updated_at = 2026-12-24T17:15:39+09:00

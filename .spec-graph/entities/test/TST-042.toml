@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-042"
+type = "test"
+title = "pim-updater Alpha -> Stable Switch Suite"
+description = "cargo test -p pim-updater --test update_flow: the full switch from 1.0.1-alpha.150 to Stable 1.0.0 (check, download, verify, stage, swap), each refusal case of ACT-042, no downgrade on the Alpha channel or from a Stable build, and the schema guard in the check and before the swap. cargo test -p pim-store --test schema_and_plans: the schema version read from a database on disk."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:00:00+09:00
+
+[metadata]
+command = "cargo test -p pim-updater --test update_flow"
+paths = ["crates/pim-updater/tests/update_flow.rs", "crates/pim-updater/tests/support/mod.rs", "crates/pim-store/tests/schema_and_plans.rs"]
+
+[[relations]]
+to = "ACT-042"
+type = "verifies"
+
+[[relations]]
+to = "API-050"
+type = "verifies"

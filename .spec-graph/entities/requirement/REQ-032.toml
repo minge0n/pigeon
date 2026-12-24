@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-032"
+type = "requirement"
+title = "Honest Provider Presets: No Password Auto-Match for OAuth-Only Outlook Consumer Domains"
+description = "Account setup never promises a sign-in that cannot work. Consumer Microsoft addresses (outlook.com, outlook.kr, hotmail.com, live.com, msn.com) no longer auto-match a password preset, because those accounts require OAuth for IMAP and SMTP and Pigeon has no OAuth sign-in in v1.x (DEC-009). Entering such an address shows a clear notice that this provider needs OAuth, which Pigeon does not support yet, instead of a form that fails at verification. Microsoft 365 and other custom domains stay available through manual settings."
+status = "active"
+created_at = 2026-12-24T17:15:46+09:00
+updated_at = 2026-12-24T17:15:46+09:00
+
+[metadata]
+audit = ["P1-11"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-015"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-032"
+type = "has_criterion"

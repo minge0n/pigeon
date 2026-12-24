@@ -1,0 +1,43 @@
+schema = 1
+id = "API-007"
+type = "interface"
+title = "Recycled Sandboxed macOS WKWebView Reading Slot (Stock gpui::NativeView) & Privacy Image Proxy"
+description = "Modules pim-ui::webview + pim-connector::image_proxy: single recycled WKWebView per window composited via stock gpui::NativeView (live GPUI overlay punch-through compositing, automatic unpainted hide, NativeView::reserve_action j/k/e/h/r/v/Cmd+K shortcut reservation, NativeView::set_background), 6-point security sandbox, generation-stamped cancellable WKURLSchemeHandler, webViewWebContentProcessDidTerminate: reload, external browser & mailto:->Composer routing, and cookie/Referer-free image proxy."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-24T17:15:40+09:00
+
+[metadata]
+paths = ["crates/pim-ui/src/webview.rs", "crates/pim-connector/src/image_proxy.rs"]
+
+[[relations]]
+to = "DEC-003"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-002"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-003"
+type = "constrained_by"
+
+[[relations]]
+to = "API-003"
+type = "depends_on"
+
+[[relations]]
+to = "API-005"
+type = "depends_on"
+
+[[relations]]
+to = "API-006"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-005"
+type = "implements"
+
+[[relations]]
+to = "STT-004"
+type = "triggers"

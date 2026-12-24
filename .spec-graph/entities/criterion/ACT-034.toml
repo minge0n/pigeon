@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-034"
+type = "criterion"
+title = "A Custom Snooze Time Wakes the Thread Then; the Chosen Undo Send Delay Governs the Hold and Persists"
+description = "#[gpui::test]s: picking a custom date and time snoozes the thread until exactly then (local time zone; past times are rejected) and the thread returns to Active at that time; changing the Undo Send delay in Settings -> General persists across a restart and changes the hold of the next send; both controls work from the keyboard; the Noon House-Rules gate passes."
+status = "active"
+created_at = 2026-12-24T17:15:47+09:00
+updated_at = 2026-12-24T17:15:47+09:00

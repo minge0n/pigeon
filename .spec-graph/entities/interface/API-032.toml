@@ -1,0 +1,35 @@
+schema = 1
+id = "API-032"
+type = "interface"
+title = "pim-core::itip REQUEST / CANCEL Builders & Organizer Scheduling Through ImipMailOutboxPort"
+description = "pim-core::itip gains an organizer module beside build_itip_reply: guest_notices compares a series before and after an edit and returns the REQUEST and CANCEL messages it owes (SEQUENCE and DTSTAMP rules, CANCEL for each guest who was dropped, RECURRENCE-ID for single occurrences), and build_guest_notice_email wraps each one as RFC 6047 mail. A REQUEST copies the VEVENT the server just accepted; the stored .ics keeps every X-* and VALARM property, while the organizer's own alarms and RFC 6638 SCHEDULE-* parameters stay out of the mail. pim-connector::caldav::sync sends them after each create, update and delete when supports_caldav_auto_schedule is false, through ImipMailOutboxPort with a Message-ID made from the calendar mutation id, so a repeated mutation queues no second mail. pim-store keeps what a deletion cancels in the queued operation and moves a series between calendars without cancelling it. The 'server does not email guests' note in pim-ui::calendar_editor is removed by TSK-017."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T20:32:50+09:00
+
+[metadata]
+paths = ["crates/pim-core/src/itip.rs", "crates/pim-core/src/itip/organizer.rs", "crates/pim-connector/src/caldav/sync.rs", "crates/pim-connector/src/caldav/mod.rs", "crates/pim-connector/src/store_adapter.rs", "crates/pim-store/src/calendar_series.rs"]
+
+[[relations]]
+to = "DEC-008"
+type = "constrained_by"
+
+[[relations]]
+to = "DEC-010"
+type = "constrained_by"
+
+[[relations]]
+to = "API-012"
+type = "depends_on"
+
+[[relations]]
+to = "API-015"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-024"
+type = "implements"
+
+[[relations]]
+to = "STT-005"
+type = "triggers"

@@ -1,0 +1,23 @@
+schema = 1
+id = "API-040"
+type = "interface"
+title = "MailProvider Preset Table Without Consumer Outlook Auto-Match & OAuth-Only Notice in Account Setup"
+description = "pim-ui::mail_provider removes the consumer Microsoft domains from the password presets and classifies them as OAuth-only; pim-ui::account_setup renders a Noon notice for that class and offers manual settings; no OAuth token flow is added (DEC-009)."
+status = "active"
+created_at = 2026-12-24T17:15:46+09:00
+updated_at = 2026-12-24T22:45:00+09:00
+
+[metadata]
+paths = ["crates/pim-ui/src/mail_provider.rs", "crates/pim-ui/src/account_setup.rs", "crates/pim-ui/src/onboarding.rs"]
+
+[[relations]]
+to = "DEC-009"
+type = "constrained_by"
+
+[[relations]]
+to = "API-019"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-032"
+type = "implements"

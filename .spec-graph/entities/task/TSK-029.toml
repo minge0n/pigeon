@@ -1,0 +1,79 @@
+schema = 1
+id = "TSK-029"
+type = "task"
+title = "Google Sign-In Mail/Calendar Checkboxes, Header Mark & Settings Per-Service Controls (Frontend)"
+description = "Build the GPUI frontend UI on top of TSK-028's backend contract: Mail/Calendar service checkboxes on Google sign-in, Google/Pigeon sign-in header mark, and Settings -> Accounts per-service connect/disconnect controls."
+status = "resolved"
+created_at = 2026-12-25T01:06:00+09:00
+updated_at = 2026-12-25T01:41:22+09:00
+
+[metadata]
+acceptance = [
+  "Google sign-in UI displays Mail and Calendar checkboxes (default both checked), prevents signing in with neither selected, and passes the selected GoogleSignInServices through to the backend.",
+  "Sign-in header displays the Google/Pigeon brand mark conforming to Noon House Rules.",
+  "Settings -> Accounts shows per-service Mail and Calendar connection status and allows connecting or disconnecting Mail or Calendar individually via TSK-028 MailUiBackend APIs.",
+  "A Calendar-only account enters the workspace in the Calendar view, the Mail view says that no mail account is connected and links to Account Settings, and Compose explains what is missing instead of opening a composer without a sender.",
+  "Headless GPUI tests in crates/pim-ui/tests/google_sign_in.rs and ./scripts/check.sh pass.",
+]
+instructions = [
+  "Wire Mail/Calendar service checkboxes in crates/pim-ui/src/google_sign_in.rs and crates/pim-ui/src/account_setup.rs using GoogleSignInServices and MailUiBackend.",
+  "Ask Google for every connected service again when a second one is connected, because the new token replaces the saved one and Google does not merge scopes for installed apps.",
+  "Add the Google/Pigeon sign-in header mark conforming to Noon House Rules.",
+  "Add per-service Mail/Calendar connect and disconnect controls in crates/pim-ui/src/account_settings.rs using account_services, attach_google_oauth_services / attach_google_mail_oauth / attach_google_calendar_oauth, disconnect_google_mail_oauth, disconnect_google_calendar_oauth, and google_reconnect_scopes.",
+  "Ensure composer and mail views respect mail_accounts() / account.settings.mail_enabled for Calendar-only accounts.",
+]
+must_not = [
+  "Do not violate Noon House Rules (no raw hex outside tokens.rs, no emoji, no <11px fonts, no icons >24px).",
+]
+order = 6.0
+qa = [
+  {command = "cargo test -p pim-ui --test google_sign_in --test mail_triage --test noon_house_rules_gate", evidence = ".spec-graph/evidence/TSK-029-ui-tests.txt", expected = "All Google sign-in UI and Noon House Rules tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-029-check.txt", expected = "Full workspace gate passes"},
+]
+references = [
+  "crates/pim-ui/src/google_sign_in.rs",
+  "crates/pim-ui/src/account_setup.rs",
+  "crates/pim-ui/src/account_settings.rs",
+  "crates/pim-ui/src/workspace.rs",
+  "crates/pim-ui/src/sidebar.rs",
+  "crates/pim-ui/src/thread_list.rs",
+  "crates/noon/src/icons.rs",
+  "crates/pim-ui/src/bridge.rs",
+  "crates/pim-ui/tests/google_sign_in.rs",
+]
+
+[[relations]]
+to = "PHS-008"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-076"
+type = "covers"
+
+[[relations]]
+to = "ACT-076"
+type = "covers"
+
+[[relations]]
+to = "API-076"
+type = "covers"
+
+[[relations]]
+to = "TST-076"
+type = "covers"
+
+[[relations]]
+to = "REQ-076"
+type = "delivers"
+
+[[relations]]
+to = "ACT-076"
+type = "delivers"
+
+[[relations]]
+to = "API-076"
+type = "delivers"
+
+[[relations]]
+to = "TST-076"
+type = "delivers"

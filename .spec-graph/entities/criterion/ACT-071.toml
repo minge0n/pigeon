@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-071"
+type = "criterion"
+title = "Release Binary Path Hygiene, Full License Texts, Clean Shellcheck, and DMG/OAuth Docs Verified"
+description = "Cargo.toml defines [profile.release] with strip = 'symbols' and lto = 'thin'. scripts/package-macos-app.sh builds with --locked and remaps $HOME, ${CARGO_HOME:-$HOME/.cargo}, and $ROOT_DIR via RUSTFLAGS so strings target/release/pigeon contains zero /Users/ paths. uvx --from shellcheck-py shellcheck scripts/*.sh and uvx --from actionlint-py actionlint exit 0 with 0 warnings. THIRD_PARTY_NOTICES.md includes complete verbatim license texts for MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, and Unicode-3.0. README.md and docs/02-connector-and-architecture.md document Pigeon-<version>-macos-aarch64.dmg as primary installer alongside .zip + latest.json updater assets, App Store Connect API Key notarization, and Gmail App Password + optional Google Calendar Desktop Loopback OAuth."
+status = "active"
+created_at = 2026-12-24T23:35:00+09:00
+updated_at = 2026-12-24T23:35:00+09:00

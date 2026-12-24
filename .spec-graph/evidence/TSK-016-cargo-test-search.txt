@@ -1,0 +1,46 @@
+$ cargo test -p pim-store --test search --test mail_and_cal_queries --test schema_and_plans
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.39s
+     Running tests/mail_and_cal_queries.rs (target/debug/build/pim-store/ecddb08576eff1cf/out/mail_and_cal_queries-ecddb08576eff1cf)
+
+running 5 tests
+test unread_count_covers_the_active_inbox_only ... ok
+test calendar_bounded_short_span_union_long_span_uses_indexes_and_finds_conflicts ... ok
+test sender_preferences_and_contacts_frecency_rank_accurately ... ok
+test structured_search_parser_and_fts5_executor_handle_chips_and_hangul ... ok
+test all_six_active_done_inline_queries_hit_partial_indexes_without_temp_btree ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/schema_and_plans.rs (target/debug/build/pim-store/a52e55401fc9c8b0/out/schema_and_plans-a52e55401fc9c8b0)
+
+running 6 tests
+test rejects_unsupported_future_schema_version ... ok
+test dual_partial_unique_indexes_prevent_duplicate_master_and_allow_distinct_exceptions ... ok
+test migrates_exact_20_tables_32_indexes_and_1_trigger ... ok
+test fts5_contentless_delete_handles_insert_rehydrate_hangul_and_cascade_delete ... ok
+test upgrading_from_v1_removes_google_accounts_and_keeps_imap_accounts ... ok
+test upgrading_from_v2_keeps_known_uids_and_resyncs_from_the_lowest_one ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/search.rs (target/debug/build/pim-store/b88e054b1246f4e7/out/search-b88e054b1246f4e7)
+
+running 13 tests
+test operators_parse_and_anything_else_stays_text ... ok
+test wildcards_of_like_are_plain_text_in_an_address ... ok
+test a_saved_draft_and_a_header_refresh_stay_searchable ... ok
+test hangul_from_a_mac_file_name_matches_typed_hangul ... ok
+test a_quoted_phrase_matches_whole_words_in_order ... ok
+test results_sort_by_date_or_relevance_with_the_thread_id_breaking_ties ... ok
+test a_hangul_term_matches_inside_words_with_particles ... ok
+test a_term_finds_words_that_start_with_it ... ok
+test a_thread_with_many_matching_messages_takes_one_place ... ok
+test subject_dates_and_folder_narrow_a_search_together ... ok
+test in_lists_what_the_folder_shows ... ok
+test punctuation_in_a_search_is_text_and_never_fts5_syntax ... ok
+test mail_stored_by_the_previous_version_becomes_searchable_after_the_upgrade ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+exit status: 0

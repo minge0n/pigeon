@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-021"
+type = "requirement"
+title = "Live Push: Persistent INBOX IDLE, Adaptive STATUS Polling & Power/Focus Awareness"
+description = "New mail arrives within seconds without a full reconnect every 15 seconds. The coordinator holds one persistent IMAP connection in IDLE on INBOX (re-issued before the 29-minute limit, re-established after network loss and macOS sleep/wake), checks the other folders with STATUS on an adaptive interval instead of SELECTing each one, reuses the logged-in session between ticks, and adapts its cadence through set_power_focus."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T17:15:44+09:00
+
+[metadata]
+audit = ["P1-2"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-010"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-021"
+type = "has_criterion"

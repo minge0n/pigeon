@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-020"
+type = "requirement"
+title = "Offline-Resilient Outbox: Network Errors Pause, Only Permanent Errors Roll Back"
+description = "An action taken offline stays queued until the server is reachable again. Transient network errors (DNS failure, connect or TLS timeout, connection reset, unreachable host) pause the mail and calendar outboxes without consuming the 5-attempt rollback cap; only permanent errors (authentication rejected, mailbox or message gone, server refusal) count attempts and roll back. The same rule holds for the CalDAV outbox and for sends released from the Undo Send hold."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00
+
+[metadata]
+audit = ["P1-1"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "ACT-020"
+type = "has_criterion"

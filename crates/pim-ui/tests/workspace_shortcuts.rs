@@ -1,0 +1,389 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    Entity, EntityInputHandler, KeybindingKeystroke, MenuItem, Modifiers, TestAppContext,
+    VisualTestContext, point, px,
+};
+use pim_core::model::InboxFilterMode;
+use pim_ui::{
+    InMemoryDemoBackend, LaunchOptions, MailUiBackend, PigeonWorkspace, ThreadListDensity,
+    WorkspaceMode, app_menus,
+};
+
+fn open_workspace(
+    cx: &mut TestAppContext,
+    backend: impl FnOnce(&mut TestAppContext) -> Arc<dyn MailUiBackend>,
+) -> (Entity<PigeonWorkspace>, &mut VisualTestContext) {
+    cx.update(|cx| pim_ui::register_ui(cx).expect("register Pigeon UI"));
+    let backend = backend(cx);
+    let (workspace, cx) = cx.add_window_view(|window, cx| {
+        PigeonWorkspace::new(backend, LaunchOptions::default(), window, cx)
+    });
+    cx.run_until_parked();
+    (workspace, cx)
+}
+
+fn advance_and_redraw(cx: &mut VisualTestContext, duration: Duration) {
+    cx.executor().advance_clock(duration);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn demo_backend(_: &mut TestAppContext) -> Arc<dyn MailUiBackend> {
+    Arc::new(InMemoryDemoBackend::seeded())
+}
+
+fn selected(workspace: &Entity<PigeonWorkspace>, cx: &mut VisualTestContext) -> Option<String> {
+    workspace.read_with(cx, |ws, _| ws.selected_thread_id().map(|id| id.to_string()))
+}
+
+#[gpui::test]
+async fn single_key_triage_moves_marks_done_and_undoes(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    let first = selected(&workspace, cx).expect("demo inbox selects its first thread");
+
+    cx.simulate_keystrokes("j");
+    let second = selected(&workspace, cx).expect("j selects the next thread");
+    assert_ne!(first, second);
+    cx.simulate_keystrokes("k");
+    assert_eq!(selected(&workspace, cx).as_deref(), Some(first.as_str()));
+
+    let starred_before = workspace.read_with(cx, |ws, _| ws.threads()[0].is_starred);
+    cx.simulate_keystrokes("s");
+    let starred_after = workspace.read_with(cx, |ws, _| ws.threads()[0].is_starred);
+    assert_ne!(starred_before, starred_after, "s toggles the star");
+
+    let first_id = workspace.read_with(cx, |ws, _| ws.threads()[0].id);
+    cx.simulate_keystrokes("e");
+    workspace.read_with(cx, |ws, _| {
+        assert!(
+            ws.is_thread_completing(first_id),
+            "done row dissolves before leaving"
+        );
+        assert_ne!(
+            ws.selected_thread_id(),
+            Some(first_id),
+            "selection advances"
+        );
+    });
+    cx.executor().advance_clock(Duration::from_millis(700));
+    cx.run_until_parked();
+    assert!(
+        workspace.read_with(cx, |ws, _| ws.threads().iter().all(|t| t.id != first_id)),
+        "the archived thread leaves the Active list after the dissolve"
+    );
+
+    cx.simulate_keystrokes("cmd-z");
+    assert!(
+        workspace.read_with(cx, |ws, _| ws.threads().iter().any(|t| t.id == first_id)),
+        "cmd-z reopens the thread"
+    );
+
+    cx.simulate_keystrokes("d");
+    assert_eq!(
+        workspace.read_with(cx, |ws, _| ws.inbox_filter()),
+        InboxFilterMode::DoneOnly
+    );
+}
+
+#[gpui::test]
+async fn ultra_dense_toggle_keeps_navigation_working(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    cx.simulate_keystrokes("cmd-shift-l");
+    assert_eq!(
+        workspace.read_with(cx, |ws, _| ws.density()),
+        ThreadListDensity::UltraDense
+    );
+    let before = selected(&workspace, cx);
+    cx.simulate_keystrokes("down");
+    assert_ne!(selected(&workspace, cx), before);
+    cx.simulate_keystrokes("cmd-shift-l");
+    assert_eq!(
+        workspace.read_with(cx, |ws, _| ws.density()),
+        ThreadListDensity::Compact
+    );
+}
+
+#[gpui::test]
+async fn calendar_mode_owns_focus_and_ignores_mail_keys(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    let before = selected(&workspace, cx);
+    cx.simulate_keystrokes("cmd-2");
+    assert_eq!(
+        workspace.read_with(cx, |ws, _| ws.mode()),
+        WorkspaceMode::Calendar
+    );
+
+    cx.simulate_keystrokes("j e");
+    assert_eq!(
+        selected(&workspace, cx),
+        before,
+        "mail triage keys are inert in Calendar"
+    );
+
+    cx.simulate_keystrokes("cmd-k");
+    assert!(workspace.read_with(cx, |ws, _| ws.is_palette_open()));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("cmd-1 j");
+    assert_ne!(
+        selected(&workspace, cx),
+        before,
+        "focus returns from the palette to a mounted handle so keys keep working"
+    );
+}
+
+#[gpui::test]
+async fn palette_choseong_query_runs_the_command_and_restores_focus(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_input("ㅋㄹㄷ");
+    let highlighted = workspace.read_with(cx, |ws, cx| {
+        ws.palette()
+            .expect("palette open")
+            .read(cx)
+            .highlighted_label()
+    });
+    assert_eq!(highlighted, Some("Go to Calendar"));
+
+    cx.simulate_keystrokes("enter");
+    workspace.read_with(cx, |ws, _| {
+        assert!(!ws.is_palette_open());
+        assert_eq!(ws.mode(), WorkspaceMode::Calendar);
+    });
+
+    cx.simulate_keystrokes("cmd-1");
+    let before = selected(&workspace, cx);
+    cx.simulate_keystrokes("j");
+    assert_ne!(selected(&workspace, cx), before);
+}
+
+#[gpui::test]
+async fn typing_in_search_never_fires_shortcuts(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    let before = selected(&workspace, cx);
+    cx.simulate_keystrokes("/");
+    assert!(workspace.read_with(cx, |ws, _| ws.is_search_open()));
+
+    cx.simulate_input("ejdk");
+    workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.search_input().read(cx).text(), "ejdk");
+        assert_eq!(ws.inbox_filter(), InboxFilterMode::ActiveOnly);
+        assert!(ws.threads().iter().all(|thread| !thread.is_done_archived));
+    });
+
+    cx.simulate_keystrokes("escape");
+    assert!(workspace.read_with(cx, |ws, _| !ws.is_search_open()));
+    assert_eq!(selected(&workspace, cx), before);
+    cx.simulate_keystrokes("j");
+    assert_ne!(selected(&workspace, cx), before);
+}
+
+#[gpui::test]
+async fn reduced_motion_renders_panel_end_state_immediately(cx: &mut TestAppContext) {
+    let (_workspace, cx) = open_workspace(cx, demo_backend);
+    let open_width = cx
+        .debug_bounds("sidebar-panel")
+        .expect("sidebar panel rendered")
+        .size
+        .width;
+    assert!(open_width > px(200.0));
+
+    cx.simulate_keystrokes("cmd-\\");
+    advance_and_redraw(cx, Duration::from_millis(80));
+    let mid = cx
+        .debug_bounds("sidebar-panel")
+        .expect("panel still mounted")
+        .size
+        .width;
+    assert!(
+        mid > px(0.0) && mid < open_width,
+        "the sidebar is mid-transition after 80ms, got {mid:?}"
+    );
+    advance_and_redraw(cx, Duration::from_millis(400));
+    let closed = cx
+        .debug_bounds("sidebar-panel")
+        .expect("panel still mounted")
+        .size
+        .width;
+    assert_eq!(closed, px(0.0));
+
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_keystrokes("cmd-\\");
+    cx.run_until_parked();
+    let reopened = cx
+        .debug_bounds("sidebar-panel")
+        .expect("panel mounted")
+        .size
+        .width;
+    assert_eq!(
+        reopened, open_width,
+        "reduced motion jumps straight to the end state"
+    );
+}
+
+#[gpui::test]
+async fn collapsed_sidebar_moves_its_controls_past_the_window_buttons(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    for toolbar in ["sidebar-toolbar", "list-toolbar", "reader-toolbar"] {
+        let bounds = cx.debug_bounds(toolbar).expect("toolbar rendered");
+        assert_eq!(bounds.top(), px(0.0), "{toolbar}");
+        assert_eq!(bounds.size.height, px(44.0), "{toolbar}");
+    }
+    assert!(cx.debug_bounds("collapsed-toolbar-controls").is_none());
+
+    cx.simulate_keystrokes("cmd-\\");
+    let controls = cx
+        .debug_bounds("collapsed-toolbar-controls")
+        .expect("controls move to the content toolbar");
+    assert!(controls.left() >= px(84.0), "clear of the window buttons");
+    assert!(controls.bottom() <= px(44.0));
+    let list = cx.debug_bounds("thread-list-pane").expect("list rendered");
+    assert_eq!(list.left(), px(0.0));
+    assert!(
+        controls.right() <= list.right(),
+        "controls fit above the list"
+    );
+
+    let toggle = controls.origin + point(px(14.0), controls.size.height / 2.0);
+    cx.simulate_click(toggle, Modifiers::none());
+    assert!(
+        workspace.read_with(cx, |ws, _| ws.is_sidebar_open()),
+        "a press on a toolbar button clicks it and does not drag the window"
+    );
+    cx.simulate_keystrokes("cmd-\\");
+
+    cx.simulate_keystrokes("cmd-2");
+    assert_eq!(
+        workspace.read_with(cx, |ws, _| ws.mode()),
+        WorkspaceMode::Calendar
+    );
+    let toolbar = cx
+        .debug_bounds("calendar-toolbar")
+        .expect("calendar toolbar rendered");
+    assert_eq!((toolbar.left(), toolbar.top()), (px(0.0), px(0.0)));
+
+    cx.simulate_keystrokes("cmd-1 cmd-shift-d");
+    let my_day = cx.debug_bounds("my-day-toolbar").expect("My Day rendered");
+    assert_eq!(my_day.size.height, px(44.0));
+    let before = selected(&workspace, cx);
+    cx.simulate_keystrokes("j");
+    assert_ne!(selected(&workspace, cx), before);
+}
+
+#[gpui::test]
+async fn message_menu_shortcuts_cannot_reach_a_thread_while_writing(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    let thread_count =
+        |cx: &mut VisualTestContext| workspace.read_with(cx, |ws, _| ws.threads().len());
+    let before = thread_count(cx);
+
+    cx.simulate_keystrokes("r");
+    cx.simulate_input("half a thought");
+    cx.simulate_keystrokes("cmd-backspace");
+    let body = workspace.read_with(cx, |ws, cx| {
+        ws.composer().expect("reply open").read(cx).body_text(cx)
+    });
+    assert_eq!(body, "", "cmd-backspace deletes to the start of the line");
+    let is_available =
+        cx.update(|window, cx| window.is_action_available(&pim_ui::actions::MoveToTrash, cx));
+    assert!(
+        !is_available,
+        "the menu dims Move to Trash while a reply has focus"
+    );
+    assert_eq!(thread_count(cx), before);
+
+    cx.simulate_keystrokes("escape cmd-backspace");
+    assert_eq!(thread_count(cx), before - 1);
+    cx.simulate_keystrokes("cmd-z cmd-k");
+    cx.simulate_input("mark done");
+    cx.simulate_keystrokes("enter");
+    advance_and_redraw(cx, Duration::from_millis(700));
+    assert_eq!(
+        thread_count(cx),
+        before - 1,
+        "the palette still runs message commands"
+    );
+}
+
+#[gpui::test]
+async fn folder_keys_stay_text_while_someone_types(cx: &mut TestAppContext) {
+    let backend = Arc::new(InMemoryDemoBackend::seeded());
+    let ui_backend = backend.clone();
+    let (workspace, cx) = open_workspace(cx, |_| ui_backend);
+    let spam_before = backend.folder_counts().spam;
+    let is_untouched = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |ws, _| ws.folder_picker().is_none())
+            && backend.folder_counts().spam == spam_before
+    };
+
+    cx.simulate_keystrokes("/ v !");
+    workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.search_input().read(cx).text(), "v!");
+    });
+    assert!(is_untouched(cx));
+    let search = workspace.read_with(cx, |ws, _| ws.search_input().clone());
+    search.update_in(cx, |input, window, cx| {
+        input.replace_and_mark_text_in_range(None, "하", Some(1..1), window, cx);
+    });
+    cx.simulate_keystrokes("v !");
+    assert!(is_untouched(cx), "a syllable is still being composed");
+    cx.simulate_keystrokes("escape escape");
+
+    cx.simulate_keystrokes("cmd-n tab tab v !");
+    let body = workspace.read_with(cx, |ws, cx| {
+        let composer = ws.composer().expect("a new message").read(cx);
+        composer.body_text(cx)
+    });
+    assert!(body.starts_with("v!"), "{body:?}");
+    assert!(is_untouched(cx));
+    cx.simulate_keystrokes("escape");
+
+    cx.simulate_keystrokes("v");
+    assert!(workspace.read_with(cx, |ws, _| ws.folder_picker().is_some()));
+    cx.simulate_keystrokes("escape !");
+    assert_eq!(backend.folder_counts().spam, spam_before + 1);
+}
+
+#[gpui::test]
+async fn original_html_answers_to_its_command_key_only(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_workspace(cx, demo_backend);
+    cx.simulate_keystrokes("v");
+    assert!(cx.debug_bounds("sandboxed-webview-slot").is_none());
+    assert!(workspace.read_with(cx, |ws, _| ws.folder_picker().is_some()));
+    cx.simulate_keystrokes("escape cmd-shift-o");
+    assert!(cx.debug_bounds("sandboxed-webview-slot").is_some());
+    cx.simulate_keystrokes("cmd-shift-o");
+    assert!(cx.debug_bounds("sandboxed-webview-slot").is_none());
+}
+
+#[gpui::test]
+fn every_menu_shortcut_is_a_unique_command_key(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        pim_ui::register_ui(cx).expect("register Pigeon UI");
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let mut owners: HashMap<String, String> = HashMap::new();
+        for menu in app_menus() {
+            for item in menu.items {
+                let MenuItem::Action { name, action, .. } = item else {
+                    continue;
+                };
+                let Some(first) = keymap.bindings_for_action(action.as_ref()).next() else {
+                    continue;
+                };
+                let stroke: &KeybindingKeystroke = &first.keystrokes()[0];
+                assert!(
+                    stroke.modifiers().platform,
+                    "{name:?} would take the bare key {stroke:?} from the whole app"
+                );
+                let shortcut = format!("{:?} {}", stroke.modifiers(), stroke.key());
+                if let Some(owner) = owners.insert(shortcut.clone(), name.to_string()) {
+                    panic!("{owner:?} and {name:?} share {shortcut}");
+                }
+            }
+        }
+    });
+}

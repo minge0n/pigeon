@@ -1,0 +1,8 @@
+schema = 1
+id = "XCT-004"
+type = "crosscut"
+title = "Korean Hangul IME & Unicode NFC Normalization Invariant"
+description = "All text inputs share UTF-16/UTF-8 char-boundary safe indexing; single-key mail shortcuts are strictly scoped outside text input KeyContexts; Backspace yields when marked_range.is_some(); blur and Cmd+Enter commit and call discardMarkedText(); dragged/picked attachment filenames normalize NFD->NFC."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-21T03:13:45+09:00

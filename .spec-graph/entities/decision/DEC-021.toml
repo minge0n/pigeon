@@ -1,0 +1,8 @@
+schema = 1
+id = "DEC-021"
+type = "decision"
+title = "Google Sign-In and DNS Reach Their Servers Through Injected Collaborators, and a Reconnect Must Return the Same Address"
+description = "SqliteMailUiBackend holds a DomainLookup and a GoogleServices value (OAuth client, userinfo address, account verifier) next to its ConnectionVerifier. Production uses the live values. Tests pass an in-memory DNS resolver and loopback servers, so the UI, the loopback PKCE exchange, the Keychain writes and the account registration run unchanged. The browser is opened with gpui::App::open_url, which the GPUI test platform records and never opens. When an account that uses Google for mail signs in again, the address that Google reports must match the address of the account, because its mail and calendars are tied to it; another address is refused before anything is saved. For the calendar alone, the CalDAV check of the account address decides, because an app-password account can use an alias."
+status = "active"
+created_at = 2026-12-25T00:05:00+09:00
+updated_at = 2026-12-25T00:05:00+09:00

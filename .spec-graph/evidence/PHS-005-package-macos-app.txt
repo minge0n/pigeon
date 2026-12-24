@@ -1,0 +1,61 @@
+==> Building release binary (pigeon)...
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling byteorder v1.5.1
+   Compiling pathfinder_simd v0.5.7
+   Compiling objc2-core-text v0.3.2
+   Compiling option-ext v0.2.0
+   Compiling same-file v1.0.6
+   Compiling zed-font-kit v0.3.0
+   Compiling gpui_platform_apple v0.3.0
+   Compiling core-text v21.0.0
+   Compiling float-ord v0.3.2
+   Compiling dirs-sys v0.5.0
+   Compiling hash32 v0.3.1
+   Compiling walkdir v2.5.1
+   Compiling dirs v6.0.0
+   Compiling heapless v0.9.4
+   Compiling objc2-app-kit v0.3.2
+   Compiling gpui_sum_tree v0.3.0
+   Compiling pathfinder_geometry v0.5.1
+   Compiling gpui v0.3.0
+   Compiling noon v1.0.0 (<repo>/crates/noon)
+   Compiling gpui_platform_macos v0.3.0
+   Compiling objc2-web-kit v0.3.2
+   Compiling objc2-quick-look-ui v0.3.2
+   Compiling gpui_platform v0.3.0
+   Compiling pim-ui v1.0.0 (<repo>/crates/pim-ui)
+   Compiling gpui-mail v1.0.0 (<repo>/crates/gpui-mail)
+    Finished `release` profile [optimized] target(s) in 18.86s
+==> Assembling <repo>/target/release/bundle/Pigeon.app...
+==> Signing <repo>/target/release/bundle/Pigeon.app with identity: <signing-identity-sha1>
+<repo>/target/release/bundle/Pigeon.app: replacing existing signature
+==> Verifying code signature...
+<repo>/target/release/bundle/Pigeon.app: valid on disk
+<repo>/target/release/bundle/Pigeon.app: satisfies its Designated Requirement
+Executable=<repo>/target/release/bundle/Pigeon.app/Contents/MacOS/pigeon
+Identifier=<bundle-id>
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20400 size=78394 flags=0x0(none) hashes=2443+3 location=embedded
+Hash type=sha256 size=32
+CandidateCDHash sha256=564762fe8b7ab58a05bd4d3bf2a33bf79f6d7942
+CandidateCDHashFull sha256=564762fe8b7ab58a05bd4d3bf2a33bf79f6d7942158a256d8cf6153b79632189
+Hash choices=sha256
+CMSDigest=564762fe8b7ab58a05bd4d3bf2a33bf79f6d7942158a256d8cf6153b79632189
+CMSDigestType=2
+CDHash=564762fe8b7ab58a05bd4d3bf2a33bf79f6d7942
+Signature size=4784
+Authority=Apple Development: <redacted>
+Authority=Apple Worldwide Developer Relations Certification Authority
+Authority=Apple Root CA
+Signed Time=Dec 21, 2026 at 12:20:05
+Info.plist entries=16
+TeamIdentifier=<redacted>
+Sealed Resources version=2 rules=13 files=0
+Internal requirements count=1 size=184
+Total signatures=1
+Chosen signature=1
+==> Smoke-testing signed bundle launch under AMFI...
+Pigeon 1.0.0
+bundle_id = Some("<bundle-id>")
+==> Successfully built, signed, and verified <repo>/target/release/bundle/Pigeon.app

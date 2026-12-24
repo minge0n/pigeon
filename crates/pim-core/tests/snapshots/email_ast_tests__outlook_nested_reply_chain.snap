@@ -1,0 +1,73 @@
+---
+source: crates/pim-core/tests/email_ast_tests.rs
+expression: ast
+---
+{
+  "calendar_banner": null,
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Sounds good—let's lock 2pm Seoul time.",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "collapsed_quote",
+      "attribution": "From: Marcus Vance <marcus@acme.io>\nSent: Monday, December 21, 2026 8:00 AM\nSubject: Kernel panic trace",
+      "blocks": [
+        {
+          "kind": "paragraph",
+          "spans": [
+            {
+              "kind": "text",
+              "text": "Can we sync at 2pm?",
+              "style": {
+                "bold": false,
+                "italic": false,
+                "underline": false,
+                "strikethrough": false
+              }
+            }
+          ]
+        },
+        {
+          "kind": "blockquote",
+          "blocks": [
+            {
+              "kind": "paragraph",
+              "spans": [
+                {
+                  "kind": "text",
+                  "text": "Earlier trace attached.",
+                  "style": {
+                    "bold": false,
+                    "italic": false,
+                    "underline": false,
+                    "strikethrough": false
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "remote_image_urls": [],
+  "cid_references": [],
+  "stripped_tracker_count": 0,
+  "requires_webview_fallback": false,
+  "fallback_reasons": [],
+  "novel_snippet": "Sounds good—let's lock 2pm Seoul time.",
+  "plain_search_text": "Sounds good—let's lock 2pm Seoul time. From: Marcus Vance <marcus@acme.io> Sent: Monday, December 21, 2026 8:00 AM Subject: Kernel panic trace Can we sync at 2pm? Earlier trace attached.",
+  "sanitized_html": "\n        <div>\n            <p>Sounds good—let's lock 2pm Seoul time.</p>\n            <div data-pim-role=\"quote-boundary\"></div>\n            <hr>\n            <div data-pim-role=\"quote-header\">\n                <b>From:</b> Marcus Vance &lt;marcus@acme.io&gt;<br>\n                <b>Sent:</b> Monday, December 21, 2026 8:00 AM<br>\n                <b>Subject:</b> Kernel panic trace\n            </div>\n            <div>\n                <p>Can we sync at 2pm?</p>\n                <blockquote data-pim-role=\"quote\"><p>Earlier trace attached.</p></blockquote>\n            </div>\n        </div>\n    "
+}

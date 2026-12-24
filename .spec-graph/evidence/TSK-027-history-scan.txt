@@ -1,0 +1,14 @@
+$ cargo test -p pim-updater --test public_repo_hygiene
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+     Running tests/public_repo_hygiene.rs (target/debug/build/pim-updater/1ada4bdc60177425/out/public_repo_hygiene-1ada4bdc60177425)
+
+running 6 tests
+test every_kind_of_leak_is_recognized ... ok
+test workflow_supply_chain_guard_catches_every_forbidden_pattern ... ok
+test no_private_key_or_certificate_is_tracked ... ok
+test github_workflows_enforce_strict_secret_isolation_and_action_pinning ... ok
+test no_tracked_file_leaks_an_identity_a_local_path_or_an_abandoned_design ... ok
+test git_history_reachable_from_head_has_no_leaked_secrets_paths_or_identities ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+

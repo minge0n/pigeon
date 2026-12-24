@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-036"
+type = "test"
+title = "Updater Key Activation, Key-Match & Hardened-Runtime Packaging Suite"
+description = "cargo test -p pim-updater (default-key fallback, real-key round trip) plus scripted checks: the packaged Info.plist key, the mismatch failure of package-update-release.sh, the mode of the key file, the tracked-file and history scan for key material, and codesign -d --verbose flags."
+status = "active"
+created_at = 2026-12-24T17:15:47+09:00
+updated_at = 2026-12-24T17:15:47+09:00
+
+[metadata]
+command = "cargo test -p pim-updater && ./scripts/package-macos-app.sh"
+paths = ["crates/pim-updater/tests/update_flow.rs", "crates/pim-updater/tests/release_signer.rs"]
+
+[[relations]]
+to = "ACT-036"
+type = "verifies"
+
+[[relations]]
+to = "API-044"
+type = "verifies"

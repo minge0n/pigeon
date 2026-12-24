@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-006"
+type = "risk"
+title = "SQLite Nullable recurrence_id_ms Duplicate Master Events & Main-Thread Stutter"
+description = "SQLite treats NULL != NULL in composite UNIQUE constraints allowing duplicate master recurring events, and blocking SQLite/network work on GPUI main thread drops below 120 Hz."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T03:13:46+09:00

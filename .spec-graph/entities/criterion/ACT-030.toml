@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-030"
+type = "criterion"
+title = "cx.on_open_urls Routes mailto: URLs to ComposeRequest::Mailto at Launch and While Running"
+description = "#[gpui::test]s: delivering 'mailto:a@example.com,b@example.com?cc=c@example.com&subject=Hi%20there&body=Line1%0ALine2' through the open-URLs handler opens one composer with those fields; a URL received before the workspace window exists is queued and opened once it does; malformed and non-mailto URLs are ignored without a crash; the handler is registered before the app runs; no window takes focus in background-QA mode."
+status = "active"
+created_at = 2026-12-24T17:15:46+09:00
+updated_at = 2026-12-24T17:15:46+09:00

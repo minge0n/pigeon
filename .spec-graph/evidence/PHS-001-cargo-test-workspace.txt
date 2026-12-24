@@ -1,0 +1,213 @@
+   Compiling pim-store v0.1.0 (<repo>/crates/pim-store)
+   Compiling pim-connector v0.1.0 (<repo>/crates/pim-connector)
+   Compiling pim-ui v0.1.0 (<repo>/crates/pim-ui)
+   Compiling gpui-mail v0.1.0 (<repo>/crates/gpui-mail)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.41s
+     Running unittests src/main.rs (target/debug/build/gpui-mail/09d192a92a50de41/out/gpui_mail-09d192a92a50de41)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/pim-connector/cf5feaf7f0cd6627/out/pim_connector-cf5feaf7f0cd6627)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/coordinator_tests.rs (target/debug/build/pim-connector/53f1da22bb280d3b/out/coordinator_tests-53f1da22bb280d3b)
+
+running 4 tests
+test coordinator_config_uses_canonical_15s_60s_180s_adaptive_polling_and_backoff_bounds ... ok
+test coordinator_rolls_back_optimistic_mutation_and_emits_event_on_permanent_failure ... ok
+test coordinator_syncs_fake_driver_and_drains_coalesced_outbox_with_dirty_events ... ok
+test coordinator_recovers_from_rate_limited_429_retry_after_backoff ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/gmail_tests.rs (target/debug/build/pim-connector/244e444eba059ab8/out/gmail_tests-244e444eba059ab8)
+
+running 11 tests
+test send_message_checks_rfc822msgid_to_prevent_duplicate_send_and_sends_when_absent ... ok
+test http_429_retry_after_header_returns_rate_limited_with_exact_backoff_ms ... ok
+test list_collections_maps_gmail_system_and_user_labels ... ok
+test apply_mutation_executes_atomic_threads_modify_mark_done_and_reopen ... ok
+test fetch_attachment_and_remote_search_work_over_gmail_rest_v1 ... ok
+test send_message_uploads_raw_base64url_when_rfc822msgid_probe_is_empty ... ok
+test gmail_client_refreshes_token_once_on_401_and_retries_request ... ok
+test apply_mutation_handles_read_star_and_trash_untrash_endpoints ... ok
+test history_list_paginates_and_coalesces_label_only_edits_with_zero_body_fetches ... ok
+test bootstrap_sync_sets_active_and_done_triage_flags_and_records_history_id ... ok
+test expired_history_404_reconciles_labels_non_destructively_and_preserves_cached_bodies ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/oauth_tests.rs (target/debug/build/pim-connector/a7eaabf9a2a2b0f8/out/oauth_tests-a7eaabf9a2a2b0f8)
+
+running 5 tests
+test valid_vault_token_returns_without_refresh_post_and_caches_subsequent_calls ... ok
+test mismatched_state_is_rejected_as_csrf_without_token_exchange ... ok
+test token_within_60s_expiry_skew_refreshes_proactively ... ok
+test pkce_s256_loopback_round_trip_exchanges_code_with_verifier_and_secret ... ok
+test ten_concurrent_expired_token_requests_issue_exactly_one_refresh_and_persist_rotation ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running unittests src/lib.rs (target/debug/build/pim-core/c757e3f98ea6d0b1/out/pim_core-c757e3f98ea6d0b1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/email_ast_tests.rs (target/debug/build/pim-core/dcfe80bb2e4771f4/out/email_ast_tests-dcfe80bb2e4771f4)
+
+running 8 tests
+test hostile_xss_mso_and_trackers_are_stripped ... ok
+test malformed_html_and_plain_text_fallback_never_panic ... ok
+test complex_multi_column_marketing_email_triggers_webview_fallback ... ok
+test personal_gmail_reply_splits_quote_and_signature ... ok
+test dev_transactional_github_alert_unwraps_wrapper_table_and_preserves_code_and_cta ... ok
+test cid_and_remote_images_and_calendar_banner_are_tracked ... ok
+test outlook_nested_reply_chain_collapses_history ... ok
+test simple_single_column_newsletter_renders_natively ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/mime_tests.rs (target/debug/build/pim-core/9150a6269f03f8ac/out/mime_tests-9150a6269f03f8ac)
+
+running 2 tests
+test parses_multipart_message_with_cid_map_nfc_attachment_and_ics_invite ... ok
+test builds_and_round_trips_rfc5322_message_with_inline_attachment_and_imip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/model_tests.rs (target/debug/build/pim-core/6e9383c0303d438d/out/model_tests-6e9383c0303d438d)
+
+running 7 tests
+test sql_and_ical_enum_string_round_trips ... ok
+test inbox_filter_mode_cycles_active_done_inline ... ok
+test thread_summary_active_state_excludes_snoozed_threads ... ok
+test nfc_filename_normalization_converts_macos_nfd_and_sanitizes_separators ... ok
+test subject_and_message_id_normalization ... ok
+test uuidv7_ids_parse_display_and_serialize_transparently ... ok
+test calendar_event_outbox_and_dirty_event_serialize_round_trip ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/text_buffer_tests.rs (target/debug/build/pim-core/af225c2f94dd1307/out/text_buffer_tests-af225c2f94dd1307)
+
+running 6 tests
+test utf16_utf8_conversions_handle_hangul_and_surrogate_pair_emoji ... ok
+test commit_preedit_is_idempotent_and_prevents_double_insertion ... ok
+test hangul_two_set_composition_and_backspace_guard ... ok
+test grapheme_movement_and_deletion_respect_emoji_clusters ... ok
+test proptest_utf16_utf8_round_trip_never_splits_char_boundaries ... ok
+test proptest_text_buffer_arbitrary_ime_sequences_preserve_all_invariants ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running unittests src/lib.rs (target/debug/build/pim-store/571add097bec8132/out/pim_store-571add097bec8132)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/blobs_and_keychain.rs (target/debug/build/pim-store/8c469228cf247a0b/out/blobs_and_keychain-8c469228cf247a0b)
+
+running 3 tests
+test memory_and_keyring_core_vaults_round_trip_and_redact_debug ... ok
+test zstd_eml_blob_round_trips_and_verifies_sha256 ... ok
+test rendered_ast_html_ics_and_nfc_attachment_round_trip ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/concurrency_and_benchmarks.rs (target/debug/build/pim-store/b715cd67982392c6/out/concurrency_and_benchmarks-b715cd67982392c6)
+
+running 2 tests
+test multithreaded_wal_concurrency_stress_has_zero_sqlite_busy_errors ... ok
+test fifty_thousand_threads_and_thirty_thousand_occurrences_stay_sub_millisecond_indexed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.73s
+
+     Running tests/mail_and_cal_queries.rs (target/debug/build/pim-store/f5b87d01039669bf/out/mail_and_cal_queries-f5b87d01039669bf)
+
+running 4 tests
+test calendar_bounded_short_span_union_long_span_uses_indexes_and_finds_conflicts ... ok
+test sender_preferences_and_contacts_frecency_rank_accurately ... ok
+test structured_search_parser_and_fts5_executor_handle_chips_and_hangul ... ok
+test all_six_active_done_inline_queries_hit_partial_indexes_without_temp_btree ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/outbox_and_shadowing.rs (target/debug/build/pim-store/4dbd2e7cd2463787/out/outbox_and_shadowing-4dbd2e7cd2463787)
+
+running 6 tests
+test calendar_rsvp_outbox_shadows_stale_calendar_sync ... ok
+test rollback_restores_undo_snapshot_and_broadcasts_dirty_event ... ok
+test rapid_active_done_active_toggles_coalesce_in_place ... ok
+test star_unread_trash_mute_and_retry_backoff_respect_schedule ... ok
+test undo_send_hold_cancel_flush_and_snooze_wake_work_end_to_end ... ok
+test outbox_mutation_seq_shadows_stale_remote_sync_deltas ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/schema_and_plans.rs (target/debug/build/pim-store/c4208654e23b807d/out/schema_and_plans-c4208654e23b807d)
+
+running 4 tests
+test rejects_unsupported_future_schema_version ... ok
+test dual_partial_unique_indexes_prevent_duplicate_master_and_allow_distinct_exceptions ... ok
+test fts5_contentless_delete_handles_insert_rehydrate_hangul_and_cascade_delete ... ok
+test migrates_exact_18_tables_29_indexes_and_1_trigger ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/build/pim-ui/52446c1ad134f923/out/pim_ui-52446c1ad134f923)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/e2e_phase1.rs (target/debug/build/pim-ui/67aabf016a4c1345/out/e2e_phase1-67aabf016a4c1345)
+
+running 1 test
+test phase1_vertical_slice_gmail_sqlite_ui_and_outbox_roundtrip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/ui_tests.rs (target/debug/build/pim-ui/d8235f81c6847f8f/out/ui_tests-d8235f81c6847f8f)
+
+running 7 tests
+test bridge_abort_on_drop_cancels_tokio_task_and_coalesces_dirty_events ... ok
+test hangul_utf16_surrogate_pair_and_blur_commit ... ok
+test reader_email_ast_collapsed_quote_and_remote_image_controls ... ok
+test outlook_4pane_toggles_and_command_palette ... ok
+test hangul_ime_preedit_and_shortcut_isolation ... ok
+test triage_shortcuts_pin_star_read_trash_and_focus_handoff ... ok
+test inbox_active_done_inline_optimistic_triage_undo_and_rollback ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+   Doc-tests pim_connector
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pim_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pim_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pim_ui
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

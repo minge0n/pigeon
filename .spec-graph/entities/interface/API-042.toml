@@ -1,0 +1,35 @@
+schema = 1
+id = "API-042"
+type = "interface"
+title = "Snooze Custom Date/Time Picker & Undo Send Delay Preference (Settings -> General)"
+description = "pim-ui::snooze adds a custom entry that opens the Noon DatePickerPanel / TimePickerPanel; pim-ui::{settings, preferences} add the Undo Send delay to the General tab and to Preferences; pim-ui::composer reads it for the PendingHold duration that pim-core::model currently defaults to 10 seconds (undo_send_delay_secs)."
+status = "active"
+created_at = 2026-12-24T17:15:47+09:00
+updated_at = 2026-12-24T22:45:00+09:00
+
+[metadata]
+paths = ["crates/pim-ui/src/snooze.rs", "crates/pim-ui/src/settings.rs", "crates/pim-ui/src/preferences.rs", "crates/pim-ui/src/composer.rs", "crates/pim-core/src/model.rs", "crates/pim-ui/src/snooze_schedule.rs", "crates/noon/src/domain/pickers.rs", "crates/noon/src/components/scroll_container.rs", "crates/noon/src/components/segmented.rs", "crates/noon/src/components/switch.rs"]
+
+[[relations]]
+to = "API-006"
+type = "depends_on"
+
+[[relations]]
+to = "API-018"
+type = "depends_on"
+
+[[relations]]
+to = "API-020"
+type = "depends_on"
+
+[[relations]]
+to = "API-023"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-034"
+type = "implements"
+
+[[relations]]
+to = "STT-002"
+type = "triggers"

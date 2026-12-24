@@ -1,0 +1,16 @@
+schema = 1
+id = "PHS-008"
+type = "phase"
+title = "Phase 8 — Google Calendar Desktop Loopback PKCE OAuth2 & CalDAV v2"
+description = "Connect Google Calendar via RFC 8252 desktop loopback PKCE OAuth2 without a backend server, using the Sensitive calendar scope only and an auto-refreshing Bearer CalDAV v2 transport backed by macOS Keychain storage."
+status = "draft"
+created_at = 2026-12-24T23:15:00+09:00
+updated_at = 2026-12-24T23:15:00+09:00
+
+[metadata]
+goal = "Google Calendar accounts authenticate via ephemeral 127.0.0.1 loopback PKCE OAuth2 with zero backend server and zero Gmail Restricted scopes, store per-account OAuth tokens in CredentialVault, auto-refresh expired Bearer tokens on CalDAV v2 requests with single-flight deduplication, and handle apidata.googleusercontent.com discovery cleanly."
+order = 8.0
+
+[[relations]]
+to = "PLN-002"
+type = "belongs_to"

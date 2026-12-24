@@ -1,0 +1,518 @@
+mod support;
+
+use std::time::Duration;
+
+use imap_codec::imap_types::core::{Tag, Vec1};
+use imap_codec::imap_types::extensions::uidplus::{UidElement, UidSet};
+use imap_codec::imap_types::response::{Code, Status};
+use imap_next::client::{
+    Client as ImapNextClient, Event as ImapEvent, Options as ImapClientOptions,
+};
+use pim_connector::imap_smtp::{
+    ImapServerCapabilities, ListedMailbox, PersonalNamespace, SansIoClientDriver, SentDedupTracker,
+    SyncTier, build_condstore_fetch_command, build_idle_command, build_select_command,
+    decode_mailbox_name, describe_folders, encode_mailbox_name, expand_uid_set,
+    extract_select_data, extract_status_copyuid, pre_seeded_auto_save_behavior,
+};
+use pim_core::model::{
+    AutoSaveSentBehavior, EmailAddress, ImapFolderCursor, OutboxOp, OutboxStatus, SystemRole,
+};
+use pim_store::{DraftSaveRequest, FolderScope};
+use support::imap_server::{MailServer, ServerOptions, SyncSupport};
+use support::{Client, ME, Mail, eventually, imap_config, mail, quiet_config};
+
+// ---------------------------------------------------------------------------
+// 1. Socket-Free Sans-I/O imap-codec / imap-next State-Machine Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sans_io_qresync_select_parses_vanished_earlier_and_highest_modseq() {
+    let caps = ImapServerCapabilities {
+        imap4rev1: true,
+        condstore: true,
+        qresync: true,
+        enable: true,
+        ..Default::default()
+    };
+
+    let cursor = ImapFolderCursor {
+        uid_validity: 42,
+        uid_next: 100,
+        highest_modseq: Some(9001),
+        min_synced_uid: Some(1),
+    };
+    assert_eq!(caps.select_sync_tier(Some(&cursor)), SyncTier::QResync);
+
+    let mut driver = SansIoClientDriver::new(ImapNextClient::new(ImapClientOptions::default()));
+    driver.feed_bytes(
+        b"* OK [CAPABILITY IMAP4rev1 CONDSTORE QRESYNC ENABLE IDLE MOVE UIDPLUS] ready\r\n",
+    );
+    let ev = driver.next_event().expect("greeting");
+    assert!(matches!(ev, ImapEvent::GreetingReceived { .. }));
+
+    let cmd = build_select_command("INBOX", SyncTier::QResync, Some(&cursor)).expect("select cmd");
+    let wire = driver.send_command_and_drain(cmd);
+    let wire_str = String::from_utf8_lossy(&wire);
+    assert!(
+        wire_str.contains("QRESYNC (42 9001)"),
+        "expected QRESYNC select wire bytes, got: {wire_str}"
+    );
+
+    driver.feed_bytes(
+        b"* 3 EXISTS\r\n\
+          * OK [UIDVALIDITY 42] ok\r\n\
+          * OK [UIDNEXT 105] ok\r\n\
+          * OK [HIGHESTMODSEQ 9055] ok\r\n\
+          * VANISHED (EARLIER) 10:12,15\r\n\
+          A1 OK [READ-WRITE] SELECT completed\r\n",
+    );
+
+    let mut meta = pim_connector::imap_smtp::SelectMetadata::default();
+    let mut saw_ok = false;
+    while let Some(event) = driver.next_event() {
+        match event {
+            ImapEvent::DataReceived { data } => extract_select_data(&data, &mut meta),
+            ImapEvent::StatusReceived { status } => {
+                if let Status::Untagged(body) = &status {
+                    if let Some(code) = &body.code {
+                        meta.apply_code(code);
+                    }
+                } else if matches!(status, Status::Tagged(_)) {
+                    saw_ok = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_ok);
+    assert_eq!(meta.uid_validity, Some(42));
+    assert_eq!(meta.uid_next, Some(105));
+    assert_eq!(meta.highest_modseq, Some(9055));
+    assert_eq!(meta.vanished, [(10, 12), (15, 15)]);
+}
+
+#[test]
+fn sans_io_condstore_and_basic_uid_fallback_cascade() {
+    let cursor = ImapFolderCursor {
+        uid_validity: 7,
+        uid_next: 50,
+        highest_modseq: Some(333),
+        min_synced_uid: Some(1),
+    };
+
+    let condstore_caps = ImapServerCapabilities {
+        imap4rev1: true,
+        condstore: true,
+        qresync: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        condstore_caps.select_sync_tier(Some(&cursor)),
+        SyncTier::CondStore
+    );
+
+    let mut driver = SansIoClientDriver::new(ImapNextClient::new(ImapClientOptions::default()));
+    driver.feed_bytes(b"* OK ready\r\n");
+    let _ = driver.next_event();
+
+    let sel_wire = driver.send_command_and_drain(
+        build_select_command("INBOX", SyncTier::CondStore, Some(&cursor)).expect("select"),
+    );
+    assert!(String::from_utf8_lossy(&sel_wire).contains("(CONDSTORE)"));
+
+    let fetch_wire =
+        driver.send_command_and_drain(build_condstore_fetch_command(333).expect("condstore fetch"));
+    assert!(String::from_utf8_lossy(&fetch_wire).contains("CHANGEDSINCE 333"));
+
+    let basic_caps = ImapServerCapabilities {
+        imap4rev1: true,
+        condstore: false,
+        qresync: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        basic_caps.select_sync_tier(Some(&cursor)),
+        SyncTier::BasicUidWindow
+    );
+}
+
+#[test]
+fn sans_io_idle_accept_and_done_cancellation_roundtrip() {
+    let mut driver = SansIoClientDriver::new(ImapNextClient::new(ImapClientOptions::default()));
+    driver.feed_bytes(b"* OK ready\r\n");
+    let _ = driver.next_event();
+
+    let idle_wire = driver.send_command_and_drain(build_idle_command());
+    assert!(String::from_utf8_lossy(&idle_wire).contains("IDLE\r\n"));
+
+    driver.feed_bytes(b"+ idling\r\n");
+    let mut accepted = false;
+    while let Some(ev) = driver.next_event() {
+        if matches!(ev, ImapEvent::IdleAccepted { .. }) {
+            accepted = true;
+            break;
+        }
+    }
+    assert!(accepted, "server continuation must enter IDLE state");
+
+    let done_wire = driver.cancel_idle_and_drain();
+    assert_eq!(done_wire, b"DONE\r\n");
+
+    driver.feed_bytes(b"A1 OK IDLE terminated\r\n");
+    let mut saw_done_ok = false;
+    while let Some(ev) = driver.next_event() {
+        if matches!(
+            ev,
+            ImapEvent::StatusReceived {
+                status: Status::Tagged(_)
+            }
+        ) {
+            saw_done_ok = true;
+            break;
+        }
+    }
+    assert!(saw_done_ok);
+}
+
+#[test]
+fn sans_io_copyuid_expansion() {
+    let src = UidSet(
+        Vec1::try_from(vec![UidElement::Range(
+            std::num::NonZeroU32::new(10).unwrap(),
+            std::num::NonZeroU32::new(12).unwrap(),
+        )])
+        .unwrap(),
+    );
+    let dst = UidSet(
+        Vec1::try_from(vec![UidElement::Range(
+            std::num::NonZeroU32::new(100).unwrap(),
+            std::num::NonZeroU32::new(102).unwrap(),
+        )])
+        .unwrap(),
+    );
+    let code = Code::CopyUid {
+        uid_validity: std::num::NonZeroU32::new(77).unwrap(),
+        source: src,
+        destination: dst,
+    };
+    let status = Status::ok(Some(Tag::try_from("A1").unwrap()), Some(code), "Moved").unwrap();
+    let parsed = extract_status_copyuid(&status).expect("copyuid");
+    assert_eq!(parsed.uid_validity, 77);
+    assert_eq!(parsed.pairs(), vec![(10, 100), (11, 101), (12, 102)]);
+    assert_eq!(expand_uid_set(&parsed.source_uids), vec![10, 11, 12]);
+}
+
+#[test]
+fn sent_dedup_tracker_pre_seeded_hosts_two_miss_lock_and_120s_self_healing() {
+    assert_eq!(
+        pre_seeded_auto_save_behavior("smtp.gmail.com"),
+        AutoSaveSentBehavior::KnownAutoSaves
+    );
+    assert_eq!(
+        pre_seeded_auto_save_behavior("smtp.office365.com"),
+        AutoSaveSentBehavior::KnownAutoSaves
+    );
+    assert_eq!(
+        pre_seeded_auto_save_behavior("smtp.fastmail.com"),
+        AutoSaveSentBehavior::KnownAutoSaves
+    );
+    assert_eq!(
+        pre_seeded_auto_save_behavior("smtp.mail.me.com"),
+        AutoSaveSentBehavior::KnownAutoSaves
+    );
+    assert_eq!(
+        pre_seeded_auto_save_behavior("mail.selfhosted.example"),
+        AutoSaveSentBehavior::Unknown
+    );
+
+    let mut tracker =
+        SentDedupTracker::for_smtp_host("mail.selfhosted.example", Duration::from_secs(120));
+    assert_eq!(tracker.behavior(), AutoSaveSentBehavior::Unknown);
+
+    // 1st probe miss must NOT lock KnownRequiresAppend yet!
+    tracker.record_probe_missed();
+    assert_eq!(tracker.behavior(), AutoSaveSentBehavior::Unknown);
+
+    let now = tokio::time::Instant::now();
+    tracker.record_client_append("<m1@self.example>", 501, now);
+
+    // Delayed server auto-save arrives within 120s -> self-heals & expunges 501!
+    let to_expunge = tracker.evaluate_self_healing_duplicates(
+        &[("<m1@self.example>".to_string(), vec![501, 502])],
+        now + Duration::from_secs(30),
+    );
+    assert_eq!(to_expunge, vec![501]);
+    assert_eq!(tracker.behavior(), AutoSaveSentBehavior::KnownAutoSaves);
+
+    // Separate tracker experiencing 2 consecutive misses locks KnownRequiresAppend:
+    let mut tracker2 =
+        SentDedupTracker::for_smtp_host("mail.dovecot.local", Duration::from_secs(120));
+    tracker2.record_probe_missed();
+    assert_eq!(tracker2.behavior(), AutoSaveSentBehavior::Unknown);
+    tracker2.record_probe_missed();
+    assert_eq!(
+        tracker2.behavior(),
+        AutoSaveSentBehavior::KnownRequiresAppend
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Folder names and roles
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mailbox_names_convert_between_the_wire_and_readable_text() {
+    for (wire, name) in [
+        ("INBOX", "INBOX"),
+        ("&vPSwuNO4ycDVaA-", "보낸편지함"),
+        ("&1QS4XMgd0rg- 2026", "프로젝트 2026"),
+        ("R&-D", "R&D"),
+        ("Entw&APw-rfe", "Entwürfe"),
+        ("&2D3eAA-", "😀"),
+        ("&,ww-&-", "，&"),
+    ] {
+        assert_eq!(decode_mailbox_name(wire), name, "{wire}");
+    }
+    for name in ["보낸편지함", "R&D 연구/개발", "Entwürfe", "😀 fun", "plain"] {
+        assert_eq!(decode_mailbox_name(&encode_mailbox_name(name)), name);
+    }
+    assert_eq!(encode_mailbox_name("보낸편지함"), "&vPSwuNO4ycDVaA-");
+    for broken in ["R&D", "&!!-", "&AA-"] {
+        assert_eq!(decode_mailbox_name(broken), broken, "shown as it is");
+    }
+}
+
+fn listed(wire_name: &str, special_use: Option<SystemRole>) -> ListedMailbox {
+    ListedMailbox {
+        wire_name: wire_name.to_string(),
+        delimiter: Some('/'),
+        special_use,
+        is_selectable: true,
+    }
+}
+
+#[test]
+fn each_role_goes_to_one_folder_and_special_use_decides_first() {
+    let mut gmail = vec![
+        listed("INBOX", None),
+        listed("[Gmail]", None),
+        listed("[Gmail]/전체보관함", Some(SystemRole::AllMail)),
+        listed("[Gmail]/스팸함", None),
+        listed("Trash", None),
+        listed("[Gmail]/휴지통", Some(SystemRole::Trash)),
+        listed("Work/Archive", None),
+        listed("Sent Items", None),
+        listed("Sent", None),
+    ];
+    gmail[1].is_selectable = false;
+    let roles: Vec<(String, Option<SystemRole>)> =
+        describe_folders(&gmail, &PersonalNamespace::default())
+            .into_iter()
+            .map(|folder| (folder.remote_id, folder.system_role))
+            .collect();
+    let expected = [
+        ("INBOX", Some(SystemRole::Inbox)),
+        ("[Gmail]/전체보관함", Some(SystemRole::AllMail)),
+        ("[Gmail]/스팸함", Some(SystemRole::Spam)),
+        ("Trash", None),
+        ("[Gmail]/휴지통", Some(SystemRole::Trash)),
+        ("Work/Archive", None),
+        ("Sent Items", None),
+        ("Sent", Some(SystemRole::Sent)),
+    ]
+    .map(|(name, role)| (name.to_string(), role));
+    assert_eq!(roles, expected);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sending and drafts, through the coordinator
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_message_is_sent_once_even_when_filing_its_copy_has_to_wait() {
+    let server = MailServer::start().await;
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+    server.refuse_with("APPEND", "[UNAVAILABLE] try later", 8);
+    client.queue_send("once", "Once");
+    client.handle.flush_outbox().await.expect("flush");
+    let waiting = eventually("the copy to wait", || {
+        client
+            .store
+            .list_pending_mail_outbox(client.account_id)
+            .expect("outbox")
+            .pop()
+            .filter(|change| change.status == OutboxStatus::Paused)
+    })
+    .await;
+    assert!(matches!(
+        waiting.op,
+        OutboxOp::SendMessage {
+            smtp_transmitted: true,
+            ..
+        }
+    ));
+
+    client.outbox_empties().await;
+    assert_eq!(server.sent().len(), 1);
+    assert_eq!(server.count("Sent"), 1);
+    assert_eq!(client.failed_changes(), 0);
+    client.sync_ok().await;
+    assert_eq!(
+        client.message_count(),
+        1,
+        "the copy in Sent is this message"
+    );
+    assert_eq!(server.body_fetches(), 0);
+}
+
+#[tokio::test]
+async fn a_sent_message_does_not_come_back_when_its_copy_is_refused() {
+    let server = MailServer::start().await;
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+    server.refuse("APPEND", 1);
+    client.queue_send("over-quota", "Over quota");
+    client.flush().await;
+    assert_eq!(server.sent().len(), 1);
+    assert_eq!(client.failed_changes(), 0);
+    assert_eq!(
+        client.in_folder(FolderScope::Role(SystemRole::Sent)).len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sent_holds_one_copy_whoever_saves_it() {
+    // The server saves its own copy, shortly after the first look.
+    let server = MailServer::start_with(ServerOptions {
+        saves_sent_after: Some(Duration::from_millis(30)),
+        ..ServerOptions::default()
+    })
+    .await;
+    let mut config = imap_config(&server);
+    config.auto_save_sent_override = None;
+    config.sent_probe_delays = [Duration::from_millis(60); 3];
+    let client = Client::connect_with(config.clone(), quiet_config());
+    client.sync_ok().await;
+    client.queue_send("saved", "Saved by the server");
+    client.flush().await;
+    assert_eq!(server.count("Sent"), 1);
+    assert_eq!(server.commands("APPEND"), 0);
+
+    // The server saves its own copy long after Pigeon gave up waiting for it.
+    let server = MailServer::start().await;
+    let mut config = imap_config(&server);
+    config.auto_save_sent_override = None;
+    let client = Client::connect_with(config, quiet_config());
+    client.sync_ok().await;
+    client.queue_send("late", "Saved late");
+    client.flush().await;
+    let own_copy = server.uids("Sent");
+    assert_eq!(own_copy.len(), 1);
+    let raw = server.raw("Sent", own_copy[0]);
+    let late_copy = server.deliver("Sent", raw);
+    client.sync_ok().await;
+    assert_eq!(server.uids("Sent"), [late_copy]);
+    client.sync_ok().await;
+    assert_eq!(client.message_count(), 1);
+}
+
+fn draft_request(client: &Client, text: &str) -> DraftSaveRequest {
+    let raw = Mail {
+        id: "draft",
+        subject: "Draft",
+        body: text,
+        from: ME,
+        ..Mail::default()
+    }
+    .build();
+    let blob = client
+        .store
+        .blobs()
+        .write_raw_eml(client.account_id, &raw)
+        .expect("store draft");
+    DraftSaveRequest {
+        account_id: client.account_id,
+        draft_message_id: None,
+        thread_id: None,
+        remote_draft_id: None,
+        from: EmailAddress::new(None::<String>, ME),
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "Draft".to_string(),
+        snippet: text.to_string(),
+        raw_eml_relpath: blob.relpath,
+        now: chrono::Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn a_draft_has_one_version_here_and_on_the_server() {
+    let old_server = ServerOptions {
+        sync: SyncSupport::PlainUids,
+        has_uidplus: false,
+        ..ServerOptions::default()
+    };
+    for options in [ServerOptions::default(), old_server] {
+        let server = MailServer::start_with(options).await;
+        let client = Client::connect(&server);
+        client.sync_ok().await;
+        let saved = client
+            .store
+            .save_draft(draft_request(&client, "first words"))
+            .expect("save draft");
+        client.flush().await;
+        client
+            .store
+            .save_draft(DraftSaveRequest {
+                draft_message_id: Some(saved.draft_message_id),
+                ..draft_request(&client, "second thoughts")
+            })
+            .expect("save draft again");
+        client.flush().await;
+        assert_eq!(server.live_count("Drafts"), 1);
+        client.sync_ok().await;
+        assert_eq!(client.message_count(), 1);
+
+        client
+            .store
+            .delete_draft(client.account_id, saved.draft_message_id, None)
+            .expect("delete draft");
+        client.flush().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Drafts"), 0);
+        assert_eq!(client.message_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_draft_edited_on_another_device_shows_its_new_text() {
+    let server = MailServer::start().await;
+    let version = |text| {
+        Mail {
+            id: "shared-draft",
+            subject: "Shared draft",
+            body: text,
+            from: ME,
+            ..Mail::default()
+        }
+        .build()
+    };
+    let old = server.deliver_with_flags("Drafts", version("old text"), &["\\Draft"]);
+    server.deliver("INBOX", mail("other", "Other"));
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+    server.expunge("Drafts", old);
+    server.deliver_with_flags("Drafts", version("new text"), &["\\Draft"]);
+    client.sync_ok().await;
+
+    let drafts = client.in_folder(FolderScope::Role(SystemRole::Drafts));
+    assert_eq!(drafts.len(), 1);
+    let detail = client.detail(drafts[0].id);
+    assert_eq!(detail.messages.len(), 1);
+    assert!(detail.messages[0].plain_search_text.contains("new text"));
+}

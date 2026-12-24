@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-074"
+type = "requirement"
+title = "Public Git History Scrub & History Leak-Scan Enforcement"
+description = "Ensure the public main branch history reachable from HEAD contains zero commits, diffs, or blobs leaking local home paths, legacy organization identifiers outside allowed migration paths, Apple team IDs or certificate fingerprints, Google OAuth client IDs or client secrets, or private key headers, and enforce this invariant with an automated git-history scan test before public release."
+status = "active"
+created_at = 2026-12-25T00:35:00+09:00
+updated_at = 2026-12-25T00:35:00+09:00
+
+[metadata]
+source = "Fable Round-2 audit P1 blocker: pre-scrub development commits reachable from HEAD still contained redacted paths, identifiers, and certificates"
+
+[[relations]]
+to = "ACT-074"
+type = "has_criterion"

@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-021"
+type = "test"
+title = "AccountCoordinator IDLE Push, STATUS Polling & Reconnect Suite"
+description = "cargo test -p pim-connector --test coordinator_tests: IDLE-driven delivery latency, the server-side command log during idle (no LOGIN / LIST / SELECT churn), reconnect after drop and after a simulated wake, interval change on set_power_focus, and the no-IDLE fallback."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test coordinator_tests"
+paths = ["crates/pim-connector/tests/coordinator_tests.rs", "crates/pim-connector/tests/imap_smtp_tests.rs", "crates/pim-connector/tests/support/mod.rs", "crates/pim-connector/tests/support/imap_server.rs"]
+
+[[relations]]
+to = "ACT-021"
+type = "verifies"
+
+[[relations]]
+to = "API-029"
+type = "verifies"
+
+[[relations]]
+to = "STT-003"
+type = "verifies"

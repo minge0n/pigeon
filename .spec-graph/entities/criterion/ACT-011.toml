@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-011"
+type = "criterion"
+title = "Lossless libdav 0.12 CalDAV Sync & RFC 5546 (SEQUENCE, DTSTAMP) Dual-Path iTIP/iMIP RSVP"
+description = "libdav 0.12 sync-collection and CTag/ETag fallback preserve unknown X-*/VALARM fields across ETag PUT; inbound REPLY enforces RFC 5546 (SEQUENCE, DTSTAMP) ordering (accepting same-SEQUENCE newer-DTSTAMP updates); auto-schedule servers emit 0 SMTP replies while non-auto-schedule servers emit strict attendee-stripped RFC 5546/6047 METHOD:REPLY."
+status = "active"
+created_at = 2026-12-21T03:13:47+09:00
+updated_at = 2026-12-21T03:35:16+09:00

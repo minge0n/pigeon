@@ -1,0 +1,15 @@
+schema = 1
+id = "API-071"
+type = "interface"
+title = "Release Profile, Packaging Script, Third-Party License Notices & Release Docs"
+description = "Workspace Cargo.toml [profile.release], scripts/package-macos-app.sh (--locked + --remap-path-prefix RUSTFLAGS + shellcheck-clean), THIRD_PARTY_NOTICES.md (verbatim binary redistribution license texts), README.md, and docs/02-connector-and-architecture.md."
+status = "active"
+created_at = 2026-12-24T23:35:00+09:00
+updated_at = 2026-12-24T23:35:00+09:00
+
+[metadata]
+paths = ["Cargo.toml", "scripts/package-macos-app.sh", "THIRD_PARTY_NOTICES.md", "README.md", "docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "REQ-071"
+type = "implements"

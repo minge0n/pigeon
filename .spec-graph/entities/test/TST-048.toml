@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-048"
+type = "test"
+title = "DMG Packaging, Dual-Artifact Alpha Publishing & Notarization API Key Suite"
+description = "cargo test -p pim-updater --test release_signer: headless UDZO .dmg creation alongside .zip and latest.json (verified via hdiutil imageinfo without mounting in Finder, latest.json url targeting .zip), publish-alpha-release.sh uploading .dmg + .zip before latest.json and pruning superseded .dmg and .zip assets, and scripts/notarize-macos.sh + release.yml alpha-secrets credential resolution for App Store Connect API Key and Apple ID fallback. Plus local alpha packaging run and full ./scripts/check.sh gate."
+status = "active"
+created_at = 2026-12-24T22:00:00+09:00
+updated_at = 2026-12-24T22:00:00+09:00
+
+[metadata]
+command = "cargo test -p pim-updater --test release_signer"
+paths = ["crates/pim-updater/tests/release_signer.rs", "scripts/notarize-macos.sh", "scripts/package-update-release.sh", "scripts/publish-alpha-release.sh", ".github/workflows/release.yml"]
+
+[[relations]]
+to = "ACT-048"
+type = "verifies"
+
+[[relations]]
+to = "API-056"
+type = "verifies"

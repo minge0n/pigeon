@@ -1,0 +1,15 @@
+schema = 1
+id = "API-060"
+type = "interface"
+title = "InboxFilterMode::All Domain Model & SQLite Store Query"
+description = "Adds InboxFilterMode::All to pim-core::model (cycling ActiveOnly -> DoneOnly -> ActiveAndDoneInline -> All -> ActiveOnly) and implements the SQLite query in pim-store::mail_queries (and InMemoryDemoBackend in pim-ui::bridge) returning all non-trash-only, non-spam-only, non-draft-only threads ordered by is_pinned DESC, last_message_at_ms DESC, id DESC."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00
+
+[metadata]
+paths = ["crates/pim-core/src/model.rs", "crates/pim-store/src/mail_queries.rs", "crates/pim-ui/src/bridge.rs"]
+
+[[relations]]
+to = "REQ-052"
+type = "implements"

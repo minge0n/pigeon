@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-041"
+type = "criterion"
+title = "Stable Reads Only the Stable Feed; Alpha Takes the Highest Validly Signed Manifest of Both Feeds; an Installed Alpha Reports Its Exact Version"
+description = "Update-flow tests on a loopback feed drive Updater::check: Stable never requests the alpha feed. Alpha offers 1.0.1-alpha.151 over Stable 1.0.0, offers Stable 1.0.1 over 1.0.1-alpha.151, and reports up to date when neither is newer. A higher version with an invalid signature on one feed loses to a valid lower one on the other. A 404 or a network error on one feed still gives the update of the other; the check fails only when both feeds fail. A bundle whose CFBundleShortVersionString is 1.0.1-alpha.150 reports that as its version, the environment override replaces it, and an unbundled binary reports CARGO_PKG_VERSION."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00

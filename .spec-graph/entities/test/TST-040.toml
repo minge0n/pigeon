@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-040"
+type = "test"
+title = "Alpha Version, Publish Guard & Packaging Suite"
+description = "cargo test -p pim-updater --test release_signer: the version step of the packaging scripts in temporary git repositories (version bump, commit count, shallow clone, SemVer order) and the publish script against a stand-in gh, with an older, equal, newer, missing and unreadable published manifest. Plus a local alpha packaging run with an ad-hoc signature whose Info.plist, archive name and latest.json carry the alpha version. The first alpha run on GitHub is checked by hand after the owner pushes."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:00:00+09:00
+
+[metadata]
+command = "cargo test -p pim-updater --test release_signer"
+paths = ["crates/pim-updater/tests/release_signer.rs", "scripts/release-version.sh", "scripts/publish-alpha-release.sh", ".github/workflows/ci.yml", ".github/workflows/release.yml"]
+
+[[relations]]
+to = "ACT-040"
+type = "verifies"
+
+[[relations]]
+to = "API-048"
+type = "verifies"

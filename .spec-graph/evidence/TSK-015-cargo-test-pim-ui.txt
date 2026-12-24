@@ -1,0 +1,44 @@
+$ cargo test -p pim-ui --test calendar_backends --test imap_caldav_e2e
+   Compiling aws-lc-rs v1.20.0
+   Compiling rustls v0.23.49
+   Compiling pim-core v1.0.0 (<repo>/crates/pim-core)
+   Compiling rusqlite v0.44.0
+   Compiling rcgen v0.14.12
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling hyper-rustls v0.27.11
+   Compiling lettre v0.11.26
+   Compiling imap-next v0.3.4
+   Compiling reqwest v0.13.5
+   Compiling pim-connector v1.0.0 (<repo>/crates/pim-connector)
+   Compiling pim-updater v1.0.0 (<repo>/crates/pim-updater)
+   Compiling pim-ui v1.0.0 (<repo>/crates/pim-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.62s
+     Running tests/calendar_backends.rs (target/debug/build/pim-ui/ce2dd9d32d3bcab0/out/calendar_backends-ce2dd9d32d3bcab0)
+
+running 6 tests
+test a_calendar_that_becomes_read_only_takes_no_more_changes ... ok
+test an_event_that_ends_before_it_starts_is_refused ... ok
+test repeating_events_show_up_years_ahead_and_far_back ... ok
+test the_series_moves_from_a_later_occurrence_and_keeps_its_first_day ... ok
+test an_event_moves_to_another_calendar_and_back ... ok
+test one_occurrence_changes_alone_and_undo_restores_it ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/imap_caldav_e2e.rs (target/debug/build/pim-ui/72cab59d53e02b40/out/imap_caldav_e2e-72cab59d53e02b40)
+
+running 7 tests
+test scrolling_past_the_end_asks_for_older_mail ... ok
+test an_invitation_is_answered_in_the_reader_of_a_mail_only_account ... ok
+test opening_old_mail_downloads_it_and_its_attachment ... ok
+test imap_caldav_sync_archives_detects_conflicts_and_replies_over_imip ... ok
+test folder_actions_and_their_undo_reach_the_server ... ok
+test the_list_goes_on_past_500_threads ... ok
+test a_search_also_finds_mail_that_only_the_server_has ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+exit status: 0

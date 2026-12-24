@@ -1,0 +1,35 @@
+schema = 1
+id = "API-047"
+type = "interface"
+title = "pim-updater TrustPolicy: Key-Continuity Authorization (Ed25519 + SHA-256 + SemVer, codesign --verify --deep --strict, Identifier Match, Optional Team Pin)"
+description = "pim-updater::bundle::TrustPolicy stops requiring the candidate's TeamIdentifier to equal the running app's team or a PigeonTrustedTeamIDs entry. It requires codesign --verify --deep --strict, an Apple-anchored non-ad-hoc signature whenever the running app has one, and Identifier == me.mingeon.pigeon; the manifest path keeps the Ed25519, SHA-256, size and version checks. PigeonTrustedTeamIDs / PIGEON_TRUSTED_TEAM_IDS becomes the optional explicit team pin: empty accepts any Apple team, non-empty restricts updates to the listed teams. UpdaterConfig, scripts/package-macos-app.sh and the release workflow document the new meaning."
+status = "active"
+created_at = 2026-12-24T17:15:48+09:00
+updated_at = 2026-12-24T17:15:48+09:00
+
+[metadata]
+paths = ["crates/pim-updater/src/bundle.rs", "crates/pim-updater/src/updater.rs", "crates/pim-updater/src/install.rs", "crates/pim-updater/src/manifest.rs", "scripts/package-macos-app.sh", ".github/workflows/release.yml"]
+
+[[relations]]
+to = "DEC-011"
+type = "constrained_by"
+
+[[relations]]
+to = "DEC-013"
+type = "constrained_by"
+
+[[relations]]
+to = "API-017"
+type = "depends_on"
+
+[[relations]]
+to = "API-044"
+type = "depends_on"
+
+[[relations]]
+to = "API-046"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-039"
+type = "implements"

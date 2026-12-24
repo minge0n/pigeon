@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-017"
+type = "requirement"
+title = "Two-Way Multi-Folder IMAP Sync Through AccountCoordinator (Deletes, Moves & Flag Changes)"
+description = "Changes made on another device reach Pigeon through the production AccountCoordinator -> pull_delta path. The store tracks one remote binding per (message, folder) with its UID instead of one remote id per message; pull_delta receives the real per-folder known UIDs and emits MessageDeleted or folder-removal deltas for vanished UIDs and MessageFlagsChanged for \\Seen / \\Flagged changes on known UIDs; a message that sits in a second folder or that Pigeon moved is recognised and never downloaded again, including on servers without CONDSTORE. The test-only sync_with_store split is deleted."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00
+
+[metadata]
+audit = ["P0-1", "P1-12"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-010"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-017"
+type = "has_criterion"

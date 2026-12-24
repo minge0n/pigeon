@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-012"
+type = "test"
+title = "Full Workspace Test & Strict Lint Gate (scripts/check.sh) & Zero-Fork Gate Record"
+description = "./scripts/check.sh: cargo fmt --all -- --check, cargo check --example storybook -p noon, cargo clippy --workspace --all-targets -- -D warnings, the Noon House-Rules lint tests, spec-graph validate and doctor, then cargo test --workspace (including the harness = false AppKit/WebKit/CoreText targets and the Quick Look / notification mute and dedup tests). CI runs the same gates. docs/05-gpui-fork-gate-decision.md holds the audited zero-fork record."
+status = "active"
+created_at = 2026-12-21T03:13:47+09:00
+updated_at = 2026-12-24T17:15:40+09:00
+
+[metadata]
+command = "./scripts/check.sh"
+paths = ["scripts/check.sh", ".github/workflows/ci.yml", ".githooks/pre-commit"]
+
+[[relations]]
+to = "ACT-012"
+type = "verifies"
+
+[[relations]]
+to = "API-013"
+type = "verifies"
+
+[[relations]]
+to = "API-024"
+type = "verifies"

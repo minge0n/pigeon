@@ -1,0 +1,31 @@
+schema = 1
+id = "API-046"
+type = "interface"
+title = "pim-core::app_identity DEFAULT_BUNDLE_ID = me.mingeon.pigeon, Info.plist CFBundleIdentifier & Packaging Default"
+description = "pim-core::app_identity sets DEFAULT_BUNDLE_ID to me.mingeon.pigeon and keeps LEGACY_BUNDLE_IDS = [com.fastractive.pigeon] and both identifiers in TRUSTED_BUNDLE_IDS; bundle/Info.plist carries CFBundleIdentifier me.mingeon.pigeon and a matching URL-type name; scripts/package-macos-app.sh keeps reading its default from app_identity; pim-store::keychain and pim-ui::env_file follow through keychain_service_for and locate_data_dir; README.md and .env.example name the new folder and service."
+status = "active"
+created_at = 2026-12-24T17:15:48+09:00
+updated_at = 2026-12-24T17:15:48+09:00
+
+[metadata]
+paths = ["crates/pim-core/src/app_identity.rs", "bundle/Info.plist", "scripts/package-macos-app.sh", "README.md", ".env.example", "crates/pim-store/src/keychain.rs", "crates/pim-ui/src/env_file.rs"]
+
+[[relations]]
+to = "DEC-012"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-002"
+type = "constrained_by"
+
+[[relations]]
+to = "API-014"
+type = "depends_on"
+
+[[relations]]
+to = "API-024"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-038"
+type = "implements"

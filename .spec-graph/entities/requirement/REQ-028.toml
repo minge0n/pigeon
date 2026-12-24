@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-028"
+type = "requirement"
+title = "Selectable Message Text: Drag, Double-Click, Triple-Click & Copy in the Reader"
+description = "Text in the native reader body can be selected as in any Mac app: a drag selects a range across paragraphs, quotes, lists and code blocks; double-click selects a word and triple-click a paragraph; Shift-click extends; Cmd+C and a Copy menu item copy the selection as plain text. Selection is Hangul- and emoji-safe and does not break link clicks, quote chips or 120 Hz scrolling."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00
+
+[metadata]
+audit = ["P1-5"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-005"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-028"
+type = "has_criterion"

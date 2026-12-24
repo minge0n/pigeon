@@ -1,0 +1,595 @@
+#[path = "support/google.rs"]
+mod google;
+#[path = "../../pim-connector/tests/support/mod.rs"]
+mod servers;
+mod support;
+
+use std::sync::Arc;
+
+use google::{APP_PASSWORD, AuthorizePage, CLIENT_ID, FakeGoogle};
+use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+use pim_connector::google_cal_oauth::{
+    GOOGLE_CALENDAR_OAUTH_SCOPE, GOOGLE_MAIL_OAUTH_SCOPE, GoogleOAuthClientConfig,
+};
+use pim_core::model::{Account, SyncState};
+use pim_store::{
+    CalDavOAuthCredentials, CredentialVault, MemoryCredentialVault, PimStore, StoreConfig,
+    imap_password_key,
+};
+use pim_ui::{
+    AccountField, GoogleSignInServices, ImapCalDavAccountRequest, LaunchOptions, MailUiBackend,
+    OnboardingWindow, PigeonWorkspace, SettingsTab, SettingsWindow, SqliteMailUiBackend,
+    TokioRuntime, WorkspaceMode, open_launch_window, show_settings,
+};
+use support::{eventually, wait_until};
+use tempfile::TempDir;
+use tokio::runtime::Handle;
+
+struct App {
+    _dir: TempDir,
+    runtime: Handle,
+    vault: Arc<MemoryCredentialVault>,
+    backend: Arc<SqliteMailUiBackend>,
+    google: Arc<FakeGoogle>,
+}
+
+fn find<T: 'static>(cx: &mut TestAppContext) -> Option<WindowHandle<T>> {
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let mut windows = cx.windows().into_iter();
+        windows.find_map(|window| window.downcast::<T>())
+    })
+}
+
+fn shows<T: 'static>(
+    window: WindowHandle<T>,
+    selector: &'static str,
+    cx: &mut TestAppContext,
+) -> bool {
+    VisualTestContext::from_window(window.into(), cx)
+        .debug_bounds(selector)
+        .is_some()
+}
+
+fn click<T: 'static>(window: WindowHandle<T>, selector: &'static str, cx: &mut TestAppContext) {
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn type_text<T: 'static>(window: WindowHandle<T>, text: &str, cx: &mut TestAppContext) {
+    VisualTestContext::from_window(window.into(), cx).simulate_input(text);
+    cx.run_until_parked();
+}
+
+fn keys<T: 'static>(window: WindowHandle<T>, keystrokes: &str, cx: &mut TestAppContext) {
+    VisualTestContext::from_window(window.into(), cx).simulate_keystrokes(keystrokes);
+    cx.run_until_parked();
+}
+
+/// A focused button answers when the key goes up again.
+fn press<T: 'static>(window: WindowHandle<T>, key: &'static str, cx: &mut TestAppContext) {
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse(key).expect("a key"),
+    });
+    cx.run_until_parked();
+}
+
+fn wait_to_see<T: 'static>(
+    window: WindowHandle<T>,
+    selector: &'static str,
+    cx: &mut TestAppContext,
+) {
+    eventually(cx, selector, |cx| shows(window, selector, cx).then_some(()));
+}
+
+impl App {
+    fn start(cx: &mut TestAppContext) -> Self {
+        Self::with_client(|google| Some(google.client()), cx)
+    }
+
+    fn with_client(
+        client: impl FnOnce(&FakeGoogle) -> Option<GoogleOAuthClientConfig>,
+        cx: &mut TestAppContext,
+    ) -> Self {
+        cx.update(|cx| pim_ui::register_ui(cx).expect("register UI"));
+        cx.executor().allow_parking();
+        let runtime = cx.update(|cx| cx.global::<TokioRuntime>().handle());
+        let google = Arc::new(runtime.block_on(FakeGoogle::start()));
+        let _entered = runtime.enter();
+        let dir = TempDir::new().expect("tempdir");
+        let vault = Arc::new(MemoryCredentialVault::new());
+        let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+        let store = PimStore::open(config, vault.clone()).expect("open store");
+        let backend = SqliteMailUiBackend::new(store, runtime.clone())
+            .with_google_services(google.services(client(&google)))
+            .with_connection_verifier(google.password_verifier());
+        Self {
+            _dir: dir,
+            runtime: runtime.clone(),
+            vault,
+            backend: Arc::new(backend),
+            google,
+        }
+    }
+
+    fn launch(&self, cx: &mut TestAppContext) {
+        let backend = self.backend.clone();
+        cx.update(|cx| open_launch_window(backend, LaunchOptions::default(), cx).detach());
+        cx.run_until_parked();
+    }
+
+    fn onboard(&self, email: &str, cx: &mut TestAppContext) -> WindowHandle<OnboardingWindow> {
+        self.launch(cx);
+        let onboarding = find::<OnboardingWindow>(cx).expect("onboarding opens");
+        type_text(onboarding, email, cx);
+        keys(onboarding, "enter", cx);
+        onboarding
+    }
+
+    /// Waits for the page that Pigeon opens in the browser. The test platform only records it.
+    fn browser(&self, before: Option<String>, cx: &mut TestAppContext) -> AuthorizePage {
+        let url = eventually(cx, "the browser", |cx| {
+            cx.opened_url().filter(|url| Some(url) != before.as_ref())
+        });
+        AuthorizePage::open(&url)
+    }
+
+    fn approve(&self, page: &AuthorizePage, email: &str) {
+        self.runtime.block_on(self.google.approve(page, email));
+    }
+
+    fn only_account(&self) -> Account {
+        let mut accounts = self.backend.accounts();
+        assert_eq!(accounts.len(), 1);
+        accounts.remove(0)
+    }
+
+    fn refresh_token(&self, account: &Account) -> Option<String> {
+        let saved = self.vault.get_caldav_oauth(account.id).expect("read vault");
+        saved.map(|credentials| credentials.refresh_token.clone())
+    }
+
+    fn add_password_account(&self) -> Account {
+        self.backend
+            .add_imap_caldav_account(ImapCalDavAccountRequest {
+                display_name: "Min".to_string(),
+                email: "min@gmail.com".to_string(),
+                username: None,
+                imap_host: "imap.gmail.com".to_string(),
+                imap_port: 993,
+                smtp_host: "smtp.gmail.com".to_string(),
+                smtp_port: 465,
+                caldav_url: None,
+                app_password: APP_PASSWORD.to_string(),
+            })
+            .expect("add account")
+    }
+
+    fn add_google_account(&self) -> Account {
+        self.add_google_account_with(GoogleSignInServices::ALL)
+    }
+
+    fn add_google_account_with(&self, services: GoogleSignInServices) -> Account {
+        let credentials = CalDavOAuthCredentials {
+            client_id: CLIENT_ID.to_string(),
+            client_secret: None,
+            refresh_token: "expired".to_string(),
+            access_token: None,
+            expires_at: None,
+            mail_xoauth2: services.mail,
+        };
+        self.backend
+            .add_google_oauth_account_with_services(
+                "Min".to_string(),
+                "min@gmail.com".to_string(),
+                credentials,
+                services,
+            )
+            .expect("add account")
+    }
+
+    /// What the only account connects.
+    fn services(&self) -> GoogleSignInServices {
+        let status = self.backend.account_services(self.only_account().id);
+        GoogleSignInServices {
+            mail: status.mail_enabled,
+            calendar: status.calendar_enabled,
+        }
+    }
+}
+
+fn asks_for(page: &AuthorizePage) -> GoogleSignInServices {
+    GoogleSignInServices {
+        mail: page.param("scope").contains(GOOGLE_MAIL_OAUTH_SCOPE),
+        calendar: page.param("scope").contains(GOOGLE_CALENDAR_OAUTH_SCOPE),
+    }
+}
+
+fn mode(workspace: WindowHandle<PigeonWorkspace>, cx: &mut TestAppContext) -> WorkspaceMode {
+    workspace
+        .read_with(cx, |workspace, _| workspace.mode())
+        .expect("the workspace is open")
+}
+
+fn open_account_settings(app: &App, cx: &mut TestAppContext) -> WindowHandle<SettingsWindow> {
+    cx.update(|cx| show_settings(app.backend.clone(), SettingsTab::Accounts, cx));
+    find::<SettingsWindow>(cx).expect("Settings opens")
+}
+
+fn setup_problem(
+    settings: WindowHandle<SettingsWindow>,
+    cx: &mut TestAppContext,
+) -> Option<String> {
+    settings
+        .read_with(cx, |settings, cx| {
+            let problem = settings.setup()?.read(cx).problem()?;
+            Some(problem.to_string())
+        })
+        .expect("Settings is open")
+}
+
+#[gpui::test]
+fn one_click_connects_gmail_and_google_calendar(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let onboarding = app.onboard("min@gmail.com", cx);
+    let mut window = VisualTestContext::from_window(onboarding.into(), cx);
+    let google = window.debug_bounds("sign-in-with-google").expect("primary");
+    let password = window.debug_bounds("use-app-password").expect("fallback");
+    assert!(google.bottom() <= password.top(), "Google comes first");
+
+    click(onboarding, "sign-in-with-google", cx);
+    let page = app.browser(None, cx);
+    for scope in [GOOGLE_MAIL_OAUTH_SCOPE, GOOGLE_CALENDAR_OAUTH_SCOPE] {
+        assert!(page.param("scope").contains(scope), "{scope}");
+    }
+    assert_eq!(page.param("client_id"), CLIENT_ID);
+    assert_eq!(page.param("login_hint"), "min@gmail.com");
+    assert!(app.backend.accounts().is_empty(), "nothing is saved yet");
+    assert!(shows(onboarding, "cancel-verification", cx));
+
+    app.approve(&page, "min@gmail.com");
+    let backend = app.backend.clone();
+    wait_until(cx, "the account", || !backend.accounts().is_empty());
+    assert!(find::<PigeonWorkspace>(cx).is_some());
+    let account = app.only_account();
+    assert_eq!(
+        account.display_name, "Min Kim",
+        "the name comes from Google"
+    );
+    assert!(app.backend.has_google_mail_oauth(account.id));
+    assert!(app.backend.has_google_calendar_oauth(account.id));
+    assert_eq!(app.refresh_token(&account).as_deref(), Some("refresh-1"));
+}
+
+#[gpui::test]
+fn a_cancelled_or_refused_sign_in_leaves_the_app_password(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let onboarding = app.onboard("min@gmail.com", cx);
+    let is_waiting = |cx: &mut TestAppContext| shows(onboarding, "cancel-verification", cx);
+
+    keys(onboarding, "enter", cx);
+    let page = app.browser(None, cx);
+    click(onboarding, "cancel-verification", cx);
+    assert!(!is_waiting(cx));
+    wait_until(cx, "the listener to close", || {
+        !app.runtime.block_on(page.is_awaited())
+    });
+
+    let first = cx.opened_url();
+    keys(onboarding, "enter", cx);
+    let page = app.browser(first, cx);
+    app.runtime.block_on(page.deny());
+    wait_to_see(onboarding, "setup-problem", cx);
+    assert!(app.backend.accounts().is_empty());
+
+    click(onboarding, "use-app-password", cx);
+    assert!(!shows(onboarding, "setup-problem", cx));
+    type_text(onboarding, "abcd efgh ijkl mnop", cx);
+    keys(onboarding, "enter", cx);
+    let backend = app.backend.clone();
+    wait_until(cx, "the account", || !backend.accounts().is_empty());
+    let account = app.only_account();
+    assert!(!app.backend.has_google_calendar_oauth(account.id));
+    let servers = app.backend.account_servers(account.id).expect("servers");
+    assert_eq!(servers.caldav_url, None);
+    let password = app
+        .vault
+        .get_password(&imap_password_key(account.id))
+        .expect("read vault");
+    assert_eq!(password.as_deref().map(String::as_str), Some(APP_PASSWORD));
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_both_ways_to_sign_in_and_goes_back(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let onboarding = app.onboard("min@gmail.com", cx);
+    keys(onboarding, "tab tab tab tab", cx);
+    press(onboarding, "enter", cx);
+    assert!(shows(onboarding, "back-to-google", cx));
+    assert_eq!(cx.opened_url(), None);
+    keys(onboarding, "escape", cx);
+    assert!(shows(onboarding, "sign-in-with-google", cx));
+    keys(onboarding, "escape", cx);
+    assert!(shows(onboarding, "continue-with-email", cx));
+}
+
+#[gpui::test]
+fn a_build_without_a_google_client_takes_one_or_an_app_password(cx: &mut TestAppContext) {
+    let app = App::with_client(|_| None, cx);
+    let onboarding = app.onboard("min@gmail.com", cx);
+    click(onboarding, "sign-in-with-google", cx);
+    assert_eq!(cx.opened_url(), None, "there is no client to sign in with");
+    assert!(shows(onboarding, "use-app-password", cx));
+    let is_asked = onboarding
+        .update(cx, |onboarding, window, cx| {
+            let setup = onboarding.setup().read(cx);
+            let client = setup.input(AccountField::GoogleClientId);
+            gpui::Focusable::focus_handle(client, cx).is_focused(window)
+        })
+        .expect("onboarding is open");
+    assert!(is_asked);
+
+    type_text(onboarding, "my-client.oauth.example", cx);
+    keys(onboarding, "enter", cx);
+    let page = app.browser(None, cx);
+    assert_eq!(page.param("client_id"), "my-client.oauth.example");
+    keys(onboarding, "escape", cx);
+
+    click(onboarding, "use-app-password", cx);
+    type_text(onboarding, "abcd efgh ijkl mnop", cx);
+    keys(onboarding, "enter", cx);
+    let backend = app.backend.clone();
+    wait_until(cx, "the account", || !backend.accounts().is_empty());
+}
+
+#[gpui::test]
+fn an_app_password_account_adds_google_calendar_later(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let account = app.add_password_account();
+    app.launch(cx);
+    let settings = open_account_settings(&app, cx);
+    assert!(!shows(settings, "reconnect-google-0", cx));
+
+    click(settings, "connect-google-calendar-0", cx);
+    let page = app.browser(None, cx);
+    assert!(page.param("scope").contains(GOOGLE_CALENDAR_OAUTH_SCOPE));
+    assert!(!page.param("scope").contains(GOOGLE_MAIL_OAUTH_SCOPE));
+    app.approve(&page, "min@gmail.com");
+    let backend = app.backend.clone();
+    wait_until(cx, "the calendar", || {
+        backend.has_google_calendar_oauth(account.id)
+    });
+    assert!(!app.backend.has_google_mail_oauth(account.id));
+    assert!(shows(settings, "reconnect-google-0", cx));
+    assert!(!shows(settings, "connect-google-calendar-0", cx));
+
+    // Google Calendar refuses passwords, so a new one is only checked for mail.
+    click(settings, "account-edit-0", cx);
+    type_text(settings, "abcd efgh ijkl mnop", cx);
+    keys(settings, "enter", cx);
+    wait_to_see(settings, "account-google-0", cx);
+    assert!(app.backend.has_google_calendar_oauth(account.id));
+}
+
+#[gpui::test]
+fn an_expired_google_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let account = app.add_google_account();
+    app.backend.require_sign_in(
+        account.id,
+        "Google Calendar OAuth token rejected (invalid_grant)",
+    );
+    app.launch(cx);
+    let workspace = find::<PigeonWorkspace>(cx).expect("the workspace opens");
+    click(workspace, "sign-in-again", cx);
+    let settings = find::<SettingsWindow>(cx).expect("Settings opens");
+    let page = app.browser(None, cx);
+
+    app.approve(&page, "someone.else@gmail.com");
+    let problem = eventually(cx, "a reason", |cx| setup_problem(settings, cx));
+    assert!(
+        problem.contains("someone.else@gmail.com") && problem.contains("min@gmail.com"),
+        "{problem}"
+    );
+    assert_eq!(app.refresh_token(&account).as_deref(), Some("expired"));
+
+    let first = cx.opened_url();
+    click(settings, "reconnect-google", cx);
+    let page = app.browser(first, cx);
+    app.approve(&page, "min@gmail.com");
+    wait_until(cx, "the new sign-in", || {
+        app.refresh_token(&account).as_deref() == Some("refresh-2")
+    });
+    let states = app.backend.sync_states();
+    assert_eq!(states.get(&account.id), Some(&SyncState::Idle));
+    assert!(!shows(workspace, "sign-in-alert", cx));
+    assert!(shows(settings, "account-google-0", cx), "the form closes");
+}
+
+#[gpui::test]
+fn a_google_account_switches_to_an_app_password_and_keeps_its_calendar(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let account = app.add_google_account();
+    app.launch(cx);
+    let settings = open_account_settings(&app, cx);
+
+    click(settings, "switch-to-app-password-0", cx);
+    keys(settings, "enter", cx);
+    assert_eq!(
+        setup_problem(settings, cx).as_deref(),
+        Some("Enter your password"),
+        "there is no saved password to keep"
+    );
+    type_text(settings, "abcd efgh ijkl mnop", cx);
+    keys(settings, "enter", cx);
+    let backend = app.backend.clone();
+    wait_until(cx, "the switch", || {
+        !backend.has_google_mail_oauth(account.id)
+    });
+    assert!(app.backend.has_google_calendar_oauth(account.id));
+    let servers = app.backend.account_servers(account.id).expect("servers");
+    assert!(servers.caldav_url.is_some());
+}
+
+#[gpui::test]
+fn a_google_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    app.add_google_account();
+    app.launch(cx);
+    let settings = open_account_settings(&app, cx);
+
+    click(settings, "account-edit-0", cx);
+    keys(settings, "cmd-a", cx);
+    type_text(settings, "Min at work", cx);
+    keys(settings, "enter", cx);
+    assert_eq!(app.only_account().display_name, "Min at work");
+    assert_eq!(cx.opened_url(), None);
+}
+
+#[gpui::test]
+fn mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let onboarding = app.onboard("min@gmail.com", cx);
+    let both =
+        "Google sign-in connects Gmail and Google Calendar. An app password connects Gmail only.";
+    let mail =
+        "Google sign-in connects Gmail only. You can add Google Calendar anytime in Settings.";
+    assert!(shows(onboarding, both, cx));
+    click(onboarding, "google-service-calendar", cx);
+    assert!(shows(onboarding, mail, cx));
+    click(onboarding, "google-service-mail", cx);
+    assert!(shows(onboarding, mail, cx), "the last service stays chosen");
+
+    click(onboarding, "sign-in-with-google", cx);
+    let page = app.browser(None, cx);
+    assert_eq!(asks_for(&page), GoogleSignInServices::MAIL_ONLY);
+    app.approve(&page, "min@gmail.com");
+    let workspace = eventually(cx, "the workspace", find::<PigeonWorkspace>);
+    assert_eq!(app.services(), GoogleSignInServices::MAIL_ONLY);
+    assert_eq!(mode(workspace, cx), WorkspaceMode::Mail);
+
+    let settings = open_account_settings(&app, cx);
+    assert!(
+        !shows(settings, "disconnect-mail-0", cx),
+        "nothing would be left"
+    );
+    let first = cx.opened_url();
+    click(settings, "connect-google-calendar-0", cx);
+    let page = app.browser(first, cx);
+    assert_eq!(
+        asks_for(&page),
+        GoogleSignInServices::ALL,
+        "the new sign-in replaces the one that Gmail uses"
+    );
+    app.approve(&page, "min@gmail.com");
+    wait_to_see(settings, "disconnect-calendar-0", cx);
+    assert_eq!(app.services(), GoogleSignInServices::ALL);
+
+    click(settings, "disconnect-calendar-0", cx);
+    assert_eq!(app.services(), GoogleSignInServices::ALL, "it asks first");
+    click(settings, "account-confirm-0", cx);
+    assert_eq!(app.services(), GoogleSignInServices::MAIL_ONLY);
+    assert!(shows(settings, "connect-google-calendar-0", cx));
+}
+
+#[gpui::test]
+fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let onboarding = app.onboard("min@gmail.com", cx);
+    keys(onboarding, "tab", cx);
+    press(onboarding, "space", cx);
+    let help =
+        "Google sign-in connects Google Calendar only. You can add Gmail anytime in Settings.";
+    assert!(shows(onboarding, help, cx));
+    keys(onboarding, "enter", cx);
+    let page = app.browser(None, cx);
+    assert_eq!(asks_for(&page), GoogleSignInServices::CALENDAR_ONLY);
+    app.approve(&page, "min@gmail.com");
+    let workspace = eventually(cx, "the workspace", find::<PigeonWorkspace>);
+    assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
+    assert_eq!(mode(workspace, cx), WorkspaceMode::Calendar);
+
+    keys(workspace, "cmd-n", cx);
+    workspace
+        .read_with(cx, |workspace, _| {
+            assert!(workspace.composer().is_none());
+            assert_eq!(
+                workspace.toast_messages(),
+                ["Connect a mail account in Settings to send email"]
+            );
+        })
+        .expect("the workspace is open");
+
+    keys(workspace, "cmd-1", cx);
+    assert!(shows(workspace, "no-mail-account", cx));
+    assert!(
+        !shows(workspace, "account-unified", cx),
+        "there are no folders"
+    );
+    keys(workspace, "/ cmd-2 cmd-1", cx);
+    assert_eq!(
+        mode(workspace, cx),
+        WorkspaceMode::Mail,
+        "shortcuts still work"
+    );
+
+    click(workspace, "open-account-settings", cx);
+    let settings = find::<SettingsWindow>(cx).expect("Settings opens");
+    assert!(
+        !shows(settings, "disconnect-calendar-0", cx),
+        "nothing would be left"
+    );
+    let first = cx.opened_url();
+    click(settings, "connect-gmail-0", cx);
+    let page = app.browser(first, cx);
+    assert_eq!(
+        asks_for(&page),
+        GoogleSignInServices::ALL,
+        "the new sign-in replaces the one that the calendar uses"
+    );
+    app.approve(&page, "min@gmail.com");
+    wait_to_see(settings, "disconnect-mail-0", cx);
+    assert_eq!(app.services(), GoogleSignInServices::ALL);
+    assert!(!shows(workspace, "no-mail-account", cx));
+    assert!(shows(workspace, "account-unified", cx));
+
+    click(settings, "disconnect-mail-0", cx);
+    click(settings, "account-confirm-0", cx);
+    assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
+    assert!(shows(workspace, "no-mail-account", cx));
+}
+
+#[gpui::test]
+fn a_new_address_starts_with_both_services_chosen(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let onboarding = app.onboard("min@gmail.com", cx);
+    click(onboarding, "google-service-mail", cx);
+    keys(onboarding, "escape", cx);
+    keys(onboarding, "enter", cx);
+    click(onboarding, "sign-in-with-google", cx);
+    assert_eq!(asks_for(&app.browser(None, cx)), GoogleSignInServices::ALL);
+}
+
+#[gpui::test]
+fn signing_in_again_asks_only_for_the_connected_service(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let account = app.add_google_account_with(GoogleSignInServices::CALENDAR_ONLY);
+    app.backend.require_sign_in(
+        account.id,
+        "Google Calendar OAuth token rejected (invalid_grant)",
+    );
+    app.launch(cx);
+    let workspace = find::<PigeonWorkspace>(cx).expect("the workspace opens");
+    click(workspace, "sign-in-again", cx);
+    let page = app.browser(None, cx);
+    assert_eq!(asks_for(&page), GoogleSignInServices::CALENDAR_ONLY);
+    app.approve(&page, "min@gmail.com");
+    wait_until(cx, "the new sign-in", || {
+        app.refresh_token(&account).as_deref() == Some("refresh-1")
+    });
+    assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
+}

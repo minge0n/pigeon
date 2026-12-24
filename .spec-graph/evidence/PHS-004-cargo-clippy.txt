@@ -1,0 +1,3 @@
+    Checking pim-ui v1.0.0 (<repo>/crates/pim-ui)
+    Checking gpui-mail v1.0.0 (<repo>/crates/gpui-mail)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.70s

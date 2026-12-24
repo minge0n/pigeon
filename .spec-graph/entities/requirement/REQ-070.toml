@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-070"
+type = "requirement"
+title = "Google Calendar Desktop Loopback PKCE OAuth2 & Auto-Refreshing CalDAV v2 Bearer Transport"
+description = "Provide a zero-backend desktop loopback PKCE OAuth2 engine for Google Calendar (calendar scope only), an auto-refreshing Bearer CalDavTransport that handles Google CalDAV v2 discovery and single-flight 401 retry, pre-flight OAuth CalDAV verification, Keychain storage for per-account CalDAV OAuth credentials, and optional packaging/CI credential pass-through."
+status = "active"
+created_at = 2026-12-24T23:15:00+09:00
+updated_at = 2026-12-24T23:15:00+09:00
+
+[metadata]
+source = "TSK-023 Google Calendar Desktop Loopback PKCE OAuth2 specification"
+
+[[relations]]
+to = "ACT-070"
+type = "has_criterion"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-046"
+type = "criterion"
+title = "A Due Snooze Notifies Once and Refreshes the Dock Badge; Manual Unsnooze and Muted Threads Stay Quiet"
+description = "A test drives the wake through AccountCoordinator (DEC-010): when snoozed_until passes, the thread is in the Active Inbox, the sink gets one notification with the sender and subject, and the Dock badge shows the new unread count in the same refresh. It also works offline, and for a snooze that came due while Pigeon was closed. Reopening a snoozed thread by hand, a muted thread, and notifications that are off give no banner; the badge still updates."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00

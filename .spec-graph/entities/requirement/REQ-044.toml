@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-044"
+type = "requirement"
+title = "A Click on a Notification Opens That Conversation or Event"
+description = "Clicking a banner in macOS Notification Center brings Pigeon forward, opens the main window if it is hidden or closed, and selects the exact conversation or calendar event that the banner names. At TSK-014 a mail banner already selects its thread in the Inbox, but a meeting banner only opens the calendar, and a thread that has left the Inbox is not found."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+audit = ["Owner addition: notification deep links"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "REQ-012"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-044"
+type = "has_criterion"

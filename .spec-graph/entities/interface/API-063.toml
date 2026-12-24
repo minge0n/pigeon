@@ -1,0 +1,15 @@
+schema = 1
+id = "API-063"
+type = "interface"
+title = "120 Hz Spring-Animated Noon SegmentedControl & TabList"
+description = "crates/noon/src/components/segmented.rs draws one highlight behind the segments. It springs to a newly chosen segment with SETTLE_SPRING on every display refresh, follows layout changes without lag, starts in place on first mount, and snaps when Reduce Motion is on. crates/noon/src/components/tabs.rs shares it. crates/noon/src/utils/motion.rs adds HoverFade, which eases inactive segments, IconButton (toolbar) and the sidebar rows between rest and hover."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T00:05:00+09:00
+
+[metadata]
+paths = ["crates/noon/src/components/segmented.rs", "crates/noon/src/components/tabs.rs", "crates/noon/src/components/button.rs", "crates/noon/src/utils/motion.rs", "crates/pim-ui/src/sidebar.rs", "crates/pim-ui/src/chrome.rs"]
+
+[[relations]]
+to = "REQ-054"
+type = "implements"

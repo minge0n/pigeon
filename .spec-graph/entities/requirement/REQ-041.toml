@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-041"
+type = "requirement"
+title = "Dual-Channel Updater: Stable and Alpha Feeds, Highest Signed Version Wins, Version Read From the Installed Bundle"
+description = "pim-updater knows two channels. Stable, the default, checks only .../releases/latest/download/latest.json. Alpha checks .../releases/download/alpha/latest.json and the Stable feed, drops every manifest whose signature is not valid, and picks the highest SemVer, so an Alpha user also gets a newly cut Stable 1.0.1 over 1.0.1-alpha.N. One feed that is missing or unreachable does not hide a valid update from the other. The running version comes from CFBundleShortVersionString in the Info.plist of the enclosing .app, so an installed alpha build reports its exact 1.0.1-alpha.N; an environment override serves tests, and an unbundled cargo run falls back to CARGO_PKG_VERSION."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+audit = ["Owner addition: dual-channel updater"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "REQ-013"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-040"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-041"
+type = "has_criterion"

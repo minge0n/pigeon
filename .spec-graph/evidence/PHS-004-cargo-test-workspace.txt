@@ -1,0 +1,410 @@
+   Compiling pim-ui v1.0.0 (<repo>/crates/pim-ui)
+   Compiling gpui-mail v1.0.0 (<repo>/crates/gpui-mail)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.36s
+     Running unittests src/main.rs (target/debug/build/gpui-mail/3f485f07dbb8bc60/out/pigeon-3f485f07dbb8bc60)
+
+running 6 tests
+test notifications::tests::unbundled_binary_guard_prevents_ns_internal_inconsistency_exception ... ok
+test notifications::tests::notification_coordinator_delivers_unmuted_active_mail_through_guarded_sink ... ok
+test quicklook::tests::quicklook_rejects_nfd_filename_and_missing_files ... ok
+test macos_events::tests::workspace_observer_registers_and_unregisters_cleanly_on_drop ... ok
+test macos_events::tests::dispatcher_fans_out_wake_events_and_ignores_sleep_events ... ok
+test quicklook::tests::quicklook_validates_nfc_korean_attachment_paths_and_skips_headless_safely ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/pim-connector/df76e1e2d53091a1/out/pim_connector-df76e1e2d53091a1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/caldav_imip_tests.rs (target/debug/build/pim-connector/a072ce0fdeb504d0/out/caldav_imip_tests-a072ce0fdeb504d0)
+
+running 6 tests
+test dual_path_rsvp_without_auto_schedule_imports_email_ics_and_enqueues_rfc6047_smtp_reply ... ok
+test well_known_discovery_sync_collection_delta_and_valid_sync_token_recovery ... ok
+test dual_path_rsvp_auto_schedule_puts_caldav_only_and_emits_zero_smtp_replies ... ok
+test ctag_and_etag_fallback_syncs_only_changed_resources_and_short_circuits_unchanged_ctag ... ok
+test inbound_itip_reply_cancel_persists_to_store_and_delete_sends_if_match_etag ... ok
+test if_match_412_refetches_remote_ics_retries_losslessly_and_rolls_back_persistent_conflict ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running tests/composer_undo_snooze_mute_tests.rs (target/debug/build/pim-connector/40817c537622399b/out/composer_undo_snooze_mute_tests-40817c537622399b)
+
+running 6 tests
+test undo_send_hold_expiration_and_quit_flush_transmit_via_gmail_and_update_frecency ... ok
+test coordinator_wakes_due_snooze_and_restores_gmail_inbox_label ... ok
+test undo_send_cancel_before_hold_expiry_sends_zero_http_requests ... ok
+test gmail_drafts_create_update_and_delete_sync_roundtrip ... ok
+test muted_thread_suppresses_group_history_reply_but_allows_direct_sole_to_reply ... ok
+test undo_send_hold_timer_expires_naturally_and_transmits_via_coordinator ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+
+     Running tests/coordinator_tests.rs (target/debug/build/pim-connector/c10f039fe7807ba3/out/coordinator_tests-c10f039fe7807ba3)
+
+running 4 tests
+test coordinator_config_uses_canonical_15s_60s_180s_adaptive_polling_and_backoff_bounds ... ok
+test coordinator_rolls_back_optimistic_mutation_and_emits_event_on_permanent_failure ... ok
+test coordinator_syncs_fake_driver_and_drains_coalesced_outbox_with_dirty_events ... ok
+test coordinator_recovers_from_rate_limited_429_retry_after_backoff ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/gcal_tests.rs (target/debug/build/pim-connector/77b2e4ec5fec2ff9/out/gcal_tests-77b2e4ec5fec2ff9)
+
+running 6 tests
+test shared_token_manager_refreshes_once_across_concurrent_gmail_and_gcal_requests ... ok
+test expired_sync_token_410_gone_recovers_cleanly_and_replaces_stale_events ... ok
+test bootstrap_single_events_false_sync_token_delta_and_cancelled_exception_suppression ... ok
+test single_occurrence_rsvp_retries_once_on_412_and_local_create_move_delete_outbox_syncs ... ok
+test inbound_ics_correlates_invite_links_imports_event_and_executes_etag_rsvp_and_412_rollback ... ok
+test calendar_store_adapter_conflict_check_handles_30k_occurrences_sub_millisecond ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests/gmail_tests.rs (target/debug/build/pim-connector/e17e1f1043200d2c/out/gmail_tests-e17e1f1043200d2c)
+
+running 11 tests
+test list_collections_maps_gmail_system_and_user_labels ... ok
+test http_429_retry_after_header_returns_rate_limited_with_exact_backoff_ms ... ok
+test send_message_checks_rfc822msgid_to_prevent_duplicate_send_and_sends_when_absent ... ok
+test apply_mutation_executes_atomic_threads_modify_mark_done_and_reopen ... ok
+test fetch_attachment_and_remote_search_work_over_gmail_rest_v1 ... ok
+test send_message_uploads_raw_base64url_when_rfc822msgid_probe_is_empty ... ok
+test gmail_client_refreshes_token_once_on_401_and_retries_request ... ok
+test apply_mutation_handles_read_star_and_trash_untrash_endpoints ... ok
+test history_list_paginates_and_coalesces_label_only_edits_with_zero_body_fetches ... ok
+test bootstrap_sync_sets_active_and_done_triage_flags_and_records_history_id ... ok
+test expired_history_404_reconciles_labels_non_destructively_and_preserves_cached_bodies ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/image_proxy_tests.rs (target/debug/build/pim-connector/4e73955a1026fd13/out/image_proxy_tests-4e73955a1026fd13)
+
+running 4 tests
+test rejects_non_image_content_type_and_html_masquerading_as_image ... ok
+test rejects_svg_with_scripts_or_event_handlers_and_allows_static_svg ... ok
+test enforces_max_byte_size_cap_and_scheme_and_redirect_limits ... ok
+test fetches_png_without_cookies_referer_or_client_fingerprint_and_caches_offline ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/imap_smtp_tests.rs (target/debug/build/pim-connector/110592e6259b05de/out/imap_smtp_tests-110592e6259b05de)
+
+running 11 tests
+test sans_io_rfc6154_special_use_and_copyuid_expansion ... ok
+test sent_dedup_tracker_pre_seeded_hosts_two_miss_lock_and_120s_self_healing ... ok
+test sans_io_condstore_and_basic_uid_fallback_cascade ... ok
+test sans_io_idle_accept_and_done_cancellation_roundtrip ... ok
+test sans_io_qresync_select_parses_vanished_earlier_and_highest_modseq ... ok
+test loopback_tls_imap_idle_push_and_sleep_wake_done_cancellation ... ok
+test loopback_tls_imap_bootstrap_3tier_sync_and_uidvalidity_reset_preserves_bodies ... ok
+test loopback_tls_imap_copyuid_uid_move_mark_done_reopen_and_auto_create_archive ... ok
+test loopback_tls_two_phase_smtp_checkpoint_prevents_double_send_on_crash_recovery ... ok
+test loopback_tls_no_move_fallback_copy_delete_expunge_and_draft_replace ... ok
+test loopback_tls_sent_dedup_delayed_autosave_and_120s_self_healing_expunge ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/oauth_tests.rs (target/debug/build/pim-connector/3583add8eeb24b95/out/oauth_tests-3583add8eeb24b95)
+
+running 5 tests
+test valid_vault_token_returns_without_refresh_post_and_caches_subsequent_calls ... ok
+test mismatched_state_is_rejected_as_csrf_without_token_exchange ... ok
+test token_within_60s_expiry_skew_refreshes_proactively ... ok
+test pkce_s256_loopback_round_trip_exchanges_code_with_verifier_and_secret ... ok
+test ten_concurrent_expired_token_requests_issue_exactly_one_refresh_and_persist_rotation ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running unittests src/lib.rs (target/debug/build/pim-core/63f278f529833416/out/pim_core-63f278f529833416)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/email_ast_tests.rs (target/debug/build/pim-core/8b95b920c8f49f61/out/email_ast_tests-8b95b920c8f49f61)
+
+running 8 tests
+test outlook_nested_reply_chain_collapses_history ... ok
+test simple_single_column_newsletter_renders_natively ... ok
+test personal_gmail_reply_splits_quote_and_signature ... ok
+test complex_multi_column_marketing_email_triggers_webview_fallback ... ok
+test dev_transactional_github_alert_unwraps_wrapper_table_and_preserves_code_and_cta ... ok
+test cid_and_remote_images_and_calendar_banner_are_tracked ... ok
+test malformed_html_and_plain_text_fallback_never_panic ... ok
+test hostile_xss_mso_and_trackers_are_stripped ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/ical_tests.rs (target/debug/build/pim-core/57160859d4c4c212/out/ical_tests-57160859d4c4c212)
+
+running 12 tests
+test sweep_line_layout_separates_touching_intervals_and_packs_overlaps ... ok
+test rfc5546_sequence_and_dtstamp_ordering_accepts_same_sequence_newer_dtstamp ... ok
+test maps_windows_cldr_tzids_and_iana_names_accurately ... ok
+test extracts_zoom_meet_and_teams_urls_from_conference_location_or_description ... ok
+test floating_value_date_all_day_events_are_timezone_invariant ... ok
+test parses_custom_vtimezone_x_lic_location_and_conference_property ... ok
+test parses_lossless_itip_request_with_attendees_conference_and_preserves_unknown_x_props ... ok
+test recurring_all_day_series_across_dst_suppresses_cancelled_exception_and_stays_date_aligned ... ok
+test detached_rescheduled_and_cancelled_exceptions_suppress_master_ghost_occurrences ... ok
+test expands_dst_crossing_rrule_with_rdate_and_exdate_preserving_local_wall_clock ... ok
+test fall_back_dst_and_floating_until_and_rdate_only_series_expand_accurately ... ok
+test proptest_sweep_line_overlapping_events_never_share_column ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/itip_tests.rs (target/debug/build/pim-core/860005f14e774327/out/itip_tests-860005f14e774327)
+
+running 6 tests
+test inbound_itip_enforces_rfc5546_sequence_dtstamp_ordering_and_cancel_scopes ... ok
+test upsert_event_into_ics_updates_fields_losslessly_without_dropping_vendor_props ... ok
+test lossless_rsvp_patch_preserves_x_props_valarm_vtimezone_and_exact_alias_uri ... ok
+test single_occurrence_rsvp_patch_detaches_recurrence_id_exception_preserving_master_and_valarm ... ok
+test rfc5546_method_reply_strips_other_attendees_and_preserves_alias_uri_snapshot ... ok
+test rfc5546_single_occurrence_reply_preserves_recurrence_id_and_builds_rfc6047_mime_snapshot ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/jwz_tests.rs (target/debug/build/pim-core/91f2784c1697d155/out/jwz_tests-91f2784c1697d155)
+
+running 5 tests
+test extracts_and_normalizes_multiple_whitespace_separated_references ... ok
+test short_generic_subject_invoice_never_merges_without_headers ... ok
+test subject_fallback_respects_14_day_window_participant_overlap_and_header_precedence ... ok
+test out_of_order_child_before_parent_bridges_subthreads_deterministically ... ok
+test any_arrival_permutation_of_cross_folder_tree_converges_to_same_thread_and_flags ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/markdown_mime_tests.rs (target/debug/build/pim-core/04e3863f907d3703/out/markdown_mime_tests-04e3863f907d3703)
+
+running 4 tests
+test strips_unsafe_javascript_links_from_compiled_markdown_html ... ok
+test compiles_reply_with_references_chain_and_collapsed_quote_context ... ok
+test compiles_cid_related_and_mixed_multipart_with_nfc_normalized_attachment_filenames ... ok
+test compiles_korean_and_english_markdown_into_multipart_alternative_with_inline_styles ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/mime_tests.rs (target/debug/build/pim-core/670b1bf02100a707/out/mime_tests-670b1bf02100a707)
+
+running 2 tests
+test parses_multipart_message_with_cid_map_nfc_attachment_and_ics_invite ... ok
+test builds_and_round_trips_rfc5322_message_with_inline_attachment_and_imip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/model_tests.rs (target/debug/build/pim-core/c77ea33b0e9100cd/out/model_tests-c77ea33b0e9100cd)
+
+running 7 tests
+test inbox_filter_mode_cycles_active_done_inline ... ok
+test thread_summary_active_state_excludes_snoozed_threads ... ok
+test sql_and_ical_enum_string_round_trips ... ok
+test subject_and_message_id_normalization ... ok
+test uuidv7_ids_parse_display_and_serialize_transparently ... ok
+test nfc_filename_normalization_converts_macos_nfd_and_sanitizes_separators ... ok
+test calendar_event_outbox_and_dirty_event_serialize_round_trip ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/text_buffer_tests.rs (target/debug/build/pim-core/e449d024c93fee7c/out/text_buffer_tests-e449d024c93fee7c)
+
+running 7 tests
+test utf16_utf8_conversions_handle_hangul_and_surrogate_pair_emoji ... ok
+test commit_preedit_is_idempotent_and_prevents_double_insertion ... ok
+test grapheme_movement_and_deletion_respect_emoji_clusters ... ok
+test multiline_cursor_movement_newline_and_markdown_wrap_respect_ime_preedit ... ok
+test hangul_two_set_composition_and_backspace_guard ... ok
+test proptest_utf16_utf8_round_trip_never_splits_char_boundaries ... ok
+test proptest_text_buffer_arbitrary_ime_sequences_preserve_all_invariants ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running unittests src/lib.rs (target/debug/build/pim-store/4e8dfc3e23f082e0/out/pim_store-4e8dfc3e23f082e0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/blobs_and_keychain.rs (target/debug/build/pim-store/4ab157ef661b3947/out/blobs_and_keychain-4ab157ef661b3947)
+
+running 3 tests
+test memory_and_keyring_core_vaults_round_trip_and_redact_debug ... ok
+test zstd_eml_blob_round_trips_and_verifies_sha256 ... ok
+test rendered_ast_html_ics_and_nfc_attachment_round_trip ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/cal_rsvp_tests.rs (target/debug/build/pim-store/984ca993bd2b5ea4/out/cal_rsvp_tests-984ca993bd2b5ea4)
+
+running 4 tests
+test full_resync_replaces_stale_events_while_preserving_pending_rsvp_overlays ... ok
+test invite_links_correlate_with_calendar_events_and_update_thread_rsvp_flags ... ok
+test series_occurrence_rebuild_and_local_event_outbox_receipt_work_end_to_end ... ok
+test cross_account_conflict_query_across_30k_occurrences_uses_bounded_and_long_span_indexes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/concurrency_and_benchmarks.rs (target/debug/build/pim-store/9f8cc8ae88cfe9a0/out/concurrency_and_benchmarks-9f8cc8ae88cfe9a0)
+
+running 2 tests
+test multithreaded_wal_concurrency_stress_has_zero_sqlite_busy_errors ... ok
+test fifty_thousand_threads_and_thirty_thousand_occurrences_stay_sub_millisecond_indexed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+
+     Running tests/jwz_imap_move_tests.rs (target/debug/build/pim-store/5891df4a3d223c0e/out/jwz_imap_move_tests-5891df4a3d223c0e)
+
+running 6 tests
+test uidvalidity_reset_soft_orphans_folder_and_rebinds_without_body_redownload ... ok
+test short_subject_invoice_never_merges_while_bounded_14_day_long_subject_merges ... ok
+test vanished_before_arrival_soft_orphans_for_7_days_and_rebinds_without_body_redownload ... ok
+test copyuid_move_inbox_archive_roundtrip_preserves_message_id_body_pin_and_snooze ... ok
+test bridging_disjoint_subthreads_atomically_merges_attachments_invites_pins_mutes_snoozes_and_outbox ... ok
+test all_24_cross_folder_arrival_permutations_converge_to_exact_same_thread_id_and_flags ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/mail_and_cal_queries.rs (target/debug/build/pim-store/a97b58b760e69d80/out/mail_and_cal_queries-a97b58b760e69d80)
+
+running 4 tests
+test sender_preferences_and_contacts_frecency_rank_accurately ... ok
+test calendar_bounded_short_span_union_long_span_uses_indexes_and_finds_conflicts ... ok
+test structured_search_parser_and_fts5_executor_handle_chips_and_hangul ... ok
+test all_six_active_done_inline_queries_hit_partial_indexes_without_temp_btree ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/outbox_and_shadowing.rs (target/debug/build/pim-store/5ee555d49ca5270b/out/outbox_and_shadowing-5ee555d49ca5270b)
+
+running 6 tests
+test rollback_restores_undo_snapshot_and_broadcasts_dirty_event ... ok
+test calendar_rsvp_outbox_shadows_stale_calendar_sync ... ok
+test star_unread_trash_mute_and_retry_backoff_respect_schedule ... ok
+test rapid_active_done_active_toggles_coalesce_in_place ... ok
+test undo_send_hold_cancel_flush_and_snooze_wake_work_end_to_end ... ok
+test outbox_mutation_seq_shadows_stale_remote_sync_deltas ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/schema_and_plans.rs (target/debug/build/pim-store/42637978e92c7b72/out/schema_and_plans-42637978e92c7b72)
+
+running 4 tests
+test rejects_unsupported_future_schema_version ... ok
+test dual_partial_unique_indexes_prevent_duplicate_master_and_allow_distinct_exceptions ... ok
+test fts5_contentless_delete_handles_insert_rehydrate_hangul_and_cascade_delete ... ok
+test migrates_exact_18_tables_29_indexes_and_1_trigger ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/build/pim-ui/6e479123f787858e/out/pim_ui-6e479123f787858e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/calendar_tsk008_tests.rs (target/debug/build/pim-ui/1582c4cbc0f484a3/out/calendar_tsk008_tests-1582c4cbc0f484a3)
+
+running 5 tests
+test layout_timed_events_preserves_multiple_occurrences_sharing_same_event_id ... ok
+test proptest_day_layout_never_collides_for_arbitrary_concurrent_schedules ... ok
+test my_day_drawer_highlights_live_invite_slot_and_cross_account_conflicts ... ok
+test reader_live_rsvp_card_transitions_above_ast_and_webview_and_mailto_opens_composer ... ok
+test calendar_modes_and_drag_create_move_resize_snap_15m_and_5m_emit_outbox ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests/composer_tests.rs (target/debug/build/pim-ui/f1f3736a58452f8f/out/composer_tests-f1f3736a58452f8f)
+
+running 3 tests
+test shortcuts_c_r_a_f_open_composer_with_expected_mode_recipients_and_quote_pill ... ok
+test hangul_preedit_in_recipient_chip_field_blocks_premature_tokenization_and_cmd_enter_commits_body ... ok
+test snooze_h_popover_and_mute_m_toggle_update_inbox_and_support_undo ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/e2e_phase1.rs (target/debug/build/pim-ui/c30f71d9fe2eecfc/out/e2e_phase1-c30f71d9fe2eecfc)
+
+running 1 test
+test phase1_vertical_slice_gmail_sqlite_ui_and_outbox_roundtrip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/e2e_phase2.rs (target/debug/build/pim-ui/e2bb292b59b77b64/out/e2e_phase2-e2bb292b59b77b64)
+
+running 2 tests
+test remediation_folder_counts_untrash_undo_and_startup_send_requeue ... ok
+test phase2_e2e_gmail_ics_invite_correlates_detects_conflict_and_patches_gcal_rsvp ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/e2e_v1_unified.rs (target/debug/build/pim-ui/2b5c86503cd0f58d/out/e2e_v1_unified-2b5c86503cd0f58d)
+
+running 1 test
+test v1_unified_google_and_imap_caldav_sync_archive_conflict_and_dual_path_imip_rsvp ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests/reader_webview_tests.rs (target/debug/build/pim-ui/0af00e9a5f1f57c2/out/reader_webview_tests-0af00e9a5f1f57c2)
+
+running 2 tests
+test calendar_invite_banner_and_attachment_strip_stay_pinned_above_webview_slot ... ok
+test v_key_toggles_native_ast_and_sandboxed_webview_with_recycling_and_privacy_gating ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/tsk012_polish_tests.rs (target/debug/build/pim-ui/32b4139b4c60a377/out/tsk012_polish_tests-32b4139b4c60a377)
+
+running 5 tests
+test notification_coordinator_enforces_bootstrap_dedup_mute_done_and_meeting_reminders ... ok
+test imap_caldav_validation_and_sqlite_vault_storage ... ok
+test imap_caldav_account_modal_validates_and_submits ... ok
+test ultra_dense_density_toggles_via_shortcut_and_command_palette ... ok
+test spacebar_triggers_quicklook_with_nfc_path_and_never_fires_in_text_inputs ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+     Running tests/ui_tests.rs (target/debug/build/pim-ui/c349b5f56d205eff/out/ui_tests-c349b5f56d205eff)
+
+running 7 tests
+test bridge_abort_on_drop_cancels_tokio_task_and_coalesces_dirty_events ... ok
+test hangul_utf16_surrogate_pair_and_blur_commit ... ok
+test reader_email_ast_collapsed_quote_and_remote_image_controls ... ok
+test outlook_4pane_toggles_and_command_palette ... ok
+test hangul_ime_preedit_and_shortcut_isolation ... ok
+test triage_shortcuts_pin_star_read_trash_and_focus_handoff ... ok
+test inbox_active_done_inline_optimistic_triage_undo_and_rollback ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/webview_sandbox.rs (target/debug/build/pim-ui/b5c3f421c6b946ba/out/webview_sandbox-b5c3f421c6b946ba)
+webview_sandbox: all 6 sandbox controls + stopped-task cancellation verified OK
+   Doc-tests pim_connector
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pim_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pim_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pim_ui
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

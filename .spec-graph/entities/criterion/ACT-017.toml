@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-017"
+type = "criterion"
+title = "Remote Read, Delete and Archive Converge Locally Within One Coordinator Sync; 0 Re-Downloads"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): against the loopback IMAP server, after another client marks one message \\Seen, expunges one, and moves one from INBOX to Archive, the next coordinator sync shows the first read, the second gone, and the third in Done. A message that exists in two folders, or that Pigeon moved, triggers 0 body fetches on QRESYNC, CONDSTORE and plain-UID servers. sync_with_store no longer exists, and no assertion calls a connector helper that the coordinator does not call."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00

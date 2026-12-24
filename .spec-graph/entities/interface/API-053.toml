@@ -1,0 +1,39 @@
+schema = 1
+id = "API-053"
+type = "interface"
+title = "Separate Mail/Calendar Notification Toggles, VALARM Extraction (pim-core::ical), Reminder Schedule, Default Lead-Time Selector & Sound Toggle"
+description = "pim-ui::preferences splits the single notification flag into enable_mail_notifications (Inbox mail and due snoozes, default true) and enable_calendar_notifications (all calendar reminders including VALARM, default true), seeding both from legacy enable_notifications when the new keys are absent in preferences.json; pim-core::ical reads the alarm triggers of an event from its raw iCalendar text; MailUiBackend hands them out with the calendar occurrences; pim-ui::notifications gates mail/snooze alerts on enable_mail_notifications and all calendar reminders (including VALARM) on enable_calendar_notifications, and schedules the next reminder from the alarms or the default lead time instead of the fixed 10-minute window; pim-ui::settings exposes Mail Notifications, Calendar Reminders, the lead-time selector, and the sound switch in General; NotificationSink takes whether to play a sound, and gpui-mail::notifications applies it."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T22:45:00+09:00
+
+[metadata]
+paths = ["crates/pim-core/src/ical.rs", "crates/pim-core/src/model.rs", "crates/pim-store/src/cal_queries.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-ui/src/notifications.rs", "crates/pim-ui/src/preferences.rs", "crates/pim-ui/src/settings.rs", "crates/gpui-mail/src/notifications.rs", "crates/pim-core/src/ical/alarms.rs", "crates/pim-ui/src/reminders.rs"]
+
+[[relations]]
+to = "DEC-008"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-001"
+type = "constrained_by"
+
+[[relations]]
+to = "API-008"
+type = "depends_on"
+
+[[relations]]
+to = "API-013"
+type = "depends_on"
+
+[[relations]]
+to = "API-020"
+type = "depends_on"
+
+[[relations]]
+to = "API-052"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-045"
+type = "implements"

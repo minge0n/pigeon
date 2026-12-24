@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-003"
+type = "requirement"
+title = "Archive-Backed Active/Done Inbox Without Smart Inbox Buckets"
+description = "Replace algorithmic Smart Inbox categorization with a deterministic chronological Active/Done checklist backed directly by INBOX vs Archive: 1-key e or row checkmark toggles Mark Done/Reopen optimistically in <0.5ms, d toggles ActiveOnly/DoneOnly/ActiveAndDoneInline, plus Pin (p), Star (s), Unread (u), Trash (#), and Undo (Cmd+Z)."
+status = "active"
+created_at = 2026-12-21T03:13:44+09:00
+updated_at = 2026-12-21T03:13:44+09:00
+
+[[relations]]
+to = "XCT-005"
+type = "constrained_by"
+
+[[relations]]
+to = "ACT-003"
+type = "has_criterion"

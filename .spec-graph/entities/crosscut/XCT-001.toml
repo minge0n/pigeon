@@ -1,0 +1,8 @@
+schema = 1
+id = "XCT-001"
+type = "crosscut"
+title = "120 Hz Non-Blocking GPUI Main Thread Invariant"
+description = "Never block the GPUI foreground thread on network I/O, SQLite writes, or zstd decompression. Optimistic mutations commit in <0.5ms; uniform_list rows use pre-computed SharedString view models with zero per-frame String allocations."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-21T03:13:45+09:00

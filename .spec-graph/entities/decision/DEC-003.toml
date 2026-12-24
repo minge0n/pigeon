@@ -1,0 +1,16 @@
+schema = 1
+id = "DEC-003"
+type = "decision"
+title = "Hybrid Native Email AST + Stock gpui::NativeView Sandboxed WKWebView (Skip Blitz/Stylo on macOS)"
+description = "Use pure-Rust EmailAst (mail-parser 1.0 + lol_html 3.0 + ammonia 4.2 + html5ever 0.40) as the default 120 Hz reader and one recycled macOS WKWebView per window composited via stock gpui 0.3.0's built-in gpui::NativeView (live GPUI overlay punch-through compositing, automatic unpainted hide, NativeView::reserve_action shortcut reservation, NativeView::set_background, generation-stamped WKURLSchemeHandler, XPC termination reload, and 6-point sandbox) as the V-key escape hatch for complex HTML newsletters."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-21T04:06:24+09:00
+
+[[relations]]
+to = "XCT-003"
+type = "constrained_by"
+
+[[relations]]
+to = "RSK-001"
+type = "mitigates"

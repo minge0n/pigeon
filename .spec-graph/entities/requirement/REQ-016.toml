@@ -1,0 +1,12 @@
+schema = 1
+id = "REQ-016"
+type = "requirement"
+title = "Noon Design System Port & House-Rules UI Gate"
+description = "All Pigeon UI is built on crates/noon, an idiomatic Rust/GPUI port of luvxxxu/noon (noon-ui v0.6.0): design tokens with WCAG contrast helpers, stroke SVG icons, base and domain components, Hangul Choseong search and wall-clock date math, and a native Storybook. A static House-Rules linter rejects raw hex colors outside tokens.rs, emoji glyphs, fractional or sub-11px font sizes, left-edge colored card stripes, and icons over 24px in every UI crate."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[[relations]]
+to = "ACT-016"
+type = "has_criterion"

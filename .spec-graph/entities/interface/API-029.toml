@@ -1,0 +1,35 @@
+schema = 1
+id = "API-029"
+type = "interface"
+title = "Coordinator IDLE Loop, Session Reuse, STATUS Poller & set_power_focus Cadence"
+description = "AccountCoordinator owns a long-lived ImapSmtpConnector session: an IDLE task on INBOX that turns EXISTS / EXPUNGE / FETCH pushes into pull_delta runs (RealtimeWakeReason), a STATUS (MESSAGES UIDNEXT HIGHESTMODSEQ) poller for the remaining folders, reconnect with backoff, and PowerFocusState-driven intervals. The UI-side caller of set_power_focus is API-041 (TSK-017)."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T17:15:44+09:00
+
+[metadata]
+paths = ["crates/pim-connector/src/imap_smtp/connector.rs", "crates/pim-connector/src/imap_smtp/client.rs", "crates/pim-connector/src/coordinator.rs", "crates/pim-connector/src/driver.rs"]
+
+[[relations]]
+to = "DEC-010"
+type = "constrained_by"
+
+[[relations]]
+to = "API-003"
+type = "depends_on"
+
+[[relations]]
+to = "API-011"
+type = "depends_on"
+
+[[relations]]
+to = "API-025"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-021"
+type = "implements"
+
+[[relations]]
+to = "STT-003"
+type = "triggers"

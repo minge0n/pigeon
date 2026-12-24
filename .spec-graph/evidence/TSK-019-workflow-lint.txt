@@ -1,0 +1,19 @@
+$ uvx -q --from actionlint-py actionlint -verbose && uvx -q --from shellcheck-py shellcheck scripts/release-version.sh scripts/publish-alpha-release.sh
+verbose: Linting all workflow files in repository: <repo>
+verbose: Detected project: <repo>
+verbose: Collected 2 YAML files
+verbose: Linting 2 files
+verbose: Linting .github/workflows/release.yml
+verbose: Using project at <repo>
+verbose: Linting .github/workflows/ci.yml
+verbose: Using project at <repo>
+verbose: Found 0 parse errors in 0 ms for .github/workflows/ci.yml
+verbose: Found 0 parse errors in 0 ms for .github/workflows/release.yml
+verbose: Rule "shellcheck" was disabled: exec: "shellcheck": executable file not found in $PATH
+verbose: Rule "shellcheck" was disabled: exec: "shellcheck": executable file not found in $PATH
+verbose: Rule "pyflakes" was disabled: exec: "pyflakes": executable file not found in $PATH
+verbose: Rule "pyflakes" was disabled: exec: "pyflakes": executable file not found in $PATH
+verbose: Found total 0 errors in 1 ms for .github/workflows/ci.yml
+verbose: Found total 0 errors in 1 ms for .github/workflows/release.yml
+verbose: Found 0 errors in 2 files
+exit code: 0

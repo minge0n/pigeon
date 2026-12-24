@@ -1,0 +1,90 @@
+Visual QA of TSK-017 without focus theft.
+
+1. The real app, in the background
+$ ./scripts/capture-window-screenshot.sh <scratch>/<name>.png target/debug/pigeon <flags>
+The script sets PIGEON_QA_BACKGROUND=1. While each capture ran, `lsappinfo front` was read about
+every 0.1 s and its process id was compared with the one of Pigeon.
+
+main-light: exit 0, front-app samples 17, Pigeon in front 0, distinct front apps 1
+main-dark: exit 0, front-app samples 17, Pigeon in front 0, distinct front apps 1
+settings-light: exit 0, front-app samples 17, Pigeon in front 0, distinct front apps 1
+settings-dark: exit 0, front-app samples 17, Pigeon in front 0, distinct front apps 1
+invite-light: exit 0, front-app samples 17, Pigeon in front 0, distinct front apps 1
+invite-dark: exit 0, front-app samples 17, Pigeon in front 0, distinct front apps 1
+onboarding-dark: no capture. The script only accepts windows of at least 600 x 400, and onboarding is
+540 wide. 113 samples of the front app were taken meanwhile, and Pigeon was in front in 0 of them.
+
+2. Every other state, drawn off screen
+A throwaway program outside the repository opened the app's own windows in GPUI's
+HeadlessAppContext, with the Metal renderer, CoreText and the Noon assets. It has no window on any
+display, so it cannot take the focus. Keys and clicks went through Window::dispatch_event.
+
+out/01-main-dark.png 2880x1800
+out/01-main-light.png 2880x1800
+out/02-selection-dark.png 2880x1800
+out/02-selection-light.png 2880x1800
+out/03-selection-menu-dark.png 2880x1800
+out/03-selection-menu-light.png 2880x1800
+out/04-picker-dark.png 2880x1800
+out/04-picker-light.png 2880x1800
+out/05-picker-filter-dark.png 2880x1800
+out/05-picker-filter-light.png 2880x1800
+out/06-custom-snooze-dark.png 2880x1800
+out/06-custom-snooze-light.png 2880x1800
+out/07-row-menu-dark.png 2880x1800
+out/07-row-menu-light.png 2880x1800
+out/08-after-spam-dark.png 2880x1800
+out/08-after-spam-light.png 2880x1800
+out/09-spam-view-dark.png 2880x1800
+out/09-spam-view-light.png 2880x1800
+out/09b-empty-spam-question-dark.png 2880x1800
+out/09b-empty-spam-question-light.png 2880x1800
+out/10-invite-dark.png 2880x1800
+out/10-invite-light.png 2880x1800
+out/20-settings-alpha-dark.png 1360x1240
+out/20-settings-alpha-light.png 1360x1240
+out/21-settings-scrolled-dark.png 1360x1240
+out/21-settings-scrolled-light.png 1360x1240
+out/22-settings-switch-dark.png 1360x1240
+out/22-settings-switch-light.png 1360x1240
+out/23-settings-focus-dark.png 1360x1240
+out/23-settings-focus-light.png 1360x1240
+out/24-settings-refused-dark.png 1360x1240
+out/24-settings-refused-light.png 1360x1240
+out/30-oauth-notice-dark.png 1080x1280
+out/30-oauth-notice-light.png 1080x1280
+out/40-alert-newer-dark.png 920x536
+out/40-alert-newer-light.png 920x536
+out/41-alert-damaged-dark.png 920x536
+out/41-alert-damaged-light.png 920x536
+out/42-alert-keychain-dark.png 920x536
+out/42-alert-keychain-light.png 920x536
+out/50-outbox-paused-dark.png 2880x1800
+out/50-outbox-paused-light.png 2880x1800
+out/51-quit-unsent-dark.png 920x536
+out/51-quit-unsent-light.png 920x536
+
+3. What was looked at
+Light or dark, or both: folder tree, row menu with Move to / Mark as Spam, folder picker with and
+without a match, text selection with its menu, custom snooze, Spam view, the Empty Spam question,
+invite card, Settings -> General (ALPHA badge, channel switcher, Switch to Stable 1.0.0, refused
+Stable, notification, reminder, sound and Undo Send settings, keyboard focus), the OAuth-only
+notice, the three startup alerts, Outbox paused, and the question before Quit.
+
+4. What was wrong and is fixed
+- The time list of the custom snooze opened at 00:00 and hid the chosen 09:00. It scrolls to it now.
+- Keyboard focus filled a segment with dark grey. It draws a ring now.
+- The OAuth-only notice was squeezed and pushed the button out of the window.
+- Sidebar rows shrank from 30 px to 21 px with many folders. The list scrolls now
+  (test: a_long_folder_list_scrolls_and_keeps_its_row_height).
+- The detail box of the alerts had no visible background in light mode.
+
+5. What a background capture cannot show
+This Mac has one display, and the QA window was covered completely by other windows. macOS then
+gives the window no frames.
+- Original HTML stays blank, because WebKit does not paint a covered page. The build of the base
+  commit does the same. Its colors were not looked at in a screenshot. The test
+  webview_sandbox reads them from a page that WKWebView loaded, and checks the contrast (>= 4.5).
+- The reader stays blank after --select-invite, because its fade-in waits for the next frame. The
+  base commit does the same. Off screen, 5 s without a frame leave it blank, and with frames it is
+  the same as the picture without motion (5.84 % ink in both).

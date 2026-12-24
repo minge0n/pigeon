@@ -1,0 +1,28 @@
+schema = 1
+id = "REQ-043"
+type = "requirement"
+title = "In-App Stable / Alpha Update Channel Switcher"
+description = "Settings -> General lets the user choose the update channel. The choice is saved as update_channel in preferences.json; when the key is absent, it defaults to UpdateChannel::default_for(running_version) (Stable on a stable release, Alpha on an installed -alpha.* build so launching an alpha build for the first time does not offer an unrequested downgrade to Stable). The section shows the running version, with a subtle ALPHA badge on a prerelease build. A change takes effect at once: UpdaterController uses the new channel and checks its feed. On an alpha build that moves to Stable, one click on Switch to Stable <version> installs the latest Stable, also when its version is lower."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:15:00+09:00
+
+[metadata]
+audit = ["Owner addition: in-app channel switcher"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "REQ-013"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-041"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-042"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-043"
+type = "has_criterion"

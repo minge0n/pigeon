@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-014"
+type = "requirement"
+title = "Bundle Identity & Lossless Data-Folder / Keychain Migration Across a Rename"
+description = "The bundle identifier names the data folder and the Keychain service. A build compiled for a new identifier (PIGEON_BUNDLE_ID) takes over the mail database, blobs, preferences and saved passwords of earlier identifiers without data loss, keeps the old folder as a backup, and the updater accepts an update that crosses the rename."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[[relations]]
+to = "XCT-002"
+type = "constrained_by"
+
+[[relations]]
+to = "ACT-014"
+type = "has_criterion"

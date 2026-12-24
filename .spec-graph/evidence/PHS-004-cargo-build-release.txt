@@ -1,0 +1,6 @@
+   Compiling pim-core v1.0.0 (<repo>/crates/pim-core)
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+   Compiling pim-connector v1.0.0 (<repo>/crates/pim-connector)
+   Compiling pim-ui v1.0.0 (<repo>/crates/pim-ui)
+   Compiling gpui-mail v1.0.0 (<repo>/crates/gpui-mail)
+    Finished `release` profile [optimized] target(s) in 14.48s

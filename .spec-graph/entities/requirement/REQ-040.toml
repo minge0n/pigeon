@@ -1,0 +1,28 @@
+schema = 1
+id = "REQ-040"
+type = "requirement"
+title = "Per-Commit CI-Gated Alpha Releases on the Rolling alpha GitHub Prerelease"
+description = "Every commit pushed to main that passes the ./scripts/check.sh gate in CI triggers an alpha release build when the signing, notarization and updater secrets are present; without them the job ends with a notice and the CI run stays green. The version is <major>.<minor>.<patch + 1>-alpha.<git rev-list --count HEAD>, taken from the workspace version in Cargo.toml, so 1.0.0 gives 1.0.1-alpha.150 and SemVer orders 1.0.0 < 1.0.1-alpha.150 < 1.0.1-alpha.151 < 1.0.1. Packaging writes it to CFBundleShortVersionString and CFBundleVersion; the commit id goes only into the release notes. Pigeon.app keeps the identifier me.mingeon.pigeon, is signed with Developer ID Application (--options runtime --timestamp), notarized and stapled, and Pigeon-<version>-macos-aarch64.zip and latest.json carry the Ed25519 signature of the release key. Both files go to one rolling GitHub prerelease with the tag alpha, whose feed is https://github.com/minge0n/pigeon/releases/download/alpha/latest.json, and superseded archives are pruned. Alpha runs are serialized, and a run never replaces a feed that already has the same or a higher version. /releases/latest/download/latest.json serves only non-prerelease v* Stable releases."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+audit = ["Owner addition: per-commit alpha releases"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "XCT-006"
+type = "constrained_by"
+
+[[relations]]
+to = "REQ-013"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-036"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-040"
+type = "has_criterion"

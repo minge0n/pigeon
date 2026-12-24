@@ -1,0 +1,47 @@
+#![forbid(unsafe_code)]
+
+pub mod blobs;
+pub mod cal_queries;
+pub mod calendar_series;
+mod codec;
+pub mod error;
+mod folder_copies;
+pub mod imap_reconcile;
+pub mod invite_states;
+pub mod keychain;
+pub mod mail_queries;
+mod message_sources;
+pub mod outbox;
+pub mod schema;
+pub mod search;
+pub mod writer;
+
+pub use blobs::{BlobStore, RenderedHtmlKind, StoredBlob};
+pub use cal_queries::{
+    CalendarOccurrenceWithEvent, CalendarRangeQuery, ConflictQuery, SHORT_SPAN_BOUND_MS,
+};
+pub use calendar_series::{CalendarSeriesKey, CalendarSeriesReceipt, CalendarSeriesUndoSnapshot};
+pub use error::{StoreError, StoreResult};
+pub use folder_copies::{CopyFlags, CopyRef, FolderCopies, MessageIdentity};
+pub use imap_reconcile::SOFT_ORPHAN_RETENTION_DAYS;
+pub use invite_states::{InviteKey, InviteRevision, InviteStatus, MailedAnswer, MailedAnswerUndo};
+pub use keychain::{
+    CalDavOAuthCredentials, CredentialVault, MacOsKeychainVault, MemoryCredentialVault,
+    caldav_oauth_key, caldav_password_key, get_vault_json, imap_password_key, set_vault_json,
+    smtp_password_key,
+};
+pub use mail_queries::{
+    FolderScope, MailboxFolderCounts, ThreadDetail, ThreadListPage, ThreadListQuery,
+    ThreadPageCursor,
+};
+pub use outbox::{
+    CalendarRsvpRequest, CalendarRsvpUndoSnapshot, DraftSaveOutcome, DraftSaveRequest,
+    MessageFlagSnapshot, MutationOutcome, SendHoldRequest, SendHoldUndoSnapshot,
+    StartupOutboxRecovery, ThreadUndoSnapshot, UndoSnapshot,
+};
+pub use search::{ParsedSearchQuery, SearchFolder, SearchOrder, parse_search_query};
+pub use writer::{
+    CalendarSyncBatch, CopyFlagChange, DirtyHub, IngestCalendarEvent, IngestMessage, LocatedCopy,
+    MailSyncBatch, MessageCollectionDelta, OutboxPause, PimStore, PooledReader, StoreConfig,
+    StoreReadPool, StoreWriter, WalCheckpointStats,
+};

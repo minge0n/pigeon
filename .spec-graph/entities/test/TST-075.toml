@@ -1,0 +1,26 @@
+schema = 1
+id = "TST-075"
+type = "test"
+title = "Google CalDAV v2 Protocol, SMTP 334 Retry & Selectable Service Mode Tests"
+description = "Unit and integration tests covering realistic Google CalDAV v2 XML 207 Multi-Status with mixed 200/404 propstats and OPTIONS 404 fallback, truthful google_connection_problem diagnostics, Gmail SMTP XOAUTH2 334 challenge-abort refresh retry, loopback OAuth state-before-error validation, DNS per-nameserver failover and random tx IDs, Calendar-only AccountCoordinator live sync with zero IMAP/SMTP traffic, and all three GoogleSignInServices modes with upgrade/downgrade and unified token preservation."
+status = "active"
+created_at = 2026-12-25T01:06:00+09:00
+updated_at = 2026-12-25T01:06:00+09:00
+
+[metadata]
+command = "cargo test -p pim-core -p pim-store -p pim-connector -p pim-ui"
+paths = [
+  "crates/pim-connector/tests/google_cal_oauth_tests.rs",
+  "crates/pim-connector/tests/coordinator_tests.rs",
+  "crates/pim-connector/tests/autodiscover_tests.rs",
+  "crates/pim-ui/src/sync_problem.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "ACT-075"
+type = "verifies"
+
+[[relations]]
+to = "API-075"
+type = "verifies"

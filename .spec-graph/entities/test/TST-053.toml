@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-053"
+type = "test"
+title = "DNS Autodiscovery, Sign in with Google & App-Password Fallback UI Suite"
+description = "Headless #[gpui::test] flows through SqliteMailUiBackend: an injected DNS resolver takes unknown domains to Google Workspace, Fastmail, discovered SRV servers, the Proton Mail Bridge note or the provider list, and an edit or Cancel drops the lookup. Sign in with Google runs the real loopback PKCE flow against local OAuth, IMAP, SMTP and CalDAV servers, with the opened URL captured by the test platform, and Settings reconnects Google, connects Google Calendar and switches to an app password."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T00:05:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --lib mail_provider && cargo test -p pim-ui --test app_windows --test google_sign_in"
+paths = ["crates/pim-ui/src/mail_provider.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-ui/tests/app_windows.rs", "crates/pim-ui/tests/google_sign_in.rs", "crates/pim-ui/tests/support/google.rs"]
+
+[[relations]]
+to = "ACT-049"
+type = "verifies"
+
+[[relations]]
+to = "ACT-050"
+type = "verifies"
+
+[[relations]]
+to = "API-061"
+type = "verifies"

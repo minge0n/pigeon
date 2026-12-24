@@ -1,0 +1,19 @@
+schema = 1
+id = "API-070"
+type = "interface"
+title = "Google Calendar Loopback PKCE OAuth2, Dynamic Bearer CalDAV v2 Transport & Keychain OAuth Credentials"
+description = "crates/pim-connector/src/google_cal_oauth.rs exposes GoogleOAuthClientConfig, GoogleCalendarOAuthTokens, PendingLoopbackFlow, GoogleOAuthTokenSource, BearerTokenProvider, resolve_google_calendar_oauth_client, start_loopback_flow, and google_caldav_v2_principal_url. crates/pim-connector/src/caldav/mod.rs and client.rs add CalDavAuth::DynamicBearer, non-root /.well-known/caldav fallback in discover(), and retry-once-on-401 refresh in CalDavTransport. crates/pim-connector/src/verify.rs adds verify_google_caldav_oauth. crates/pim-store/src/keychain.rs adds CalDavOAuthCredentials, caldav_oauth_key, and CredentialVault helpers with account cleanup. scripts/package-macos-app.sh and .github/workflows/release.yml optionally pass PIGEON_GOOGLE_CALENDAR_CLIENT_ID and PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET."
+status = "active"
+created_at = 2026-12-24T23:15:00+09:00
+updated_at = 2026-12-24T23:15:00+09:00
+
+[metadata]
+paths = ["crates/pim-connector/src/google_cal_oauth.rs", "crates/pim-connector/src/caldav/client.rs", "crates/pim-connector/src/caldav/mod.rs", "crates/pim-connector/src/verify.rs", "crates/pim-store/src/keychain.rs", "scripts/package-macos-app.sh", ".github/workflows/release.yml"]
+
+[[relations]]
+to = "DEC-020"
+type = "constrained_by"
+
+[[relations]]
+to = "REQ-070"
+type = "implements"

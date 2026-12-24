@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-020"
+type = "criterion"
+title = "An Offline Mark Done and an Offline Send Outlast the Old 17 s Cap and Commit Exactly Once After Reconnect"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): with the loopback server stopped, a Mark Done and a send stay queued (not rolled back, not returned to the inbox or to Drafts) through an outage well past five retry intervals; the outbox reports a paused state; both commit exactly once when the server returns. A permanent error still rolls back with its UndoSnapshot after the cap. The CalDAV outbox behaves the same."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00

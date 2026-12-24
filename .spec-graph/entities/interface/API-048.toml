@@ -1,0 +1,35 @@
+schema = 1
+id = "API-048"
+type = "interface"
+title = "Alpha Release Pipeline: ci.yml Gate -> release.yml Alpha Path, Version Scheme in the Packaging Scripts & Rolling alpha Release"
+description = ".github/workflows/ci.yml runs ./scripts/check.sh as its gate and, for a push to main only, starts the alpha path of .github/workflows/release.yml with the checked commit; the tag path for v* Stable releases stays. The alpha path has its own concurrency group without cancel-in-progress, a full-history checkout, contents: write for its publishing job only, a skip with a notice when secrets are missing, and a version guard right before the upload. scripts/release-version.sh computes the version of a channel from cargo pkgid and git rev-list --count HEAD. scripts/package-macos-app.sh and scripts/package-update-release.sh take the channel from PIGEON_RELEASE_CHANNEL and write that version to Info.plist, the archive name and latest.json. scripts/publish-alpha-release.sh compares with the published latest.json (pigeon-release-signer is-newer), uploads the archive and then latest.json, moves the alpha tag and deletes superseded archives. gpui-mail --verify-bundle prints the bundle version, which the packaging smoke test compares."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:00:00+09:00
+
+[metadata]
+paths = [".github/workflows/ci.yml", ".github/workflows/release.yml", "scripts/package-macos-app.sh", "scripts/package-update-release.sh", "scripts/release-version.sh", "scripts/publish-alpha-release.sh", "scripts/check.sh", "bundle/Info.plist", "crates/pim-updater/src/bin/pigeon-release-signer.rs", "crates/gpui-mail/src/main.rs"]
+
+[[relations]]
+to = "DEC-011"
+type = "constrained_by"
+
+[[relations]]
+to = "DEC-014"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-006"
+type = "constrained_by"
+
+[[relations]]
+to = "API-024"
+type = "depends_on"
+
+[[relations]]
+to = "API-044"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-040"
+type = "implements"

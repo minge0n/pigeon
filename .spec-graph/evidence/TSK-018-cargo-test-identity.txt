@@ -1,0 +1,66 @@
+$ cargo test -p pim-core -p pim-store --test identity_migration --test blobs_and_keychain
+   Compiling smallvec v1.16.7
+   Compiling num-traits v0.2.19
+   Compiling rustix v1.1.6
+   Compiling indexmap v2.15.0
+   Compiling crossbeam-utils v0.8.23
+   Compiling form_urlencoded v1.2.3
+   Compiling regex-automata v0.4.19
+   Compiling uuid v1.29.3
+   Compiling ahash v0.8.17
+   Compiling security-framework-sys v2.17.0
+   Compiling keyring-core v1.1.0
+   Compiling futures-core v0.3.34
+   Compiling parking_lot_core v0.9.12
+   Compiling icu_normalizer v2.4.0
+   Compiling cssparser v0.36.0
+   Compiling cssparser v0.38.0
+   Compiling rusqlite v0.44.0
+   Compiling security-framework v3.7.0
+   Compiling parking_lot v0.12.5
+   Compiling idna_adapter v1.2.2
+   Compiling string_cache v0.11.0
+   Compiling hashify v0.2.9
+   Compiling idna v1.1.0
+   Compiling web_atoms v0.3.0
+   Compiling selectors v0.37.0
+   Compiling url v2.5.9
+   Compiling concurrent-queue v2.5.0
+   Compiling apple-native-keyring-store v1.0.3
+   Compiling async-channel v2.5.0
+   Compiling markup5ever v0.40.0
+   Compiling jmap-tools v0.1.8
+   Compiling html5ever v0.40.1
+   Compiling lol_html v3.0.3
+   Compiling calcard-next v3.0.1
+   Compiling chrono v0.4.46
+   Compiling gethostname v1.1.0
+   Compiling tempfile v3.27.0
+   Compiling regex v1.13.2
+   Compiling mail-builder v2.0.2
+   Compiling ammonia v4.2.6
+   Compiling chrono-tz v0.10.4
+   Compiling rrule v0.14.0
+   Compiling pim-core v1.0.0 (<repo>/crates/pim-core)
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.56s
+     Running tests/blobs_and_keychain.rs (target/debug/build/pim-store/5b9462569483abfe/out/blobs_and_keychain-5b9462569483abfe)
+
+running 3 tests
+test memory_and_keyring_core_vaults_round_trip_and_redact_debug ... ok
+test zstd_eml_blob_round_trips_and_verifies_sha256 ... ok
+test rendered_ast_html_ics_and_nfc_attachment_round_trip ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/identity_migration.rs (target/debug/build/pim-store/6b13853448a0bbfe/out/identity_migration-6b13853448a0bbfe)
+
+running 4 tests
+test saved_passwords_move_to_the_new_keychain_service_on_first_use ... ok
+test a_failed_migration_stays_on_the_old_folder_and_can_run_again ... ok
+test a_default_build_uses_the_new_identifier_and_still_knows_the_old_one ... ok
+test a_new_bundle_id_takes_over_mail_settings_and_env_and_keeps_the_old_folder ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+exit code: 0

@@ -1,0 +1,16 @@
+schema = 1
+id = "PHS-005"
+type = "phase"
+title = "Phase 5 — Noon Design System Port & Visual Overhaul"
+description = "Port luvxxxu/noon v0.6.0 1:1 into crates/noon (#![forbid(unsafe_code)]), redesign all Pigeon UI views on Noon primitives, enforce 0 House-Rules violations, and verify live macOS screenshots."
+status = "resolved"
+created_at = 2026-12-21T12:22:04+09:00
+updated_at = 2026-12-21T12:22:05+09:00
+
+[metadata]
+goal = "Ship crates/noon (tokens, 104 SVG icons, 28 base + 13 domain components, native Storybook) and rebuild Pigeon UI with integrated transparent macOS titlebar, austere monochrome chrome, 0 House-Rules violations, and live macOS visual QA."
+order = 5.0
+
+[[relations]]
+to = "PLN-001"
+type = "belongs_to"

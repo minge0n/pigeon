@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-054"
+type = "test"
+title = "Bundle Copyright Metadata & Onboarding/Settings Copy Verification"
+description = "The owner strings are on screen in onboarding step 1, Settings → General → Thread list has no description, bundle/Info.plist has the owner copyright line, and connector errors read as short phrases."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T00:05:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --lib && cargo test -p pim-ui --test copy"
+paths = ["bundle/Info.plist", "crates/pim-ui/tests/copy.rs", "crates/pim-ui/src/sync_problem.rs"]
+
+[[relations]]
+to = "ACT-053"
+type = "verifies"
+
+[[relations]]
+to = "API-062"
+type = "verifies"

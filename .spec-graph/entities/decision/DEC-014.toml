@@ -1,0 +1,12 @@
+schema = 1
+id = "DEC-014"
+type = "decision"
+title = "Two Release Channels: Rolling alpha Prerelease per Green Commit, v* Tags for Stable; One App Identity and One Update Key"
+description = "Alpha is built from every green commit on main as <major>.<minor>.<patch + 1>-alpha.<commit count> and lives in one rolling GitHub prerelease with the tag alpha. Stable is cut by hand with a v* tag and alone may be the latest GitHub release. Both channels ship the same bundle identifier, data folder, certificate class and Ed25519 key (DEC-011), so switching the channel is an ordinary update and not a second app. Alpha users also follow Stable, because the higher SemVer of the two feeds wins. When several commits wait, GitHub may skip a queued run that a newer commit has replaced; the newer build contains it (owner decision, 2026-12-24)."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[[relations]]
+to = "RSK-010"
+type = "mitigates"

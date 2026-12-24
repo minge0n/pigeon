@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-013"
+type = "criterion"
+title = "Tampered, Oversized, Wrong-Hash or Wrongly Signed Updates Are Refused; Failed Installs Roll Back"
+description = "A manifest with a bad signature, an archive over the size cap or with a wrong SHA-256, a bundle that fails codesign or carries an untrusted identifier, and an install that fails midway each leave the installed Pigeon.app untouched; a valid release installs and relaunches; pigeon-release-signer output verifies with the matching public key only."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00

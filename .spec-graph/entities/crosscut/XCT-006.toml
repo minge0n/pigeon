@@ -1,0 +1,8 @@
+schema = 1
+id = "XCT-006"
+type = "crosscut"
+title = "Public-Repository Hygiene Invariant"
+description = "No tracked file contains personal or organization identifiers (names, email addresses, certificate subjects, team ids, certificate SHA-1 hashes) or absolute local paths. The published bundle identifier (DEC-012) and the legacy identifier constants that migration needs are the only exceptions. Evidence under .spec-graph/evidence/ is saved with <repo> / <home> path redaction and redacted signing identities; the scripts take signing identities and keys only from environment variables, the login Keychain and a key file outside the repository."
+status = "active"
+created_at = 2026-12-24T17:15:41+09:00
+updated_at = 2026-12-24T18:30:00+09:00

@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-045"
+type = "test"
+title = "VALARM, Reminder Schedule & Sound Suite"
+description = "cargo test -p pim-core --test ical_tests for the triggers, and cargo test -p pim-ui --lib --test calendar_backends --test preferences: the schedule (unit tests in pim-ui::reminders), the alarms of stored calendar files, the independent switches with their legacy migration, the default reminder and the sound switch."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T22:45:00+09:00
+
+[metadata]
+command = "cargo test -p pim-core --test ical_tests && cargo test -p pim-ui --lib --test calendar_backends --test preferences"
+paths = ["crates/pim-core/tests/ical_tests.rs", "crates/pim-ui/tests/calendar_backends.rs", "crates/pim-ui/tests/preferences.rs", "crates/pim-ui/src/reminders.rs", "crates/pim-ui/src/notifications.rs", "crates/pim-ui/tests/support/mod.rs"]
+
+[[relations]]
+to = "ACT-045"
+type = "verifies"
+
+[[relations]]
+to = "API-053"
+type = "verifies"

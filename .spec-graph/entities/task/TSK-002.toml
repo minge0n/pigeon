@@ -1,0 +1,68 @@
+schema = 1
+id = "TSK-002"
+type = "task"
+title = "Implement pim-store Dedicated StoreWriter, ReadPool, contentless_delete=1 FTS5, Shadowing Outbox, Blobs & Keychain"
+description = "Build the local-first persistence layer with a dedicated OS writer thread, read-only query pool, STRICT SQLite WAL schema, contentless_delete=1 FTS5 cascade triggers, mutation_seq delta-shadowing outbox, .eml.zst blobs, and macOS Keychain storage."
+status = "resolved"
+created_at = 2026-12-21T03:13:56+09:00
+updated_at = 2026-12-21T05:02:47+09:00
+
+[metadata]
+acceptance = ["Concurrent StoreReadPool + StoreWriter stress test completes with 0 SQLITE_BUSY errors, and both Unified and Per-Account Active/Done/Inline keyset queries execute in <0.5ms on a 50k-thread synthetic SQLite database.", "messages_fts (content='', contentless_delete=1) + AFTER DELETE trigger cleanly removes FTS5 postings on thread/account ON DELETE CASCADE without SQL errors.", "Dual partial unique indexes prevent duplicate master recurring calendar_events when recurrence_id_ms IS NULL, outbox mutation_seq shadows stale sync deltas across rapid Active <-> Done toggles, and zero credentials touch SQLite or logs."]
+instructions = ["Implement dedicated single-OS-thread StoreWriter (READ_WRITE | CREATE, WAL, synchronous=NORMAL, foreign_keys=ON, wal_autocheckpoint=0 + idle 30s PASSIVE checkpoint + shutdown TRUNCATE) and 2-4 connection StoreReadPool (SQLITE_OPEN_READ_ONLY | NO_MUTEX, query_only=ON, busy_timeout=50).", "Implement pim-store::schema with all 18 STRICT/FTS5 tables and 29 explicit indexes from docs/03 Section 3.2 (including 7 partial thread indexes covering Unified & Per-Account Active/Done/Inline + Snooze, child FK/attachment indexes idx_attachments_thread/idx_attachments_message/idx_thread_references_thread, messages.orphaned_at_ms, dual partial unique indexes on calendar_events + rdates_json & floating all-day dates, idx_occurrences_long_span, event_attendees.attendee_dtstamp_ms, calendar_outbox mutation_seq columns, sender_preferences, contacts_frecency, and messages_fts with content='', contentless_delete=1 + AFTER DELETE trigger trg_messages_fts_del).", "Implement pim-store::mail_queries (<0.5ms ActiveOnly/DoneOnly/ActiveAndDoneInline keyset pagination and Outlook-style FTS5 filter chip queries).", "Implement pim-store::writer and pim-store::outbox with atomic BEGIN IMMEDIATE ingest (using RETURNING rowid and DELETE+INSERT—never partial UPDATE—for messages_fts hydration), mutation_seq target shadowing (preserving optimistic state against stale incoming sync deltas and coalescing rapid opposite Queued toggles), UndoSnapshot rollback, pim-store::blobs (zstd 0.14 .eml.zst, AST/HTML, lossless .ics, NFC attachments), and pim-store::keychain (apple-native-keyring-store 1.0 keychain + keyring-core 1.1 + zeroize 1.9)."]
+must_not = ["Do not store OAuth2 tokens, refresh tokens, or IMAP/SMTP/CalDAV passwords in SQLite or plaintext files.", "Do not share a writable rusqlite::Connection via Mutex across Tokio async worker threads or omit contentless_delete=1 on content='' FTS5."]
+order = 2.0
+qa = [{command = "cargo test -p pim-store", evidence = ".spec-graph/evidence/TSK-002-cargo-test.txt", expected = "All schema, WAL concurrency stress, FTS5 cascade delete, 50k benchmark (<0.5ms), outbox delta-shadowing/rollback, blob, and Keychain tests pass"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/PHS-001-cargo-clippy.txt", expected = "Zero clippy warnings across workspace and test targets"}]
+references = ["docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "PHS-001"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-001"
+type = "covers"
+
+[[relations]]
+to = "API-002"
+type = "covers"
+
+[[relations]]
+to = "DEC-007"
+type = "covers"
+
+[[relations]]
+to = "REQ-001"
+type = "covers"
+
+[[relations]]
+to = "RSK-006"
+type = "covers"
+
+[[relations]]
+to = "TST-001"
+type = "covers"
+
+[[relations]]
+to = "ACT-001"
+type = "delivers"
+
+[[relations]]
+to = "API-002"
+type = "delivers"
+
+[[relations]]
+to = "DEC-007"
+type = "delivers"
+
+[[relations]]
+to = "REQ-001"
+type = "delivers"
+
+[[relations]]
+to = "TST-001"
+type = "delivers"
+
+[[relations]]
+to = "TSK-001"
+type = "task_depends_on"

@@ -1,0 +1,50 @@
+$ cargo test -p pim-store --test cal_rsvp_tests --test calendar_series_tests --test schema_and_plans
+   Compiling rusqlite v0.44.0
+   Compiling pim-core v1.0.0 (<repo>/crates/pim-core)
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.46s
+     Running tests/cal_rsvp_tests.rs (target/debug/build/pim-store/da8b032390ef9d5b/out/cal_rsvp_tests-da8b032390ef9d5b)
+
+running 7 tests
+test invite_links_correlate_with_calendar_events_and_update_thread_rsvp_flags ... ok
+test full_resync_replaces_stale_events_while_preserving_pending_rsvp_overlays ... ok
+test series_occurrence_rebuild_and_local_event_outbox_receipt_work_end_to_end ... ok
+test a_late_refusal_does_not_touch_a_newer_answer ... ok
+test sequence_and_dtstamp_order_what_the_organizer_said ... ok
+test a_reply_that_cannot_be_sent_brings_the_previous_answer_back ... ok
+test cross_account_conflict_query_across_30k_occurrences_uses_bounded_and_long_span_indexes ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/calendar_series_tests.rs (target/debug/build/pim-store/bda571104c949a41/out/calendar_series_tests-bda571104c949a41)
+
+running 12 tests
+test a_full_sync_keeps_an_event_that_was_never_sent ... ok
+test deleting_while_the_event_is_being_created_targets_the_created_resource ... ok
+test undoing_a_sent_edit_queues_the_opposite_edit ... ok
+test a_refused_new_event_takes_its_later_edits_with_it ... ok
+test an_edit_of_a_missing_occurrence_changes_nothing ... ok
+test a_move_into_a_read_only_calendar_changes_nothing ... ok
+test deleting_an_unsent_event_needs_no_server ... ok
+test undoing_an_unsent_edit_restores_the_series_and_sends_nothing ... ok
+test a_refused_edit_leaves_the_edits_queued_after_it ... ok
+test occurrences_come_into_range_as_time_passes ... ok
+test undoing_a_deletion_creates_the_event_again ... ok
+test a_sync_of_the_old_resource_does_not_undo_queued_edits ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/schema_and_plans.rs (target/debug/build/pim-store/26c5125210006fd5/out/schema_and_plans-26c5125210006fd5)
+
+running 7 tests
+test rejects_unsupported_future_schema_version ... ok
+test dual_partial_unique_indexes_prevent_duplicate_master_and_allow_distinct_exceptions ... ok
+test migrates_exact_20_tables_32_indexes_and_1_trigger ... ok
+test fts5_contentless_delete_handles_insert_rehydrate_hangul_and_cascade_delete ... ok
+test upgrading_to_v4_reads_where_each_invitation_stands_from_the_mail_here ... ok
+test upgrading_from_v2_keeps_known_uids_and_resyncs_from_the_lowest_one ... ok
+test upgrading_from_v1_removes_google_accounts_and_keeps_imap_accounts ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+exit status: 0

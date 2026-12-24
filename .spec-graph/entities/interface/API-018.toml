@@ -1,0 +1,20 @@
+schema = 1
+id = "API-018"
+type = "interface"
+title = "crates/noon Design System: Tokens, Theme, Icons, Components, House-Rules Linter & Storybook"
+description = "Crate noon (#![forbid(unsafe_code)]): tokens.rs (the only place raw colors may live) and theme.rs, icons.rs + assets.rs (stroke SVG icons, PigeonMark, NoonAssetSource), components/ (base components such as Button, Input, Menu, Modal, Popover, Tabs, Table, SettingRow), domain/ (Page, TaskRow, ToastStack, SelectionBar, pickers, menus, CodeBlock, Timeline, house_rules::audit_source_str and more), utils/ (Choseong search, dates, motion, dismiss), and examples/storybook.rs."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[metadata]
+crate = "noon"
+paths = ["crates/noon/src/lib.rs", "crates/noon/src/tokens.rs", "crates/noon/src/theme.rs", "crates/noon/src/icons.rs", "crates/noon/src/assets.rs", "crates/noon/src/components", "crates/noon/src/domain", "crates/noon/src/utils", "crates/noon/examples/storybook.rs"]
+
+[[relations]]
+to = "REQ-002"
+type = "implements"
+
+[[relations]]
+to = "REQ-016"
+type = "implements"

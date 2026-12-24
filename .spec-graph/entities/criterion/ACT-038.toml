@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-038"
+type = "criterion"
+title = "A Default Build Identifies as me.mingeon.pigeon Everywhere, and an Existing com.fastractive.pigeon Install Keeps Its Mailbox and Passwords"
+description = "In a build with no PIGEON_BUNDLE_ID, DEFAULT_BUNDLE_ID, the packaged CFBundleIdentifier, keychain_service_for and the data folder all resolve to me.mingeon.pigeon, and LEGACY_BUNDLE_IDS == [\"com.fastractive.pigeon\"]. With data and Keychain items only under the legacy identifier, the first launch copies the settled database to the new folder, keeps the old folder as a backup, reads the saved passwords without re-entry, and never shows an empty mailbox. No tracked file other than the legacy constants and their migration tests names the old identifier (ACT-037)."
+status = "active"
+created_at = 2026-12-24T17:15:48+09:00
+updated_at = 2026-12-24T17:15:48+09:00

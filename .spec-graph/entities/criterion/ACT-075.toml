@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-075"
+type = "criterion"
+title = "Google CalDAV v2 Discovery, Truthful Errors, SMTP 334 Refresh Retry & All 3 Google Service Modes Pass End-to-End"
+description = "1) CalDavTransport::discover and find_calendars succeed on realistic Google CalDAV v2 207 Multi-Status payloads with mixed 200/404 propstats, sibling /user and schedule nodes, unencoded '@' or whitespace-padded hrefs, OPTIONS 404 on calendar-home-set, and /events/ fallback without falling back to PROPFIND /. 2) google_connection_problem reports exact HTTP status codes (403, 404, 500, etc.), NoCalendarService, and TLS failures truthfully without blaming internet connectivity. 3) Gmail SMTP XOAUTH2 334 challenge triggers abort/refresh/retry to 235 Accepted in both send_raw_smtp and probe_smtp. 4) GoogleSignInServices (Mail+Calendar, Mail only, Calendar only) works end-to-end across OAuth scopes, verification, SQLite persistence (AccountSettings.mail_enabled), Calendar-only AccountCoordinator (zero IMAP/SMTP calls), live service upgrade/downgrade, and disconnecting Calendar on a unified XOAUTH2 account preserves Gmail XOAUTH2 tokens. 5) Loopback OAuth validates state before error, Gmail reconnect normalizes dots and googlemail.com, and DNS autodiscovery splits timeouts per nameserver with randomized transaction IDs."
+status = "active"
+created_at = 2026-12-25T01:06:00+09:00
+updated_at = 2026-12-25T01:06:00+09:00

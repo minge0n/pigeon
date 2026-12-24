@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-027"
+type = "requirement"
+title = "Search That Finds Partial Words and Hangul Stems, Ordered Deterministically, With Query Operators"
+description = "Search matches what people type. Each term is a prefix query, so 'archit' finds 'architecture'. Hangul terms also match inside a word or with particles attached, so '회의록' finds '회의록을', through a trigram index or a bounded LIKE fallback. Results sort deterministically (date descending by default, relevance on request, stable tie-break). The operators subject:, before:, after: and in: narrow by subject, date and folder."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00
+
+[metadata]
+audit = ["P1-6"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-001"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-027"
+type = "has_criterion"

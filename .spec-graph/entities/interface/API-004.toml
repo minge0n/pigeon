@@ -1,0 +1,59 @@
+schema = 1
+id = "API-004"
+type = "interface"
+title = "Tokio-GPUI Bridge, SQLite Backend & Noon Workspace Shell (workspace, chrome, sidebar, windows, palette)"
+description = "Crate pim-ui::{bridge, sqlite_backend, workspace, workspace_menu, chrome, sidebar, windows, actions, palette, theme} + gpui-mail::main: TokioRuntime Global (abort-on-Drop Task + DirtyEvent listener) and the MailUiBackend bridge with its SQLite implementation; the PigeonWorkspace root entity that owns focus handles, key contexts and every global action; chrome.rs with the full-height sidebar and the shared 44px toolbar; window management for the onboarding, workspace and Settings windows (saved bounds, background-QA mode with no focus theft); the application menu; and the Choseong-aware Cmd+K palette. main.rs bootstraps the store, Keychain, coordinators and windows."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-24T17:15:40+09:00
+
+[metadata]
+paths = ["crates/pim-ui/src/lib.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/workspace_menu.rs", "crates/pim-ui/src/chrome.rs", "crates/pim-ui/src/sidebar.rs", "crates/pim-ui/src/windows.rs", "crates/pim-ui/src/actions.rs", "crates/pim-ui/src/palette.rs", "crates/pim-ui/src/theme.rs", "crates/gpui-mail/src/main.rs"]
+
+[[relations]]
+to = "DEC-001"
+type = "constrained_by"
+
+[[relations]]
+to = "DEC-002"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-001"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-004"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-005"
+type = "constrained_by"
+
+[[relations]]
+to = "API-002"
+type = "depends_on"
+
+[[relations]]
+to = "API-003"
+type = "depends_on"
+
+[[relations]]
+to = "API-014"
+type = "depends_on"
+
+[[relations]]
+to = "API-018"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-002"
+type = "implements"
+
+[[relations]]
+to = "REQ-003"
+type = "implements"
+
+[[relations]]
+to = "STT-001"
+type = "triggers"

@@ -1,0 +1,28 @@
+schema = 1
+id = "REQ-048"
+type = "requirement"
+title = "Signed & Notarized DMG Installer, Separate Auto-Updater Artifacts & App Store Connect API Key Notarization"
+description = "Every packaged Pigeon release (both Stable v* tags and per-commit Alpha builds) produces two separate artifact tracks from the same signed, notarized and stapled Pigeon.app: (1) a human-installable UDZO disk image Pigeon-<version>-<target>.dmg containing Pigeon.app and an Applications -> /Applications symlink, built headlessly with hdiutil create (never mounting a Finder window), and when signed with Developer ID Application, codesigned with --timestamp, notarized, stapled and verified; and (2) the auto-updater Pigeon-<version>-<target>.zip plus Ed25519-signed latest.json whose url strictly targets the .zip archive. Stable releases upload .dmg, .zip and latest.json (manifest last). The rolling alpha prerelease uploads .dmg and .zip before latest.json and prunes superseded .dmg and .zip assets afterward. Notarization and the CI alpha-secrets gate support App Store Connect API Key credentials (APPLE_NOTARY_KEY_P8 or APPLE_NOTARY_KEY_PATH, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID) as the primary method, while retaining APPLE_ID + APPLE_TEAM_ID + APPLE_APP_SPECIFIC_PASSWORD as a fallback."
+status = "active"
+created_at = 2026-12-24T22:00:00+09:00
+updated_at = 2026-12-24T22:00:00+09:00
+
+[metadata]
+audit = ["Owner addition: DMG installer packaging and App Store Connect API Key notarization"]
+source = "TSK-020 (2026-12-24)"
+
+[[relations]]
+to = "XCT-006"
+type = "constrained_by"
+
+[[relations]]
+to = "REQ-013"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-040"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-048"
+type = "has_criterion"

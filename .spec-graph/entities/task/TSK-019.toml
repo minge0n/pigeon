@@ -1,0 +1,180 @@
+schema = 1
+id = "TSK-019"
+type = "task"
+title = "Dual Release Channels: Per-Commit CI-Gated Alpha & Stable Auto-Updater"
+description = "Publish a signed and notarized alpha build of every green commit on main, and teach pim-updater the Stable and Alpha channels with an explicit way back from Alpha to Stable. Owner addition of 2026-12-24. Non-frontend work in pim-updater, scripts and .github (model routing: unrestricted); in crates/pim-ui and crates/gpui-mail it changes only the call sites that the new pim-updater API needs, with no visual change. The channel switcher is UI and belongs to TSK-017."
+status = "resolved"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:00:00+09:00
+
+[metadata]
+acceptance = ["ACT-040: a green commit on main publishes a notarized 1.0.1-alpha.N to the alpha prerelease; an older run, a red commit, a pull request or missing secrets publish nothing; /releases/latest stays Stable.", "ACT-041: Stable reads one feed; Alpha takes the highest validly signed manifest of both; an installed alpha reports its exact version.", "ACT-042: a prerelease build switches to the latest verified Stable even when its version is lower; every other downgrade is refused; a Stable that cannot open the database on disk is not installed.", "ACT-013, ACT-036 and ACT-039 still hold.", "./scripts/check.sh passes (full gate) with spec-graph validate at 0 issues and doctor at 11/11."]
+instructions = ["Before editing source, re-read this task's entities with `spec-graph phase context PHS-006`; if scope changes, update the graph first and keep `spec-graph validate --layer all` at 0 issues and `spec-graph doctor` at 11/11.", "Gate (REQ-040, API-048): the CI workflow is .github/workflows/ci.yml. Let its check job run ./scripts/check.sh, so CI and the local gate cannot drift, and start the alpha path of release.yml from a job that needs the check job and runs only for a push to main.", "Version: compute <major>.<minor>.<patch + 1>-alpha.<git rev-list --count HEAD> in one place that both packaging scripts use. Check out with fetch-depth: 0 and stop on a shallow clone. Put the commit id in the release notes, not in the version: SemVer ignores build metadata when it orders.", "The binary still has the Cargo.toml version, so make --version / --verify-bundle in gpui-mail::main print the bundle version; the packaging smoke test compares it. install.rs already checks that the bundle inside an archive has the manifest version.", "Publishing: use one concurrency group for alpha with cancel-in-progress: false. Right before the upload, compare with the version in the published alpha latest.json and stop unless the new one is higher. Upload the archive first and latest.json last, move the alpha tag, keep --prerelease, never pass --latest, then delete the superseded archives.", "Alpha needs Developer ID Application (--options runtime --timestamp), notarization and stapling, and the Ed25519 key check of package-update-release.sh. Without the secrets, skip with a notice. Never publish an ad-hoc or unnotarized alpha.", "Engine (REQ-041, API-049): add UpdateChannel to pim-updater, fetch both feeds for Alpha, verify each manifest's signature before comparing versions, and treat a 404 or network error on one feed as no offer from that feed. An archive that was pruned between check and download must lead to a new check, not to an endless retry.", "Installed version: read CFBundleShortVersionString in UpdaterConfig::from_bundle, with the environment override for tests and the CARGO_PKG_VERSION fallback; use the same version in the User-Agent. Remove the version argument of updater_ui.rs.", "Switch (REQ-042, API-050, DEC-015): allow a lower version only when the running version is a prerelease and the channel is Stable, and mark that offer in UpdateCheck so TSK-017 can label it.", "Schema guard (RSK-011): write the pim-store SCHEMA_VERSION into Info.plist and latest.json while packaging. Compare the manifest with the schema on disk during the check, and the signed Info.plist before the swap, because the manifest value is not signed. A release without the key counts as schema version 3, the version on main when this task was planned.", "Update README.md and docs/02-connector-and-architecture.md: the two channels, the alpha version scheme and the switch back.", "Verify locally and headless. The first alpha run on GitHub happens after the owner pushes and sets the secrets.", "Save the raw output of every qa command under .spec-graph/evidence/ with <repo> / <home> path redaction and no signing identity (XCT-006), then fill each qa[].evidence path before resolving."]
+must_not = ["Do not push, tag, create a GitHub release or set secrets; that is the owner's decision.", "Do not give a pull-request run access to secrets or a write token.", "Do not let an alpha build become the latest GitHub release or change the Stable feed address that installed copies use.", "Do not change DEFAULT_UPDATER_PUBLIC_KEY or add a second key for Alpha (DEC-011, DEC-014).", "Do not weaken the Ed25519, SHA-256, size, codesign, identifier or team checks; the version rule has the one exception of DEC-015.", "Do not add the channel switcher or change any GPUI layout; that is TSK-017 (AGENTS.md section 2).", "Do not commit, log or echo the private signing key, a certificate or an Apple password (XCT-006)."]
+order = 6.0
+qa = [{command = "cargo test -p pim-updater", evidence = ".spec-graph/evidence/TSK-019-cargo-test-pim-updater.txt", expected = "Channel, installed-version, switch, schema guard, version scheme and publish guard tests pass with 0 failures, and the earlier update flow and signer tests still pass"}, {command = "cargo test -p pim-ui --test updater_ui", evidence = ".spec-graph/evidence/TSK-019-cargo-test-pim-ui-updater.txt", expected = "The update controller tests pass with 0 failures on the new pim-updater API"}, {command = "PIGEON_RELEASE_CHANNEL=alpha PIGEON_CODESIGN_IDENTITY=- ./scripts/package-update-release.sh", evidence = ".spec-graph/evidence/TSK-019-package-alpha.txt", expected = "Info.plist, the archive name and latest.json carry <major>.<minor>.<patch + 1>-alpha.<commit count>, and pigeon --verify-bundle reports the same version"}, {command = "actionlint; shellcheck scripts/release-version.sh scripts/publish-alpha-release.sh", evidence = ".spec-graph/evidence/TSK-019-workflow-lint.txt", expected = "Both workflows and both new release scripts have no findings"}, {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-019-check.txt", expected = "Full gate passes including spec-graph validate (0 issues) and doctor (11/11)"}]
+references = [".github/workflows/ci.yml", ".github/workflows/release.yml", "scripts/check.sh", "scripts/package-macos-app.sh", "scripts/package-update-release.sh", "scripts/release-version.sh", "scripts/publish-alpha-release.sh", "bundle/Info.plist", "Cargo.toml", "crates/pim-updater/src/updater.rs", "crates/pim-updater/src/manifest.rs", "crates/pim-updater/src/bundle.rs", "crates/pim-updater/src/channel.rs", "crates/pim-updater/src/install.rs", "crates/pim-updater/src/error.rs", "crates/pim-updater/src/lib.rs", "crates/pim-updater/tests/update_flow.rs", "crates/pim-updater/tests/release_signer.rs", "crates/pim-updater/tests/support/mod.rs", "crates/pim-store/src/schema.rs", "crates/pim-ui/src/updater_ui.rs", "crates/pim-ui/tests/updater_ui.rs", "crates/gpui-mail/src/main.rs", "README.md", "docs/02-connector-and-architecture.md", "AGENTS.md"]
+
+[[relations]]
+to = "PHS-006"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-040"
+type = "covers"
+
+[[relations]]
+to = "ACT-041"
+type = "covers"
+
+[[relations]]
+to = "ACT-042"
+type = "covers"
+
+[[relations]]
+to = "API-017"
+type = "covers"
+
+[[relations]]
+to = "API-024"
+type = "covers"
+
+[[relations]]
+to = "API-048"
+type = "covers"
+
+[[relations]]
+to = "API-049"
+type = "covers"
+
+[[relations]]
+to = "API-050"
+type = "covers"
+
+[[relations]]
+to = "DEC-011"
+type = "covers"
+
+[[relations]]
+to = "DEC-014"
+type = "covers"
+
+[[relations]]
+to = "DEC-015"
+type = "covers"
+
+[[relations]]
+to = "REQ-013"
+type = "covers"
+
+[[relations]]
+to = "REQ-040"
+type = "covers"
+
+[[relations]]
+to = "REQ-041"
+type = "covers"
+
+[[relations]]
+to = "REQ-042"
+type = "covers"
+
+[[relations]]
+to = "RSK-008"
+type = "covers"
+
+[[relations]]
+to = "RSK-010"
+type = "covers"
+
+[[relations]]
+to = "RSK-011"
+type = "covers"
+
+[[relations]]
+to = "TST-040"
+type = "covers"
+
+[[relations]]
+to = "TST-041"
+type = "covers"
+
+[[relations]]
+to = "TST-042"
+type = "covers"
+
+[[relations]]
+to = "ACT-040"
+type = "delivers"
+
+[[relations]]
+to = "ACT-041"
+type = "delivers"
+
+[[relations]]
+to = "ACT-042"
+type = "delivers"
+
+[[relations]]
+to = "API-017"
+type = "delivers"
+
+[[relations]]
+to = "API-024"
+type = "delivers"
+
+[[relations]]
+to = "API-048"
+type = "delivers"
+
+[[relations]]
+to = "API-049"
+type = "delivers"
+
+[[relations]]
+to = "API-050"
+type = "delivers"
+
+[[relations]]
+to = "DEC-011"
+type = "delivers"
+
+[[relations]]
+to = "DEC-014"
+type = "delivers"
+
+[[relations]]
+to = "DEC-015"
+type = "delivers"
+
+[[relations]]
+to = "REQ-013"
+type = "delivers"
+
+[[relations]]
+to = "REQ-040"
+type = "delivers"
+
+[[relations]]
+to = "REQ-041"
+type = "delivers"
+
+[[relations]]
+to = "REQ-042"
+type = "delivers"
+
+[[relations]]
+to = "TST-040"
+type = "delivers"
+
+[[relations]]
+to = "TST-041"
+type = "delivers"
+
+[[relations]]
+to = "TST-042"
+type = "delivers"
+
+[[relations]]
+to = "TSK-018"
+type = "task_depends_on"

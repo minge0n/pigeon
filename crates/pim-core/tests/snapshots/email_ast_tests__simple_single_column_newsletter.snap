@@ -1,0 +1,136 @@
+---
+source: crates/pim-core/tests/email_ast_tests.rs
+expression: ast
+---
+{
+  "calendar_banner": null,
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 1,
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Systems Engineering Weekly",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Issue #42 explores zero-copy GPU compositing on macOS.",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "image",
+      "source": {
+        "kind": "blocked_remote",
+        "url": "https://newsletter.example.com/hero.png"
+      },
+      "alt": "Metal pipeline",
+      "width": 600,
+      "height": 300
+    },
+    {
+      "kind": "list",
+      "ordered": false,
+      "items": [
+        [
+          {
+            "kind": "paragraph",
+            "spans": [
+              {
+                "kind": "text",
+                "text": "SQLite WAL partial indexes",
+                "style": {
+                  "bold": false,
+                  "italic": false,
+                  "underline": false,
+                  "strikethrough": false
+                }
+              }
+            ]
+          }
+        ],
+        [
+          {
+            "kind": "paragraph",
+            "spans": [
+              {
+                "kind": "text",
+                "text": "Hangul UTF-16 IME invariants",
+                "style": {
+                  "bold": false,
+                  "italic": false,
+                  "underline": false,
+                  "strikethrough": false
+                }
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Read the full essay at ",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        },
+        {
+          "kind": "link",
+          "text": "our archive",
+          "href": "https://newsletter.example.com/42",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        },
+        {
+          "kind": "text",
+          "text": ".",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    }
+  ],
+  "remote_image_urls": [
+    "https://newsletter.example.com/hero.png"
+  ],
+  "cid_references": [],
+  "stripped_tracker_count": 0,
+  "requires_webview_fallback": false,
+  "fallback_reasons": [],
+  "novel_snippet": "Systems Engineering Weekly Issue #42 explores zero-copy GPU compositing on macOS. Metal pipeline SQLite WAL partial indexes Hangul UTF-16 IME invariants Read the full essay at our archive.",
+  "plain_search_text": "Systems Engineering Weekly Issue #42 explores zero-copy GPU compositing on macOS. Metal pipeline SQLite WAL partial indexes Hangul UTF-16 IME invariants Read the full essay at our archive.",
+  "sanitized_html": "\n        <table>\n            <tbody><tr><td>\n                <h1>Systems Engineering Weekly</h1>\n                <p>Issue #42 explores zero-copy GPU compositing on macOS.</p>\n                <img src=\"https://newsletter.example.com/hero.png\" alt=\"Metal pipeline\" width=\"600\" height=\"300\">\n                <ul>\n                    <li>SQLite WAL partial indexes</li>\n                    <li>Hangul UTF-16 IME invariants</li>\n                </ul>\n                <p>Read the full essay at <a href=\"https://newsletter.example.com/42\" rel=\"noopener noreferrer\">our archive</a>.</p>\n            </td></tr>\n        </tbody></table>\n    "
+}

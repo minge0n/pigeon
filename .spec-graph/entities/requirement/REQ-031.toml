@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-031"
+type = "requirement"
+title = "Active RSVP Buttons on Mail-Only and Unsynced .ics Invites"
+description = "The reader invite card always lets the user answer. For a mail-only account, or an invitation whose event has not synced, Accept, Tentative and Decline are enabled and send through the SMTP-only reply path (REQ-025). The card shows the stored answer and the pending and failed states, and lets the user change the answer. The 'You can reply after this event syncs' dead end is removed, and the event editor no longer says that the server does not email guests (REQ-024)."
+status = "active"
+created_at = 2026-12-24T17:15:46+09:00
+updated_at = 2026-12-24T17:15:46+09:00
+
+[metadata]
+audit = ["P1-10 (UI)"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-008"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-025"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-031"
+type = "has_criterion"

@@ -1,0 +1,28 @@
+schema = 1
+id = "API-016"
+type = "interface"
+title = "pim-connector::verify: Account Connection Probe (IMAP, SMTP, CalDAV)"
+description = "Module pim-connector::verify: verify_imap_smtp_caldav_connection probes IMAP login, SMTP login and CalDAV discovery for an AccountConnection under ProbeTimeouts and returns a ConnectionProbeReport, or a ConnectionProbeError naming the failing ProbeService and ProbeFailure, so account setup can mark the wrong field, be cancelled, and fall back to mail-only."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[metadata]
+crate = "pim-connector"
+paths = ["crates/pim-connector/src/verify.rs"]
+
+[[relations]]
+to = "XCT-002"
+type = "constrained_by"
+
+[[relations]]
+to = "API-011"
+type = "depends_on"
+
+[[relations]]
+to = "API-012"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-015"
+type = "implements"

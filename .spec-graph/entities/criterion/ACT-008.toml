@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-008"
+type = "criterion"
+title = "120 Hz Native canvas() Calendar, Drag Editing, My Day Conflict Preview & Live RSVP Card"
+description = "Day/Work-Week/Week/Month views lay out overlapping events via sweep-line without overlap bugs; 15m/5m drag create/move/resize persists mutations; My Day and Reader RSVP card show accurate cross-account conflicts in <0.3ms."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T03:13:46+09:00

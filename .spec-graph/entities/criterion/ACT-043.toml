@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-043"
+type = "criterion"
+title = "The Channel Choice Persists, Rechecks at Once, Shows an ALPHA Badge and Offers Switch to Stable"
+description = "#[gpui::test]s: when update_channel is absent in preferences.json, a stable build defaults to Stable and an installed -alpha.* build defaults to Alpha via UpdateChannel::default_for(running_version) (no unrequested downgrade to Stable on first launch); choosing Alpha or Stable explicitly persists across a restart; each change starts one check of the new channel, drops the result of the old one, and does not interrupt an install; the ALPHA badge shows for 1.0.1-alpha.150 and not for 1.0.1; with an alpha build running and Stable chosen, the button reads Switch to Stable 1.0.0 and starts download, verification and install with one click; a Stable refused by the schema guard is explained in plain words; an unbundled or demo build shows no switcher that cannot work; the Noon House-Rules gate passes."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:15:00+09:00

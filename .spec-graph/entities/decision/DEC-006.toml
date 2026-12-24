@@ -1,0 +1,12 @@
+schema = 1
+id = "DEC-006"
+type = "decision"
+title = "Sans-I/O imap-next 0.3.4 + imap-codec 2.0.0-alpha.10 (ext_condstore_qresync) + Resilient Sent Dedup"
+description = "Build ImapSmtpConnector on matching sans-I/O imap-next 0.3.4 + imap-codec 2.0.0-alpha.10 (ext_condstore_qresync + stream + quirk) + unified aws-lc-rs rustls 0.23 (ClientConfig::builder_with_provider) + tokio-rustls 0.26 + rustls-platform-verifier 0.7 + lettre 0.11 (tokio1-rustls, rustls-platform-verifier, aws-lc-rs, smtp-transport, builder) for deterministic QRESYNC/CONDSTORE/IDLE testing, [COPYUID] + 7-day soft-orphan UID MOVE handling, and two-phase SMTP send with smtp_transmitted checkpoint plus 1s/3s/6s backoff & 120s self-healing Sent dedup. IMAP and SMTP share one rustls-platform-verifier trust configuration (REQ-023, API-031), so the macOS trust store is the only source of trust."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[[relations]]
+to = "RSK-004"
+type = "mitigates"

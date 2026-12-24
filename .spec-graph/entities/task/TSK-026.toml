@@ -1,0 +1,52 @@
+schema = 1
+id = "TSK-026"
+type = "task"
+title = "Public-Repo CI Supply-Chain & Secret-Isolation Hardening"
+description = "Completely decouple ci.yml from secrets and release.yml, harden release.yml with a zero-secret verify gate and a GitHub protected environment: release job with step-level post-Cargo secret compartmentalization and ephemeral artifact shredding, pin all external actions to 40-hex commit SHAs with persist-credentials: false, and enforce every invariant in automated tests."
+status = "resolved"
+created_at = 2026-12-24T23:55:00+09:00
+updated_at = 2026-12-25T00:06:00+09:00
+
+[metadata]
+acceptance = [".github/workflows/ci.yml uses permissions contents: read only and contains zero secrets.*, zero secrets: inherit, zero environment declarations, and zero calls to release.yml.", ".github/workflows/release.yml triggers only on push to main, push to v* tags, and workflow_dispatch; runs a zero-secret verify job first; gates release on environment: release and repository/event/ref guards; never puts secrets.* in workflow-level or job-level env; compiles binaries before importing signing/notarization/updater secrets; runs post-Cargo signing/packaging without invoking cargo; and shreds/deletes ephemeral signing artifacts in an if: always() step.", "Every external action in .github/workflows/*.yml is pinned to a 40-hex commit SHA and every actions/checkout sets persist-credentials: false.", "Automated tests in crates/pim-updater/tests/public_repo_hygiene.rs and release_signer.rs verify all CI secret-isolation and supply-chain invariants and pass alongside actionlint, shellcheck, and ./scripts/check.sh."]
+instructions = ["Plan TSK-026 (REQ-073, ACT-073, API-073, TST-073) under PHS-008 and validate spec-graph.", "Decouple .github/workflows/ci.yml from all secrets and release.yml.", "Harden .github/workflows/release.yml with verify + environment: release job, step-level post-Cargo secret compartmentalization, and ephemeral cleanup; add PIGEON_PREBUILT_BIN support in scripts/package-macos-app.sh.", "Add falsifiable CI supply-chain and secret-isolation tests in crates/pim-updater/tests/public_repo_hygiene.rs and align crates/pim-updater/tests/release_signer.rs.", "Run actionlint, shellcheck, cargo test -p pim-updater, and ./scripts/check.sh; save redacted evidence under .spec-graph/evidence/TSK-026-*.txt; mark TSK-026 resolved."]
+must_not = ["Do not edit any file in crates/noon/** or crates/pim-ui/**.", "Do not use pull_request_target, workflow_run, or secrets: inherit anywhere in .github/workflows/.", "Do not place any secrets.* reference in workflow-level or job-level env: blocks.", "Do not expose signing, notarization, or updater private keys to any cargo/rustc step."]
+order = 3.0
+qa = [{command = "uvx --from actionlint-py actionlint && uvx --from shellcheck-py shellcheck scripts/*.sh", evidence = ".spec-graph/evidence/TSK-026-lint.txt", expected = "0 warnings across all GitHub Actions workflows and shell scripts"}, {command = "cargo test -p pim-updater --test public_repo_hygiene --test release_signer", evidence = ".spec-graph/evidence/TSK-026-tests.txt", expected = "All CI supply-chain, secret-isolation, and release-signer tests pass"}, {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-026-check.txt", expected = "Full workspace gate passes including spec-graph validate (0 issues) and doctor (11/11)"}]
+references = [".github/workflows/ci.yml", ".github/workflows/release.yml", "scripts/package-macos-app.sh", "crates/pim-updater/tests/public_repo_hygiene.rs", "crates/pim-updater/tests/release_signer.rs", "README.md", "AGENTS.md"]
+
+[[relations]]
+to = "PHS-008"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-073"
+type = "covers"
+
+[[relations]]
+to = "ACT-073"
+type = "covers"
+
+[[relations]]
+to = "API-073"
+type = "covers"
+
+[[relations]]
+to = "TST-073"
+type = "covers"
+
+[[relations]]
+to = "REQ-073"
+type = "delivers"
+
+[[relations]]
+to = "ACT-073"
+type = "delivers"
+
+[[relations]]
+to = "API-073"
+type = "delivers"
+
+[[relations]]
+to = "TST-073"
+type = "delivers"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-016"
+type = "criterion"
+title = "Noon Token/Contrast/Icon Parity Holds and Both UI Crates Pass the House-Rules Gate With 0 Violations"
+description = "Token parity and WCAG contrast tests, SVG icon parsing, Choseong and date/motion parity, and component #[gpui::test]s pass; cargo check --example storybook -p noon builds; house_rules_lint (crates/noon) and noon_house_rules_gate (crates/pim-ui) report 0 violations."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00

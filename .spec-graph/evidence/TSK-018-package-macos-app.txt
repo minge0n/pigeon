@@ -1,0 +1,35 @@
+$ PIGEON_CODESIGN_IDENTITY=- ./scripts/package-macos-app.sh && plutil -extract PigeonUpdaterPublicKey raw -o - target/release/bundle/Pigeon.app/Contents/Info.plist && grep -o 'DEFAULT_UPDATER_PUBLIC_KEY: &str = .*' crates/pim-updater/src/updater.rs
+==> Building release binary (pigeon 1.0.0, me.mingeon.pigeon)...
+    Finished `release` profile [optimized] target(s) in 0.40s
+==> Assembling <repo>/target/release/bundle/Pigeon.app...
+==> Signing <repo>/target/release/bundle/Pigeon.app with identity: -
+<repo>/target/release/bundle/Pigeon.app: replacing existing signature
+==> Verifying code signature...
+<repo>/target/release/bundle/Pigeon.app: valid on disk
+<repo>/target/release/bundle/Pigeon.app: satisfies its Designated Requirement
+Executable=<repo>/target/release/bundle/Pigeon.app/Contents/MacOS/pigeon
+Identifier=me.mingeon.pigeon
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20400 size=89162 flags=0x2(adhoc) hashes=2780+3 location=embedded
+Hash type=sha256 size=32
+CandidateCDHash sha256=c6133de1a5fc0c352adf12dee176b1c1b53b5e54
+CandidateCDHashFull sha256=c6133de1a5fc0c352adf12dee176b1c1b53b5e540b3349168a2a053cbb36609b
+Hash choices=sha256
+CMSDigest=c6133de1a5fc0c352adf12dee176b1c1b53b5e540b3349168a2a053cbb36609b
+CMSDigestType=2
+CDHash=c6133de1a5fc0c352adf12dee176b1c1b53b5e54
+Signature=adhoc
+Info.plist entries=20
+TeamIdentifier=not set
+Sealed Resources version=2 rules=13 files=3
+Internal requirements count=0 size=12
+Total signatures=1
+Chosen signature=1
+==> Smoke-testing signed bundle launch under AMFI...
+Pigeon 1.0.0
+bundle_id = Some("me.mingeon.pigeon")
+data_identity = "me.mingeon.pigeon"
+==> Successfully built, signed, and verified <repo>/target/release/bundle/Pigeon.app
+cNmo7rAYgWp0Ixdwka0ykGT87D7H6LAzTkgMZJ13sIo=
+DEFAULT_UPDATER_PUBLIC_KEY: &str = "cNmo7rAYgWp0Ixdwka0ykGT87D7H6LAzTkgMZJ13sIo=";
+exit code: 0

@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-073"
+type = "requirement"
+title = "Public-Repo CI Supply-Chain & Secret-Isolation Hardening"
+description = "Guarantee that pull requests and untrusted refs can never access CI or release secrets—even if a PR modifies GitHub Actions workflow files—by decoupling ci.yml completely from secrets, gating release.yml on a server-side protected GitHub release environment with strict repo/event/ref guards, compartmentalizing signing/notarization/updater secrets strictly to post-Cargo steps, pinning all external actions to 40-hex commit SHAs with persist-credentials disabled, and enforcing all invariants via automated tests."
+status = "active"
+created_at = 2026-12-24T23:55:00+09:00
+updated_at = 2026-12-24T23:55:00+09:00
+
+[metadata]
+source = "Owner security directive: lock down public-repo CI so secrets can never leak on PRs or tampered workflow refs"
+
+[[relations]]
+to = "ACT-073"
+type = "has_criterion"

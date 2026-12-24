@@ -1,0 +1,13 @@
+{
+  "version": "0.0.0",
+  "pub_date": "2026-12-24T08:26:09Z",
+  "notes": "Signed once to prove that the production key matches its public half.",
+  "artifacts": {
+    "macos-universal": {
+      "url": "https://example.com/Pigeon.zip",
+      "sha256": "0dc6c8569a73b562d49795da5e2f4d89d5c79575c4c8c4e4bb381e248be3c526",
+      "size_bytes": 56,
+      "ed25519_signature": "aP2AE0IPk8XBriEOiO1pA4FTMo/da3+1iGO4zXHehqGRzNhayhdEb7r4lEEh0vCbDOr4c7aUqoEODPCWRQWMDw=="
+    }
+  }
+}

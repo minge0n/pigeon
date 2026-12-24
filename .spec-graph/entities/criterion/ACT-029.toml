@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-029"
+type = "criterion"
+title = "Nested Per-Account Folders and Spam Render; v / Context Menu / Drag Move, ! Spam, Delete Forever and Empty Trash / Spam Reach the Server"
+description = "#[gpui::test]s plus one AccountCoordinator end-to-end run (DEC-010): the sidebar nests folders per account and shows Spam, per account and combined; v opens a filterable folder picker and Enter moves the selection (Undo restores it); dragging a thread onto a folder moves it; ! moves it to Spam, and Not Spam moves it back to the Inbox; Delete Forever and Empty Trash / Empty Spam ask for confirmation and then remove the mail on the server; OutboxOp::MoveThreads is a real mutation, not an undo placeholder; every new shortcut is scoped outside text inputs; the Noon House-Rules gate passes."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T20:20:00+09:00

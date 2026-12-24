@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-028"
+type = "criterion"
+title = "Range, Word and Paragraph Selection Copy the Exact Text, Hangul and Emoji Included, Without Stealing Shortcuts"
+description = "#[gpui::test]s on the reader body: a drag across two blocks copies exactly the covered text with paragraph breaks; double-click selects the word under the pointer (a Hangul eojeol included) and triple-click the paragraph; Cmd+C copies the selection; single-key mail shortcuts keep working while text is selected; a click on a link without a drag still opens it; the Noon House-Rules gate passes."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00

@@ -1,0 +1,47 @@
+$ cargo test -p pim-store --test concurrency_and_benchmarks -- --nocapture
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.33s
+     Running tests/concurrency_and_benchmarks.rs (target/debug/build/pim-store/9c74a36f83884b82/out/concurrency_and_benchmarks-9c74a36f83884b82)
+
+running 3 tests
+test multithreaded_wal_concurrency_stress_has_zero_sqlite_busy_errors ... ok
+test fifty_thousand_threads_and_thirty_thousand_occurrences_stay_sub_millisecond_indexed ... ok
+"archit" by Newest: 683us
+"archit" by Relevance: 772us
+"회의록" by Newest: 926us
+"회의록" by Relevance: 1061us
+"회의록 architecture in:inbox" by Newest: 1208us
+"회의록 architecture in:inbox" by Relevance: 1408us
+"m" by Newest: 21410us
+"프" by Newest: 21213us
+"meeting" by Newest: 25326us
+"프로젝트" by Newest: 22263us
+test search_over_fifty_thousand_threads_of_mail_stays_interactive ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.54s
+
+exit status: 0
+
+$ cargo test --release -p pim-store --test concurrency_and_benchmarks -- --nocapture
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+    Finished `release` profile [optimized] target(s) in 5.05s
+     Running tests/concurrency_and_benchmarks.rs (target/release/build/pim-store/b40944b6eba33c5e/out/concurrency_and_benchmarks-b40944b6eba33c5e)
+
+running 3 tests
+test multithreaded_wal_concurrency_stress_has_zero_sqlite_busy_errors ... ok
+test fifty_thousand_threads_and_thirty_thousand_occurrences_stay_sub_millisecond_indexed ... ok
+"archit" by Newest: 219us
+"archit" by Relevance: 252us
+"회의록" by Newest: 315us
+"회의록" by Relevance: 363us
+"회의록 architecture in:inbox" by Newest: 410us
+"회의록 architecture in:inbox" by Relevance: 481us
+"m" by Newest: 7885us
+"프" by Newest: 6664us
+"meeting" by Newest: 7834us
+"프로젝트" by Newest: 6405us
+test search_over_fifty_thousand_threads_of_mail_stays_interactive ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.47s
+
+exit status: 0

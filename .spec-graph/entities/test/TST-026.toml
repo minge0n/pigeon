@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-026"
+type = "test"
+title = "CalDAV Privilege / Component-Set Discovery & Read-Only Enforcement Suite"
+description = "cargo test -p pim-connector --test caldav_imip_tests and cargo test -p pim-ui --test calendar_backends: PROPFIND fixtures for read-only, VTODO-only and writable calendars, the typed read-only error, and the zero-request assertion."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T20:32:50+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test caldav_imip_tests && cargo test -p pim-ui --test calendar_backends"
+paths = ["crates/pim-connector/tests/caldav_imip_tests.rs", "crates/pim-ui/tests/calendar_backends.rs"]
+
+[[relations]]
+to = "ACT-026"
+type = "verifies"
+
+[[relations]]
+to = "API-034"
+type = "verifies"

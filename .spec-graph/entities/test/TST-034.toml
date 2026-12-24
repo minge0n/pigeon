@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-034"
+type = "test"
+title = "#[gpui::test] Custom Snooze & Undo Send Delay Suite"
+description = "cargo test -p pim-ui --test mail_triage --test preferences --test composer_writing: custom snooze wake time, rejection of past times, preference persistence, and the hold duration of a send."
+status = "active"
+created_at = 2026-12-24T17:15:47+09:00
+updated_at = 2026-12-24T22:45:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test mail_triage --test preferences --test composer_writing"
+paths = ["crates/pim-ui/tests/mail_triage.rs", "crates/pim-ui/tests/preferences.rs", "crates/pim-ui/tests/composer_writing.rs", "crates/pim-ui/tests/support/mod.rs"]
+
+[[relations]]
+to = "ACT-034"
+type = "verifies"
+
+[[relations]]
+to = "API-042"
+type = "verifies"

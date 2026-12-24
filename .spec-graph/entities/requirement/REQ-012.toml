@@ -1,0 +1,12 @@
+schema = 1
+id = "REQ-012"
+type = "requirement"
+title = "macOS Desktop Integration: Quick Look, Ultra-Dense Mode, Native Notifications & Sleep/Wake"
+description = "Deliver the Thread Attachment Strip with Spacebar / Cmd+Y macOS QLPreviewPanel Quick Look, the Ultra-Dense 1-line table toggle (Cmd+Shift+L), NSBundle-guarded UNUserNotificationCenter alerts and the Dock badge for new unmuted Active (INBOX) mail and upcoming meetings, and an NSWorkspace sleep/wake observer. The empirical GPUI fork decision gate closed with zero fork (DEC-001)."
+status = "active"
+created_at = 2026-12-21T03:13:44+09:00
+updated_at = 2026-12-24T17:15:39+09:00
+
+[[relations]]
+to = "ACT-012"
+type = "has_criterion"

@@ -1,0 +1,70 @@
+schema = 1
+id = "TSK-003"
+type = "task"
+title = "Implement AccountSyncDriver, Single-Flight Google PKCE OAuth2 (AccountTokenManager), GmailConnector & Coordinator"
+description = "Build the unified mail connector trait, per-account Tokio Coordinator actor, single-flight AccountTokenManager OAuth2 refresh lock, Gmail REST v1 connector, and FakeDriver with wiremock integration tests. Historical note: the OAuth2 token manager and the Gmail REST connector built here were removed in the IMAP/SMTP pivot (DEC-009); API-003 now describes the driver ports and AccountCoordinator that remain."
+status = "resolved"
+created_at = 2026-12-21T03:13:56+09:00
+updated_at = 2026-12-24T17:16:08+09:00
+amendment_forced = true
+amendment_reason = "spec-graph reconciliation at 192db62: the product pivoted to IMAP/SMTP + CalDAV in a 7-crate workspace; record that this entry describes the first build"
+
+[metadata]
+acceptance = ["wiremock loopback integration tests prove 10 concurrent expired-token requests trigger exactly 1 OAuth2 /token refresh POST via AccountTokenManager.", "wiremock Gmail tests pass bootstrap ordering, zero-body-fetch label deltas, non-destructive 404 history recovery, 429 Retry-After backoff, and rfc822msgid: send-retry deduplication.", "Coordinator outbox drain/coalesce/rollback tests and clippy pass with 0 warnings."]
+instructions = ["Implement pim-connector::driver (AccountSyncDriver, SyncBatchSink, ConnectorError) and pim-connector::fake for deterministic offline testing.", "Implement pim-connector::oauth with 127.0.0.1:0 loopback PKCE S256 + state CSRF check + Google Desktop client_secret over oauth2 5.0 (default-features=false) + reqwest 0.13 (rustls) adapter, wrapped in a per-account Arc<AccountTokenManager> with single-flight tokio::sync::Mutex refresh (60s expiry skew margin).", "Implement pim-connector::gmail: profile.historyId bootstrap (<2s INBOX/STARRED/DRAFT first paint + progressive 90d All Mail backfill), history.list delta sync coalescing label-only edits with zero body fetches, non-destructive 404 stub reconciliation, atomic threads.modify (Mark Done/Reopen), rfc822msgid: send-retry probe, and adaptive 15s/60s/180s HTTP/2 polling.", "Implement pim-connector::coordinator draining outbox_mutations with rapid-toggle coalescing, exponential backoff, UndoSnapshot rollback on permanent failure, and compact DirtyEvent emission."]
+must_not = ["Do not connect Google accounts via imap.gmail.com or allow parallel connectors to refresh OAuth2 tokens without AccountTokenManager.", "Do not wipe local SQLite tables on Gmail HTTP 404 history expiration or import gpui into pim-connector."]
+order = 3.0
+qa = [{command = "cargo test -p pim-connector", evidence = ".spec-graph/evidence/TSK-003-cargo-test.txt", expected = "All wiremock AccountTokenManager single-flight, GmailConnector, FakeDriver, and Coordinator tests pass with 0 failures"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/PHS-001-cargo-clippy.txt", expected = "Zero clippy warnings across workspace and test targets"}]
+references = ["docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "PHS-001"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-004"
+type = "covers"
+
+[[relations]]
+to = "API-003"
+type = "covers"
+
+[[relations]]
+to = "DEC-005"
+type = "covers"
+
+[[relations]]
+to = "REQ-004"
+type = "covers"
+
+[[relations]]
+to = "RSK-003"
+type = "covers"
+
+[[relations]]
+to = "TST-004"
+type = "covers"
+
+[[relations]]
+to = "ACT-004"
+type = "delivers"
+
+[[relations]]
+to = "API-003"
+type = "delivers"
+
+[[relations]]
+to = "DEC-005"
+type = "delivers"
+
+[[relations]]
+to = "REQ-004"
+type = "delivers"
+
+[[relations]]
+to = "TST-004"
+type = "delivers"
+
+[[relations]]
+to = "TSK-002"
+type = "task_depends_on"

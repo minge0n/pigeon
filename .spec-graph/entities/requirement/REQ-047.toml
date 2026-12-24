@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-047"
+type = "requirement"
+title = "Thread Lists Page Past 500 Conversations & an Outbox Paused Indicator"
+description = "Two backends of TSK-014 get their UI. The thread list loads the next page while the user scrolls, so a mailbox view no longer ends at 500 conversations. While an account's changes wait for a server that cannot be reached, the window says Outbox paused with the reason and the next attempt, so the user knows that nothing is lost."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+audit = ["UI hooks prepared by TSK-014"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "REQ-019"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-020"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-047"
+type = "has_criterion"

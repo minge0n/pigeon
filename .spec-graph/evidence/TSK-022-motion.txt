@@ -1,0 +1,17 @@
+$ cargo test -p noon --test segmented_motion && cargo check --example storybook -p noon
+   Compiling noon v0.0.1 (<repo>/crates/noon)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running tests/segmented_motion.rs (target/debug/build/noon/2290feb5c5467ddc/out/segmented_motion-2290feb5c5467ddc)
+
+running 5 tests
+test hovering_eases_in_and_out_unless_motion_is_reduced ... ok
+test reduce_motion_moves_the_highlight_at_once ... ok
+test the_highlight_follows_layout_changes_in_the_same_frame ... ok
+test a_new_choice_during_a_slide_turns_it_around ... ok
+test the_highlight_slides_and_stretches_to_the_chosen_segment ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+    Checking noon v0.0.1 (<repo>/crates/noon)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.59s
+exit code: 0

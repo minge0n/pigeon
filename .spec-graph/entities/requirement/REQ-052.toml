@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-052"
+type = "requirement"
+title = "4-Way Inbox Filter Mode (Active | Done | Inline | All)"
+description = "InboxFilterMode adds a fourth variant InboxFilterMode::All alongside ActiveOnly, DoneOnly, and ActiveAndDoneInline. In SQLite queries and the UI backend, InboxFilterMode::All returns all conversations of the scoped account(s) that are not Trash-only, not Spam-only, and not Draft-only, ordered by is_pinned DESC, last_message_at_ms DESC, id DESC, including Active, Done/Archived, Snoozed, Sent, and custom-folder threads."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00
+
+[metadata]
+audit = ["Live QA feedback: 4-way inbox filter with All"]
+source = "PHS-007 (2026-12-24)"
+
+[[relations]]
+to = "ACT-052"
+type = "has_criterion"

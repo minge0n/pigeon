@@ -1,0 +1,31 @@
+schema = 1
+id = "API-030"
+type = "interface"
+title = "Folder Name Codec (Modified UTF-7), Delimiter / NAMESPACE-Aware Paths & Localized Role Table"
+description = "pim-connector::imap_smtp::folders decodes and encodes modified UTF-7 mailbox names, builds paths with the delimiter that LIST returns, resolves roles (SPECIAL-USE first, then the localized name table) and places Archive under the personal NAMESPACE prefix; pim-core::model::FolderPath carries the parent path and delimiter next to the display name, wire name and role (Spam included) through pim-store to the sidebar tree (API-037)."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[metadata]
+paths = ["crates/pim-connector/src/imap_smtp/protocol.rs", "crates/pim-connector/src/imap_smtp/connector.rs", "crates/pim-core/src/model.rs", "crates/pim-store/src/schema.rs", "crates/pim-connector/src/imap_smtp/folders.rs", "crates/pim-connector/src/imap_smtp/client.rs"]
+
+[[relations]]
+to = "DEC-010"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-004"
+type = "constrained_by"
+
+[[relations]]
+to = "API-001"
+type = "depends_on"
+
+[[relations]]
+to = "API-011"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-022"
+type = "implements"

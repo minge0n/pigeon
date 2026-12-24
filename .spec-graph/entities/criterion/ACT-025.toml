@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-025"
+type = "criterion"
+title = "A Mail-Only Account Accepts, Tentatively Accepts and Declines an .ics Invite; the Organizer Gets One Valid REPLY; the Answer Persists"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): with a mail-only account against loopback SMTP, each answer sends exactly one attendee-stripped METHOD:REPLY with the right PARTSTAT, SEQUENCE and DTSTAMP to the organizer; the stored RSVP state survives a restart; changing the answer sends a new REPLY with a newer DTSTAMP; a newer REQUEST resets the state; a CANCEL marks the invite cancelled; no CalDAV request is attempted."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00

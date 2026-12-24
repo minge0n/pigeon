@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-076"
+type = "requirement"
+title = "Google Sign-In Mail/Calendar Service Selector, Branded Header Mark & Settings Per-Service Controls"
+description = "Expose Google Mail and Calendar service selection checkboxes during Google sign-in, display the Google/Pigeon sign-in header mark, and provide per-service connect/disconnect controls in Settings -> Accounts backed by the TSK-028 MailUiBackend contract."
+status = "active"
+created_at = 2026-12-25T01:06:00+09:00
+updated_at = 2026-12-25T01:41:22+09:00
+
+[metadata]
+source = "Owner request for selectable Mail/Calendar Google sign-in UI and Settings per-service toggles (Claude Opus 5.6 Frontend worker)"
+
+[[relations]]
+to = "ACT-076"
+type = "has_criterion"

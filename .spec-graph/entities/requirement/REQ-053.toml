@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-053"
+type = "requirement"
+title = "Bundle Copyright Metadata Cleanup & Owner Copy De-Slop"
+description = "bundle/Info.plist sets NSHumanReadableCopyright to 'Copyright © 2026 Mingeon Kim' (omitting '· MIT License' from the macOS About panel). Onboarding and Settings copy matches the owner's concise replacements and tightens wordy AI-sounding helper strings."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00
+
+[metadata]
+audit = ["Live QA feedback: Info.plist copyright and UI copy polish"]
+source = "PHS-007 (2026-12-24)"
+
+[[relations]]
+to = "ACT-053"
+type = "has_criterion"

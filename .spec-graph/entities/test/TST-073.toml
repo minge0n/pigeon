@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-073"
+type = "test"
+title = "Public-Repo CI Supply-Chain, Secret-Isolation & Release Secret-Gate Tests"
+description = "Automated workflow scanner in crates/pim-updater/tests/public_repo_hygiene.rs verifying zero pull_request_target/workflow_run triggers, zero secrets: inherit, zero secrets or environments in pull_request workflows, mandatory environment: release and ref guards plus step-only secret scoping for any job touching secrets.*, 40-hex SHA action pinning, and persist-credentials: false on all checkouts; plus aligned release secret-gate tests in crates/pim-updater/tests/release_signer.rs."
+status = "active"
+created_at = 2026-12-24T23:55:00+09:00
+updated_at = 2026-12-24T23:55:00+09:00
+
+[metadata]
+command = "cargo test -p pim-updater --test public_repo_hygiene --test release_signer"
+paths = ["crates/pim-updater/tests/public_repo_hygiene.rs", "crates/pim-updater/tests/release_signer.rs"]
+
+[[relations]]
+to = "ACT-073"
+type = "verifies"
+
+[[relations]]
+to = "API-073"
+type = "verifies"

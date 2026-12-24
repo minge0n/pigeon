@@ -1,0 +1,8 @@
+schema = 1
+id = "STT-003"
+type = "state"
+title = "Provider Sync Cursor & Realtime Connection Lifecycle"
+description = "Tracks IMAP per-folder (uid_validity, uid_next, highest_modseq, min_synced_uid) cursors and CalDAV sync-token/CTag. UIDs are bound per (message, folder) (REQ-017), older mail is backfilled down from min_synced_uid (REQ-019), and one persistent INBOX IDLE connection reconnects after network loss and macOS sleep/wake (REQ-021)."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T18:40:00+09:00

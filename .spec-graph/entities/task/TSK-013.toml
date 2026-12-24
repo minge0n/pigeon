@@ -1,0 +1,28 @@
+schema = 1
+id = "TSK-013"
+type = "task"
+title = "Port luvxxxu/noon v0.6.0 into crates/noon & Rebuild Pigeon UI Shell"
+description = "Implement crates/noon foundation, 13 domain components, native Storybook, redesign all crates/pim-ui views and transparent macOS shell on Noon primitives, enforce noon_house_rules_gate with 0 violations, and pass live macOS visual QA."
+status = "resolved"
+created_at = 2026-12-21T12:22:05+09:00
+updated_at = 2026-12-21T12:22:05+09:00
+
+[metadata]
+acceptance = ["crates/noon compiles with #![forbid(unsafe_code)], cargo check --example storybook -p noon passes, and all Noon unit/GPUI/contrast/SVG/house-rules tests pass.", "All crates/pim-ui/src/*.rs pass noon_house_rules_gate with 0 violations, and live macOS screenshots verify Empty Onboarding, Mail Dark/Light, Calendar Week Light, Composer, Command Palette, RSVP/My Day, and Account Modal."]
+instructions = ["Port luvxxxu/noon tokens, 104 SVG icons, utilities, 28 base components, 13 domain components, house_rules scanner, and native Storybook into crates/noon.", "Redesign folder_tree, thread_list, reader, composer, calendar_view, my_day, palette, account_modal, text_input, theme, lib, and shell on crates/noon with integrated transparent macOS titlebar and centered EmptyState onboarding.", "Capture and inspect live macOS window screenshots across all primary screens and verify signed Pigeon.app bundle."]
+must_not = ["Do not leave emoji/dingbat icon placeholders, fractional/sub-11px font sizes, left-edge colored stripes, or clipped composer/reader toolbars in crates/pim-ui/src."]
+order = 1.0
+qa = [{command = "cargo test --workspace", evidence = ".spec-graph/evidence/PHS-005-cargo-test-workspace.txt", expected = "All workspace tests pass with 0 failures including noon_house_rules_gate"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/PHS-005-cargo-clippy.txt", expected = "Zero clippy warnings across all 6 crates including all test targets"}, {command = "./scripts/package-macos-app.sh", evidence = ".spec-graph/evidence/PHS-005-package-macos-app.txt", expected = "Signed Pigeon.app bundle passes codesign --verify --deep --strict and --verify-bundle"}]
+references = ["docs/07-noon-rust-port-and-ui-redesign.md"]
+
+[[relations]]
+to = "PHS-005"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-002"
+type = "covers"
+
+[[relations]]
+to = "REQ-002"
+type = "delivers"

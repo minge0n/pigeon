@@ -1,0 +1,64 @@
+schema = 1
+id = "TSK-011"
+type = "task"
+title = "Implement CalDavConnector (libdav 0.12) & RFC 5546/6047 iTIP/iMIP Dual-Path RSVP Engine"
+description = "Build lossless CalDAV sync via libdav 0.12 over hyper-rustls and complete RFC 5546 (SEQUENCE, DTSTAMP) inbound/outbound iTIP/iMIP RSVP handling with wiremock + loopback SMTP integration tests."
+status = "resolved"
+created_at = 2026-12-21T03:14:01+09:00
+updated_at = 2026-12-21T06:41:45+09:00
+
+[metadata]
+acceptance = ["Lossless round-trip tests prove unknown X-* and VALARM properties survive CalDAV If-Match ETag PUT edits.", "Inbound METHOD:REPLY tests enforce RFC 5546 §2.1.5 (SEQUENCE, DTSTAMP) ordering, rejecting stale SEQUENCE while accepting same-SEQUENCE RSVP updates with newer DTSTAMP.", "wiremock CalDAV + loopback SMTP integration tests prove auto-scheduling servers emit 0 SMTP replies while non-auto-scheduling servers emit valid RFC 5546/6047 METHOD:REPLY (matching primary/alias/address-set ATTENDEE URI and stripping all other attendees) for both single-occurrence RECURRENCE-ID and full series."]
+instructions = ["Implement pim-connector::caldav using libdav 0.12 over tower-http 0.6 (AddAuthorization) + hyper-util 0.1 (client-legacy, http1, http2, tokio) + hyper-rustls 0.27 (native-tokio, http1, http2, tls12, aws-lc-rs, with_provider_and_native_roots) + roxmltree 0.21: RFC 6764 .well-known/caldav discovery, current-user-principal -> calendar-home-set + calendar-user-address-set, RFC 6638 calendar-auto-schedule detection, RFC 6578 sync-collection with CTag/PROPFIND/calendar-multiget fallback, and lossless calcard-next 3.0 .ics If-Match ETag PUT/DELETE.", "Implement inbound iTIP ingestion in pim-core/pim-store for METHOD:REQUEST (invite_links + updated SEQUENCE diff), METHOD:REPLY (enforcing RFC 5546 §2.1.5 (SEQUENCE, DTSTAMP) ordering to update organizer attendee PARTSTAT), and METHOD:CANCEL.", "Implement dual-path RSVP dispatch matching primary/alias/calendar-user-address-set ATTENDEE URIs: if calendar-auto-schedule is supported, PUT updated PARTSTAT to CalDAV only (0 SMTP replies); otherwise PUT to CalDAV/SQLite AND generate RFC 5546 §3.2.3 METHOD:REPLY (matching UID/SEQUENCE/RECURRENCE-ID, current UTC DTSTAMP, stripping all other attendees) wrapped in RFC 6047 iMIP MIME and queued into SMTP outbox_mutations."]
+must_not = ["Do not send SMTP METHOD:REPLY when the CalDAV server advertises calendar-auto-schedule or drop same-SEQUENCE replies that carry a newer DTSTAMP.", "Do not include other attendees from the REQUEST inside an outbound METHOD:REPLY VEVENT."]
+order = 1.0
+qa = [{command = "cargo test -p pim-core -p pim-store -p pim-connector", evidence = ".spec-graph/evidence/PHS-004-cargo-test-workspace.txt", expected = "All wiremock CalDAV sync, lossless .ics round-trip, RFC 5546 (SEQUENCE, DTSTAMP), and loopback SMTP dual-path iTIP/iMIP tests pass"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/PHS-004-cargo-clippy.txt", expected = "Zero clippy warnings across workspace and test targets"}]
+references = ["docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "PHS-004"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-011"
+type = "covers"
+
+[[relations]]
+to = "API-012"
+type = "covers"
+
+[[relations]]
+to = "DEC-008"
+type = "covers"
+
+[[relations]]
+to = "REQ-011"
+type = "covers"
+
+[[relations]]
+to = "RSK-005"
+type = "covers"
+
+[[relations]]
+to = "TST-011"
+type = "covers"
+
+[[relations]]
+to = "ACT-011"
+type = "delivers"
+
+[[relations]]
+to = "API-012"
+type = "delivers"
+
+[[relations]]
+to = "DEC-008"
+type = "delivers"
+
+[[relations]]
+to = "REQ-011"
+type = "delivers"
+
+[[relations]]
+to = "TST-011"
+type = "delivers"

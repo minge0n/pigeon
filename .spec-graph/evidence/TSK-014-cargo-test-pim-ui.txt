@@ -1,0 +1,34 @@
+$ cargo test -p pim-ui --test imap_caldav_e2e --test outbox_recovery --test backend_bridges
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.34s
+     Running tests/backend_bridges.rs (target/debug/build/pim-ui/79c8be05931953d5/out/backend_bridges-79c8be05931953d5)
+
+running 6 tests
+test notification_coordinator_enforces_bootstrap_dedup_mute_done_and_meeting_reminders ... ok
+test checking_an_account_reaches_the_real_server_and_saves_nothing ... ok
+test an_address_connects_only_once ... ok
+test imap_caldav_validation_and_sqlite_vault_storage ... ok
+test clearing_the_calendar_address_removes_calendars_and_their_unsent_changes ... ok
+test editing_an_account_moves_its_running_sync_to_the_new_server ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/imap_caldav_e2e.rs (target/debug/build/pim-ui/72cab59d53e02b40/out/imap_caldav_e2e-72cab59d53e02b40)
+
+running 6 tests
+test scrolling_past_the_end_asks_for_older_mail ... ok
+test opening_old_mail_downloads_it_and_its_attachment ... ok
+test imap_caldav_sync_archives_detects_conflicts_and_replies_over_imip ... ok
+test folder_actions_and_their_undo_reach_the_server ... ok
+test the_list_goes_on_past_500_threads ... ok
+test a_search_also_finds_mail_that_only_the_server_has ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/outbox_recovery.rs (target/debug/build/pim-ui/7dac39a2e0aa34db/out/outbox_recovery-7dac39a2e0aa34db)
+
+running 1 test
+test interrupted_send_is_requeued_on_startup_and_counted ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+exit status: 0

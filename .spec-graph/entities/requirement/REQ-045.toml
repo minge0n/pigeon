@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-045"
+type = "requirement"
+title = "Separate Mail Notifications & Calendar Reminders Toggles, VALARM Schedule, Default Lead Time & Sound Setting"
+description = "Settings -> General splits notification delivery into two independent switches so users can enable Mail-only notifications (Mail Notifications ON, Calendar Reminders OFF): enable_mail_notifications (incoming unread Inbox mail and due-snooze wake-up alerts; defaults to true) and enable_calendar_notifications (turning it OFF silences all calendar reminders, including events with embedded .ics VALARM triggers; defaults to true). Legacy preferences.json files carrying only enable_notifications migrate forward by seeding both toggles when the new keys are absent. When Calendar Reminders are enabled, reminders come at the times that the event itself asks for: display and audio VALARM triggers from iCalendar / CalDAV, relative to the start or the end, or at a fixed time. An event without one uses the default lead time from Settings -> General: None, At time of event, 5m, 10m, 15m, 30m or 1h; 10m stays the default. A switch in the same place turns the notification sound off for all notifications."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:15:00+09:00
+
+[metadata]
+audit = ["Owner addition: event reminders"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "REQ-007"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-012"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-045"
+type = "has_criterion"

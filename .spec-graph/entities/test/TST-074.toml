@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-074"
+type = "test"
+title = "Git History Leak-Scan Enforcement Tests"
+description = "Integration tests in crates/pim-updater/tests/public_repo_hygiene.rs scanning every commit reachable from HEAD (via git rev-list / git log -p / reachable blobs) for local macOS home paths, legacy organization names, Apple team IDs and certificate fingerprints, Google OAuth client IDs/secrets, and PEM private key headers, plus unit coverage proving every banned pattern is detected."
+status = "active"
+created_at = 2026-12-25T00:35:00+09:00
+updated_at = 2026-12-25T00:35:00+09:00
+
+[metadata]
+command = "cargo test -p pim-updater --test public_repo_hygiene"
+paths = ["crates/pim-updater/tests/public_repo_hygiene.rs"]
+
+[[relations]]
+to = "ACT-074"
+type = "verifies"
+
+[[relations]]
+to = "API-074"
+type = "verifies"

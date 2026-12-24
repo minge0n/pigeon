@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-006"
+type = "criterion"
+title = "Korean Hangul IME Matrix, Markdown MIME Compilation, Crash-Safe Undo Send & Snooze/Mute"
+description = "proptest UTF-16/UTF-8 fuzzing passes 0 panics; #[gpui::test] + 2-set Hangul jamo Backspace, chip preedit guards, atomic blur/Cmd+Enter commit+discardMarkedText (0 double-insertion), wrapped bounds_for_range, and NFD->NFC filenames pass; Markdown compiles to multipart MIME; Undo Send cancels within hold window and recovers safely across Cmd+Q quit/crash; Snooze wakes to Active."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T03:35:16+09:00

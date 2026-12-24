@@ -1,0 +1,100 @@
+Visual QA of TSK-022 without a window on any display.
+
+1. Screens, drawn off screen
+This Mac has one display, so no live window was opened. A throwaway program outside the repository
+opened the app's own windows in GPUI's HeadlessAppContext, with the Metal renderer, CoreText and the
+Noon assets. Keys and clicks went through Window::dispatch_event. The renders were looked at in light
+and dark. Two problems were found and fixed: the footer of the Google step changed its height while
+it waited for the browser, and an account whose Google sign-in was refused still said "connected".
+
+out/onboarding-1-start-light.png
+out/onboarding-2-gmail-typed-light.png
+out/onboarding-3-google-light.png
+out/onboarding-4-google-focus-light.png
+out/onboarding-5-google-waiting-light.png
+out/onboarding-6-searching-light.png
+out/onboarding-7-proton-light.png
+out/onboarding-8-found-light.png
+out/onboarding-9-workspace-no-client-light.png
+out/onboarding-10-own-client-light.png
+out/onboarding-11-app-password-light.png
+out/onboarding-12-hosts-light.png
+out/workspace-1-light.png
+out/workspace-2-all-syncing-light.png
+out/workspace-3-long-folder-light.png
+out/workspace-4-folders-light.png
+out/workspace-5-refused-light.png
+out/slide-00-light.png
+out/slide-01-light.png
+out/slide-02-light.png
+out/slide-03-light.png
+out/slide-04-light.png
+out/slide-05-light.png
+out/slide-06-light.png
+out/slide-07-light.png
+out/slide-08-light.png
+out/slide-09-light.png
+out/slide-10-light.png
+out/slide-11-light.png
+out/slide-12-light.png
+out/slide-13-light.png
+out/narrow-1-light.png
+out/narrow-2-no-sidebar-light.png
+out/settings-1-accounts-light.png
+out/settings-4-edit-google-light.png
+out/settings-2-general-light.png
+out/settings-3-shortcuts-light.png
+out/settings-5-banner-light.png
+out/onboarding-1-start-dark.png
+out/onboarding-2-gmail-typed-dark.png
+out/onboarding-3-google-dark.png
+out/onboarding-4-google-focus-dark.png
+out/onboarding-5-google-waiting-dark.png
+out/onboarding-6-searching-dark.png
+out/onboarding-7-proton-dark.png
+out/onboarding-8-found-dark.png
+out/onboarding-9-workspace-no-client-dark.png
+out/onboarding-10-own-client-dark.png
+out/onboarding-11-app-password-dark.png
+out/onboarding-12-hosts-dark.png
+out/workspace-1-dark.png
+out/workspace-2-all-syncing-dark.png
+out/workspace-3-long-folder-dark.png
+out/workspace-4-folders-dark.png
+out/workspace-5-refused-dark.png
+out/slide-00-dark.png
+out/slide-01-dark.png
+out/slide-02-dark.png
+out/slide-03-dark.png
+out/slide-04-dark.png
+out/slide-05-dark.png
+out/slide-06-dark.png
+out/slide-07-dark.png
+out/slide-08-dark.png
+out/slide-09-dark.png
+out/slide-10-dark.png
+out/slide-11-dark.png
+out/slide-12-dark.png
+out/slide-13-dark.png
+out/narrow-1-dark.png
+out/narrow-2-no-sidebar-dark.png
+out/settings-1-accounts-dark.png
+out/settings-4-edit-google-dark.png
+out/settings-2-general-dark.png
+out/settings-3-shortcuts-dark.png
+out/settings-5-banner-dark.png
+
+slide-00 to slide-13 are 8 ms apart: the highlight of the Inbox filter on its way from All to Active.
+
+2. Mutations that the new tests must catch
+Each line is one change to the source, made for one test run and then taken back.
+
+KILLED segmented.rs 'SpringPlayback::Completed\n            };' ['a_new_choice_during_a_slide_turns_it_around', 'the_highlight_slides_and_stretches_to_the_chosen_segment']
+KILLED segmented.rs 'let playback = if false && was_moved_by_layout {' ['the_highlight_follows_layout_changes_in_the_same_frame']
+KILLED sqlite_backend.rs 'if false && is_other_account && scopes.includes_mail() {' ['an_expired_google_sign_in_is_renewed_for_the_same_account_only']
+KILLED sqlite_backend.rs '' ['a_google_account_switches_to_an_app_password_and_keeps_its_calendar', 'an_app_password_account_adds_google_calendar_later']
+KILLED account_setup.rs 'self.needs_proton_bridge = false;\n                cx.notify(' ['a_lookup_ends_when_the_address_changes_or_it_is_cancelled']
+KILLED thread_list.rs 'InboxFilterMode::ActiveAndDoneInline\n            );' ['done_mail_stays_in_all_with_a_badge_and_leaves_active']
+KILLED chrome.rs '.top(px(4.0))' ['the_footer_counts_messages_and_folders_without_moving']
+KILLED chrome.rs '.children(bar.filter(|_| false))' ['the_footer_counts_messages_and_folders_without_moving', 'a_first_sync_shows_its_progress_until_it_is_done']
+KILLED mail_provider.rs 'DetectedProvider::Fastmail => MailProvider::Zoho,' ['dns_leads_straight_to_the_host_of_a_custom_domain']

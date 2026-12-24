@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-046"
+type = "requirement"
+title = "A Snoozed Thread That Wakes Up Notifies and Updates the Dock Badge"
+description = "When a snoozed thread returns to the Active Inbox because snoozed_until has passed, Pigeon shows a desktop notification if notifications are on, and the unread count on the Dock icon changes at once. A click opens the thread. A thread that the user brings back by hand, and a muted thread, stay quiet."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+audit = ["Owner addition: snooze wake alerts"]
+source = "Owner additions of 2026-12-24 (dual release channels, notification upgrades)"
+
+[[relations]]
+to = "REQ-006"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-012"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-046"
+type = "has_criterion"

@@ -1,0 +1,17 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.11s
+     Running tests/verify_tests.rs (target/debug/build/pim-connector/dbf0611babb94ba7/out/verify_tests-dbf0611babb94ba7)
+
+running 10 tests
+test grouped_app_password_normalizes_only_for_gmail_and_yahoo_hosts ... ok
+test dropping_the_probe_closes_its_connection ... ok
+test wrong_password_stops_at_imap_and_repeats_the_servers_reason ... ok
+test an_overloaded_imap_server_is_not_a_wrong_password ... ok
+test a_password_that_only_smtp_rejects_names_the_smtp_server ... ok
+test smtp_submission_port_signs_in_over_starttls ... ok
+test connection_problems_name_the_server_and_the_cause ... ok
+test correct_servers_and_password_report_mailboxes_and_calendars ... ok
+test caldav_problems_say_that_mail_already_works ... ok
+test a_silent_server_times_out ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+

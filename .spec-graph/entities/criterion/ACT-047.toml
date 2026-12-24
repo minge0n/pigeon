@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-047"
+type = "criterion"
+title = "Scrolling Reaches Thread 501 and Beyond; an Unreachable Server Shows Outbox Paused Until It Is Back"
+description = "#[gpui::test]s: with 1,200 threads the list loads page after page through list_threads_page with no duplicate, gap or lost selection, also when new mail arrives between two pages, and scrolling never waits for SQLite on the main thread. When outbox_pause returns a pause, the indicator names the account, the reason and the next attempt, and it goes away after the changes are sent; an ordinary short send does not make it flash."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00

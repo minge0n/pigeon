@@ -1,0 +1,16 @@
+schema = 1
+id = "PHS-004"
+type = "phase"
+title = "Phase 4 — CalDAV + RFC 5546/6047 iTIP/iMIP RSVP, Desktop Power Polish & GPUI Fork Gate (Weeks 10-12)"
+description = "Ship complete v1.0 local-first macOS Mail + Calendar client with lossless CalDAV sync, dual-path iTIP/iMIP RSVP, Spacebar macOS QuickLook, Ultra-Dense 1-line table mode, native notifications, and audited GPUI Fork Gate."
+status = "resolved"
+created_at = 2026-12-21T03:13:55+09:00
+updated_at = 2026-12-21T06:41:45+09:00
+
+[metadata]
+goal = "Ship complete v1.0 local-first macOS Mail + Calendar client with lossless CalDAV sync, dual-path iTIP/iMIP RSVP, Spacebar macOS QuickLook, Ultra-Dense 1-line table mode, native notifications, and audited GPUI Fork Gate."
+order = 4.0
+
+[[relations]]
+to = "PLN-001"
+type = "belongs_to"

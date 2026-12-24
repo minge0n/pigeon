@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-007"
+type = "risk"
+title = "Dead-Path False Green: Tests Satisfy Criteria Through Code That Production Never Runs"
+description = "At 192db62 all gates were green while the AccountCoordinator path ignored remote deletes and flag changes, corrupted server folders on Done/Reopen, and synced only 200 messages per folder, because the IMAP tests exercised the test-only sync_with_store helper instead of pull_delta."
+status = "active"
+created_at = 2026-12-24T17:15:41+09:00
+updated_at = 2026-12-24T17:15:41+09:00

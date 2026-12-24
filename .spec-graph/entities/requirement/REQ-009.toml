@@ -1,0 +1,12 @@
+schema = 1
+id = "REQ-009"
+type = "requirement"
+title = "Cross-Folder Incremental JWZ Threading & IMAP UID MOVE Reconciliation"
+description = "Group multi-folder IMAP conversations spanning INBOX, Archive, and Sent via an account-wide SQLite thread_references JWZ engine with forward-reference placeholders, atomic merge_threads, bounded 14-day subject fallback, and rfc_message_id + header_fingerprint UID re-binding across UID MOVE preserving cached bodies/pins/snooze. The AccountCoordinator path re-binds every moved copy (REQ-017, REQ-018)."
+status = "active"
+created_at = 2026-12-21T03:13:44+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[[relations]]
+to = "ACT-009"
+type = "has_criterion"

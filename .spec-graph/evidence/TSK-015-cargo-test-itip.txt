@@ -1,0 +1,23 @@
+$ cargo test -p pim-core --test itip_tests
+   Compiling pim-core v1.0.0 (<repo>/crates/pim-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.12s
+     Running tests/itip_tests.rs (target/debug/build/pim-core/2932f513c31b0c10/out/itip_tests-2932f513c31b0c10)
+
+running 13 tests
+test lossless_rsvp_patch_preserves_x_props_valarm_vtimezone_and_exact_alias_uri ... ok
+test upsert_event_into_ics_updates_fields_losslessly_without_dropping_vendor_props ... ok
+test inbound_itip_enforces_rfc5546_sequence_dtstamp_ordering_and_cancel_scopes ... ok
+test single_occurrence_rsvp_patch_detaches_recurrence_id_exception_preserving_master_and_valarm ... ok
+test a_request_keeps_vendor_data_but_not_the_alarms_or_the_server_bookkeeping ... ok
+test an_update_asks_again_only_when_the_time_changed ... ok
+test only_the_organizer_writes_to_guests ... ok
+test a_new_event_invites_every_guest_with_one_rfc6047_mail ... ok
+test a_dropped_guest_gets_a_cancel_and_the_others_an_update ... ok
+test single_occurrences_are_changed_restored_and_cancelled_by_recurrence_id ... ok
+test a_deleted_series_cancels_all_of_it_once_with_the_highest_sequence ... ok
+test rfc5546_method_reply_strips_other_attendees_and_preserves_alias_uri_snapshot ... ok
+test rfc5546_single_occurrence_reply_preserves_recurrence_id_and_builds_rfc6047_mime_snapshot ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+exit status: 0

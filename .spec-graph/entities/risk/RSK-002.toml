@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-002"
+type = "risk"
+title = "Korean Hangul IME Preedit Loss, Backspace Decomposition & UTF-16 Index Panics"
+description = "UTF-16/UTF-8 index mismatches, keymap interception during active preedit, or un-flushed NSTextInputContext on blur/Cmd+Enter can panic or drop/duplicate the final Hangul syllable."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T03:13:46+09:00

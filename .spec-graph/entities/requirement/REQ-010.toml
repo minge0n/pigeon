@@ -1,0 +1,16 @@
+schema = 1
+id = "REQ-010"
+type = "requirement"
+title = "Generic IMAP + SMTP Connector (3-Tier Sync, Two-Phase Send & Sent Dedup)"
+description = "Connect every mail account via sans-I/O imap-next + imap-codec + tokio-rustls + lettre with RFC 6154 SPECIAL-USE discovery (Archive fallback), UIDVALIDITY reset handling, 3-tier QRESYNC/CONDSTORE/basic UID sync, two-phase SMTP send + Auto-Saved Sent deduplication, and debounced Drafts sync. The AccountCoordinator path syncs both ways (REQ-017) and receives new mail through IDLE (REQ-021)."
+status = "active"
+created_at = 2026-12-21T03:13:44+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[[relations]]
+to = "XCT-005"
+type = "constrained_by"
+
+[[relations]]
+to = "ACT-010"
+type = "has_criterion"

@@ -1,0 +1,27 @@
+$ cargo test -p pim-updater --test release_signer
+   Compiling pim-updater v1.0.0 (<repo>/crates/pim-updater)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.73s
+     Running tests/release_signer.rs (target/debug/build/pim-updater/85f54b1becbbeefb/out/release_signer-85f54b1becbbeefb)
+
+running 17 tests
+test alpha_secrets_gate_accepts_app_store_connect_api_key_and_apple_id ... ok
+test the_default_public_key_accepts_releases_signed_with_the_production_key ... ok
+test an_alpha_version_is_refused_when_its_commit_count_or_base_is_wrong ... ok
+test notarize_helper_supports_app_store_connect_api_key_and_apple_id_fallback ... ok
+test a_private_key_for_another_app_is_reported_before_a_release_is_built ... ok
+test ci_can_pass_the_key_in_the_environment ... ok
+test a_stable_version_never_reaches_the_alpha_release ... ok
+test a_new_version_starts_a_new_manifest_and_an_older_one_is_refused ... ok
+test a_signed_manifest_is_offered_by_the_updater ... ok
+test keygen_protects_the_private_key_and_never_replaces_one ... ok
+test unsafe_signing_requests_are_refused ... ok
+test each_commit_gives_an_alpha_between_the_last_stable_release_and_the_next ... ok
+test the_first_alpha_creates_the_prerelease ... ok
+test a_newer_alpha_replaces_the_published_one_and_its_archive ... ok
+test an_alpha_is_not_published_while_the_published_version_is_unknown ... ok
+test an_alpha_that_is_not_newer_than_the_published_one_changes_nothing ... ok
+test package_update_release_produces_headless_udzo_dmg_alongside_zip_and_manifest ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.72s
+
+exit code: 0

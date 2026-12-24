@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-004"
+type = "criterion"
+title = "Single-Flight Google OAuth2, Gmail REST v1 Bootstrap, Delta Coalesce, 404 Recovery & Send Dedup"
+description = "AccountTokenManager serializes concurrent Gmail+GCal token refreshes into 1 /token call; bootstrap paints INBOX/STARRED/DRAFT in <2s; label-only deltas trigger 0 body fetches; 404 recovers without wiping SQLite; interrupted SendMessage retries check rfc822msgid: to prevent duplicate sends."
+status = "deprecated"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T14:40:09+09:00

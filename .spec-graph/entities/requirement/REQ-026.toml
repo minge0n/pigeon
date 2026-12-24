@@ -1,0 +1,24 @@
+schema = 1
+id = "REQ-026"
+type = "requirement"
+title = "CalDAV Read-Only Calendars: Privilege and Component Sets Drive is_writable"
+description = "Pigeon reads DAV:current-user-privilege-set and CALDAV:supported-calendar-component-set during discovery instead of marking every calendar writable. A calendar without write privileges, or one that does not hold VEVENT, is stored with is_writable = false; the backend refuses create, edit, move, RSVP-by-PUT and delete on it before any request is sent, and collections without VEVENT are not offered for events."
+status = "active"
+created_at = 2026-12-24T17:15:45+09:00
+updated_at = 2026-12-24T17:15:45+09:00
+
+[metadata]
+audit = ["Calendar P2 read-only calendars"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-007"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-011"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-026"
+type = "has_criterion"

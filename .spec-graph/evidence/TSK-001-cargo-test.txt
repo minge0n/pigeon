@@ -1,0 +1,60 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running unittests src/lib.rs (target/debug/build/pim-core/382fe5ec13c0c5b9/out/pim_core-382fe5ec13c0c5b9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/email_ast_tests.rs (target/debug/build/pim-core/dc62d39857997a36/out/email_ast_tests-dc62d39857997a36)
+
+running 8 tests
+test hostile_xss_mso_and_trackers_are_stripped ... ok
+test malformed_html_and_plain_text_fallback_never_panic ... ok
+test outlook_nested_reply_chain_collapses_history ... ok
+test cid_and_remote_images_and_calendar_banner_are_tracked ... ok
+test complex_multi_column_marketing_email_triggers_webview_fallback ... ok
+test simple_single_column_newsletter_renders_natively ... ok
+test personal_gmail_reply_splits_quote_and_signature ... ok
+test dev_transactional_github_alert_unwraps_wrapper_table_and_preserves_code_and_cta ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/mime_tests.rs (target/debug/build/pim-core/16a1239067b1daff/out/mime_tests-16a1239067b1daff)
+
+running 2 tests
+test parses_multipart_message_with_cid_map_nfc_attachment_and_ics_invite ... ok
+test builds_and_round_trips_rfc5322_message_with_inline_attachment_and_imip ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/model_tests.rs (target/debug/build/pim-core/5d5555951c8c2bf3/out/model_tests-5d5555951c8c2bf3)
+
+running 7 tests
+test inbox_filter_mode_cycles_active_done_inline ... ok
+test sql_and_ical_enum_string_round_trips ... ok
+test subject_and_message_id_normalization ... ok
+test nfc_filename_normalization_converts_macos_nfd_and_sanitizes_separators ... ok
+test uuidv7_ids_parse_display_and_serialize_transparently ... ok
+test thread_summary_active_state_excludes_snoozed_threads ... ok
+test calendar_event_outbox_and_dirty_event_serialize_round_trip ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/text_buffer_tests.rs (target/debug/build/pim-core/fc6f46a30702b01f/out/text_buffer_tests-fc6f46a30702b01f)
+
+running 6 tests
+test commit_preedit_is_idempotent_and_prevents_double_insertion ... ok
+test grapheme_movement_and_deletion_respect_emoji_clusters ... ok
+test hangul_two_set_composition_and_backspace_guard ... ok
+test utf16_utf8_conversions_handle_hangul_and_surrogate_pair_emoji ... ok
+test proptest_utf16_utf8_round_trip_never_splits_char_boundaries ... ok
+test proptest_text_buffer_arbitrary_ime_sequences_preserve_all_invariants ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+   Doc-tests pim_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,36 @@
+schema = 1
+id = "API-003"
+type = "interface"
+title = "AccountSyncDriver & Store Ports, Per-Account AccountCoordinator Actor & FakeDriver"
+description = "Crate pim-connector::{driver, coordinator, fake, store_adapter, cal_store_adapter}: AccountSyncDriver and CalendarSyncDriver traits (pull_delta, backfill_window, hydrate_message, fetch_attachment, search_remote_threads, mutations), MailStorePort / CalendarStorePort with their SQLite adapters, the per-account Tokio AccountCoordinator actor (CoordinatorHandle: sync_now, flush_outbox, flush_all_holds_and_drain, hydrate_message, fetch_attachment, search_remote_threads, set_power_focus, request_backfill, reconfigure, shutdown). The actor listens on INBOX with IDLE, checks the other folders with STATUS every 30s/120s/600s by PowerFocusState, polls every 15s/60s/180s only when the server has no IDLE, backfills old mail while idle, and holds the mail and calendar outboxes while a server is unreachable, and FakeDriver. The Google OAuth2 AccountTokenManager and the Gmail REST connector of the first build were removed (DEC-009)."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-24T18:40:00+09:00
+
+[metadata]
+crate = "pim-connector"
+paths = ["crates/pim-connector/src/lib.rs", "crates/pim-connector/src/driver.rs", "crates/pim-connector/src/coordinator.rs", "crates/pim-connector/src/fake.rs", "crates/pim-connector/src/store_adapter.rs", "crates/pim-connector/src/cal_store_adapter.rs"]
+
+[[relations]]
+to = "DEC-009"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-002"
+type = "constrained_by"
+
+[[relations]]
+to = "API-002"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-010"
+type = "implements"
+
+[[relations]]
+to = "STT-002"
+type = "triggers"
+
+[[relations]]
+to = "STT-003"
+type = "triggers"

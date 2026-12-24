@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-072"
+type = "criterion"
+title = "Unified Google OAuth (IMAP/SMTP XOAUTH2 + CalDAV v2), App-Password Fallback, and Google Client ID/Secret Leak Guard Pass"
+description = "start_loopback_flow_with_scopes supports MailAndCalendar (mail + calendar + openid email profile) and CalendarOnly scopes plus fetch_google_userinfo. resolve_google_oauth_client resolves strictly from explicit override, env/.env (PIGEON_GOOGLE_CLIENT_ID/SECRET falling back to PIGEON_GOOGLE_CALENDAR_CLIENT_ID/SECRET), or compile-time option_env! with zero Info.plist XML writes. ImapSession and SMTP send/verify support ImapAuth::DynamicXOAuth2 with SASL-IR + empty-line response to Google base64 error challenges, single refresh-and-retry on auth rejection, and AuthRevoked mapping. verify_google_oauth_account verifies IMAP, SMTP, and CalDAV v2 with one shared GoogleOAuthTokenSource. CredentialVault and SqliteMailUiBackend persist mail_xoauth2, reconstruct one shared token source on startup for all 3 transports, and fall back seamlessly to Basic App Password. release.yml uses secrets.* only and public_repo_hygiene bans Google OAuth client ID suffixes and client secret prefixes across all tracked files."
+status = "active"
+created_at = 2026-12-24T23:41:00+09:00
+updated_at = 2026-12-24T23:41:00+09:00

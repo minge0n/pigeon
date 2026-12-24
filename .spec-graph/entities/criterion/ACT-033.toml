@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-033"
+type = "criterion"
+title = "Window Activation Drives set_power_focus; Quit Waits for Active Sends; Store and Keychain Failures Raise an Alert Window"
+description = "#[gpui::test]s: activating and deactivating the main window, and sleep / wake events, call set_power_focus on every coordinator with the matching state; Cmd+Q with a send in flight keeps the app alive until the send commits or the user confirms, and nothing is lost after a restart; a store that fails to open shows an alert window with the error and a Quit action; a Keychain failure shows an alert before any in-memory fallback is used; alerts obey background-QA mode (no focus theft)."
+status = "active"
+created_at = 2026-12-24T17:15:46+09:00
+updated_at = 2026-12-24T17:15:46+09:00

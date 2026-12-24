@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-052"
+type = "criterion"
+title = "InboxFilterMode::All Returns Non-Trash, Non-Spam, Non-Draft-Only Threads Ordered by Pin and Recency"
+description = "Store query and model tests verify InboxFilterMode::All includes Active, Done/Archived, Snoozed, Sent, and custom-folder threads, excludes Trash-only, Spam-only, and Draft-only threads, respects account_id scoping and cursor pagination, and cycles cleanly through all four InboxFilterMode variants."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00

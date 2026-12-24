@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-007"
+type = "criterion"
+title = "DST RRULE/RDATE/Exception Suppression, Series Split Edits, iCalUID Join & <0.3ms Conflict Queries"
+description = "rrule expands DST-crossing RRULE/RDATE/EXDATE in local chrono-tz (plus Windows TZID fallback and floating YYYY-MM-DD all-day dates) while suppressing detached/cancelled recurrence_id_ms master ghosts; this-event / this-and-following / all-events edits and deletes keep the series consistent and undoable; bounded + idx_occurrences_long_span conflict queries run in <0.3ms across the +365d window; iCalUID joins invite_links."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T17:15:39+09:00

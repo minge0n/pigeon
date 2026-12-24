@@ -1,0 +1,61 @@
+   Compiling pim-connector v0.0.1 (<repo>/crates/pim-connector)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.25s
+     Running tests/coordinator_tests.rs (target/debug/build/pim-connector/a89b4a46477320f9/out/coordinator_tests-a89b4a46477320f9)
+
+running 35 tests
+test coordinator_config_adapts_its_intervals_and_bounds_its_backoff ... ok
+test a_new_mail_server_gets_its_folders_listed ... ok
+test coordinator_recovers_from_rate_limited_429_retry_after_backoff ... ok
+test coordinator_rolls_back_optimistic_mutation_and_emits_event_on_permanent_failure ... ok
+test coordinator_syncs_fake_driver_and_drains_coalesced_outbox_with_dirty_events ... ok
+test a_dot_in_a_folder_name_is_only_a_separator_where_the_server_says_so ... ok
+test a_calendar_that_cannot_sync_is_reported_while_mail_arrives ... ok
+test an_attachment_is_downloaded_from_the_server_that_has_it ... ok
+test a_server_without_push_is_polled ... ok
+test a_snoozed_thread_that_wakes_is_not_moved_on_the_server ... ok
+test a_change_still_in_the_outbox_wins_over_what_the_server_says ... ok
+test a_message_is_downloaded_when_it_is_opened_and_only_once ... ok
+test new_credentials_resume_an_account_that_waits_for_sign_in ... ok
+test new_servers_replace_a_pull_that_hangs_on_a_dead_one ... ok
+test a_conversation_with_only_sent_mail_is_not_done ... ok
+test a_search_on_the_server_finds_mail_that_is_not_here_yet ... ok
+test copies_with_different_flags_do_not_flip_a_message_back_and_forth ... ok
+test changes_made_offline_survive_the_outage_and_reach_the_server_once ... ok
+test emptying_trash_spares_mail_that_was_not_in_it_yet ... ok
+test a_change_the_server_refuses_is_undone_after_five_tries ... ok
+test an_idle_account_only_asks_for_status_and_reads_what_changed ... ok
+test new_mail_is_pushed_without_polling ... ok
+test imap_and_smtp_give_a_certificate_the_same_verdict ... ok
+test push_resumes_after_a_lost_connection_and_after_sleep ... ok
+test without_uidplus_nothing_is_expunged_that_others_marked ... ok
+test korean_folders_below_an_inbox_namespace_are_named_filed_and_used ... ok
+test coordinator_emits_determinate_sync_and_backfill_progress_until_idle ... ok
+test several_threads_move_with_one_command_for_each_folder ... ok
+test threads_move_to_folders_and_spam_and_can_be_deleted_for_good ... ok
+test changes_from_another_device_arrive_with_the_next_sync ... ok
+test a_message_is_downloaded_once_however_many_copies_it_has ... ok
+test a_folder_that_is_numbered_again_or_renamed_is_not_downloaded_again ... ok
+test done_reopen_and_trash_move_only_the_mail_they_are_about ... ok
+test opening_a_message_does_not_wait_for_a_long_first_sync ... ok
+test a_mailbox_larger_than_the_first_window_arrives_completely_across_a_restart ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.42s
+
+     Running tests/imap_smtp_tests.rs (target/debug/build/pim-connector/2742034f06063f2f/out/imap_smtp_tests-2742034f06063f2f)
+
+running 12 tests
+test sans_io_copyuid_expansion ... ok
+test sent_dedup_tracker_pre_seeded_hosts_two_miss_lock_and_120s_self_healing ... ok
+test sans_io_condstore_and_basic_uid_fallback_cascade ... ok
+test sans_io_idle_accept_and_done_cancellation_roundtrip ... ok
+test mailbox_names_convert_between_the_wire_and_readable_text ... ok
+test sans_io_qresync_select_parses_vanished_earlier_and_highest_modseq ... ok
+test each_role_goes_to_one_folder_and_special_use_decides_first ... ok
+test a_sent_message_does_not_come_back_when_its_copy_is_refused ... ok
+test a_draft_edited_on_another_device_shows_its_new_text ... ok
+test a_draft_has_one_version_here_and_on_the_server ... ok
+test sent_holds_one_copy_whoever_saves_it ... ok
+test a_message_is_sent_once_even_when_filing_its_copy_has_to_wait ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+

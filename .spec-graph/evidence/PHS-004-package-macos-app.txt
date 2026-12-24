@@ -1,0 +1,34 @@
+==> Building release binary (pigeon)...
+    Finished `release` profile [optimized] target(s) in 0.21s
+==> Assembling <repo>/target/release/bundle/Pigeon.app...
+==> Signing <repo>/target/release/bundle/Pigeon.app with identity: <signing-identity-sha1>
+<repo>/target/release/bundle/Pigeon.app: replacing existing signature
+==> Verifying code signature...
+<repo>/target/release/bundle/Pigeon.app: valid on disk
+<repo>/target/release/bundle/Pigeon.app: satisfies its Designated Requirement
+Executable=<repo>/target/release/bundle/Pigeon.app/Contents/MacOS/pigeon
+Identifier=<bundle-id>
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20400 size=73370 flags=0x0(none) hashes=2286+3 location=embedded
+Hash type=sha256 size=32
+CandidateCDHash sha256=f8b4d26c4753ce933cb625ec9b50d4de19cfdf9f
+CandidateCDHashFull sha256=f8b4d26c4753ce933cb625ec9b50d4de19cfdf9fc379ed1682c3de315a743808
+Hash choices=sha256
+CMSDigest=f8b4d26c4753ce933cb625ec9b50d4de19cfdf9fc379ed1682c3de315a743808
+CMSDigestType=2
+CDHash=f8b4d26c4753ce933cb625ec9b50d4de19cfdf9f
+Signature size=4784
+Authority=Apple Development: <redacted>
+Authority=Apple Worldwide Developer Relations Certification Authority
+Authority=Apple Root CA
+Signed Time=Dec 21, 2026 at 06:41:04
+Info.plist entries=16
+TeamIdentifier=<redacted>
+Sealed Resources version=2 rules=13 files=0
+Internal requirements count=1 size=184
+Total signatures=1
+Chosen signature=1
+==> Smoke-testing signed bundle launch under AMFI...
+Pigeon 1.0.0
+bundle_id = Some("<bundle-id>")
+==> Successfully built, signed, and verified <repo>/target/release/bundle/Pigeon.app

@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-071"
+type = "test"
+title = "Release Hardening Verification (Path Remapping, Shellcheck, Actionlint & Full Workspace Gate)"
+description = "Verifies release binary contains zero /Users/ paths after scripts/package-macos-app.sh build, shellcheck scripts/*.sh and actionlint exit 0 with 0 warnings, and ./scripts/check.sh passes completely."
+status = "active"
+created_at = 2026-12-24T23:35:00+09:00
+updated_at = 2026-12-24T23:35:00+09:00
+
+[metadata]
+command = "./scripts/check.sh && uvx --from shellcheck-py shellcheck scripts/*.sh && uvx --from actionlint-py actionlint"
+paths = ["scripts/package-macos-app.sh", "scripts/check.sh"]
+
+[[relations]]
+to = "ACT-071"
+type = "verifies"
+
+[[relations]]
+to = "API-071"
+type = "verifies"

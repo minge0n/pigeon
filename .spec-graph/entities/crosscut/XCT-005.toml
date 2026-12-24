@@ -1,0 +1,8 @@
+schema = 1
+id = "XCT-005"
+type = "crosscut"
+title = "No Smart Inbox Categorization & No Double-Send Invariant"
+description = "Never partition the inbox into algorithmic People/Notifications/Newsletters buckets. Outbox mutations use unique idempotency keys and UndoSnapshot rollbacks; SMTP send checkpoints smtp_transmitted=true before any IMAP Sent handling so recipients are never double-emailed."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-21T03:13:45+09:00

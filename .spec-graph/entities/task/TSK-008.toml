@@ -1,0 +1,62 @@
+schema = 1
+id = "TSK-008"
+type = "task"
+title = "Build Native GPUI canvas() Calendar Workspace (Cmd+2), My Day Drawer (Cmd+Shift+D) & Pinned Live RSVP Card"
+description = "Deliver Day/Work-Week/Week/Month native GPUI Calendar with drag-to-edit, collapsible My Day sidebar with invite slot preview, and Reader RSVP card pinned above AST and WebViewSlot. Historical note: pim-ui::calendar_view was split into calendar, calendar_layout, calendar_drag, calendar_editor and related modules (API-009)."
+status = "resolved"
+created_at = 2026-12-21T03:13:59+09:00
+updated_at = 2026-12-24T17:16:08+09:00
+amendment_forced = true
+amendment_reason = "spec-graph reconciliation at 192db62: the product pivoted to IMAP/SMTP + CalDAV in a 7-crate workspace; record that this entry describes the first build"
+
+[metadata]
+acceptance = ["proptest sweep-line interval-clustering tests prove zero overlapping column collisions across arbitrary concurrent event schedules.", "#[gpui::test] headless tests verify 15m (Option=5m) drag-to-create/reschedule/resize outbox mutations, My Day automatic slot/conflict highlight when selecting an invite thread, and Reader Live RSVP card optimistic Accept/Tentative/Decline state transitions above both Native AST and WebViewSlot.", "All pim-ui tests and workspace clippy pass with 0 warnings."]
+instructions = ["Implement pim-ui::calendar_view: sticky day headers + all-day banner, scrollable 24h body with single-batch GPUI canvas() grid lines and 60s timer current-time line, absolute-positioned sweep-line overlap event cards, 15m (Option=5m) drag-to-create/reschedule/resize committing optimistically to calendar_outbox, Month view with +N overflow popovers, and mini-month + calendar visibility sidebar.", "Implement pim-ui::my_day (Pane 4, Cmd+Shift+D) sharing the same CalendarStore entity: mini-month, chronological agenda, one-click meeting join, and automatic slot/conflict preview when selecting an email invite.", "Upgrade pim-ui::reader with the pinned Live RSVP Header Card (cross-account conflict badge, updated-on-calendar time diff, live attendee counts, Accept/Tentative/Decline buttons) positioned cleanly above both Native AST and TSK-006's gpui::NativeView WebViewSlot, backed by proptest and #[gpui::test] suites."]
+must_not = ["Do not use a WebView for Calendar views, My Day, or RSVP cards.", "Do not run a continuous 120fps idle animation loop for the current-time indicator (use a 60s timer)."]
+order = 4.0
+qa = [{command = "cargo test -p pim-ui", evidence = ".spec-graph/evidence/PHS-002-cargo-test-workspace.txt", expected = "All proptest sweep-line clustering and #[gpui::test] Calendar drag, My Day conflict preview, and Reader RSVP card tests pass"}, {command = "cargo clippy --workspace --all-targets -- -D warnings", evidence = ".spec-graph/evidence/PHS-002-cargo-clippy.txt", expected = "Zero clippy warnings across workspace and test targets"}]
+references = ["docs/02-connector-and-architecture.md"]
+
+[[relations]]
+to = "PHS-002"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-008"
+type = "covers"
+
+[[relations]]
+to = "API-009"
+type = "covers"
+
+[[relations]]
+to = "REQ-008"
+type = "covers"
+
+[[relations]]
+to = "TST-008"
+type = "covers"
+
+[[relations]]
+to = "ACT-008"
+type = "delivers"
+
+[[relations]]
+to = "API-009"
+type = "delivers"
+
+[[relations]]
+to = "REQ-008"
+type = "delivers"
+
+[[relations]]
+to = "TST-008"
+type = "delivers"
+
+[[relations]]
+to = "TSK-006"
+type = "task_depends_on"
+
+[[relations]]
+to = "TSK-007"
+type = "task_depends_on"

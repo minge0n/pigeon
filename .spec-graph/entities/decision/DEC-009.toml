@@ -1,0 +1,8 @@
+schema = 1
+id = "DEC-009"
+type = "decision"
+title = "Direct IMAP/SMTP + CalDAV With Passwords or App Passwords Only (No Google REST, No OAuth in v1.x)"
+description = "Every account connects over IMAP, SMTP and CalDAV with a password or an app password. The Gmail REST v1 connector, the Google Calendar REST v3 connector and the OAuth2 AccountTokenManager of the first build (DEC-005, REQ-004) were removed. OAuth sign-in is out of scope for v1.x, so a provider that requires OAuth for IMAP must not be offered as a password preset (REQ-032)."
+status = "active"
+created_at = 2026-12-24T17:15:41+09:00
+updated_at = 2026-12-24T17:15:41+09:00

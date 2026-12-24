@@ -1,0 +1,28 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/mail_and_cal_queries.rs (target/debug/build/pim-store/40862dbffaee2f45/out/mail_and_cal_queries-40862dbffaee2f45)
+
+running 6 tests
+test unread_count_covers_the_active_inbox_only ... ok
+test calendar_bounded_short_span_union_long_span_uses_indexes_and_finds_conflicts ... ok
+test sender_preferences_and_contacts_frecency_rank_accurately ... ok
+test structured_search_parser_and_fts5_executor_handle_chips_and_hangul ... ok
+test all_six_active_done_inline_queries_hit_partial_indexes_without_temp_btree ... ok
+test inbox_filter_all_includes_non_trash_non_spam_non_draft_and_paginates ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s
+     Running tests/model_tests.rs (target/debug/build/pim-core/f5916405b873dbd4/out/model_tests-f5916405b873dbd4)
+
+running 8 tests
+test inbox_filter_mode_cycles_active_done_inline_all ... ok
+test sql_and_ical_enum_string_round_trips ... ok
+test nfc_filename_normalization_converts_macos_nfd_and_sanitizes_separators ... ok
+test subject_and_message_id_normalization ... ok
+test thread_summary_active_state_excludes_snoozed_threads ... ok
+test sync_progress_fraction_uses_messages_then_folders_and_clamps ... ok
+test uuidv7_ids_parse_display_and_serialize_transparently ... ok
+test calendar_event_outbox_and_dirty_event_serialize_round_trip ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

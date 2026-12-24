@@ -1,0 +1,8 @@
+schema = 1
+id = "XCT-003"
+type = "crosscut"
+title = "Mandatory 6-Point Email WKWebView Security Sandbox"
+description = "Every WKWebView enforces: allowsContentJavaScript=false, isolated WKContentWorld (gpui-mail-bridge), strict zero-script/zero-connect CSP, custom WKURLSchemeHandler (gpui-mail://, cid:, default-blocked gpui-remote: via cookie/Referer-free image proxy), nonPersistent WKWebsiteDataStore, and locked WKNavigationDelegate."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-21T03:13:45+09:00

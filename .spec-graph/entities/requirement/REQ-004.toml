@@ -1,0 +1,12 @@
+schema = 1
+id = "REQ-004"
+type = "requirement"
+title = "Native Gmail REST API v1 Connector & Adaptive Sync"
+description = "Connect Google accounts exclusively via Gmail REST v1 (never Gmail-over-IMAP) using a single loopback PKCE S256 OAuth2 bundle (gmail.modify + calendar), <2s first-paint INBOX/STARRED/DRAFT bootstrap + progressive 90d backfill, history.list delta sync, non-destructive 404 stub reconciliation, atomic threads.modify, and adaptive 15s/60s/180s HTTP/2 polling."
+status = "deprecated"
+created_at = 2026-12-21T03:13:44+09:00
+updated_at = 2026-12-24T14:40:09+09:00
+
+[[relations]]
+to = "ACT-004"
+type = "has_criterion"

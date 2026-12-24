@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-021"
+type = "criterion"
+title = "IDLE Delivers New Mail in Seconds; Idle Ticks Do No Login, LIST or Per-Folder SELECT; Cadence Follows set_power_focus"
+description = "Verified end-to-end through AccountCoordinator (DEC-010): against the loopback server, a message appended to INBOX reaches the store within seconds through an IDLE wake-up with no polling tick. Over an idle period the server sees no new LOGIN, no LIST and no SELECT of unchanged folders, only STATUS at the adaptive interval. Dropping the connection, or a sleep/wake event, re-establishes IDLE. set_power_focus changes the STATUS interval. A server without IDLE falls back to polling."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T17:15:44+09:00

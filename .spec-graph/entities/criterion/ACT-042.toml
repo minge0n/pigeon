@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-042"
+type = "criterion"
+title = "Alpha -> Stable Installs a Lower Verified Stable Only on the User's Switch; Every Other Downgrade Is Still Refused"
+description = "With 1.0.1-alpha.150 running, the check on the Stable channel offers Stable 1.0.0 and marks it as a channel switch, and the staged update installs. The same offer is refused when the Ed25519 signature, SHA-256, size, codesign or bundle identifier check fails, and when the bundle inside has another version than the manifest. A running Stable 1.0.1 is never offered Stable 1.0.0, and the Alpha channel never offers a lower version. When the database on disk has a newer schema than the Stable app supports, the installed app stays in place and the update reports why; the next Stable that supports the schema installs normally."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00

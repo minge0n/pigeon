@@ -1,0 +1,51 @@
+$ cargo test -p pim-connector --test caldav_imip_tests
+   Compiling aws-lc-sys v0.48.0
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling libsqlite3-sys v0.41.0
+   Compiling ring v0.17.14
+   Compiling rcgen v0.14.12
+   Compiling zstd-safe v8.4.0
+   Compiling zstd v0.14.5
+   Compiling rusqlite v0.44.0
+   Compiling pim-store v1.0.0 (<repo>/crates/pim-store)
+   Compiling aws-lc-rs v1.20.0
+   Compiling rustls v0.23.49
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling hyper-rustls v0.27.11
+   Compiling imap-next v0.3.4
+   Compiling lettre v0.11.26
+   Compiling reqwest v0.13.5
+   Compiling pim-connector v1.0.0 (<repo>/crates/pim-connector)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.87s
+     Running tests/caldav_imip_tests.rs (target/debug/build/pim-connector/e8a3063a3219102b/out/caldav_imip_tests-e8a3063a3219102b)
+
+running 23 tests
+test a_mail_only_account_answers_and_keeps_the_answer_across_a_restart ... ok
+test dual_path_rsvp_auto_schedule_puts_caldav_only_and_emits_zero_smtp_replies ... ok
+test inbound_itip_reply_cancel_persists_to_store_and_delete_sends_if_match_etag ... ok
+test ctag_and_etag_fallback_syncs_only_changed_resources_and_short_circuits_unchanged_ctag ... ok
+test dual_path_rsvp_without_auto_schedule_imports_email_ics_and_enqueues_rfc6047_smtp_reply ... ok
+test edits_of_a_read_only_calendar_stop_before_the_server ... ok
+test the_organizers_newest_message_decides_where_an_invitation_stands ... ok
+test accepting_a_rescheduled_event_brings_the_new_time_to_the_calendar ... ok
+test an_invitation_that_only_a_read_only_calendar_shows_is_answered_by_mail ... ok
+test an_invitation_made_offline_waits_and_goes_out_once_even_after_a_crash ... ok
+test a_calendar_change_made_offline_waits_and_is_sent_once ... ok
+test an_undone_deletion_invites_the_guests_again_with_a_newer_revision ... ok
+test a_server_that_schedules_itself_leaves_nothing_to_mail ... ok
+test privileges_and_component_sets_decide_what_is_writable ... ok
+test if_match_412_refetches_remote_ics_retries_losslessly_and_rolls_back_persistent_conflict ... ok
+test moving_an_event_to_another_calendar_cancels_nothing ... ok
+test guests_get_one_correct_mail_for_each_change_of_an_event ... ok
+test an_answer_to_one_occurrence_leaves_the_series_alone ... ok
+test repeating_event_edits_reach_the_server_and_merge_with_other_devices ... ok
+test a_change_queued_before_the_calendar_became_read_only_is_dropped_unsent ... ok
+test well_known_discovery_sync_collection_delta_and_valid_sync_token_recovery ... ok
+test an_answer_puts_an_unsynced_event_in_a_calendar_when_there_is_one ... ok
+test replies_reach_the_event_and_the_users_own_cancel_does_not ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.16s
+
+exit status: 0

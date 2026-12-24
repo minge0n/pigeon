@@ -1,0 +1,36 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/lib.rs (target/debug/build/pim-ui/e347a881e30824c2/out/pim_ui-e347a881e30824c2)
+
+running 2 tests
+test sync_problem::tests::google_connection_problem_reports_http_status_and_tls_truthfully ... ok
+test sync_problem::tests::system_errors_become_short_phrases_and_server_replies_stay ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 0.00s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running unittests src/lib.rs (target/debug/build/pim-ui/e347a881e30824c2/out/pim_ui-e347a881e30824c2)
+
+running 5 tests
+test sqlite_backend::tests::google_account_matching_normalizes_gmail_dots_and_googlemail_but_not_workspace ... ok
+test sqlite_backend::tests::google_calendar_oauth_attach_startup_and_disconnect ... ok
+test sqlite_backend::tests::google_service_modes_upgrades_and_disconnects_preserve_tokens ... ok
+test sqlite_backend::tests::start_google_calendar_oauth_starts_loopback_and_cancels_cleanly ... ok
+test sqlite_backend::tests::full_google_oauth_startup_reconstructs_shared_xoauth2_and_caldav_with_app_password_fallback ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.13s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running tests/google_sign_in.rs (target/debug/build/pim-ui/5a3c66c13fbce49f/out/google_sign_in-5a3c66c13fbce49f)
+
+running 8 tests
+test the_keyboard_reaches_both_ways_to_sign_in_and_goes_back ... ok
+test a_build_without_a_google_client_takes_one_or_an_app_password ... ok
+test a_cancelled_or_refused_sign_in_leaves_the_app_password ... ok
+test one_click_connects_gmail_and_google_calendar ... ok
+test a_google_account_is_renamed_without_a_new_sign_in ... ok
+test an_expired_google_sign_in_is_renewed_for_the_same_account_only ... ok
+test a_google_account_switches_to_an_app_password_and_keeps_its_calendar ... ok
+test an_app_password_account_adds_google_calendar_later ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+

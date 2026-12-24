@@ -1,0 +1,60 @@
+schema = 1
+id = "TSK-023"
+type = "task"
+title = "Google Calendar Desktop Loopback PKCE OAuth2 & Auto-Refreshing CalDAV v2 Bearer Transport"
+description = "Implement RFC 8252 + RFC 7636 Google Calendar Desktop Loopback PKCE OAuth2 (zero backend server, Sensitive calendar scope only), single-flight auto-refreshing Bearer token support in CalDavTransport with non-root /.well-known/caldav fallback for Google CalDAV v2, pre-flight OAuth CalDAV verification, Keychain OAuth token storage, and optional packaging/CI env pass-through."
+status = "resolved"
+created_at = 2026-12-24T23:15:00+09:00
+updated_at = 2026-12-24T23:25:00+09:00
+
+[metadata]
+acceptance = ["ACT-070: Headless loopback PKCE S256 OAuth2, CalDAV v2 non-root discovery fallback, single-flight auto-refreshing Bearer auth with 401 retry, AuthRevoked mapping, Keychain persistence/cleanup, and optional packaging/CI pass-through all pass.", "./scripts/check.sh passes with spec-graph validate at 0 issues and doctor at 11/11."]
+instructions = ["Implement crates/pim-connector/src/google_cal_oauth.rs with GoogleOAuthClientConfig, resolve_google_calendar_oauth_client, start_loopback_flow, PendingLoopbackFlow, GoogleOAuthTokenSource, BearerTokenProvider, and google_caldav_v2_principal_url.", "Update crates/pim-connector/src/caldav/mod.rs, client.rs, and verify.rs to support dynamic BearerTokenProvider with 401 retry-once, non-root /.well-known/caldav fallback in discover(), and verify_google_caldav_oauth.", "Update crates/pim-store/src/keychain.rs with CalDavOAuthCredentials, caldav_oauth_key (<account_id>:caldav-oauth), and CredentialVault helpers + cleanup.", "Wire optional PIGEON_GOOGLE_CALENDAR_CLIENT_ID and PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET pass-through in scripts/package-macos-app.sh and .github/workflows/release.yml.", "Add headless integration tests in crates/pim-connector/tests/google_cal_oauth_tests.rs, save path-redacted evidence under .spec-graph/evidence/TSK-023-*.txt, and pass ./scripts/check.sh."]
+must_not = ["Do not touch crates/noon or GPUI view modules in crates/pim-ui.", "Do not touch crates/pim-core/src/model.rs, crates/pim-store/src/mail_queries.rs, crates/pim-connector/src/coordinator.rs, crates/pim-connector/src/imap_smtp/connector.rs, or bundle/Info.plist.", "Never open any GUI window or real browser tab during tests.", "Never commit secrets or unredacted local paths in evidence."]
+order = 1.0
+qa = [{command = "cargo test -p pim-connector --test google_cal_oauth_tests", evidence = ".spec-graph/evidence/TSK-023-google-cal-oauth-tests.txt", expected = "All headless Google Calendar loopback PKCE OAuth2, CalDAV v2 discovery, auto-refresh, and Keychain tests pass with 0 failures"}, {command = "uvx --from shellcheck-py shellcheck scripts/package-macos-app.sh && uvx --from actionlint-py actionlint .github/workflows/release.yml", evidence = ".spec-graph/evidence/TSK-023-workflow-lint.txt", expected = "Packaging script and release workflow pass shellcheck and actionlint with 0 findings"}, {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-023-check.txt", expected = "Full workspace gate passes including spec-graph validate (0 issues) and doctor (11/11)"}]
+references = ["crates/pim-connector/src/google_cal_oauth.rs", "crates/pim-connector/src/caldav/client.rs", "crates/pim-connector/src/caldav/mod.rs", "crates/pim-connector/src/verify.rs", "crates/pim-store/src/keychain.rs", "scripts/package-macos-app.sh", ".github/workflows/release.yml", "AGENTS.md"]
+
+[[relations]]
+to = "PHS-008"
+type = "belongs_to"
+
+[[relations]]
+to = "ACT-070"
+type = "covers"
+
+[[relations]]
+to = "API-070"
+type = "covers"
+
+[[relations]]
+to = "DEC-020"
+type = "covers"
+
+[[relations]]
+to = "REQ-070"
+type = "covers"
+
+[[relations]]
+to = "TST-070"
+type = "covers"
+
+[[relations]]
+to = "ACT-070"
+type = "delivers"
+
+[[relations]]
+to = "API-070"
+type = "delivers"
+
+[[relations]]
+to = "DEC-020"
+type = "delivers"
+
+[[relations]]
+to = "REQ-070"
+type = "delivers"
+
+[[relations]]
+to = "TST-070"
+type = "delivers"

@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-004"
+type = "risk"
+title = "IMAP Double-Send, Duplicate Sent Copies & Broken Threading on UID MOVE"
+description = "Retrying SMTP after an IMAP failure can double-send emails, naive APPEND duplicates auto-saved Sent copies on M365/iCloud/Yahoo, and UID MOVE changes UIDs across folders."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T03:13:46+09:00

@@ -1,0 +1,12 @@
+schema = 1
+id = "DEC-015"
+type = "decision"
+title = "The Explicit Alpha -> Stable Switch Is the Only Allowed Downgrade"
+description = "pim-updater keeps the rule that an update must have a higher SemVer, with one exception: the running version is a prerelease and the user has chosen Stable. Then the latest signed Stable may replace it with a lower version. Signature, hash, size, codesign, identifier and team checks (DEC-013) apply unchanged. A Stable build is never downgraded. Because pim-store refuses a database with a newer schema, the switch first checks that the Stable app supports the schema on disk (owner decision, 2026-12-24; the schema check was added when the task was planned)."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[[relations]]
+to = "RSK-011"
+type = "mitigates"

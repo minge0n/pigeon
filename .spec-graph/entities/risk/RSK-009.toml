@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-009"
+type = "risk"
+title = "A Signing-Team Change Strands Installed Apps, or a Loosened Team Check Lets an Unsigned Build In"
+description = "At 192db62 pim-updater accepts only the running app's team or a pre-listed trusted team, so the planned move to a new Apple Developer team would leave installed copies unable to update. Removing the team match carelessly would instead let an ad-hoc or unsigned bundle replace a Developer-signed app."
+status = "active"
+created_at = 2026-12-24T17:15:43+09:00
+updated_at = 2026-12-24T17:15:43+09:00

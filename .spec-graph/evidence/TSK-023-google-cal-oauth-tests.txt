@@ -1,0 +1,16 @@
+$ cargo test -p pim-connector --test google_cal_oauth_tests
+   Compiling pim-store v0.0.1 (<repo>/crates/pim-store)
+   Compiling pim-connector v0.0.1 (<repo>/crates/pim-connector)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.37s
+     Running tests/google_cal_oauth_tests.rs (target/debug/build/pim-connector/7a00cd2222e24b2c/out/google_cal_oauth_tests-7a00cd2222e24b2c)
+
+running 6 tests
+test credential_vault_persists_redacts_and_cleans_up_caldav_oauth_credentials ... ok
+test oauth_client_resolution_precedence_and_unconfigured_none ... ok
+test loopback_flow_handles_cancellation_and_access_denied ... ok
+test loopback_pkce_s256_handshake_ignores_favicon_rejects_bad_state_and_exchanges_code ... ok
+test dynamic_bearer_auto_refreshes_single_flight_retries_401_and_maps_invalid_grant ... ok
+test google_caldav_v2_discover_succeeds_when_well_known_returns_401_and_verify_passes ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+

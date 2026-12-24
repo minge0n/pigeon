@@ -1,0 +1,337 @@
+name: Release
+
+# Publishes Pigeon-<version>-macos-aarch64.dmg (human installer),
+# Pigeon-<version>-macos-aarch64.zip, and latest.json (the feed that the built-in updater reads):
+#   Stable  A v* tag. https://github.com/minge0n/pigeon/releases/latest/download/latest.json
+#   Alpha   Every push to main that passes the zero-secret verify job.
+#           https://github.com/minge0n/pigeon/releases/download/alpha/latest.json
+#
+# All release secrets live in the GitHub protected environment `release` (deployment branch/tag
+# policy restricted to `main` and `v*` tags), never as repository-wide secrets:
+#   PIGEON_UPDATER_SIGNING_KEY    Ed25519 private key from `pigeon-release-signer keygen`
+#   APPLE_CERTIFICATE_P12_BASE64, APPLE_CERTIFICATE_PASSWORD, PIGEON_CODESIGN_IDENTITY
+#   Notarization (primary: App Store Connect API Key):
+#     APPLE_NOTARY_KEY_P8, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
+#   Notarization (fallback: Apple ID):
+#     APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD
+#   Optional compile-time Google Desktop OAuth secrets:
+#     PIGEON_GOOGLE_CLIENT_ID, PIGEON_GOOGLE_CLIENT_SECRET,
+#     PIGEON_GOOGLE_CALENDAR_CLIENT_ID, PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET
+# Optional repository variables:
+#   PIGEON_UPDATER_PUBKEY, PIGEON_BUNDLE_ID, PIGEON_TRUSTED_TEAM_IDS
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Check
+        run: ./scripts/check.sh
+
+  release:
+    needs: verify
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    environment: release
+    runs-on: macos-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      PIGEON_RELEASE_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'alpha' }}
+      TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'alpha' }}
+      GH_REPO: ${{ github.repository }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check required release secrets
+        id: secrets_check
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PIGEON_CODESIGN_IDENTITY: ${{ secrets.PIGEON_CODESIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          PIGEON_UPDATER_SIGNING_KEY: ${{ secrets.PIGEON_UPDATER_SIGNING_KEY }}
+          PIGEON_GOOGLE_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CLIENT_ID }}
+          PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -z "$PIGEON_GOOGLE_CLIENT_ID" && -z "$PIGEON_GOOGLE_CLIENT_SECRET" ]]; then
+            warn="PIGEON_GOOGLE_CLIENT_ID and PIGEON_GOOGLE_CLIENT_SECRET are not set in the release environment; this build will ship without Sign in with Google."
+            echo "::warning::$warn"
+            echo "$warn" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -z "$PIGEON_GOOGLE_CLIENT_ID" || -z "$PIGEON_GOOGLE_CLIENT_SECRET" ]]; then
+            echo "::error::Both PIGEON_GOOGLE_CLIENT_ID and PIGEON_GOOGLE_CLIENT_SECRET must be set together."
+            exit 1
+          fi
+          missing=()
+          for name in APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD \
+            PIGEON_CODESIGN_IDENTITY PIGEON_UPDATER_SIGNING_KEY; do
+            if [[ -z "${!name}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          has_notary_api_key=false
+          if [[ -n "$APPLE_NOTARY_KEY_P8" && -n "$APPLE_NOTARY_KEY_ID" && -n "$APPLE_NOTARY_ISSUER_ID" ]]; then
+            has_notary_api_key=true
+          fi
+          has_notary_apple_id=false
+          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            has_notary_apple_id=true
+          fi
+          if [[ "$has_notary_api_key" != true && "$has_notary_apple_id" != true ]]; then
+            for name in APPLE_NOTARY_KEY_P8 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
+              if [[ -z "${!name}" ]]; then
+                missing+=("$name")
+              fi
+            done
+          fi
+          if [[ "${#missing[@]}" == 0 ]]; then
+            echo "are-set=true" >> "$GITHUB_OUTPUT"
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "are-set=false" >> "$GITHUB_OUTPUT"
+          if [[ "${PIGEON_RELEASE_CHANNEL:-alpha}" != alpha && -n "$PIGEON_UPDATER_SIGNING_KEY" ]]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          notice="No ${PIGEON_RELEASE_CHANNEL:-alpha} release for this ref, because these secrets are not set: ${missing[*]}"
+          echo "::notice::$notice"
+          echo "$notice" >> "$GITHUB_STEP_SUMMARY"
+          echo "proceed=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.secrets_check.outputs.proceed == 'true'
+        with:
+          ref: ${{ github.sha }}
+          # The number of commits is part of an alpha version.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        if: steps.secrets_check.outputs.proceed == 'true'
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Check that the tag matches the version in Cargo.toml
+        if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL != 'alpha'
+        run: |
+          version="$(./scripts/release-version.sh stable)"
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::The tag is $TAG, but Cargo.toml has version $version."
+            exit 1
+          fi
+
+      # Compile before importing any signing, notarization, or updater private keys so build.rs
+      # and proc-macros never execute with signing secrets in runner memory or keychain.
+      - name: Compile release binaries
+        if: steps.secrets_check.outputs.proceed == 'true'
+        env:
+          PIGEON_BUNDLE_ID: ${{ vars.PIGEON_BUNDLE_ID }}
+          PIGEON_GOOGLE_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CLIENT_ID }}
+          PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_ID }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET }}
+        run: |
+          set +x
+          set -euo pipefail
+          ROOT_DIR="$PWD"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          DEFAULT_BUNDLE_ID="$(sed -nE 's/^pub const DEFAULT_BUNDLE_ID: &str = "([^"]+)";$/\1/p' crates/pim-core/src/app_identity.rs)"
+          export PIGEON_BUNDLE_ID="${PIGEON_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
+          REMAP_RUSTFLAGS="--remap-path-prefix=${HOME}=/build/home --remap-path-prefix=${CARGO_HOME_DIR}=/build/cargo --remap-path-prefix=${ROOT_DIR}=/build/pigeon"
+          export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_RUSTFLAGS}"
+          REMAP_CFLAGS="-ffile-prefix-map=${HOME}=/build/home -ffile-prefix-map=${CARGO_HOME_DIR}=/build/cargo -ffile-prefix-map=${ROOT_DIR}=/build/pigeon"
+          export CFLAGS="${CFLAGS:+${CFLAGS} }${REMAP_CFLAGS}"
+          cargo build --release --locked --bin pigeon
+          cargo build --release --locked -p pim-updater --bin pigeon-release-signer
+
+      - name: Import the Apple certificate
+        if: steps.secrets_check.outputs.proceed == 'true'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          CODESIGN_IDENTITY_SECRET: ${{ secrets.PIGEON_CODESIGN_IDENTITY }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE_P12_BASE64" ]]; then
+            echo "::warning::No Apple certificate. This build gets an ad-hoc signature."
+            echo "PIGEON_CODESIGN_IDENTITY=-" >> "$GITHUB_ENV"
+            echo "HAS_CERTIFICATE=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if [[ -z "$CODESIGN_IDENTITY_SECRET" ]]; then
+            echo "::error::Set the PIGEON_CODESIGN_IDENTITY secret to the name of the certificate."
+            exit 1
+          fi
+
+          echo "::add-mask::$CODESIGN_IDENTITY_SECRET"
+          certificate="$RUNNER_TEMP/certificate.p12"
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$keychain_password"
+          (
+            umask 077
+            base64 --decode <<< "$APPLE_CERTIFICATE_P12_BASE64" > "$certificate"
+          )
+          chmod 600 "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          rm -fP "$certificate" 2>/dev/null || rm -f "$certificate"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" \
+            "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          echo "PIGEON_CODESIGN_IDENTITY=$CODESIGN_IDENTITY_SECRET" >> "$GITHUB_ENV"
+          echo "HAS_CERTIFICATE=true" >> "$GITHUB_ENV"
+
+      # The draft exists before packaging, because its text becomes the release notes in the app.
+      # To write the notes by hand, create the draft first.
+      - name: Prepare the draft release
+        if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL != 'alpha'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 ||
+            gh release create "$TAG" --draft --verify-tag --title "Pigeon ${TAG#v}" --generate-notes
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+
+      - name: Write the alpha release notes
+        if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL == 'alpha'
+        run: git log -1 --format='%s%n%nBuilt from commit %H.' > "$RUNNER_TEMP/notes.md"
+
+      - name: Sign, notarize, and package
+        if: steps.secrets_check.outputs.proceed == 'true'
+        env:
+          PIGEON_UPDATER_SIGNING_KEY: ${{ secrets.PIGEON_UPDATER_SIGNING_KEY }}
+          PIGEON_UPDATER_PUBKEY: ${{ vars.PIGEON_UPDATER_PUBKEY }}
+          PIGEON_BUNDLE_ID: ${{ vars.PIGEON_BUNDLE_ID }}
+          PIGEON_TRUSTED_TEAM_IDS: ${{ vars.PIGEON_TRUSTED_TEAM_IDS }}
+          APPLE_NOTARY_KEY_P8: ${{ env.HAS_CERTIFICATE == 'true' && secrets.APPLE_NOTARY_KEY_P8 || '' }}
+          APPLE_NOTARY_KEY_ID: ${{ env.HAS_CERTIFICATE == 'true' && secrets.APPLE_NOTARY_KEY_ID || '' }}
+          APPLE_NOTARY_ISSUER_ID: ${{ env.HAS_CERTIFICATE == 'true' && secrets.APPLE_NOTARY_ISSUER_ID || '' }}
+          APPLE_ID: ${{ env.HAS_CERTIFICATE == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ env.HAS_CERTIFICATE == 'true' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ env.HAS_CERTIFICATE == 'true' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -n "$APPLE_NOTARY_KEY_P8" ]]; then
+            while IFS= read -r line; do
+              [[ -n "$line" ]] && echo "::add-mask::$line"
+            done <<< "$APPLE_NOTARY_KEY_P8"
+          fi
+          export PIGEON_PREBUILT_BIN="$PWD/target/release/pigeon"
+          export PIGEON_RELEASE_SIGNER="$PWD/target/release/pigeon-release-signer"
+          export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/notes.md"
+          export PIGEON_RELEASE_DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          ./scripts/package-update-release.sh
+
+      # Judges the finished app and installer, not the secrets, so a wrong certificate cannot reach the feed.
+      - name: Decide if installed copies may get this build
+        if: steps.secrets_check.outputs.proceed == 'true'
+        run: |
+          set +x
+          set -euo pipefail
+          app="target/release/bundle/Pigeon.app"
+          version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
+          dmg="target/release/update/Pigeon-${version}-macos-aarch64.dmg"
+          signature="$(codesign -dv --verbose=4 "$app" 2>&1)"
+          if [[ "$PIGEON_RELEASE_CHANNEL" == stable && "$TAG" == *-* ]]; then
+            echo "::notice::$TAG is a prerelease version."
+            echo "IS_OFFICIAL=false" >> "$GITHUB_ENV"
+          elif grep -q '^Authority=Developer ID Application:' <<< "$signature" &&
+            xcrun stapler validate "$app" &&
+            spctl --assess --type execute "$app" &&
+            codesign --verify --strict "$dmg" &&
+            xcrun stapler validate "$dmg"; then
+            echo "IS_OFFICIAL=true" >> "$GITHUB_ENV"
+          elif [[ "$PIGEON_RELEASE_CHANNEL" == alpha ]]; then
+            echo "::error::An alpha needs a Developer ID signature that Apple notarized. Nothing was published."
+            exit 1
+          else
+            echo "::warning::This build has no Developer ID signature that Apple notarized. It becomes a prerelease, and installed copies are not offered it."
+            echo "IS_OFFICIAL=false" >> "$GITHUB_ENV"
+          fi
+
+      # latest.json goes last, so the feed never names an archive that is not there yet.
+      - name: Publish the Stable release
+        if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL != 'alpha'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$TAG" \
+            "target/release/update/Pigeon-${TAG#v}-macos-aarch64.dmg" \
+            "target/release/update/Pigeon-${TAG#v}-macos-aarch64.zip" \
+            --clobber
+          gh release upload "$TAG" target/release/update/latest.json --clobber
+          if [[ "$IS_OFFICIAL" == true ]]; then
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          else
+            gh release edit "$TAG" --draft=false --prerelease
+          fi
+
+      - name: Publish the alpha release
+        if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL == 'alpha'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIGEON_RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/notes.md"
+          ./scripts/publish-alpha-release.sh
+
+      - name: Shred and delete ephemeral signing artifacts
+        if: always()
+        run: |
+          set +x
+          set -euo pipefail
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true
+          for f in "$RUNNER_TEMP/release.keychain-db" "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP"/*.p8 "$RUNNER_TEMP"/*.key; do
+            if [[ -f "$f" ]]; then
+              rm -fP "$f" 2>/dev/null || rm -f "$f"
+            fi
+          done
+          rm -rf "${TMPDIR:-/tmp}"/pigeon-notary-key.* "${TMPDIR:-/tmp}"/pigeon-notary.* 2>/dev/null || true

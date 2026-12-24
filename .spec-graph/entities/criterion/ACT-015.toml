@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-015"
+type = "criterion"
+title = "No Unverified Account Is Saved; Failures Name the Field; Cancel and Mail-Only Fallback Work"
+description = "An account is persisted only after the probe succeeds; a wrong password, host or port marks the matching field; cancelling a running check saves nothing; a provider without CalDAV yields a mail-only account; editing an account reconfigures its coordinator in place."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00

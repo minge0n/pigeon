@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-003"
+type = "risk"
+title = "Google Personal OAuth2 7-Day Refresh Expiry & Gmail 404 History Expiration"
+description = "Leaving a personal GCP OAuth app in External-Testing expires refresh tokens every 7 days, and prolonged offline gaps invalidate Gmail historyId with HTTP 404."
+status = "deprecated"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T14:40:09+09:00

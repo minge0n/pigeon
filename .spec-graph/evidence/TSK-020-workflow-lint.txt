@@ -1,0 +1,3 @@
+$ uvx --from shellcheck-py shellcheck scripts/notarize-macos.sh scripts/package-update-release.sh scripts/publish-alpha-release.sh
+$ uvx --from actionlint-py actionlint .github/workflows/release.yml .github/workflows/ci.yml
+exit code: 0

@@ -1,0 +1,320 @@
+use gpui::{Context, Pixels, Point, Window};
+use noon::{IconName, ToastTone};
+use pim_core::markdown_mime::ComposeMode;
+use pim_core::model::{AttachmentMeta, EmailAddress, MessageId};
+
+use crate::bridge::MessageDetail;
+use crate::composer::{ComposeRequest, blocks_to_plain_text};
+use crate::reader::{newest_html_message, newest_message_id, previewable_attachments};
+use crate::reader_body::{MessageBodyHost, QuoteKey, outer_quote_keys};
+use crate::reader_images::sender_of;
+use crate::webview::{MailtoTarget, parse_mailto_url};
+use crate::workspace::PigeonWorkspace;
+use crate::workspace_menu::{MenuPlacement, MenuSpec};
+
+fn formatted_address(address: &EmailAddress) -> String {
+    match address.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            format!("\"{}\" <{}>", name.replace('"', ""), address.email)
+        }
+        _ => address.email.clone(),
+    }
+}
+
+impl PigeonWorkspace {
+    pub(crate) fn message(&self, message_id: MessageId) -> Option<&MessageDetail> {
+        let detail = self.mail.detail.as_ref()?;
+        let mut messages = detail.messages.iter();
+        messages.find(|message| message.message.id == message_id)
+    }
+
+    fn compose_to(&mut self, address: &EmailAddress, window: &mut Window, cx: &mut Context<Self>) {
+        let target = MailtoTarget {
+            to: vec![formatted_address(address)],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: None,
+            body: None,
+        };
+        self.open_composer(ComposeRequest::Mailto(target), window, cx);
+    }
+
+    fn address_entries(address: &EmailAddress) -> Vec<MenuSpec> {
+        let email = address.email.clone();
+        let recipient = address.clone();
+        vec![
+            MenuSpec::item("Copy Email Address", IconName::Copy, move |this, _, cx| {
+                this.copy_text(email.clone(), "Copied email address", cx)
+            }),
+            MenuSpec::item(
+                format!("Compose to {}…", address.display_label()),
+                IconName::SquarePen,
+                move |this, window, cx| this.compose_to(&recipient, window, cx),
+            ),
+        ]
+    }
+
+    pub(crate) fn open_address_menu(
+        &mut self,
+        address: &EmailAddress,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut entries = Self::address_entries(address);
+        let preference = self.backend.sender_preference(&address.email);
+        if preference.allow_remote_images {
+            let email = address.email.clone();
+            entries.extend([
+                MenuSpec::Separator,
+                MenuSpec::item(
+                    "Stop Loading Remote Images",
+                    IconName::EyeOff,
+                    move |this, _, cx| this.set_sender_images_allowed(&email, false, cx),
+                ),
+            ]);
+        }
+        self.open_menu(MenuPlacement::At(position), None, entries, window, cx);
+    }
+
+    pub(crate) fn open_message_menu(
+        &mut self,
+        message_id: MessageId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message) = self.message(message_id) else {
+            return;
+        };
+        let mut entries = vec![
+            MenuSpec::item("Reply", IconName::Reply, move |this, window, cx| {
+                this.open_reply_to(Some(message_id), ComposeMode::Reply, window, cx)
+            }),
+            MenuSpec::item("Reply All", IconName::ReplyAll, move |this, window, cx| {
+                this.open_reply_to(Some(message_id), ComposeMode::ReplyAll, window, cx)
+            }),
+            MenuSpec::item("Forward", IconName::Forward, move |this, window, cx| {
+                this.open_reply_to(Some(message_id), ComposeMode::Forward, window, cx)
+            }),
+            MenuSpec::Separator,
+        ];
+        entries.extend(
+            sender_of(message)
+                .map(Self::address_entries)
+                .into_iter()
+                .flatten(),
+        );
+        let text = blocks_to_plain_text(&message.ast.blocks);
+        let has_quotes = !outer_quote_keys(message_id, &message.ast.blocks).is_empty();
+        entries.extend([
+            MenuSpec::item(
+                "Copy Message Text",
+                IconName::FileText,
+                move |this, _, cx| this.copy_text(text.clone(), "Copied message text", cx),
+            ),
+            MenuSpec::Separator,
+            MenuSpec::item("Toggle Quoted Text", IconName::Quote, move |this, _, cx| {
+                this.toggle_message_quotes(message_id, cx)
+            })
+            .disabled(!has_quotes),
+            MenuSpec::item(
+                "Export Message…",
+                IconName::Download,
+                move |this, window, cx| this.export_message(message_id, window, cx),
+            ),
+        ]);
+        self.open_menu(MenuPlacement::At(position), None, entries, window, cx);
+    }
+
+    pub(crate) fn open_attachment_menu(
+        &mut self,
+        attachment: AttachmentMeta,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (attachment_id, message_id) = (attachment.id, attachment.message_id);
+        let siblings = self.mail.detail.as_ref().map_or(0, |detail| {
+            previewable_attachments(detail)
+                .filter(|other| other.message_id == message_id)
+                .count()
+        });
+        let mut entries = vec![
+            MenuSpec::item("Quick Look", IconName::Eye, move |this, _, cx| {
+                this.preview_attachment(attachment_id, cx)
+            }),
+            MenuSpec::item(
+                "Save Attachment As…",
+                IconName::Download,
+                move |this, window, cx| this.save_attachment(&attachment, window, cx),
+            ),
+        ];
+        if siblings > 1 {
+            entries.push(MenuSpec::item(
+                "Save All Attachments…",
+                IconName::Folder,
+                move |this, window, cx| this.save_all_attachments(message_id, window, cx),
+            ));
+        }
+        self.open_menu(MenuPlacement::At(position), None, entries, window, cx);
+    }
+
+    /// Every command for the open conversation, so the ones a narrow toolbar hides stay reachable.
+    pub(crate) fn open_reader_overflow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = self.mail.detail.as_ref() else {
+            return;
+        };
+        let summary = &detail.summary;
+        let has_html = newest_html_message(detail).is_some();
+        let focused = self.reader.focused_message.or(newest_message_id(detail));
+        let has_quotes = focused
+            .and_then(|id| self.message(id))
+            .is_some_and(|message| {
+                !outer_quote_keys(message.message.id, &message.ast.blocks).is_empty()
+            });
+        let label = |is_on: bool, on: &'static str, off: &'static str| if is_on { off } else { on };
+        let mut entries = vec![
+            MenuSpec::item("Reply All", IconName::ReplyAll, |this, window, cx| {
+                this.open_reply(ComposeMode::ReplyAll, window, cx)
+            })
+            .keys("A"),
+            MenuSpec::item("Forward", IconName::Forward, |this, window, cx| {
+                this.open_reply(ComposeMode::Forward, window, cx)
+            })
+            .keys("F"),
+            MenuSpec::Separator,
+            MenuSpec::item(
+                label(summary.unread_count == 0, "Mark Read", "Mark Unread"),
+                IconName::Mail,
+                Self::toggle_read,
+            )
+            .keys("U"),
+            MenuSpec::item(
+                label(summary.is_pinned, "Pin", "Unpin"),
+                IconName::Pin,
+                Self::toggle_pin,
+            )
+            .keys("P"),
+            MenuSpec::item(
+                label(summary.is_starred, "Star", "Unstar"),
+                IconName::Star,
+                Self::toggle_star,
+            )
+            .keys("S"),
+            MenuSpec::item(
+                label(summary.is_muted, "Mute", "Unmute"),
+                IconName::VolumeOff,
+                Self::toggle_mute,
+            )
+            .keys("M"),
+            MenuSpec::Separator,
+            MenuSpec::item(
+                label(self.reader.html_view, "Original HTML", "Back to Reader"),
+                IconName::Layout,
+                Self::toggle_html_view,
+            )
+            .keys("⇧⌘O")
+            .disabled(!has_html),
+            MenuSpec::item(
+                "Toggle Quoted Text",
+                IconName::Quote,
+                Self::toggle_latest_quotes,
+            )
+            .keys("X")
+            .disabled(!has_quotes),
+            MenuSpec::item(
+                "Export .eml…",
+                IconName::Download,
+                Self::export_focused_message,
+            )
+            .keys("⌘S"),
+            MenuSpec::Separator,
+        ];
+        entries.extend(self.filing_entries(std::slice::from_ref(summary)));
+        self.open_menu(MenuPlacement::ReaderOverflow, None, entries, window, cx);
+    }
+
+    pub(crate) fn toggle_latest_quotes(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let newest = self.mail.detail.as_ref().and_then(newest_message_id);
+        if let Some(message_id) = self.reader.focused_message.or(newest) {
+            self.toggle_message_quotes(message_id, cx);
+        }
+    }
+
+    fn toggle_message_quotes(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+        let keys = self
+            .message(message_id)
+            .map(|message| outer_quote_keys(message_id, &message.ast.blocks))
+            .unwrap_or_default();
+        if keys.is_empty() {
+            self.push_toast(
+                "This message has no quoted text",
+                ToastTone::Default,
+                false,
+                cx,
+            );
+            return;
+        }
+        self.reader.text.clear();
+        let open_quotes = &mut self.reader.open_quotes;
+        let is_open = keys.iter().any(|key| open_quotes.contains(key));
+        for key in keys {
+            if is_open {
+                open_quotes.remove(&key);
+            } else {
+                open_quotes.insert(key);
+            }
+        }
+        self.reader.html_view = false;
+        let newest = self.mail.detail.as_ref().and_then(newest_message_id);
+        self.reader.expand(message_id, newest);
+        cx.notify();
+    }
+}
+
+impl MessageBodyHost for PigeonWorkspace {
+    fn toggle_quote(&mut self, key: QuoteKey, cx: &mut Context<Self>) {
+        if !self.reader.open_quotes.remove(&key) {
+            self.reader.open_quotes.insert(key);
+        }
+        self.reader.text.clear();
+        cx.notify();
+    }
+
+    fn has_marked_text(&self) -> bool {
+        self.reader.text.has_marked_text()
+    }
+
+    fn open_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match parse_mailto_url(href) {
+            Some(target) => self.open_composer(ComposeRequest::Mailto(target), window, cx),
+            None => cx.open_url(href),
+        }
+    }
+
+    fn show_link_menu(
+        &mut self,
+        href: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mailto = parse_mailto_url(href).and_then(|target| target.to.into_iter().next());
+        if let Some(email) = mailto {
+            let address = EmailAddress::new(None::<String>, email);
+            self.open_address_menu(&address, position, window, cx);
+            return;
+        }
+        let (open, copy) = (href.to_string(), href.to_string());
+        let entries = vec![
+            MenuSpec::item("Open Link", IconName::External, move |_, _, cx| {
+                cx.open_url(&open)
+            }),
+            MenuSpec::item("Copy Link URL", IconName::Copy, move |this, _, cx| {
+                this.copy_text(copy.clone(), "Copied link", cx)
+            }),
+        ];
+        self.open_menu(MenuPlacement::At(position), None, entries, window, cx);
+    }
+}

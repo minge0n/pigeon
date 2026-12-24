@@ -1,0 +1,2 @@
+$ uvx --from shellcheck-py shellcheck scripts/package-macos-app.sh && uvx --from actionlint-py actionlint .github/workflows/release.yml
+exit 0

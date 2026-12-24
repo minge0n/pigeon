@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-071"
+type = "requirement"
+title = "Release Binary Path Remapping/Stripping, Full Third-Party License Texts, Shellcheck Clean & DMG Docs"
+description = "Harden macOS release builds and public release documentation by stripping symbols and enabling thin LTO in [profile.release], remapping local home/cargo/repo paths and using --locked in scripts/package-macos-app.sh, keeping all scripts/*.sh clean under shellcheck, including complete verbatim binary redistribution license texts in THIRD_PARTY_NOTICES.md, and documenting DMG installation, App Store Connect API Key notarization, and Google Calendar Loopback OAuth in README.md and docs/02-connector-and-architecture.md."
+status = "active"
+created_at = 2026-12-24T23:35:00+09:00
+updated_at = 2026-12-24T23:35:00+09:00
+
+[metadata]
+source = "Fable Round-2 non-frontend release hardening observations ([P2] #1, [P2] #2, [P3] #5, [P3] #9)"
+
+[[relations]]
+to = "ACT-071"
+type = "has_criterion"

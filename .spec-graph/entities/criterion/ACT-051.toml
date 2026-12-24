@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-051"
+type = "criterion"
+title = "AccountCoordinator and ImapSmtpConnector Emit Determinate Sync & Backfill Progress Until Idle"
+description = "AccountCoordinator-driven tests prove SyncState::Syncing(Some(SyncProgress)) is emitted with folder display name, folder counts, and message counts during both initial pull_folder and background continue_backfill, transitions to SyncState::Idle once backfill finishes, and is exposed via MailUiBackend::sync_states()."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00

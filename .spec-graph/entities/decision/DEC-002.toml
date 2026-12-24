@@ -1,0 +1,12 @@
+schema = 1
+id = "DEC-002"
+type = "decision"
+title = "7-Crate Workspace DAG, Frame-0 VM Overlay & Dedicated StoreWriter Over Tokio Bridge"
+description = "Enforce strict crate layering pim-core -> pim-store -> pim-connector -> pim-ui -> gpui-mail, plus two leaf crates with no workspace dependencies: noon (design system, used by pim-ui and gpui-mail) and pim-updater (self-update, used by pim-ui). #![forbid(unsafe_code)] in noon, pim-core, pim-store, pim-connector and pim-updater; #![deny(unsafe_code)] with // SAFETY: notes in pim-ui and gpui-mail. GPUI Render::render never executes synchronous SQLite queries: views read pre-fetched SharedString VMs populated on BackgroundExecutor via read-only StoreReadPool, mutate VMs optimistically on Frame 0, commit writes via a single dedicated OS thread StoreWriter, and use a TokioRuntime GPUI Global for abort-on-Drop tasks."
+status = "active"
+created_at = 2026-12-21T03:13:45+09:00
+updated_at = 2026-12-24T17:15:41+09:00
+
+[[relations]]
+to = "RSK-006"
+type = "mitigates"

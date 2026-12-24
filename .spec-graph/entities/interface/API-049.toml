@@ -1,0 +1,36 @@
+schema = 1
+id = "API-049"
+type = "interface"
+title = "pim-updater UpdateChannel::{Stable, Alpha}, Two-Feed Check & Installed Version From Info.plist"
+description = "pim-updater exports UpdateChannel (Stable by default, Alpha), the default address of the alpha feed next to DEFAULT_FEED_URL, and a check that takes the channel. It fetches the feeds of the channel, verifies the artifact signature of each manifest before it compares versions, and returns the highest one that this Mac can install as AvailableUpdate; a manifest that needs a newer macOS or an older mailbox schema does not hide a usable one from the other feed. UpdaterConfig resolves current_version from CFBundleShortVersionString of the enclosing bundle, with an environment override and the CARGO_PKG_VERSION fallback, so callers no longer pass their own version. A feed override replaces only the feed it names. The caller chooses the channel; UpdateChannel::default_for(version) keeps a prerelease build on Alpha until the user chooses, and saving the choice belongs to API-051. An archive that answers 404 or 410 is UpdateError::ArchiveWithdrawn, and the update controller then checks again."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:00:00+09:00
+
+[metadata]
+crate = "pim-updater"
+paths = ["crates/pim-updater/src/updater.rs", "crates/pim-updater/src/manifest.rs", "crates/pim-updater/src/bundle.rs", "crates/pim-updater/src/channel.rs", "crates/pim-updater/src/download.rs", "crates/pim-updater/src/error.rs", "crates/pim-updater/src/lib.rs", "crates/pim-ui/src/updater_ui.rs"]
+
+[[relations]]
+to = "DEC-011"
+type = "constrained_by"
+
+[[relations]]
+to = "DEC-014"
+type = "constrained_by"
+
+[[relations]]
+to = "API-017"
+type = "depends_on"
+
+[[relations]]
+to = "API-047"
+type = "depends_on"
+
+[[relations]]
+to = "API-048"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-041"
+type = "implements"

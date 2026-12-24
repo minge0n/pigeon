@@ -1,0 +1,56 @@
+   Compiling pim-ui v0.0.1 (<repo>/crates/pim-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.33s
+     Running tests/google_sign_in.rs (target/debug/build/pim-ui/5a3c66c13fbce49f/out/google_sign_in-5a3c66c13fbce49f)
+
+running 12 tests
+test the_keyboard_reaches_both_ways_to_sign_in_and_goes_back ... ok
+test a_new_address_starts_with_both_services_chosen ... ok
+test a_cancelled_or_refused_sign_in_leaves_the_app_password ... ok
+test a_build_without_a_google_client_takes_one_or_an_app_password ... ok
+test signing_in_again_asks_only_for_the_connected_service ... ok
+test one_click_connects_gmail_and_google_calendar ... ok
+test a_google_account_is_renamed_without_a_new_sign_in ... ok
+test an_expired_google_sign_in_is_renewed_for_the_same_account_only ... ok
+test a_google_account_switches_to_an_app_password_and_keeps_its_calendar ... ok
+test mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings ... ok
+test the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings ... ok
+test an_app_password_account_adds_google_calendar_later ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+
+     Running tests/mail_triage.rs (target/debug/build/pim-ui/f728b6a5afa56a88/out/mail_triage-f728b6a5afa56a88)
+
+running 23 tests
+test conversations_of_several_accounts_have_no_common_folder ... ok
+test a_message_menu_answers_that_message_and_not_the_newest ... ok
+test a_long_folder_list_scrolls_and_keeps_its_row_height ... ok
+test an_account_without_mail_has_no_messages_folders_or_sender ... ok
+test a_folder_menu_marks_the_whole_folder_read ... ok
+test dragging_a_conversation_onto_a_folder_moves_it ... ok
+test a_snooze_time_in_the_past_is_refused ... ok
+test command_and_shift_clicks_pick_rows_and_escape_drops_them ... ok
+test bulk_toggles_even_out_a_mixed_selection ... ok
+test shift_j_extends_the_selection_and_e_archives_all_of_it_with_one_undo ... ok
+test deleting_for_good_asks_first_and_cannot_be_undone ... ok
+test sender_and_message_menus_copy_and_compose ... ok
+test the_sidebar_nests_the_folders_of_each_account ... ok
+test spam_is_marked_and_brought_back_with_the_same_key ... ok
+test x_opens_and_closes_the_quoted_text ... ok
+test remote_images_stay_blocked_until_the_user_allows_them ... ok
+test attachments_and_messages_save_to_the_chosen_path ... ok
+test v_finds_a_folder_by_name_and_moves_the_conversation_there ... ok
+test a_custom_snooze_wakes_at_the_chosen_minute ... ok
+test trash_and_spam_are_emptied_after_a_question ... ok
+test the_row_menu_acts_on_the_clicked_conversation ... ok
+test search_reads_message_text_and_the_trash_when_asked ... ok
+test scrolling_loads_every_page_and_keeps_the_open_conversation ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.17s
+
+     Running tests/noon_house_rules_gate.rs (target/debug/build/pim-ui/ff887d39348943e0/out/noon_house_rules_gate-ff887d39348943e0)
+
+running 1 test
+test all_workspace_ui_sources_pass_noon_house_rules ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+

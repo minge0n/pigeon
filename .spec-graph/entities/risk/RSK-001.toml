@@ -1,0 +1,8 @@
+schema = 1
+id = "RSK-001"
+type = "risk"
+title = "WKWebView Z-Order Occlusion, Scroll Clipping & Shortcut Hijacking"
+description = "Raw macOS WKWebView NSView subviews render above GPUI CAMetalLayer overlays, ignore Metal scissor rects, and intercept single-key/Cmd shortcuts unless mitigated."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T03:13:46+09:00

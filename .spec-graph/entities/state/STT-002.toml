@@ -1,0 +1,8 @@
+schema = 1
+id = "STT-002"
+type = "state"
+title = "Optimistic Shadowing Mail & Calendar Outbox + Crash-Safe Undo-Send Lifecycle"
+description = "Transitions mutations (with monotonic mutation_seq shadowing incoming sync deltas and coalescing rapid opposite Queued toggles) through PendingHold (Undo Send window with Cmd+Q quit flush & crash-restart timer recovery) -> Queued -> InFlight -> Committed | RetryBackoff | RolledBack, enforcing smtp_transmitted=true against double-sends. While a server is unreachable a mutation is Paused, which does not consume the 5-attempt rollback cap (REQ-020)."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-24T18:40:00+09:00

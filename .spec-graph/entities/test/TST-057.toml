@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-057"
+type = "test"
+title = "4-Way Inbox Filter UI & Shortcut Suite"
+description = "Clicks, the D key and Settings → General reach Active, Done, Inline and All, the choice survives a restart, and marking done in All keeps the row with a Done badge while Active removes it."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T00:05:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test inbox_filter --test preferences"
+paths = ["crates/pim-ui/tests/inbox_filter.rs", "crates/pim-ui/tests/preferences.rs", "crates/pim-ui/src/thread_list.rs", "crates/pim-ui/src/thread_list_triage.rs", "crates/pim-ui/src/settings.rs"]
+
+[[relations]]
+to = "ACT-052"
+type = "verifies"
+
+[[relations]]
+to = "API-065"
+type = "verifies"

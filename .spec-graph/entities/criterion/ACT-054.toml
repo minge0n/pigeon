@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-054"
+type = "criterion"
+title = "SegmentedControl and TabList Animate Active Pill Smoothly at 120 Hz"
+description = "noon::SegmentedControl and noon::TabList render a spring-animated sliding active pill and smooth hover transitions while passing all Noon House-Rules lint gates."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00

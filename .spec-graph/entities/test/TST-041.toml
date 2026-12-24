@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-041"
+type = "test"
+title = "pim-updater Channel Resolution & Installed-Version Suite"
+description = "cargo test -p pim-updater --test update_flow: Stable and Alpha checks against loopback feeds, highest valid manifest, an invalid signature on one feed, one or both feeds down, and the running version from Info.plist, the override and the fallback. cargo test -p pim-ui --test updater_ui: a withdrawn archive leads to a new check."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T21:00:00+09:00
+
+[metadata]
+command = "cargo test -p pim-updater --test update_flow"
+paths = ["crates/pim-updater/tests/update_flow.rs", "crates/pim-updater/tests/support/mod.rs", "crates/pim-ui/tests/updater_ui.rs"]
+
+[[relations]]
+to = "ACT-041"
+type = "verifies"
+
+[[relations]]
+to = "API-049"
+type = "verifies"

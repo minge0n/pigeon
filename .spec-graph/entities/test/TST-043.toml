@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-043"
+type = "test"
+title = "#[gpui::test] Update Channel Switcher Suite"
+description = "cargo test -p pim-ui --test updater_ui --test preferences: default, persistence, recheck on change, badge, one-click switch to Stable and the refusal texts, against a loopback feed."
+status = "active"
+created_at = 2026-12-24T20:20:00+09:00
+updated_at = 2026-12-24T20:20:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test updater_ui --test preferences"
+paths = ["crates/pim-ui/tests/updater_ui.rs", "crates/pim-ui/tests/preferences.rs"]
+
+[[relations]]
+to = "ACT-043"
+type = "verifies"
+
+[[relations]]
+to = "API-051"
+type = "verifies"

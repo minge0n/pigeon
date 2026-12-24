@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-072"
+type = "requirement"
+title = "Unified Google Desktop Loopback PKCE OAuth (Mail IMAP/SMTP XOAUTH2 + Calendar CalDAV v2) with App-Password Fallback & Secret Hygiene"
+description = "Extend Google Desktop Loopback PKCE OAuth2 to cover both Mail (IMAP AUTHENTICATE XOAUTH2 + SMTP AUTH XOAUTH2) and Calendar (CalDAV v2 Bearer) using one shared auto-refreshing GoogleOAuthTokenSource, while preserving App Password as a first-class fallback and keeping Google OAuth Client ID and Client Secret strictly out of Git, Info.plist XML, and GitHub Actions vars."
+status = "active"
+created_at = 2026-12-24T23:41:00+09:00
+updated_at = 2026-12-24T23:41:00+09:00
+
+[metadata]
+source = "Owner directive: Google local loopback OAuth primary for Mail + Calendar with App Password fallback; Google Client ID/Secret managed strictly as secrets"
+
+[[relations]]
+to = "ACT-072"
+type = "has_criterion"

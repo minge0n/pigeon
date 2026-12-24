@@ -1,0 +1,15 @@
+schema = 1
+id = "API-057"
+type = "interface"
+title = "DNS MX/SRV/SPF Custom-Domain Autodiscovery (pim-connector::autodiscover)"
+description = "Async, cancelable, 2.5s-bounded DNS autodiscovery module in crates/pim-connector/src/autodiscover.rs with an injectable DnsResolver trait and a pure-Rust RFC 1035 system-DNS resolver. Resolves MX (lowest preference first), SPF TXT, and RFC 6186/6764 SRV records (_imaps._tcp, _submissions._tcp, _submission._tcp, _caldavs._tcp) into DetectedProvider variants, rejecting untrusted localhost, private IP literal, and malformed DNS hostnames."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00
+
+[metadata]
+paths = ["crates/pim-connector/src/autodiscover.rs", "crates/pim-connector/src/lib.rs"]
+
+[[relations]]
+to = "REQ-049"
+type = "implements"

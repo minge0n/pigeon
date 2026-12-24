@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-005"
+type = "criterion"
+title = "Native Email AST Default + 6-Point Sandboxed Recycled WKWebView on Stock gpui::NativeView"
+description = "EmailAst renders personal/dev/newsletter fixtures with tracker stripping and ... quote collapse; V toggles a recycled WKWebView composited via stock gpui::NativeView with 0 JS execution, 0 unapproved remote requests, stopped-WKURLSchemeTask cancellation safety, automatic unpainted hide on view switch, 0-occlusion live GPUI overlays, NativeView::reserve_action shortcuts, and sender_preferences persistence."
+status = "active"
+created_at = 2026-12-21T03:13:46+09:00
+updated_at = 2026-12-21T04:06:25+09:00

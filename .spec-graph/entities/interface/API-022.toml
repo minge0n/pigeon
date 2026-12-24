@@ -1,0 +1,28 @@
+schema = 1
+id = "API-022"
+type = "interface"
+title = "Hangul-Safe Text Editing Kit (text_input, multiline_input, text_editing)"
+description = "Modules pim-ui::{text_input, multiline_input, text_editing} on pim-core::text_buffer: single-line and multi-line EntityInputHandler fields with UTF-16/UTF-8 safe indexing, preedit-aware Backspace, atomic commit + discardMarkedText on blur and Cmd+Enter, wrapped-line bounds_for_range, word and line movement, selection, clipboard, and undo; shared by search, the palette, recipients, subject, the composer body, and settings fields."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[metadata]
+crate = "pim-ui"
+paths = ["crates/pim-ui/src/text_input.rs", "crates/pim-ui/src/multiline_input.rs", "crates/pim-ui/src/text_editing.rs"]
+
+[[relations]]
+to = "DEC-004"
+type = "constrained_by"
+
+[[relations]]
+to = "XCT-004"
+type = "constrained_by"
+
+[[relations]]
+to = "API-001"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-006"
+type = "implements"

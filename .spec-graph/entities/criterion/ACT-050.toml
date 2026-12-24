@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-050"
+type = "criterion"
+title = "Grouped App Passwords Normalize Only for Known App-Password Hosts and Gmail CalDAV Docs/Presets Drop Deprecated Basic-Auth URL"
+description = "Tests verify that 16-letter grouped app passwords ('abcd efgh ijkl mnop') strip spaces to 'abcdefghijklmnop' for Gmail and Yahoo hosts during IMAP/SMTP verification and sign-in, while passwords with spaces on custom servers (e.g. Migadu, Purelymail, arbitrary hosts) remain untouched. README.md and docs/02-connector-and-architecture.md no longer list https://www.google.com/calendar/dav/<email>/events/."
+status = "active"
+created_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-24T23:10:00+09:00

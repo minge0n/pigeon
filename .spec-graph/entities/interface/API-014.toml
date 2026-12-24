@@ -1,0 +1,24 @@
+schema = 1
+id = "API-014"
+type = "interface"
+title = "pim-core::app_identity: Bundle Identity, Data-Folder & Keychain Service Migration"
+description = "Module pim-core::app_identity: DEFAULT_BUNDLE_ID, ACTIVE_BUNDLE_ID (compile-time PIGEON_BUNDLE_ID override), LEGACY_BUNDLE_IDS and TRUSTED_BUNDLE_IDS; keychain_service_for(<bundle-id>) = <bundle-id>.credentials; locate_data_dir; and resolve_and_migrate_data_dir, which copies a settled legacy data folder to the active one (retrying while another instance writes pim.sqlite3 or its WAL) and keeps the legacy folder as a backup. pim-store::keychain also reads the legacy services, pim-updater trusts TRUSTED_BUNDLE_IDS, and the packaging script reads its default identifier from this module."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[metadata]
+crate = "pim-core"
+paths = ["crates/pim-core/src/app_identity.rs"]
+
+[[relations]]
+to = "DEC-012"
+type = "constrained_by"
+
+[[relations]]
+to = "REQ-001"
+type = "implements"
+
+[[relations]]
+to = "REQ-014"
+type = "implements"

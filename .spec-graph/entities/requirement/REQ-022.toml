@@ -1,0 +1,20 @@
+schema = 1
+id = "REQ-022"
+type = "requirement"
+title = "Real-Server Folder Namespaces: Modified UTF-7 Names, LIST Delimiter, NAMESPACE Prefix, Localized Roles & Spam"
+description = "Folders work on real servers. Names decode from IMAP modified UTF-7 for display and encode back on the wire; the hierarchy uses the delimiter that LIST returns and never splits on a guessed '/' or '.'; Pigeon reads NAMESPACE and creates Archive under the personal prefix (for example INBOX.) when there is one; folder roles come from SPECIAL-USE first and then from a localized name table (Korean and other common non-English names for Sent, Drafts, Trash, Spam and Archive); the Spam folder is synced and exposed with its role; the full path and parent of every custom folder are kept."
+status = "active"
+created_at = 2026-12-24T17:15:44+09:00
+updated_at = 2026-12-24T17:15:44+09:00
+
+[metadata]
+audit = ["P1-3 (backend)"]
+source = "Commercial-readiness audit of main @ 192db62 (Claude Fable 5.2)"
+
+[[relations]]
+to = "REQ-010"
+type = "depends_on"
+
+[[relations]]
+to = "ACT-022"
+type = "has_criterion"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-035"
+type = "criterion"
+title = "Mail That Sets Only a Text Color or Only a Background Keeps Readable Contrast in Dark Mode"
+description = "The main-thread WKWebView harness and unit tests on the injected stylesheet: a message with dark text and no background renders dark-on-light in dark mode; a message with a dark background and light text is unchanged; an unstyled message follows the dark theme; body text meets WCAG AA contrast against its effective background in each fixture; the sandbox CSP and the zero-JavaScript guarantee are unchanged (XCT-003)."
+status = "active"
+created_at = 2026-12-24T17:15:47+09:00
+updated_at = 2026-12-24T17:15:47+09:00

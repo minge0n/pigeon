@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-014"
+type = "test"
+title = "pim-store Identity Migration Suite"
+description = "Automated cargo test -p pim-store --test identity_migration covering legacy data-folder discovery, settled-copy retry, failed-copy fallback to the legacy folder, and legacy Keychain service lookup."
+status = "active"
+created_at = 2026-12-24T17:15:42+09:00
+updated_at = 2026-12-24T17:15:42+09:00
+
+[metadata]
+command = "cargo test -p pim-store --test identity_migration"
+paths = ["crates/pim-store/tests/identity_migration.rs"]
+
+[[relations]]
+to = "ACT-014"
+type = "verifies"
+
+[[relations]]
+to = "API-014"
+type = "verifies"

@@ -59,6 +59,13 @@ jobs:
           rustup toolchain install
           rustc --version
 
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "check-macos"
+          cache-all-crates: false
+          cache-workspace-crates: false
+
       - name: Check
         run: ./scripts/check.sh
 
@@ -161,6 +168,15 @@ jobs:
         run: |
           rustup toolchain install
           rustc --version
+
+      - name: Cache Cargo dependencies
+        if: steps.secrets_check.outputs.proceed == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-prod-macos"
+          cache-all-crates: false
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check that the tag matches the version in Cargo.toml
         if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL != 'alpha'

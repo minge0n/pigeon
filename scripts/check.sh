@@ -15,7 +15,8 @@ Usage: ./scripts/check.sh [--pre-commit]
 
 Runs Pigeon workspace verification gates.
   --pre-commit  Fast gate: rustfmt, storybook check, clippy -D warnings,
-                Noon house-rules lint tests, and spec-graph validation.
+                Noon house-rules lint tests, commit message lint, and
+                spec-graph validation.
   (default)     Full gate: all --pre-commit checks plus `cargo test --workspace`.
 EOF
             exit 0
@@ -44,6 +45,7 @@ run_step "noon storybook check" cargo check --example storybook -p noon
 run_step "workspace clippy" cargo clippy --workspace --all-targets -- -D warnings
 run_step "noon house-rules lint" cargo test -p noon --test house_rules_lint
 run_step "pim-ui noon house-rules gate" cargo test -p pim-ui --test noon_house_rules_gate
+run_step "commit message lint" "$SCRIPT_DIR/check-commit-msg.sh" --since-baseline
 
 SPEC_GRAPH_BIN=""
 if command -v spec-graph >/dev/null 2>&1; then

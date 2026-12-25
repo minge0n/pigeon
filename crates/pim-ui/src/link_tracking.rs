@@ -3,26 +3,18 @@ use url::{Url, form_urlencoded};
 
 use crate::preferences::Preferences;
 
-/// Query parameters that only tell the sender who clicked, and from where.
-const TRACKING_PARAMETERS: [&str; 9] = [
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-    "utm_term",
-    "utm_content",
-    "fbclid",
-    "gclid",
-    "mc_eid",
-    "mkt_tok",
+/// Query parameters that only tell the sender who clicked, and from where, besides every `utm_` one.
+const TRACKING_PARAMETERS: [&str; 12] = [
+    "fbclid", "gclid", "dclid", "msclkid", "yclid", "twclid", "igshid", "mc_eid", "mkt_tok", "_gl",
+    "_hsenc", "_hsmi",
 ];
 
 fn is_tracking(pair: &str) -> bool {
     form_urlencoded::parse(pair.as_bytes())
         .next()
         .is_some_and(|(name, _)| {
-            TRACKING_PARAMETERS
-                .iter()
-                .any(|tracking| name.eq_ignore_ascii_case(tracking))
+            let name = name.to_ascii_lowercase();
+            name.starts_with("utm_") || TRACKING_PARAMETERS.contains(&name.as_str())
         })
 }
 
@@ -74,8 +66,16 @@ mod tests {
                 "https://shop.example/sale",
             ),
             (
-                "https://shop.example?utm=keep&source=keep&my_utm_source=keep",
-                "https://shop.example?utm=keep&source=keep&my_utm_source=keep",
+                "https://shop.example/p?utm_id=1&utm_source_platform=2&Utm_Creative_Format=3&utm_marketing_tactic=4&id=7",
+                "https://shop.example/p?id=7",
+            ),
+            (
+                "https://shop.example/p?dclid=1&MSCLKID=2&yclid=3&twclid=4&igshid=5&_gl=6&_hsenc=7&_hsmi=8",
+                "https://shop.example/p",
+            ),
+            (
+                "https://shop.example?utm=keep&autm_foo=keep&source=keep&my_utm_source=keep",
+                "https://shop.example?utm=keep&autm_foo=keep&source=keep&my_utm_source=keep",
             ),
             ("not a link?utm_source=mail", "not a link?utm_source=mail"),
         ] {

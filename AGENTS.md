@@ -38,7 +38,7 @@ Run the workspace gate before completing work:
 - No phase, milestone, or release may be marked complete or shipped until `./scripts/check.sh` passes **AND** an independent read-only **Claude Fable (`claude-fable-5-2`)** verification audit returns `CLEAN_PASS`.
 - Any findings from the Fable audit must be planned in `.spec-graph/`, fixed by the appropriate Frontend (Claude) or Non-Frontend (Gemini) builder, and re-audited by a fresh Claude Fable verifier run.
 
-One-time local git hook setup (wires `.githooks/pre-commit` to `./scripts/check.sh --pre-commit`):
+One-time local git hook setup (wires `.githooks/pre-commit` to `./scripts/check.sh --pre-commit` and `.githooks/commit-msg` to `./scripts/check-commit-msg.sh --file`):
 
 ```bash
 ./scripts/install-git-hooks.sh
@@ -49,16 +49,28 @@ Enforced layers:
 - **Clippy & Rust lints**: `cargo clippy --workspace --all-targets -- -D warnings` + `cargo check --example storybook -p noon`. Root `Cargo.toml` denies `unused_must_use`, `clippy::dbg_macro`, `clippy::todo`, `clippy::unimplemented`, `clippy::await_holding_lock`, and `clippy::undocumented_unsafe_blocks`.
 - **`unsafe` containment**: `#![forbid(unsafe_code)]` in `noon`, `pim-core`, `pim-store`, `pim-connector`, `pim-updater`; `#![deny(unsafe_code)]` in `pim-ui` and `gpui-mail` where every `#[allow(unsafe_code)]` FFI block requires a `// SAFETY:` justification.
 - **Noon House-Rules UI linter**: `cargo test -p noon --test house_rules_lint` and `cargo test -p pim-ui --test noon_house_rules_gate` scan UI crates for raw hex colors (outside `crates/noon/src/tokens.rs`), emoji glyphs, fractional or `<11px` font sizes, left-edge colored card stripes, and icons `>24px`.
+- **Commit messages**: `.githooks/commit-msg` (on every `git commit`), `./scripts/check.sh`, and CI run `./scripts/check-commit-msg.sh --since-baseline` to enforce Conventional Commits 1.0.0 on all commits after baseline `8d03175`.
 - **Main-thread macOS harnesses**: `crates/pim-ui/tests/webview_sandbox.rs` (`WKWebView`) and `crates/gpui-mail/tests/platform_text_rendering.rs` (CoreText) use `harness = false` because `libtest` worker threads abort `MainThreadMarker` / AppKit calls. Keep AppKit/WebKit/CoreText tests in `harness = false` targets and covered by `cargo test --workspace`.
 
-## 4. macOS Live QA & Zero-Focus-Theft
+## 4. Commit History & Conventional Commits
+
+- **Granular Atomic Commits**: Make small, self-contained commits for each logical change (for example, separate schema/model, connector, UI wiring, and docs/spec changes when distinct) rather than dumping a full feature wave into one commit or `--squash`-flattening multi-task branches onto `main`. Every commit must compile and pass pre-commit checks.
+- **Conventional Commits 1.0.0 Format** (enforced by `.githooks/commit-msg`, `./scripts/check.sh`, and CI):
+  `<type>(<optional-scope>)<!?>: <description>`
+  - Allowed `<type>`: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`, `style`, `revert`.
+  - Optional `<scope>`: lowercase `[a-z0-9][a-z0-9._/-]*` (e.g., `imap`, `graph`, `gmail`, `calendar`, `composer`, `noon`, `store`, `updater`, `dmg`, `spec`, `ci`).
+  - `<description>`: concise imperative summary (`>= 3` chars, full header `<= 72` chars); start with lowercase ASCII unless starting with an uppercase acronym or proper noun (`IMAP`, `OAuth`, `GPUI`, `SQLite`, `CalDAV`); no trailing period; no vague placeholders (`wip`, `fix`, `update`, `changes`, `stuff`, `temp`).
+  - Optional body/footer: if present, line 2 MUST be blank; body explains *why* (not a file list); mark breaking changes with `!` or a `BREAKING CHANGE: ` footer.
+  - Standard git-generated `Merge branch '...'` and `Merge remote-tracking branch '...'` commits are permitted when preserving branch history without squashing.
+
+## 5. macOS Live QA & Zero-Focus-Theft
 
 Never steal keyboard or window focus from the user on macOS:
 - Default to headless `#[gpui::test]` or offscreen verification.
 - When launching the app for QA, pass `--qa-background` or set `PIGEON_QA_BACKGROUND=1` so every window opens with `WindowOptions { show: false, focus: false, .. }`. `./scripts/capture-window-screenshot.sh` also sets `PIGEON_QA_SCREENSHOT=1`, which shows the windows on a secondary monitor only.
 - Never call `cx.activate(true)` in QA flows, never run `open` without `-g`, and never inject global `.cghidEventTap` events.
 
-## 5. Workspace Crate Map
+## 6. Workspace Crate Map
 
 | Crate | Boundary | `unsafe` Policy | Model Routing |
 | --- | --- | --- | --- |

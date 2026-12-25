@@ -11,10 +11,10 @@ mod macos_sandbox_tests {
     use pim_core::model::MessageId;
     use pim_ui::theme::ThemeMode;
     use pim_ui::webview::{
-        InlineCidResource, MailtoTarget, SANDBOX_CSP_HEADER, SandboxedMessageDocument,
-        SandboxedWebView, SchemeTaskRegistry, TRANSPARENT_1X1_PNG, WebViewBridgeEvent,
-        WebViewSandboxConfig, build_sandboxed_html_document, classify_navigation_url,
-        parse_mailto_url,
+        InlineCidResource, MailtoTarget, MessageCanvas, SANDBOX_CSP_HEADER,
+        SandboxedMessageDocument, SandboxedWebView, SchemeTaskRegistry, TRANSPARENT_1X1_PNG,
+        WebViewBridgeEvent, WebViewSandboxConfig, build_sandboxed_html_document,
+        classify_navigation_url, declares_dark_mode, parse_mailto_url,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -91,14 +91,21 @@ mod macos_sandbox_tests {
             .sum()
     }
 
-    fn drawn_colors(webview: &mut SandboxedWebView, raw_html: &str) -> (f64, f64) {
+    fn show_in_dark_theme(
+        webview: &mut SandboxedWebView,
+        raw_html: &str,
+        chosen_page: Option<ThemeMode>,
+    ) {
         let finished = webview.last_finished_generation();
         webview.load_message(SandboxedMessageDocument {
             message_id: MessageId::new_v7(),
             page: page(raw_html),
             cid_resources: Arc::default(),
             remote_images_allowed: false,
+            strips_link_tracking: true,
             theme: ThemeMode::Dark,
+            is_dark_aware: declares_dark_mode(raw_html),
+            chosen_page,
         });
         assert!(
             wait_until(Duration::from_secs(5), || {
@@ -106,6 +113,10 @@ mod macos_sandbox_tests {
             }),
             "the message must finish loading"
         );
+    }
+
+    fn drawn_colors(webview: &mut SandboxedWebView, raw_html: &str) -> (f64, f64) {
+        show_in_dark_theme(webview, raw_html, None);
         let colors = webview
             .eval_in_bridge_world_string(TEXT_AND_BACKGROUND, Duration::from_secs(3))
             .expect("read the colors");
@@ -137,10 +148,16 @@ mod macos_sandbox_tests {
                 false,
             ),
             (
-                "a dark rule that expects a dark page",
+                "a dark version of its own",
                 r##"<style>.copy{color:#333} @media (prefers-color-scheme: dark){.copy{color:#fff}}</style>
                     <p id="text" class="copy">Hi</p>"##,
-                false,
+                true,
+            ),
+            (
+                "a dark version that only the head announces",
+                r##"<html><head><meta name="color-scheme" content="light dark"></head>
+                    <body><p id="text" style="color:light-dark(#333, #eee)">Hi</p></body></html>"##,
+                true,
             ),
             (
                 "a dark design",
@@ -157,6 +174,45 @@ mod macos_sandbox_tests {
             );
             assert_eq!(drawn.1 < 0.5, is_dark_page, "{name}: wrong page color");
         }
+    }
+
+    /// Google writes invitations in dark gray for a white page. On a dark page that the user asks
+    /// for, the whole design turns around, and the page has the color of the reader.
+    fn verify_a_light_design_on_a_dark_page(webview: &mut SandboxedWebView) {
+        let invitation = r##"<table style="border:1px solid #dadce0"><tr>
+            <td id="text" style="color:#3c4043">When</td></tr></table><img id="logo" src="cid:x">"##;
+        const DRAWN: &str = r#"(function () {
+          const style = (element) => getComputedStyle(element);
+          return [
+            style(document.documentElement).backgroundColor,
+            style(document.body).filter,
+            style(document.getElementById("logo")).filter,
+          ].join("|");
+        })()"#;
+        let mut drawn = |chosen_page| {
+            show_in_dark_theme(webview, invitation, chosen_page);
+            webview
+                .eval_in_bridge_world_string(DRAWN, Duration::from_secs(3))
+                .expect("read the page")
+        };
+        assert_eq!(drawn(None), "rgb(255, 255, 255)|none|none");
+
+        let dark = drawn(Some(ThemeMode::Dark));
+        let parts: Vec<&str> = dark.split('|').collect();
+        assert_eq!(parts[0], "rgb(23, 23, 28)");
+        assert!(parts[2].contains("invert(1)"), "pictures turn back: {dark}");
+        let amount: f64 = parts[1]
+            .strip_prefix("invert(")
+            .and_then(|filter| filter.split(')').next())
+            .and_then(|amount| amount.parse().ok())
+            .expect("the page is inverted");
+        let turned = |channel: f64| (channel * (1.0 - 2.0 * amount) + amount) * 255.0;
+        let paper = turned(1.0).round();
+        assert_eq!(paper, 23.0, "white paper has the color of the reader");
+        let ink = turned(f64::from(0x40) / 255.0).round();
+        let css = |gray: f64| relative_luminance(&format!("rgb({gray}, {gray}, {gray})"));
+        let contrast = (css(ink) + 0.05) / (css(paper) + 0.05);
+        assert!(contrast >= 4.5, "contrast is only {contrast:.1}");
     }
 
     pub fn run_all() {
@@ -231,7 +287,10 @@ mod macos_sandbox_tests {
                 &OriginalHtml::read(&format!(
                     "<p>Hello</p><img src=\"{tracker_url}\" /><img src=\"cid:logo@acme\" /><script>window.__pwned = true;</script>"
                 )),
-                ThemeMode::Dark,
+                MessageCanvas {
+                    page: ThemeMode::Dark,
+                    is_inverted: false,
+                },
             );
             assert!(wrapped.contains(SANDBOX_CSP_HEADER));
             assert!(wrapped.contains("gpui-img://proxy?url="));
@@ -240,12 +299,15 @@ mod macos_sandbox_tests {
             assert!(wrapped.contains("font: 14px/1.6 "));
             assert!(wrapped.contains("border-left: 1px solid var(--gpui-border);"));
             assert!(wrapped.contains("--gpui-border: rgba("));
-            assert!(wrapped.contains("--gpui-link: #7cbcff;"));
+            assert!(wrapped.contains("--gpui-link: #8cc4ff;"));
             assert!(wrapped.contains("text-decoration: underline;"));
 
             let wrapped_light = build_sandboxed_html_document(
                 &OriginalHtml::read("<p>Light</p>"),
-                ThemeMode::Light,
+                MessageCanvas {
+                    page: ThemeMode::Light,
+                    is_inverted: false,
+                },
             );
             assert!(wrapped_light.contains("--gpui-border: rgba(0, 0, 0, "));
             assert!(wrapped_light.contains("--gpui-link: #0051d6;"));
@@ -276,7 +338,10 @@ mod macos_sandbox_tests {
             )),
             cid_resources: Arc::new(cid_map.clone()),
             remote_images_allowed: false,
+            strips_link_tracking: true,
             theme: ThemeMode::Dark,
+            is_dark_aware: false,
+            chosen_page: None,
         });
 
             let loaded = wait_until(Duration::from_secs(5), || {
@@ -343,6 +408,7 @@ mod macos_sandbox_tests {
             assert_eq!(TRANSPARENT_1X1_PNG.len(), 67);
 
             verify_dark_mode_contrast(&mut webview);
+            verify_a_light_design_on_a_dark_page(&mut webview);
 
             // 4. Authorize remote images on the SAME recycled WKWebView and verify proxy fetch succeeds
             webview.load_message(SandboxedMessageDocument {
@@ -352,7 +418,10 @@ mod macos_sandbox_tests {
                 )),
                 cid_resources: Arc::new(cid_map),
                 remote_images_allowed: true,
+                strips_link_tracking: true,
                 theme: ThemeMode::Light,
+                is_dark_aware: false,
+                chosen_page: None,
             });
             assert_eq!(
                 webview.raw_nsview_ptr(),
@@ -381,7 +450,10 @@ mod macos_sandbox_tests {
                 page: page(&format!("<p>Slow</p><img src=\"{slow_url}\" />")),
                 cid_resources: Arc::default(),
                 remote_images_allowed: true,
+                strips_link_tracking: true,
                 theme: ThemeMode::Dark,
+                is_dark_aware: false,
+                chosen_page: None,
             });
 
             // Wait until the slow request starts, then immediately clear to about:blank to trigger webView:stopURLSchemeTask:

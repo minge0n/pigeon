@@ -13,7 +13,7 @@ use pim_store::StoreError;
 use pim_updater::RELEASES_PAGE_URL;
 
 use crate::actions::{CTX_ALERT, CloseWindow, ConfirmItem, Dismiss};
-use crate::windows::open_alert_window;
+use crate::windows::{open_alert_window, reveal_in_finder};
 
 type AlertCommand = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -243,7 +243,9 @@ pub fn show_store_failure(
             detail: Some(err.to_string().into()),
             is_busy: false,
             buttons: vec![
-                AlertButton::new("Show Data Folder", move |_, cx| cx.reveal_path(&data_dir)),
+                AlertButton::new("Show Data Folder", move |_, cx| {
+                    reveal_in_finder(&data_dir, cx)
+                }),
                 AlertButton::quit("Quit"),
             ],
         },

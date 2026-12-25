@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-105"
+type = "requirement"
+title = "Native EmailAst HTML-to-AST Layout Overhaul"
+description = "Upgrade native HTML-to-EmailAst parsing and sanitization across dom.rs, sanitize.rs, and mod.rs so marketing/newsletter table layouts, inline formatting, links, images, and structured HTML emails render cleanly without collapsed whitespace, lost content, or distorted layout."
+status = "active"
+created_at = 2026-12-25T21:30:00+09:00
+updated_at = 2026-12-25T21:30:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha wave (PHS-009 / TSK-035): native EmailAst HTML-to-AST overhaul"
+
+[[relations]]
+to = "ACT-105"
+type = "has_criterion"

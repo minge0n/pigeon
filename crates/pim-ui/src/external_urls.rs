@@ -1,10 +1,10 @@
 use async_channel::Receiver;
-use gpui::{App, Context, Window};
+use gpui::App;
 
 use crate::composer::ComposeRequest;
+use crate::composer_window::open_composer_window;
 use crate::webview::{MailtoTarget, parse_mailto_url};
-use crate::windows::in_main_window;
-use crate::workspace::PigeonWorkspace;
+use crate::windows::{activate_app, in_main_window, writing_backend};
 
 /// Handles the URLs that macOS asks Pigeon to open, from launch to quit. Those that arrive before
 /// there is a window wait in `urls`.
@@ -17,7 +17,8 @@ pub fn receive_external_urls(urls: Receiver<Vec<String>>, cx: &mut App) {
     .detach();
 }
 
-/// Writes a message for each `mailto:` link, and ignores anything else.
+/// Opens a composer for each `mailto:` link, and ignores anything else. Links wait while there is
+/// no account to write from.
 pub fn open_external_urls(urls: &[String], cx: &mut App) {
     let targets: Vec<MailtoTarget> = urls
         .iter()
@@ -32,27 +33,19 @@ pub fn open_external_urls(urls: &[String], cx: &mut App) {
     if targets.is_empty() {
         return;
     }
+    if let Some(backend) = writing_backend(cx) {
+        activate_app(cx);
+        for target in targets {
+            open_composer_window(backend.clone(), ComposeRequest::Mailto(target), cx);
+        }
+        return;
+    }
     in_main_window(
-        move |workspace, window, cx| workspace.compose_external(targets, window, cx),
+        move |workspace, _, cx| {
+            for target in targets {
+                workspace.open_composer(ComposeRequest::Mailto(target), cx);
+            }
+        },
         cx,
     );
-}
-
-impl PigeonWorkspace {
-    /// Opens the first message now, and each other one when the composer is free again.
-    fn compose_external(
-        &mut self,
-        targets: Vec<MailtoTarget>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_messages.extend(targets);
-        self.compose_next_external(window, cx);
-    }
-
-    pub(crate) fn compose_next_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(target) = self.pending_messages.pop_front() {
-            self.open_composer(ComposeRequest::Mailto(target), window, cx);
-        }
-    }
 }

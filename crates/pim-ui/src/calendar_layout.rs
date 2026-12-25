@@ -3,9 +3,11 @@ use std::cmp::Ordering;
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveTime, Timelike, Utc};
 use noon::{TimeInterval, layout_intervals};
 use pim_core::ical::{Tz, local_date_time_to_utc, local_day_bounds};
+use pim_core::model::WorkSchedule;
 
 use crate::bridge::CalendarEventCardVm;
 use crate::calendar::CalendarViewMode;
+use crate::preferences::WeekStart;
 
 pub const DAY_MINUTES: i64 = 24 * 60;
 pub const SNAP_MINUTES: i64 = 15;
@@ -13,25 +15,27 @@ pub const FINE_SNAP_MINUTES: i64 = 5;
 pub const MIN_EVENT_MINUTES: i64 = 15;
 pub const CLICK_SLOT_MINUTES: i64 = 30;
 pub const MIN_VISUAL_MINUTES: i64 = 20;
-const WORKDAY_START_MINUTE: i64 = 8 * 60;
 const EARLIEST_MORNING_MINUTE: i64 = 5 * 60;
 
 pub type EventSpan = (DateTime<Utc>, DateTime<Utc>);
 
-pub fn week_start(date: NaiveDate) -> NaiveDate {
-    date - Duration::days(i64::from(date.weekday().num_days_from_monday()))
+pub fn month_grid_start(date: NaiveDate, week_start: WeekStart) -> NaiveDate {
+    week_start.first_day(date.with_day(1).unwrap_or(date))
 }
 
-pub fn month_grid_start(date: NaiveDate) -> NaiveDate {
-    week_start(date.with_day(1).unwrap_or(date))
-}
-
-pub fn visible_dates(view: CalendarViewMode, anchor: NaiveDate) -> Vec<NaiveDate> {
+pub fn visible_dates(
+    view: CalendarViewMode,
+    anchor: NaiveDate,
+    schedule: &WorkSchedule,
+    week_start: WeekStart,
+) -> Vec<NaiveDate> {
     let (first, count) = match view {
         CalendarViewMode::Day => (anchor, 1),
-        CalendarViewMode::WorkWeek => (week_start(anchor), 5),
-        CalendarViewMode::Week => (week_start(anchor), 7),
-        CalendarViewMode::Month => (month_grid_start(anchor), 42),
+        CalendarViewMode::WorkWeek => {
+            return schedule.work_dates_in_week(week_start.first_day(anchor));
+        }
+        CalendarViewMode::Week => (week_start.first_day(anchor), 7),
+        CalendarViewMode::Month => (month_grid_start(anchor, week_start), 42),
     };
     first.iter_days().take(count).collect()
 }
@@ -148,9 +152,14 @@ fn snap_nearest(minute: i64, step: i64) -> i64 {
     (minute + step / 2).div_euclid(step) * step
 }
 
-/// The slot between a press at `anchor_min` and the pointer. A press without a drag selects a
-/// half-hour slot.
-pub fn slot_selection(anchor_min: i64, current_min: i64, step: i64) -> (i64, i64) {
+/// The slot between a press at `anchor_min` and the pointer. A press without a drag selects
+/// `click_minutes` from the half hour it is in.
+pub fn slot_selection(
+    anchor_min: i64,
+    current_min: i64,
+    step: i64,
+    click_minutes: i64,
+) -> (i64, i64) {
     let anchor = snap_down(anchor_min, step);
     let current = snap_down(current_min, step);
     if anchor == current {
@@ -159,8 +168,8 @@ pub fn slot_selection(anchor_min: i64, current_min: i64, step: i64) -> (i64, i64
         } else {
             CLICK_SLOT_MINUTES
         };
-        let start = snap_down(anchor_min, click_step).min(DAY_MINUTES - CLICK_SLOT_MINUTES);
-        return (start, start + CLICK_SLOT_MINUTES);
+        let start = snap_down(anchor_min, click_step).min(DAY_MINUTES - click_minutes);
+        return (start, start + click_minutes);
     }
     let start = anchor.min(current).min(DAY_MINUTES - MIN_EVENT_MINUTES);
     let end = (anchor.max(current) + step).max(start + MIN_EVENT_MINUTES);
@@ -211,19 +220,22 @@ pub fn resized_span(
     (start, instant_at(date, end_min, tz).max(earliest_end))
 }
 
-/// First visible minute when the calendar opens: 8:00, or earlier when now or a morning event
-/// would be hidden above it. Late in the day the grid opens an hour before now instead.
+/// First visible minute when the calendar opens: an hour before work, or earlier when now or a
+/// morning event would be hidden above it. Late in the day the grid opens an hour before now
+/// instead.
 pub fn opening_minute(
+    schedule: &WorkSchedule,
     now_min: Option<i64>,
     first_event_min: Option<i64>,
     visible_minutes: i64,
 ) -> i64 {
     let hour_before_now = now_min.map(|now| (now - 60).max(0));
+    let hour_before_work = (i64::from(schedule.work_day_start_hour) - 1).max(0) * 60;
     let morning_event = first_event_min.filter(|start| *start >= EARLIEST_MORNING_MINUTE);
     let opening = [hour_before_now, morning_event]
         .into_iter()
         .flatten()
-        .fold(WORKDAY_START_MINUTE, i64::min);
+        .fold(hour_before_work, i64::min);
     match (now_min, hour_before_now) {
         (Some(now), Some(hour_before_now)) if now > opening + visible_minutes => hour_before_now,
         _ => opening,
@@ -254,13 +266,14 @@ pub fn event_dates(event: &CalendarEventCardVm, tz: Tz) -> (NaiveDate, NaiveDate
     )
 }
 
-pub fn occurs_on(event: &CalendarEventCardVm, date: NaiveDate, tz: Tz) -> bool {
-    let (first, last) = event_dates(event, tz);
-    (first..=last).contains(&date)
-}
-
 pub fn fills_whole_days(event: &CalendarEventCardVm) -> bool {
     event.is_all_day || event.end_utc - event.start_utc >= Duration::days(1)
+}
+
+/// Whether an event is drawn as one bar across the days it touches, instead of a line on its day.
+pub fn covers_several_days(event: &CalendarEventCardVm, tz: Tz) -> bool {
+    let (first, last) = event_dates(event, tz);
+    first != last
 }
 
 pub fn format_time_range(start: DateTime<Utc>, end: DateTime<Utc>, tz: Tz) -> String {
@@ -303,16 +316,23 @@ pub fn format_event_span(
     }
 }
 
-pub fn range_label(view: CalendarViewMode, anchor: NaiveDate) -> String {
+pub fn range_label(
+    view: CalendarViewMode,
+    anchor: NaiveDate,
+    schedule: &WorkSchedule,
+    week_start: WeekStart,
+) -> String {
     match view {
         CalendarViewMode::Day => anchor.format("%A, %B %-d, %Y").to_string(),
         CalendarViewMode::Month => anchor.format("%B %Y").to_string(),
         CalendarViewMode::WorkWeek | CalendarViewMode::Week => {
-            let dates = visible_dates(view, anchor);
+            let dates = visible_dates(view, anchor, schedule, week_start);
             let (Some(first), Some(last)) = (dates.first(), dates.last()) else {
                 return anchor.format("%B %Y").to_string();
             };
-            if first.month() == last.month() {
+            if first == last {
+                first.format("%B %-d, %Y").to_string()
+            } else if first.month() == last.month() {
                 format!("{} – {}", first.format("%B %-d"), last.format("%-d, %Y"))
             } else {
                 format!("{} – {}", first.format("%b %-d"), last.format("%b %-d, %Y"))
@@ -354,6 +374,8 @@ mod tests {
 
     #[test]
     fn a_dragged_slot_snaps_to_quarter_hours_or_to_five_minutes_with_option() {
+        let slot_selection =
+            |anchor, current, step| super::slot_selection(anchor, current, step, 45);
         assert_eq!(slot_selection(600, 652, 15), (600, 660));
         assert_eq!(
             slot_selection(652, 600, 15),
@@ -362,11 +384,11 @@ mod tests {
         );
         assert_eq!(
             slot_selection(617, 617, 15),
-            (600, 630),
-            "a click selects half an hour"
+            (600, 645),
+            "a click selects the default length"
         );
         assert_eq!(slot_selection(603, 652, 5), (600, 655));
-        assert_eq!(slot_selection(617, 617, 5), (615, 645));
+        assert_eq!(slot_selection(617, 617, 5), (615, 660));
         assert_eq!(
             slot_selection(600, 606, 5),
             (600, 615),
@@ -440,6 +462,9 @@ mod tests {
 
     #[test]
     fn the_grid_opens_at_the_start_of_the_working_day() {
+        let opening_minute = |now, first_event, visible| {
+            super::opening_minute(&WorkSchedule::default(), now, first_event, visible)
+        };
         assert_eq!(opening_minute(None, None, 600), 480);
         assert_eq!(opening_minute(Some(600), Some(570), 600), 480);
         assert_eq!(
@@ -461,6 +486,44 @@ mod tests {
             opening_minute(Some(1300), None, 600),
             1240,
             "now stays in view"
+        );
+    }
+
+    #[test]
+    fn a_work_week_shows_only_the_days_that_are_worked() {
+        let mut schedule = WorkSchedule {
+            work_days: [true, false, true, true, false, true, false],
+            ..WorkSchedule::default()
+        };
+        let week_start = WeekStart::Monday;
+        let anchor = date(2026, 12, 25);
+        let dates = visible_dates(CalendarViewMode::WorkWeek, anchor, &schedule, week_start);
+        assert_eq!(dates, [21, 23, 24, 26].map(|day| date(2026, 12, day)));
+        assert_eq!(
+            range_label(CalendarViewMode::WorkWeek, anchor, &schedule, week_start),
+            "December 21 – 26, 2026"
+        );
+
+        schedule.work_days = [false, false, true, false, false, false, false];
+        assert_eq!(
+            range_label(CalendarViewMode::WorkWeek, anchor, &schedule, week_start),
+            "December 23, 2026"
+        );
+    }
+
+    #[test]
+    fn weeks_and_months_start_on_the_chosen_day() {
+        let schedule = WorkSchedule::default();
+        let first =
+            |view, week_start| visible_dates(view, date(2026, 12, 25), &schedule, week_start)[0];
+        let (sunday, monday) = (WeekStart::Sunday, WeekStart::Monday);
+        assert_eq!(first(CalendarViewMode::Week, sunday), date(2026, 12, 20));
+        assert_eq!(first(CalendarViewMode::Week, monday), date(2026, 12, 21));
+        assert_eq!(first(CalendarViewMode::Month, sunday), date(2026, 11, 29));
+        assert_eq!(first(CalendarViewMode::Month, monday), date(2026, 11, 30));
+        assert_eq!(
+            first(CalendarViewMode::WorkWeek, sunday),
+            date(2026, 12, 21)
         );
     }
 

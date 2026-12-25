@@ -209,6 +209,68 @@ fn the_series_moves_from_a_later_occurrence_and_keeps_its_first_day() {
 }
 
 #[test]
+fn an_edit_from_one_occurrence_on_leaves_the_earlier_ones_alone() {
+    on_both_backends(|backend| {
+        let base = CalendarEventUpsertRequest {
+            rrule: Some("FREQ=DAILY;COUNT=5".to_string()),
+            ..daily(backend)
+        };
+        save(backend, base.clone());
+        let days = |events: &[CalendarEventCardVm]| -> Vec<(String, DateTime<Utc>)> {
+            events
+                .iter()
+                .map(|event| (event.summary.clone(), event.start_utc))
+                .collect()
+        };
+        let all = listed(backend, 1);
+        let fourth = all[3].clone();
+        let only_this = RecurrenceScope::SingleOccurrence {
+            recurrence_id_utc: fourth.recurrence_id_utc.expect("part of a series"),
+        };
+        backend
+            .delete_calendar_event(&fourth.event_ref(), only_this)
+            .expect("remove one day");
+        let before = listed(backend, 1);
+
+        let second = before[1].clone();
+        let mut edit = edit_of(&second, &base, RecurrenceScope::EntireSeries);
+        edit.summary = "Series, later".to_string();
+        edit.start_utc += Duration::hours(2);
+        edit.end_utc += Duration::hours(2);
+        let receipt = backend.change_following_events(edit).expect("change");
+        let later = |index: usize| {
+            let moved = all[index].start_utc + Duration::hours(2);
+            ("Series, later".to_string(), moved)
+        };
+        assert_eq!(
+            days(&listed(backend, 1)),
+            [
+                ("Series".to_string(), all[0].start_utc),
+                later(1),
+                later(2),
+                later(4)
+            ],
+            "the removed day stays removed, and the series still ends after five days"
+        );
+        assert!(listed(backend, 6).is_empty());
+        backend.undo_calendar_change(&receipt).expect("undo");
+        assert_eq!(days(&listed(backend, 1)), days(&before));
+
+        let ended = backend
+            .delete_following_events(&second.event_ref())
+            .expect("delete the rest");
+        assert_eq!(days(&listed(backend, 1)), days(&before[..1]));
+        backend.undo_calendar_change(&ended).expect("undo");
+        assert_eq!(days(&listed(backend, 1)), days(&before));
+
+        backend
+            .delete_following_events(&before[0].event_ref())
+            .expect("delete from the first on");
+        assert!(listed(backend, 1).is_empty(), "that is the whole series");
+    });
+}
+
+#[test]
 fn an_event_moves_to_another_calendar_and_back() {
     on_both_backends(|backend| {
         let base = daily(backend);
@@ -365,4 +427,126 @@ fn each_occurrence_brings_the_alarms_of_its_calendar_file(cx: &mut TestAppContex
     moved[1].0 += Duration::hours(3);
     assert_eq!(alarms(), moved, "an occurrence that moves keeps its alarms");
     assert_eq!(file(), as_synced, "reading and moving leave the file alone");
+}
+
+#[test]
+fn calendar_day_indicators_cover_recurring_multiday_and_cap_three_visible_colors() {
+    on_sqlite_backend(|backend| {
+        let account_id = backend.accounts()[0].id;
+        let base_colors = [0x3b82f6u32, 0x10b981, 0xf59e0b, 0x8b5cf6, 0xef4444];
+        let extra_cals: Vec<Calendar> = base_colors
+            .iter()
+            .enumerate()
+            .map(|(idx, &color_hex)| Calendar {
+                id: CalendarId::new_v7(),
+                account_id,
+                remote_id_or_href: format!("/calendars/ind-{idx}/"),
+                display_name: format!("Cal {idx}"),
+                color_hex,
+                timezone_iana: "Asia/Seoul".to_string(),
+                is_primary: false,
+                is_writable: true,
+                is_visible: idx < 4,
+                sync_token_or_ctag: None,
+            })
+            .collect();
+        backend
+            .store()
+            .apply_calendar_sync_batch(
+                account_id,
+                CalendarSyncBatch {
+                    calendars: extra_cals.clone(),
+                    ..CalendarSyncBatch::default()
+                },
+            )
+            .expect("seed calendars");
+
+        let tz = backend.display_timezone();
+        let day0 = (Utc::now().with_timezone(&tz) + Duration::days(3)).date_naive();
+        let all_day_start = day0.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+        let all_day_end = (day0 + Duration::days(3))
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc();
+
+        // 3-day all-day span on calendar 0 (day0..=day2)
+        save(
+            backend,
+            CalendarEventUpsertRequest {
+                account_id,
+                calendar_id: extra_cals[0].id,
+                existing: None,
+                scope: RecurrenceScope::EntireSeries,
+                summary: "Offsite".to_string(),
+                description: String::new(),
+                location: None,
+                conference_url: None,
+                start_utc: all_day_start,
+                end_utc: all_day_end,
+                is_all_day: true,
+                rrule: None,
+                guests: Vec::new(),
+            },
+        );
+
+        // Recurring 2-day event on calendar 1 (day1 and day2)
+        let (day1_start, _) = pim_core::ical::local_day_bounds(day0 + Duration::days(1), tz);
+        save(
+            backend,
+            CalendarEventUpsertRequest {
+                account_id,
+                calendar_id: extra_cals[1].id,
+                existing: None,
+                scope: RecurrenceScope::EntireSeries,
+                summary: "Daily standup".to_string(),
+                description: String::new(),
+                location: None,
+                conference_url: None,
+                start_utc: day1_start + Duration::hours(10),
+                end_utc: day1_start + Duration::hours(11),
+                is_all_day: false,
+                rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
+                guests: Vec::new(),
+            },
+        );
+
+        // Extra visible calendars (2, 3) + hidden calendar (4) on day1
+        for cal in &extra_cals[2..] {
+            save(
+                backend,
+                CalendarEventUpsertRequest {
+                    account_id,
+                    calendar_id: cal.id,
+                    existing: None,
+                    scope: RecurrenceScope::EntireSeries,
+                    summary: format!("Event {}", cal.display_name),
+                    description: String::new(),
+                    location: None,
+                    conference_url: None,
+                    start_utc: day1_start + Duration::hours(14),
+                    end_utc: day1_start + Duration::hours(15),
+                    is_all_day: false,
+                    rrule: None,
+                    guests: Vec::new(),
+                },
+            );
+        }
+
+        let indicators = backend.calendar_day_indicators(day0, day0 + Duration::days(4));
+        assert_eq!(indicators.get(&day0), Some(&vec![base_colors[0]]));
+        let day1_colors = indicators
+            .get(&(day0 + Duration::days(1)))
+            .expect("day1 has indicators");
+        assert_eq!(day1_colors.len(), 3, "capped at 3 distinct colors");
+        assert!(
+            !day1_colors.contains(&base_colors[4]),
+            "hidden calendar color must not appear"
+        );
+        let day2_colors = indicators
+            .get(&(day0 + Duration::days(2)))
+            .expect("day2 has span + recurrence");
+        assert!(day2_colors.contains(&base_colors[0]));
+        assert!(day2_colors.contains(&base_colors[1]));
+        assert!(!indicators.contains_key(&(day0 + Duration::days(3))));
+    });
 }

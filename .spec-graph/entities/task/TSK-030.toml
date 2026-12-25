@@ -1,0 +1,187 @@
+schema = 1
+id = "TSK-030"
+type = "task"
+title = "Send-As Identity, WorkSchedule, HTML Signature Templates, HTML/RSVP Fidelity, Mini-Cal API & Round-4 Closures (Backend)"
+description = "Implement the complete 0.0.2-alpha backend scope: separate Account display_name vs send_as_name across mail and iMIP/CalDAV with update_account_identity; WorkSchedule preferences and normalization invariants; SignatureTemplate (HTML + plain-text) persistence, per-account defaults with legacy fallback, and multipart/alternative HTML outbound MIME; complex HTML and Google Calendar RSVP sanitization/fallback fidelity; MailUiBackend::calendar_day_indicators; and Round-4 Fable P2-1/P3-1/P3-2/P3-4 closures."
+status = "resolved"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:32:00+09:00
+
+[metadata]
+acceptance = [
+  "AccountSettings.send_as_name implements 3-state Account::outbound_sender_name across all outbound RFC 5322 mail and RFC 5546/6047 iMIP/CalDAV paths, Google OAuth populates send_as_name, and update_account_identity persists across SQLite reopen with CollectionsChanged.",
+  "WorkSchedule defaults to Mon-Fri 09:00-18:00, enforces >=1 work day and start_hour < end_hour, and persists cleanly in Preferences.",
+  "SignatureTemplate CRUD persists across restart, deleting a template clears dangling account defaults, legacy account_signatures fallback works, and ComposerDraftPayload with signature_html/html_body builds clean multipart/alternative (and multipart/mixed with attachments) MIME rendered by Pigeon's Reader.",
+  "HTML sanitization and DOM analysis strip hidden preheaders/CSS/xml/zero-width noise, preserve table links, preserve full styled layout in OriginalHtml, accurately set requires_webview_fallback on Google Calendar RSVP notifications, and correlate text/calendar invites cleanly.",
+  "MailUiBackend::calendar_day_indicators returns up to 3 distinct visible calendar color_hex values per day across recurring and multi-day events.",
+  "Round-4 Fable P2-1 (blob cleanup on delete_account/delete_account_mail), P3-1 (CalDavError::Protocol classification), P3-2 (OAuth granted scope verification), and P3-4 (test email hygiene) are closed and tested.",
+  "Full ./scripts/check.sh passes with 0 spec-graph issues, 11/11 doctor checks, and 6/6 public_repo_hygiene.",
+]
+instructions = [
+  "Implement AccountSettings.send_as_name, Account outbound helpers, update_account_identity, and WorkSchedule in pim-core, pim-connector, and pim-ui backend.",
+  "Implement SignatureTemplate, per-account default signature IDs, CRUD APIs, and multipart/alternative HTML outbound MIME in pim-core and pim-ui backend.",
+  "Upgrade HTML sanitization, DOM table complexity detection, and OriginalHtml fragment sanitization for Google Calendar RSVP and complex table emails.",
+  "Add MailUiBackend::calendar_day_indicators with multi-day and recurring occurrence coverage.",
+  "Close Round-4 Fable P2-1, P3-1, P3-2, and P3-4 across pim-store and pim-connector.",
+  "Write falsifiable behavioral tests, run ./scripts/check.sh, save redacted evidence, and resolve TSK-030.",
+]
+must_not = [
+  "Do not bump Cargo.toml version away from 0.0.1.",
+  "Do not edit GPUI visual view layout files beyond minimal compile-safe struct-field shims.",
+  "Never steal macOS focus or embed local user paths or personal emails in code, tests, or evidence.",
+]
+order = 1.0
+qa = [
+  {command = "cargo test -p pim-core --test account_and_work_schedule_tests --test markdown_mime_tests --test email_ast_tests && cargo test -p pim-store --test mail_and_cal_queries && cargo test -p pim-connector --test caldav_imip_tests --test google_cal_oauth_tests --test verify_tests && cargo test -p pim-ui --test backend_bridges --test sqlite_drafts --test preferences --test calendar_backends", evidence = ".spec-graph/evidence/TSK-030-backend-tests.txt", expected = "All PHS-009 backend behavioral tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-030-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor, and 6/6 public_repo_hygiene"},
+]
+references = [
+  "crates/pim-core/src/model.rs",
+  "crates/pim-core/src/itip.rs",
+  "crates/pim-core/src/markdown_mime.rs",
+  "crates/pim-core/src/email_ast/sanitize.rs",
+  "crates/pim-core/src/email_ast/dom.rs",
+  "crates/pim-core/src/email_ast/mod.rs",
+  "crates/pim-core/src/email_ast/original.rs",
+  "crates/pim-store/src/blobs.rs",
+  "crates/pim-store/src/writer.rs",
+  "crates/pim-connector/src/store_adapter.rs",
+  "crates/pim-connector/src/verify.rs",
+  "crates/pim-connector/src/google_cal_oauth.rs",
+  "crates/pim-ui/src/bridge.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pim-ui/src/preferences.rs",
+  "crates/pim-ui/src/lib.rs",
+]
+
+[[relations]]
+to = "PHS-009"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-077"
+type = "covers"
+
+[[relations]]
+to = "ACT-077"
+type = "covers"
+
+[[relations]]
+to = "API-077"
+type = "covers"
+
+[[relations]]
+to = "TST-077"
+type = "covers"
+
+[[relations]]
+to = "REQ-078"
+type = "covers"
+
+[[relations]]
+to = "ACT-078"
+type = "covers"
+
+[[relations]]
+to = "API-078"
+type = "covers"
+
+[[relations]]
+to = "TST-078"
+type = "covers"
+
+[[relations]]
+to = "REQ-080"
+type = "covers"
+
+[[relations]]
+to = "ACT-080"
+type = "covers"
+
+[[relations]]
+to = "API-080"
+type = "covers"
+
+[[relations]]
+to = "TST-080"
+type = "covers"
+
+[[relations]]
+to = "REQ-081"
+type = "covers"
+
+[[relations]]
+to = "ACT-081"
+type = "covers"
+
+[[relations]]
+to = "API-081"
+type = "covers"
+
+[[relations]]
+to = "TST-081"
+type = "covers"
+
+[[relations]]
+to = "REQ-077"
+type = "delivers"
+
+[[relations]]
+to = "ACT-077"
+type = "delivers"
+
+[[relations]]
+to = "API-077"
+type = "delivers"
+
+[[relations]]
+to = "TST-077"
+type = "delivers"
+
+[[relations]]
+to = "REQ-078"
+type = "delivers"
+
+[[relations]]
+to = "ACT-078"
+type = "delivers"
+
+[[relations]]
+to = "API-078"
+type = "delivers"
+
+[[relations]]
+to = "TST-078"
+type = "delivers"
+
+[[relations]]
+to = "REQ-080"
+type = "delivers"
+
+[[relations]]
+to = "ACT-080"
+type = "delivers"
+
+[[relations]]
+to = "API-080"
+type = "delivers"
+
+[[relations]]
+to = "TST-080"
+type = "delivers"
+
+[[relations]]
+to = "REQ-081"
+type = "delivers"
+
+[[relations]]
+to = "ACT-081"
+type = "delivers"
+
+[[relations]]
+to = "API-081"
+type = "delivers"
+
+[[relations]]
+to = "TST-081"
+type = "delivers"

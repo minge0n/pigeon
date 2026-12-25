@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use chrono::{TimeZone, Utc};
 use pim_core::email_ast::{
-    CalendarInviteBanner, EmailBlock, EmailBodyInput, ImageSource, WebViewFallbackReason,
-    build_email_ast,
+    CalendarInviteBanner, EmailBlock, EmailBodyInput, ImageSource, InlineSpan, OriginalHtml,
+    WebViewFallbackReason, build_email_ast,
 };
 use pim_core::model::{EmailAddress, ItipMethod, RsvpStatus};
 
@@ -338,4 +338,127 @@ fn malformed_html_and_plain_text_fallback_never_panic() {
             .any(|b| matches!(b, EmailBlock::Signature { .. }))
     );
     insta::assert_json_snapshot!("plain_text_korean_reply", plain_ast);
+}
+
+#[test]
+fn google_calendar_rsvp_email_strips_preheader_preserves_links_and_triggers_webview_fallback() {
+    let html = r#"
+        <!doctype html>
+        <html>
+        <head>
+            <title>Invitation: Design Sync</title>
+            <style>.gcal-btn { border: 1px solid #dadce0; border-radius: 16px; padding: 6px 14px; }</style>
+        </head>
+        <body>
+            <div style="display:none;font-size:1px;color:transparent;max-height:0;overflow:hidden">
+                Hidden calendar preheader &#847;&zwnj;&nbsp;&#847;&zwnj;&nbsp;
+            </div>
+            <span style="font-size:0px;">Zero font tracker text</span>
+            <xml><o:OfficeDocumentSettings><o:PixelsPerInch>96</o:PixelsPerInch></o:OfficeDocumentSettings></xml>
+            <!--[if mso]><table><tr><td>OUTLOOK CONDITIONAL NOISE</td></tr></table><![endif]-->
+            <script type="application/ld+json">{"@type":"Event","name":"Design Sync"}</script>
+            <table cellspacing="0" cellpadding="8" border="0" style="width:100%;border:1px solid #dadce0;border-radius:8px;background-color:#ffffff;">
+                <tr>
+                    <td>
+                        <h2>Design Sync</h2>
+                        <table cellpadding="4" cellspacing="0" border="0">
+                            <tr>
+                                <td><strong>When</strong></td>
+                                <td><div>Fri Dec 25, 2026 2:00pm – 3:00pm (KST)</div></td>
+                            </tr>
+                            <tr>
+                                <td><strong>Where</strong></td>
+                                <td><a href="https://meet.google.com/abc-defg-hij">Join with Google Meet</a></td>
+                            </tr>
+                            <tr>
+                                <td><strong>Who</strong></td>
+                                <td><ul><li>alice@example.com - organizer</li><li>user@example.com</li></ul></td>
+                            </tr>
+                            <tr>
+                                <td><strong>Going?</strong></td>
+                                <td>
+                                    <a class="gcal-btn" href="https://calendar.google.com/calendar/event?action=RESPOND&amp;rst=1">Yes</a>
+                                    <a class="gcal-btn" href="https://calendar.google.com/calendar/event?action=RESPOND&amp;rst=3">Maybe</a>
+                                    <a class="gcal-btn" href="https://calendar.google.com/calendar/event?action=RESPOND&amp;rst=2">No</a>
+                                </td>
+                            </tr>
+                        </table>
+                    </td>
+                </tr>
+            </table>
+        </body>
+        </html>
+    "#;
+    let banner = CalendarInviteBanner {
+        ical_uid: "gcal-design-sync@google.com".to_string(),
+        summary: "Design Sync".to_string(),
+        start_utc: Utc.with_ymd_and_hms(2026, 12, 25, 5, 0, 0).unwrap(),
+        end_utc: Utc.with_ymd_and_hms(2026, 12, 25, 6, 0, 0).unwrap(),
+        location: Some("Google Meet".to_string()),
+        conference_url: Some("https://meet.google.com/abc-defg-hij".to_string()),
+        organizer: Some(EmailAddress::new(Some("Alice"), "alice@example.com")),
+        method: ItipMethod::Request,
+        self_rsvp: Some(RsvpStatus::NeedsAction),
+    };
+
+    let ast = build_email_ast(&EmailBodyInput {
+        html: Some(html),
+        plain_text: None,
+        known_cids: &BTreeSet::new(),
+        calendar_banner: Some(banner),
+    });
+
+    assert!(ast.calendar_banner.is_some());
+    assert!(
+        ast.requires_webview_fallback,
+        "Google Calendar RSVP layout table must opt into high-fidelity HTML view"
+    );
+    assert!(
+        ast.fallback_reasons
+            .contains(&WebViewFallbackReason::MultiColumnLayoutTable)
+    );
+    for leaked in [
+        "Hidden calendar preheader",
+        "Zero font tracker text",
+        "PixelsPerInch",
+        "OUTLOOK CONDITIONAL NOISE",
+        "application/ld+json",
+        ".gcal-btn",
+        "\u{034f}",
+        "\u{200c}",
+    ] {
+        assert!(!ast.novel_snippet.contains(leaked), "leaked {leaked:?}");
+        assert!(!ast.plain_search_text.contains(leaked), "leaked {leaked:?}");
+    }
+
+    let mut links = Vec::new();
+    for block in &ast.blocks {
+        if let EmailBlock::Paragraph { spans } = block {
+            for span in spans {
+                if let InlineSpan::Link { text, href, .. } = span {
+                    links.push((text.as_str(), href.as_str()));
+                }
+            }
+        }
+    }
+    assert!(
+        links
+            .iter()
+            .any(|(text, href)| *text == "Yes" && href.contains("rst=1")),
+        "RSVP links must survive native AST extraction: {links:?}"
+    );
+    assert!(
+        links
+            .iter()
+            .any(|(text, href)| text.contains("Google Meet") && href.contains("meet.google.com")),
+        "Meet link must survive native AST extraction: {links:?}"
+    );
+
+    let original = OriginalHtml::read(html);
+    assert!(original.body.contains("<table"));
+    assert!(original.body.contains("border:1px solid #dadce0"));
+    assert!(original.body.contains("calendar.google.com/calendar/event"));
+    assert!(!original.body.contains("<script"));
+    assert!(!original.body.contains("PixelsPerInch"));
+    assert!(original.styles_colors);
 }

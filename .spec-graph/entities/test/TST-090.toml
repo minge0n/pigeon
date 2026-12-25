@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-090"
+type = "test"
+title = "OAuth Scope & Legacy Mail Token Compatibility Tests"
+description = "Integration tests verifying granular Gmail/Calendar OAuth scopes and seamless acceptance of both gmail.modify and legacy https://mail.google.com/ tokens."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test google_cal_oauth_tests"
+paths = [
+  "crates/pim-connector/tests/google_cal_oauth_tests.rs",
+  "crates/pim-ui/tests/google_sign_in.rs",
+]
+
+[[relations]]
+to = "ACT-090"
+type = "verifies"
+
+[[relations]]
+to = "API-090"
+type = "verifies"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-141"
+type = "criterion"
+title = "Alpha-Only Settings Developer Tab"
+description = "The tab is hidden on Stable and leaving Alpha returns to General. A confirmed reset wipes local data and preferences, closes every secondary window and opens onboarding at its first step."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00

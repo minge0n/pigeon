@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
@@ -9,7 +10,7 @@ use noon::{
     Avatar, AvatarSize, FontWeight, Icon, IconName, MotionDuration, MotionExt, NoonAppExt,
     PopoverSurface, Radius, SETTLE_RISE_PX, TypeScale,
 };
-use pim_core::model::{ContactFrecency, EmailAddress};
+use pim_core::model::{ContactFrecency, EmailAddress, RsvpStatus};
 
 use crate::actions::{CTX_RECIPIENT_FIELD, SelectNextItem, SelectPrevItem};
 use crate::text_input::{TextInput, TextInputEvent};
@@ -29,6 +30,8 @@ pub struct RecipientField {
     label: &'static str,
     contacts: Rc<[ContactFrecency]>,
     recipients: Vec<EmailAddress>,
+    /// The answers of invited people, by address.
+    replies: HashMap<String, RsvpStatus>,
     input: Entity<TextInput>,
     suggestions: Vec<EmailAddress>,
     highlighted: usize,
@@ -182,11 +185,18 @@ impl RecipientField {
             label,
             contacts,
             recipients,
+            replies: HashMap::new(),
             input,
             suggestions: Vec::new(),
             highlighted: 0,
             _subscriptions: [on_event, on_blur],
         }
+    }
+
+    /// Shows next to each name how that person answered an invitation.
+    pub fn with_replies(mut self, replies: HashMap<String, RsvpStatus>) -> Self {
+        self.replies = replies;
+        self
     }
 
     /// Chips plus any address still being typed.
@@ -329,6 +339,13 @@ impl RecipientField {
         let deliverable = is_deliverable(address);
         let label: SharedString = address.display_label().to_string().into();
         let email: SharedString = address.email.clone().into();
+        let reply = self.replies.get(&address.normalized_email()).copied();
+        let reply_mark = reply.and_then(|reply| match reply {
+            RsvpStatus::Accepted => Some((IconName::Check, colors.ok.text)),
+            RsvpStatus::Tentative => Some((IconName::Help, colors.warn.text)),
+            RsvpStatus::Declined => Some((IconName::X, colors.danger.text)),
+            RsvpStatus::NeedsAction => None,
+        });
         div()
             .id(("recipient", index))
             .h(px(24.0))
@@ -353,13 +370,19 @@ impl RecipientField {
                 colors.danger.text
             })
             .tooltip(move |_, cx| {
-                let label = if deliverable {
-                    email.clone()
-                } else {
-                    "Not a complete email address".into()
+                let label: SharedString = match (deliverable, reply) {
+                    (false, _) => "Not a complete email address".into(),
+                    (true, Some(RsvpStatus::Accepted)) => format!("{email} accepted").into(),
+                    (true, Some(RsvpStatus::Tentative)) => format!("{email} replied maybe").into(),
+                    (true, Some(RsvpStatus::Declined)) => format!("{email} declined").into(),
+                    (true, Some(RsvpStatus::NeedsAction)) => {
+                        format!("{email} has not replied").into()
+                    }
+                    (true, None) => email.clone(),
                 };
                 noon::tooltip_view(label, None, cx)
             })
+            .children(reply_mark.map(|(icon, color)| Icon::new(icon).size(12.0).color(color)))
             .child(div().min_w_0().truncate().child(label))
             .child(
                 div()
@@ -476,17 +499,19 @@ impl Render for RecipientField {
             .min_w_0()
             .flex()
             .items_start()
-            .child(
-                div()
-                    .w(px(FIELD_LABEL_WIDTH))
-                    .h(px(24.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .text_size(px(TypeScale::XS))
-                    .text_color(colors.text_3)
-                    .child(self.label),
-            )
+            .when(!self.label.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w(px(FIELD_LABEL_WIDTH))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .text_size(px(TypeScale::XS))
+                        .text_color(colors.text_3)
+                        .child(self.label),
+                )
+            })
             .child(
                 div()
                     .flex_1()

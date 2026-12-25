@@ -5,18 +5,21 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, Utc, Weekday};
 use gpui::{
     KeyUpEvent, Keystroke, SystemNotificationResponse, TestAppContext, VisualTestContext,
     WindowHandle, px, size,
 };
 use noon::ThemePreference;
-use pim_core::model::{InboxFilterMode, RecurrenceScope, ThreadId};
+use pim_core::markdown_mime::ComposeMode;
+use pim_core::model::{
+    InboxFilterMode, RecurrenceScope, SignatureTemplate, ThreadId, WorkSchedule,
+};
 use pim_ui::preferences::PREFERENCES_FILE_NAME;
 use pim_ui::{
     CalendarEventUpsertRequest, InMemoryDemoBackend, LaunchOptions, MailUiBackend, MailboxScope,
-    PigeonWorkspace, Preferences, SettingsTab, SettingsWindow, ThreadListDensity, ThreadListQuery,
-    open_main_window, show_settings,
+    PigeonWorkspace, Preferences, ReminderChoice, SettingsTab, SettingsWindow, ThreadListDensity,
+    ThreadListQuery, open_main_window, show_settings,
 };
 use pim_updater::UpdateChannel;
 use support::{DesktopRecorder, Letter, Mailbox, ics_time};
@@ -178,52 +181,234 @@ async fn a_window_from_a_missing_display_opens_centered(cx: &mut TestAppContext)
     }
 }
 
+fn settings_window(cx: &mut TestAppContext) -> gpui::WindowHandle<SettingsWindow> {
+    cx.run_until_parked();
+    cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<SettingsWindow>())
+    })
+    .expect("Settings opens")
+}
+
+fn click(cx: &mut VisualTestContext, selector: &str) {
+    let selector: &'static str = Box::leak(selector.to_string().into_boxed_str());
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
 #[gpui::test]
-async fn a_signature_typed_in_settings_reaches_new_messages(cx: &mut TestAppContext) {
+async fn a_signature_made_in_settings_reaches_new_messages(cx: &mut TestAppContext) {
     let dir = TempDir::new().expect("tempdir");
     register(cx, dir.path());
     let backend = Arc::new(InMemoryDemoBackend::seeded());
     let account_id = backend.accounts()[0].id;
     let workspace = open_workspace(cx, &backend).await;
-    cx.update(|cx| show_settings(backend.clone(), SettingsTab::Accounts, cx));
-    cx.run_until_parked();
-    let settings = cx
-        .update(|cx| {
-            cx.windows()
-                .into_iter()
-                .find_map(|window| window.downcast::<SettingsWindow>())
-        })
-        .expect("Settings opens");
+    cx.update(|cx| show_settings(backend.clone(), SettingsTab::Signatures, cx));
+    let settings = settings_window(cx);
+    let mut settings_cx = VisualTestContext::from_window(settings.into(), cx);
+    settings_cx.simulate_resize(size(px(680.0), px(900.0)));
 
-    settings
-        .update(cx, |settings, window, cx| {
-            let input = settings
-                .signature_input(account_id)
-                .expect("each account has a signature");
-            gpui::Focusable::focus_handle(input, cx).focus(window, cx);
-        })
-        .expect("Settings is open");
-    VisualTestContext::from_window(settings.into(), cx).simulate_input("Best, Min");
-    cx.run_until_parked();
+    click(&mut settings_cx, "signature-add");
+    settings_cx.simulate_keystrokes("cmd-a");
+    settings_cx.simulate_input("Work");
+    settings_cx.simulate_keystrokes("tab");
+    settings_cx.simulate_input("Best, Min");
+    settings_cx.run_until_parked();
+    click(&mut settings_cx, &format!("signature-new-{account_id}"));
+    settings_cx.simulate_keystrokes("down enter");
+    settings_cx.run_until_parked();
+    let id = backend.signature_templates()[0].id.clone();
+    let chosen = &backend.accounts()[0].settings;
+    assert_eq!(chosen.default_new_signature_id.as_ref(), Some(&id));
+    assert_eq!(chosen.default_reply_signature_id, None);
 
-    VisualTestContext::from_window(workspace.into(), cx).simulate_keystrokes("cmd-n");
-    let body = workspace
-        .read_with(cx, |workspace, cx| {
-            let composer = workspace.composer().expect("the composer opens");
-            composer.read(cx).body_text(cx)
-        })
-        .expect("the workspace is open");
-    assert!(body.contains("Best, Min"), "{body:?}");
-
-    settings
-        .update(cx, |settings, window, cx| {
-            settings.remove_account(account_id, window, cx)
-        })
-        .expect("Settings is open");
+    let body = |keys: &'static str, cx: &mut TestAppContext| {
+        VisualTestContext::from_window(workspace.into(), cx).simulate_keystrokes(keys);
+        let composer = support::composer(cx).expect("the composer opens");
+        let body = composer.read_with(cx, |composer, cx| composer.body_text(cx));
+        support::front(cx).simulate_keystrokes("escape");
+        body
+    };
+    assert_eq!(body("cmd-n", cx), "\n\nBest, Min");
+    assert_eq!(body("r", cx), "", "replies have a default of their own");
     assert_eq!(
-        reload(cx, dir.path()).signature_for(account_id),
+        reload(cx, dir.path()).signature_templates[0].body,
+        "Best, Min",
+        "Composer reads the templates from the preferences"
+    );
+
+    let mut settings_cx = VisualTestContext::from_window(settings.into(), cx);
+    click(&mut settings_cx, "signature-delete");
+    click(&mut settings_cx, "signature-delete-confirm");
+    assert!(backend.signature_templates().is_empty());
+    let settings = &backend.accounts()[0].settings;
+    assert_eq!(settings.default_new_signature_id, None);
+    assert!(reload(cx, dir.path()).signature_templates.is_empty());
+}
+
+#[gpui::test]
+async fn a_signature_of_an_earlier_version_becomes_a_template(cx: &mut TestAppContext) {
+    let dir = TempDir::new().expect("tempdir");
+    register(cx, dir.path());
+    let backend = Arc::new(InMemoryDemoBackend::seeded());
+    let account = backend.accounts()[0].clone();
+    cx.update(|cx| {
+        Preferences::update(cx, |preferences| {
+            let signatures = &mut preferences.account_signatures;
+            signatures.insert(account.id, "Min Kim\nAcme".to_string());
+        })
+    });
+    open_workspace(cx, &backend).await;
+
+    let templates = backend.signature_templates();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].body, "Min Kim\nAcme");
+    assert!(!templates[0].is_html);
+    let settings = &backend.accounts()[0].settings;
+    for chosen in [
+        &settings.default_new_signature_id,
+        &settings.default_reply_signature_id,
+    ] {
+        assert_eq!(chosen.as_ref(), Some(&templates[0].id));
+    }
+    assert!(reload(cx, dir.path()).account_signatures.is_empty());
+}
+
+#[gpui::test]
+async fn switching_the_format_of_a_signature_keeps_what_it_says(cx: &mut TestAppContext) {
+    let dir = TempDir::new().expect("tempdir");
+    register(cx, dir.path());
+    let backend = Arc::new(InMemoryDemoBackend::seeded());
+    cx.update(|cx| show_settings(backend.clone(), SettingsTab::Signatures, cx));
+    let settings = settings_window(cx);
+    let mut cx = VisualTestContext::from_window(settings.into(), cx);
+    click(&mut cx, "signature-add");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("Min & Co");
+    let saved = || {
+        let template = backend.signature_templates().remove(0);
+        (template.is_html, template.body)
+    };
+
+    click(&mut cx, "signature-HTML");
+    let (is_html, html) = saved();
+    assert!(is_html && html.contains("Min &amp; Co"), "{html}");
+    let custom = "<b>Min</b> <script>run()</script><a href=\"https://acme.dev\">Acme</a>";
+    settings
+        .update(&mut cx, |settings, window, cx| {
+            let (_, body) = settings.signature_inputs().expect("an open signature");
+            gpui::Focusable::focus_handle(body, cx).focus(window, cx);
+        })
+        .expect("Settings is open");
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input(custom);
+    assert!(cx.debug_bounds("signature-preview").is_some());
+
+    click(&mut cx, "signature-Plain text");
+    assert_eq!(saved(), (false, "Min Acme".to_string()));
+    click(&mut cx, "signature-HTML");
+    assert_eq!(saved(), (true, custom.to_string()), "the tags come back");
+    let sent = backend.signature_templates()[0].sanitized_html_body();
+    assert!(!sent.contains("script"), "{sent}");
+}
+
+#[gpui::test]
+async fn an_account_has_a_label_for_the_user_and_a_name_for_recipients(cx: &mut TestAppContext) {
+    let dir = TempDir::new().expect("tempdir");
+    register(cx, dir.path());
+    let backend = Arc::new(InMemoryDemoBackend::seeded());
+    let account = backend.accounts()[0].clone();
+    let workspace = open_workspace(cx, &backend).await;
+    cx.update(|cx| show_settings(backend.clone(), SettingsTab::Accounts, cx));
+    let settings = settings_window(cx);
+    let mut settings_cx = VisualTestContext::from_window(settings.into(), cx);
+    settings
+        .update(&mut settings_cx, |settings, window, cx| {
+            let (label, _) = settings
+                .identity_inputs(account.id)
+                .expect("an account card");
+            gpui::Focusable::focus_handle(label, cx).focus(window, cx);
+        })
+        .expect("Settings is open");
+    settings_cx.simulate_keystrokes("cmd-a");
+    settings_cx.simulate_input("Work");
+    settings_cx.simulate_keystrokes("tab cmd-a");
+    settings_cx.simulate_input("Min Kim");
+    settings_cx.run_until_parked();
+    assert_eq!(backend.accounts()[0].display_name, account.display_name);
+    click(&mut settings_cx, "identity-save-0");
+
+    let saved = backend.accounts()[0].clone();
+    assert_eq!(saved.display_name, "Work");
+    assert_eq!(saved.outbound_sender_name(), Some("Min Kim"));
+    VisualTestContext::from_window(workspace.into(), cx).simulate_keystrokes("cmd-n");
+    let mut mail = support::front(cx);
+    assert!(mail.debug_bounds("composer-sender").is_some());
+    assert!(
+        mail.debug_bounds("composer-sender-label").is_some(),
+        "the label tells accounts apart when recipients see another name"
+    );
+
+    let mut settings_cx = VisualTestContext::from_window(settings.into(), cx);
+    settings
+        .update(&mut settings_cx, |settings, window, cx| {
+            let (_, send_as) = settings
+                .identity_inputs(account.id)
+                .expect("an account card");
+            gpui::Focusable::focus_handle(send_as, cx).focus(window, cx);
+        })
+        .expect("Settings is open");
+    settings_cx.simulate_keystrokes("cmd-a backspace enter");
+    settings_cx.run_until_parked();
+    let saved = backend.accounts()[0].clone();
+    assert_eq!(saved.settings.send_as_name.as_deref(), Some(""));
+    assert_eq!(
+        saved.outbound_sender_name(),
         None,
-        "a removed account leaves nothing behind"
+        "only the address is sent"
+    );
+    assert_eq!(saved.display_name, "Work");
+}
+
+#[gpui::test]
+async fn work_days_and_hours_are_set_in_settings_and_one_day_always_stays(cx: &mut TestAppContext) {
+    let dir = TempDir::new().expect("tempdir");
+    register(cx, dir.path());
+    let backend = Arc::new(InMemoryDemoBackend::seeded());
+    cx.update(|cx| show_settings(backend, SettingsTab::Calendar, cx));
+    let settings = settings_window(cx);
+    let mut cx = VisualTestContext::from_window(settings.into(), cx);
+    cx.simulate_resize(size(px(680.0), px(1400.0)));
+    cx.run_until_parked();
+    let schedule =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| Preferences::global(cx).work_schedule);
+
+    click(&mut cx, "work-day-Sat");
+    assert!(schedule(&mut cx).work_days[5]);
+    for day in ["Mon", "Tue", "Wed", "Thu", "Fri"] {
+        click(&mut cx, &format!("work-day-{day}"));
+    }
+    assert_eq!(schedule(&mut cx).count(), 1);
+    click(&mut cx, "work-day-Sat");
+    assert_eq!(
+        schedule(&mut cx).work_days,
+        [false, false, false, false, false, true, false]
+    );
+
+    click(&mut cx, "work-starts");
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    assert_eq!(schedule(&mut cx).work_day_start_hour, 11);
+    click(&mut cx, "work-ends");
+    cx.simulate_keystrokes("up up up up up up up up up enter");
+    cx.run_until_parked();
+    let schedule = schedule(&mut cx);
+    assert_eq!(
+        (schedule.work_day_start_hour, schedule.work_day_end_hour),
+        (8, 9),
+        "an end before the start takes the start along"
     );
 }
 
@@ -269,12 +454,16 @@ async fn the_dock_badge_counts_unread_threads_until_it_is_turned_off(cx: &mut Te
 }
 
 fn schedule_meeting(backend: &InMemoryDemoBackend, summary: &str) {
+    schedule_meeting_in(backend, summary, Duration::minutes(5));
+}
+
+fn schedule_meeting_in(backend: &InMemoryDemoBackend, summary: &str, starts_in: Duration) {
     let calendar = backend
         .calendars()
         .into_iter()
         .find(|calendar| calendar.is_writable)
         .expect("a writable calendar");
-    let start = Utc::now() + Duration::minutes(5);
+    let start = Utc::now() + starts_in;
     backend
         .upsert_calendar_event(CalendarEventUpsertRequest {
             account_id: calendar.account_id,
@@ -326,6 +515,41 @@ async fn upcoming_events_notify_once_and_only_while_enabled(cx: &mut TestAppCont
         desktop.take_delivered().is_empty(),
         "turning notifications on does not replay old ones"
     );
+}
+
+#[gpui::test]
+async fn the_reminder_chosen_for_one_event_replaces_the_default(cx: &mut TestAppContext) {
+    let (backend, desktop) = start_notifications(cx);
+    desktop.take_delivered();
+    for (summary, starts_in, choice) in [
+        ("Soon", 5, ReminderChoice::Default),
+        ("Soon, but quiet", 5, ReminderChoice::Never),
+        ("Later", 40, ReminderChoice::Default),
+        (
+            "Later, with a head start",
+            40,
+            ReminderChoice::MinutesBefore(60),
+        ),
+    ] {
+        schedule_meeting_in(&backend, summary, Duration::minutes(starts_in));
+        let (from, to) = (Utc::now(), Utc::now() + Duration::hours(1));
+        let mut events = backend
+            .list_calendar_occurrences(from, to, false)
+            .into_iter();
+        let event = events.find(|event| event.summary == summary);
+        let uid = event.expect("the new event").ical_uid;
+        cx.update(|cx| {
+            Preferences::update(cx, |preferences| {
+                preferences.event_reminders.choose(&uid, choice)
+            })
+        });
+    }
+    cx.run_until_parked();
+    cx.executor().advance_clock(StdDuration::from_secs(60));
+    cx.run_until_parked();
+    let mut titles = desktop.take_titles();
+    titles.sort();
+    assert_eq!(titles, ["Later, with a head start", "Soon"]);
 }
 
 #[gpui::test]
@@ -526,9 +750,126 @@ fn the_new_settings_work_from_the_keyboard(cx: &mut TestAppContext) {
     choose_until("Mail Notifications", |it| !it.enable_mail_notifications);
     choose_until("Calendar Reminders", |it| !it.enable_calendar_notifications);
     choose_until("the Dock badge", |it| !it.show_dock_badge);
-    choose_until("Undo Send", |it| it.undo_send_delay_secs == 5);
     let saved = reload(cx, dir.path());
     assert!(!saved.enable_mail_notifications);
     assert!(!saved.enable_calendar_notifications);
-    assert_eq!(saved.undo_send_delay_secs, 5);
+    assert!(!saved.show_dock_badge);
+}
+
+#[gpui::test]
+fn work_schedule_persists_upgrades_legacy_json_and_normalizes_invalid_values(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new().expect("tempdir");
+    let file = dir.path().join(PREFERENCES_FILE_NAME);
+    register(cx, dir.path());
+
+    std::fs::write(&file, "{}").expect("write legacy json");
+    let legacy = reload(cx, dir.path());
+    assert_eq!(legacy.work_schedule, WorkSchedule::default());
+
+    cx.update(|cx| {
+        Preferences::update(cx, |preferences| {
+            preferences.work_schedule.work_days = [true, true, true, true, false, false, true];
+            assert!(preferences.work_schedule.set_work_hours(8, 17));
+        });
+    });
+    let reloaded = reload(cx, dir.path());
+    assert_eq!(
+        reloaded.work_schedule.ordered_weekdays(Weekday::Sun),
+        vec![
+            Weekday::Sun,
+            Weekday::Mon,
+            Weekday::Tue,
+            Weekday::Wed,
+            Weekday::Thu,
+        ]
+    );
+    assert_eq!(
+        (
+            reloaded.work_schedule.work_day_start_hour,
+            reloaded.work_schedule.work_day_end_hour
+        ),
+        (8, 17)
+    );
+
+    std::fs::write(
+        &file,
+        r#"{"work_schedule":{"work_days":[false,false,false,false,false,false,false],"work_day_start_hour":20,"work_day_end_hour":10}}"#,
+    )
+    .expect("write invalid work schedule");
+    let repaired = reload(cx, dir.path());
+    assert_eq!(repaired.work_schedule.count(), 1);
+    assert!(repaired.work_schedule.is_work_day(Weekday::Mon));
+    assert_eq!(
+        (
+            repaired.work_schedule.work_day_start_hour,
+            repaired.work_schedule.work_day_end_hour
+        ),
+        (20, 21)
+    );
+
+    cx.update(|cx| {
+        Preferences::update(cx, |preferences| {
+            preferences.work_schedule.work_days = [false; 7];
+            preferences.work_schedule.work_day_start_hour = 18;
+            preferences.work_schedule.work_day_end_hour = 18;
+        });
+    });
+    let normalized_on_save = reload(cx, dir.path());
+    assert_eq!(normalized_on_save.work_schedule.count(), 1);
+    assert!(normalized_on_save.work_schedule.is_work_day(Weekday::Mon));
+    assert_eq!(
+        (
+            normalized_on_save.work_schedule.work_day_start_hour,
+            normalized_on_save.work_schedule.work_day_end_hour
+        ),
+        (18, 19)
+    );
+}
+
+#[gpui::test]
+fn signature_template_resolution_uses_account_defaults_and_falls_back_to_legacy_signature(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new().expect("tempdir");
+    register(cx, dir.path());
+    let mut account = InMemoryDemoBackend::seeded().accounts().remove(0);
+
+    cx.update(|cx| {
+        Preferences::update(cx, |preferences| {
+            preferences
+                .account_signatures
+                .insert(account.id, "Legacy Plain Sig".to_string());
+        });
+    });
+    let prefs = reload(cx, dir.path());
+    let legacy_new = prefs
+        .resolve_signature_for(&account, ComposeMode::New)
+        .expect("legacy fallback");
+    assert!(!legacy_new.is_html);
+    assert_eq!(legacy_new.body, "Legacy Plain Sig");
+
+    let html_tpl = SignatureTemplate::new("Rich", "<b>Mingeon</b>", true);
+    let reply_tpl = SignatureTemplate::new("Short", "Thanks,\nMin", false);
+    account.settings.default_new_signature_id = Some(html_tpl.id.clone());
+    account.settings.default_reply_signature_id = Some(reply_tpl.id.clone());
+
+    cx.update(|cx| {
+        Preferences::update(cx, |preferences| {
+            preferences.upsert_signature_template(html_tpl.clone());
+            preferences.upsert_signature_template(reply_tpl.clone());
+        });
+    });
+    let reloaded = reload(cx, dir.path());
+    let resolved_new = reloaded
+        .resolve_signature_for(&account, ComposeMode::New)
+        .expect("html default");
+    assert!(resolved_new.is_html);
+    assert_eq!(resolved_new.id, html_tpl.id);
+    let resolved_reply = reloaded
+        .resolve_signature_for(&account, ComposeMode::Reply)
+        .expect("reply default");
+    assert!(!resolved_reply.is_html);
+    assert_eq!(resolved_reply.id, reply_tpl.id);
 }

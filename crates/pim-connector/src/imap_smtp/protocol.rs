@@ -1,14 +1,17 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::{NonZeroU32, NonZeroU64};
 
 use chrono::{DateTime, Utc};
 use imap_codec::imap_types::auth::AuthMechanism;
+use imap_codec::imap_types::body::{BodyStructure, SpecificFields};
 use imap_codec::imap_types::command::{Command, CommandBody, FetchModifier, SelectParameter};
-use imap_codec::imap_types::core::{AString, Atom, Charset, Literal, QuotedChar, Tag, Vec1};
+use imap_codec::imap_types::core::{
+    AString, Atom, Charset, IString, Literal, QuotedChar, Tag, Vec1,
+};
 use imap_codec::imap_types::extensions::enable::CapabilityEnable;
 use imap_codec::imap_types::extensions::uidplus::{UidElement, UidSet};
 use imap_codec::imap_types::fetch::{
-    MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Section,
+    MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName, Part, Section,
 };
 use imap_codec::imap_types::flag::{Flag, FlagFetch, FlagNameAttribute, StoreResponse, StoreType};
 use imap_codec::imap_types::mailbox::{ListMailbox, Mailbox};
@@ -160,6 +163,32 @@ pub struct AppendUidResponse {
     pub uid: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImapBodySectionMeta {
+    pub section: String,
+    pub mime_type: String,
+    pub charset: Option<String>,
+    pub encoding: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImapAttachmentSectionMeta {
+    pub section: String,
+    pub encoding: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
+    pub is_calendar_invite: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImapBodyPartPlan {
+    pub body_sections: Vec<ImapBodySectionMeta>,
+    pub attachment_sections: Vec<ImapAttachmentSectionMeta>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchedMessageItem {
     pub seq: u32,
@@ -173,6 +202,8 @@ pub struct FetchedMessageItem {
     pub size: Option<u32>,
     pub raw_rfc5322: Option<Vec<u8>>,
     pub header_bytes: Option<Vec<u8>>,
+    pub body_plan: Option<ImapBodyPartPlan>,
+    pub fetched_sections: BTreeMap<String, Vec<u8>>,
 }
 
 impl FetchedMessageItem {
@@ -381,6 +412,13 @@ pub fn build_select_command(
     })
 }
 
+pub fn build_examine_command(mailbox: &str) -> Result<CommandBody<'static>, ConnectorError> {
+    Ok(CommandBody::Examine {
+        mailbox: to_mailbox(mailbox)?,
+        parameters: Vec::new(),
+    })
+}
+
 pub fn build_condstore_fetch_command(
     highest_modseq: u64,
 ) -> Result<CommandBody<'static>, ConnectorError> {
@@ -428,6 +466,7 @@ pub fn build_uid_fetch_headers_command(
             MessageDataItemName::Flags,
             MessageDataItemName::InternalDate,
             MessageDataItemName::Rfc822Size,
+            MessageDataItemName::BodyStructure,
             MessageDataItemName::BodyExt {
                 section: Some(Section::Header(None)),
                 partial: None,
@@ -435,6 +474,60 @@ pub fn build_uid_fetch_headers_command(
             },
         ],
     ))
+}
+
+pub fn build_uid_fetch_sections_command(
+    uid: u32,
+    sections: &[&str],
+    include_header: bool,
+) -> Result<CommandBody<'static>, ConnectorError> {
+    let mut items = vec![
+        MessageDataItemName::Uid,
+        MessageDataItemName::Flags,
+        MessageDataItemName::InternalDate,
+    ];
+    if include_header {
+        items.push(MessageDataItemName::BodyExt {
+            section: Some(Section::Header(None)),
+            partial: None,
+            peek: true,
+        });
+    }
+    for section in sections {
+        let part = parse_imap_section_part(section)?;
+        items.push(MessageDataItemName::BodyExt {
+            section: Some(Section::Part(part)),
+            partial: None,
+            peek: true,
+        });
+    }
+    Ok(uid_fetch(format_uid_sequence_set(&[uid])?, items))
+}
+
+fn parse_imap_section_part(section: &str) -> Result<Part, ConnectorError> {
+    let nums: Result<Vec<NonZeroU32>, _> = section
+        .split('.')
+        .map(|seg| {
+            seg.parse::<u32>()
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| {
+                    ConnectorError::Permanent(format!("invalid IMAP section '{section}'"))
+                })
+        })
+        .collect();
+    let vec1 = Vec1::try_from(nums?)
+        .map_err(|_| ConnectorError::Permanent(format!("empty IMAP section '{section}'")))?;
+    Ok(Part(vec1))
+}
+
+fn format_imap_section_part(part: &Part) -> String {
+    part.0
+        .as_ref()
+        .iter()
+        .map(|n| n.get().to_string())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 pub fn build_uid_fetch_bodies_command(
@@ -793,9 +886,17 @@ pub fn extract_fetched_item(data: &Data<'_>) -> Option<FetchedMessageItem> {
                         Some(Section::Header(_)) | Some(Section::HeaderFields(_, _)) => {
                             fetched.header_bytes = Some(vec);
                         }
+                        Some(Section::Part(part)) => {
+                            fetched
+                                .fetched_sections
+                                .insert(format_imap_section_part(part), vec);
+                        }
                         _ => {}
                     }
                 }
+            }
+            MessageDataItem::BodyStructure(structure) | MessageDataItem::Body(structure) => {
+                fetched.body_plan = Some(plan_body_structure(structure));
             }
             MessageDataItem::Rfc822(nstr) => {
                 if let Some(bytes) = nstr.0.as_ref() {
@@ -811,6 +912,126 @@ pub fn extract_fetched_item(data: &Data<'_>) -> Option<FetchedMessageItem> {
         }
     }
     Some(fetched)
+}
+
+fn istring_lossy(value: &IString<'_>) -> String {
+    String::from_utf8_lossy(value.as_ref()).into_owned()
+}
+
+fn find_param(params: &[(IString<'_>, IString<'_>)], key: &str) -> Option<String> {
+    params.iter().find_map(|(k, v)| {
+        istring_lossy(k)
+            .eq_ignore_ascii_case(key)
+            .then(|| istring_lossy(v))
+    })
+}
+
+pub fn plan_body_structure(structure: &BodyStructure<'_>) -> ImapBodyPartPlan {
+    let mut plan = ImapBodyPartPlan::default();
+    let mut path = Vec::new();
+    walk_body_structure(structure, &mut path, &mut plan);
+    plan
+}
+
+fn walk_body_structure(
+    structure: &BodyStructure<'_>,
+    path: &mut Vec<u32>,
+    plan: &mut ImapBodyPartPlan,
+) {
+    match structure {
+        BodyStructure::Multi { bodies, .. } => {
+            for (idx, child) in bodies.as_ref().iter().enumerate() {
+                path.push((idx + 1) as u32);
+                walk_body_structure(child, path, plan);
+                path.pop();
+            }
+        }
+        BodyStructure::Single {
+            body,
+            extension_data,
+        } => {
+            let section = if path.is_empty() {
+                "1".to_string()
+            } else {
+                path.iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(".")
+            };
+            let mime_type = match &body.specific {
+                SpecificFields::Text { subtype, .. } => {
+                    format!("text/{}", istring_lossy(subtype).to_ascii_lowercase())
+                }
+                SpecificFields::Basic { r#type, subtype } => format!(
+                    "{}/{}",
+                    istring_lossy(r#type).to_ascii_lowercase(),
+                    istring_lossy(subtype).to_ascii_lowercase()
+                ),
+                SpecificFields::Message { .. } => "message/rfc822".to_string(),
+            };
+            let encoding =
+                istring_lossy(&body.basic.content_transfer_encoding).to_ascii_lowercase();
+            let charset = find_param(&body.basic.parameter_list, "charset");
+            let content_id = body
+                .basic
+                .id
+                .0
+                .as_ref()
+                .map(|id| {
+                    istring_lossy(id)
+                        .trim()
+                        .trim_matches(|c| c == '<' || c == '>')
+                        .to_string()
+                })
+                .filter(|id| !id.is_empty());
+
+            let (disp_type, disp_filename) = extension_data
+                .as_ref()
+                .and_then(|ext| ext.tail.as_ref())
+                .and_then(|disp| disp.disposition.as_ref())
+                .map(|(kind, params)| {
+                    (
+                        Some(istring_lossy(kind).to_ascii_lowercase()),
+                        find_param(params, "filename"),
+                    )
+                })
+                .unwrap_or((None, None));
+            let param_name = find_param(&body.basic.parameter_list, "name");
+            let filename = disp_filename
+                .or(param_name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let is_attachment_disp = disp_type.as_deref() == Some("attachment");
+            let is_inline = disp_type.as_deref() == Some("inline") || content_id.is_some();
+            let is_calendar = mime_type == "text/calendar" || mime_type == "application/ics";
+
+            let is_body_part = ((mime_type == "text/plain" || mime_type == "text/html")
+                && !is_attachment_disp
+                && filename.is_none())
+                || (is_calendar && body.basic.size <= 256 * 1024);
+
+            if is_body_part {
+                plan.body_sections.push(ImapBodySectionMeta {
+                    section,
+                    mime_type,
+                    charset,
+                    encoding,
+                });
+            } else {
+                let resolved_name = filename.unwrap_or_else(|| format!("attachment-{section}"));
+                plan.attachment_sections.push(ImapAttachmentSectionMeta {
+                    section,
+                    encoding,
+                    filename: resolved_name,
+                    mime_type,
+                    byte_size: u64::from(body.basic.size),
+                    content_id,
+                    is_inline,
+                    is_calendar_invite: is_calendar,
+                });
+            }
+        }
+    }
 }
 
 pub struct SansIoClientDriver {

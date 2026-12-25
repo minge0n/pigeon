@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-082"
+type = "requirement"
+title = "Outlook-Style Event Popup, RSVP Controls, Following-Events Scope & Event Reminders"
+description = "Creating and editing an event happens in one centered, spacious popup: a large title, the calendar, start and end with an all-day switch, repeat, attendees with their replies, location, reminder and notes, with Delete, Cancel and Save. Closing it with unsaved changes asks first, and Command-Return saves. Changes to a repeating event apply to this event, to this and following events, or to all events. Invitations are answered with one RSVP control, Accept, Maybe or Decline, in the reader and in the popup."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha feature wave (PHS-009): all frontend UI deliverables for Claude Opus 5.6"
+
+[[relations]]
+to = "ACT-082"
+type = "has_criterion"

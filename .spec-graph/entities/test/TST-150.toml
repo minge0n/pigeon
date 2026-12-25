@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-150"
+type = "test"
+title = "Bottom-Right Notification Toasts — Tests"
+description = "Under the default style a notification opens an unfocused pop-up that leads to its viewer window on a click, closes by its button and leaves after six seconds unless the pointer rests on it. In-window toasts sit 16px from the bottom and right edges."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test notification_toasts"
+paths = [
+  "crates/pim-ui/tests/notification_toasts.rs",
+]
+
+[[relations]]
+to = "ACT-150"
+type = "verifies"
+
+[[relations]]
+to = "API-150"
+type = "verifies"

@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-092"
+type = "requirement"
+title = "Native Gmail REST API v1 Client, history.list Delta Sync, Outbox & Search"
+description = "Implement an async HTTPS JSON Gmail API v1 client and AccountSyncDriver with single-flight 401 token refresh, Retry-After/exponential backoff on 429/5xx, profile and sendAs identity discovery, nested label collections with multi-label membership, paginated initial sync and backfill with bounded concurrency and SyncProgress, history.list delta sync with 404 expired-historyId recovery, native outbox mutations and send with threadId, and remote search."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+source = "PHS-010 / TSK-032: First-Tier Native Google REST API"
+
+[[relations]]
+to = "ACT-092"
+type = "has_criterion"

@@ -42,11 +42,32 @@ impl Lead {
     }
 }
 
+pub(crate) type ShortenedAddress = (Range<usize>, SharedString);
+
 /// A run of text that is laid out on its own: a paragraph, a table cell, or a code block.
 struct TextPiece {
     text: SharedString,
+    /// Where an address is drawn shortened, and the address itself, from left to right.
+    addresses: Vec<ShortenedAddress>,
     layout: TextLayout,
     lead: Lead,
+}
+
+impl TextPiece {
+    /// The text in `part`. An address that is covered as a whole is copied as a whole.
+    fn copy(&self, part: Range<usize>) -> String {
+        let mut copied = String::new();
+        let mut at = part.start;
+        for (shown, address) in &self.addresses {
+            if shown.start >= at && shown.end <= part.end {
+                copied.push_str(self.text.get(at..shown.start).unwrap_or_default());
+                copied.push_str(address);
+                at = shown.end;
+            }
+        }
+        copied.push_str(self.text.get(at..part.end).unwrap_or_default());
+        copied
+    }
 }
 
 /// A place between two letters of a message, as a piece and a byte offset in it.
@@ -78,12 +99,18 @@ impl ReaderTexts {
         &self,
         message_id: MessageId,
         text: SharedString,
+        addresses: Vec<ShortenedAddress>,
         layout: TextLayout,
         lead: Lead,
     ) -> usize {
         let mut messages = self.0.borrow_mut();
         let pieces = messages.entry(message_id).or_default();
-        pieces.push(TextPiece { text, layout, lead });
+        pieces.push(TextPiece {
+            text,
+            addresses,
+            layout,
+            lead,
+        });
         pieces.len() - 1
     }
 
@@ -192,7 +219,7 @@ impl ReaderTexts {
                 copied.push_str(piece.lead.separator);
                 copied.push_str(&piece.lead.marker);
             }
-            copied.push_str(piece.text.get(part).unwrap_or_default());
+            copied.push_str(&piece.copy(part));
         }
         copied
     }

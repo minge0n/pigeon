@@ -1,10 +1,14 @@
+mod support;
+
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, Weekday};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 use pim_core::model::RsvpStatus;
 use pim_ui::calendar::CalendarViewMode;
-use pim_ui::{InMemoryDemoBackend, LaunchOptions, PigeonWorkspace, WorkspaceMode};
+use pim_ui::{
+    EventEditorWindow, InMemoryDemoBackend, LaunchOptions, PigeonWorkspace, WorkspaceMode,
+};
 
 fn open_calendar(cx: &mut TestAppContext) -> (Entity<PigeonWorkspace>, &mut VisualTestContext) {
     cx.update(|cx| pim_ui::register_ui(cx).expect("register Pigeon UI"));
@@ -78,12 +82,11 @@ async fn dragging_a_day_column_creates_an_event_from_the_keyboard(cx: &mut TestA
         MouseButton::Left,
         Modifiers::none(),
     );
-    assert!(workspace.read_with(cx, |ws, _| ws.is_event_editor_open()));
-
-    cx.simulate_input("디자인 리뷰 1 2 3");
-    cx.simulate_keystrokes("enter");
+    let (_, mut editor) = support::only_window::<EventEditorWindow>(cx);
+    editor.simulate_input("디자인 리뷰 1 2 3");
+    editor.simulate_keystrokes("enter");
+    assert!(support::windows_of::<EventEditorWindow>(cx).is_empty());
     workspace.read_with(cx, |ws, _| {
-        assert!(!ws.is_event_editor_open());
         let created = ws
             .calendar()
             .events()

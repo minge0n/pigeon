@@ -6,17 +6,19 @@ use gpui::{
     div, prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, ControlHeight, Dot, DotKind, FontWeight, Icon, IconName, NoonAppExt,
-    ProjectHue, Radius, Spinner, TypeScale,
+    Badge, BadgeTone, Button, ButtonSize, ButtonVariant, ControlHeight, Dot, DotKind, FontWeight,
+    Icon, IconName, NoonAppExt, ProjectHue, Radius, Spinner, TypeScale,
 };
-use pim_core::model::{Account, AccountId, SyncState};
+use pim_core::model::{Account, AccountId, GoogleSignInServices, SyncState};
 
 use crate::account_setup::{AccountSetup, AccountSetupEvent, SetupStep};
-use crate::bridge::{AccountServers, AccountServiceStatus, AccountSyncDetails};
+use crate::bridge::{AccountServers, AccountServiceStatus, AccountSyncDetails, BackendError};
 use crate::chrome::{folder_label, sync_progress_label, toolbar_button};
 use crate::google_sign_in::{GoogleMethod, GoogleService, signs_in_only_with_google};
 use crate::mail_provider::MailProvider;
-use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
+use crate::microsoft_sign_in::{
+    MicrosoftService, microsoft_button, microsoft_mark, microsoft_services,
+};
 use crate::preferences::Preferences;
 use crate::settings::{SETTINGS_GUTTER, SettingsWindow};
 use crate::sync_problem::{is_calendar_sign_in, plain_problem};
@@ -24,8 +26,6 @@ use crate::windows::{AccountChange, announce_account_change};
 
 const EMAIL_STEP_WIDTH: f32 = 420.0;
 const STATUS_LINE_HEIGHT: f32 = 18.0;
-const SIGNATURE_MIN_HEIGHT: f32 = 44.0;
-const SIGNATURE_MAX_HEIGHT: f32 = 132.0;
 /// How often "Last synced 2 min ago" is brought up to date.
 pub(crate) const SYNC_AGE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -34,16 +34,13 @@ pub(crate) struct AccountForm {
     _subscriptions: [Subscription; 2],
 }
 
-pub(crate) struct SignatureEditor {
-    input: Entity<MultilineTextInput>,
-    _subscription: Subscription,
-}
-
 /// What the Keychain knows about an account.
 pub(crate) struct AccountSignIn {
     servers: Option<AccountServers>,
     services: AccountServiceStatus,
     is_google: bool,
+    /// What Microsoft connects, for a Microsoft account.
+    microsoft: Option<GoogleSignInServices>,
 }
 
 /// What an account card asks before it takes something away.
@@ -51,6 +48,7 @@ pub(crate) struct AccountSignIn {
 pub(crate) enum AccountQuestion {
     Remove,
     Disconnect(GoogleService),
+    DisconnectMicrosoft(MicrosoftService),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +77,15 @@ fn describe_wait(until: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// Refused Google and Microsoft tokens read alike, except for the name in them.
+fn sign_in_problem(reason: &str) -> String {
+    if reason.contains("Microsoft OAuth") {
+        "Microsoft sign-in expired".to_string()
+    } else {
+        plain_problem(reason)
+    }
+}
+
 fn account_status(
     state: Option<&SyncState>,
     details: &AccountSyncDetails,
@@ -92,7 +99,7 @@ fn account_status(
         ),
         Some(SyncState::AuthRequired { reason }) => (
             DotKind::Danger,
-            format!("Sign-in required: {}", plain_problem(reason)),
+            format!("Sign-in required: {}", sign_in_problem(reason)),
         ),
         Some(SyncState::Error { message }) => (DotKind::Danger, plain_problem(message)),
         Some(SyncState::Backoff { retry_at, reason }) => (
@@ -132,6 +139,15 @@ fn is_google_account(
 }
 
 fn describe_connection(sign_in: Option<&AccountSignIn>) -> String {
+    if let Some(microsoft) = sign_in.and_then(|sign_in| sign_in.microsoft) {
+        let services = match (microsoft.mail, microsoft.calendar) {
+            (true, true) => "Mail & Calendar",
+            (true, false) => "Mail only",
+            (false, true) => "Calendar only",
+            (false, false) => "Not signed in",
+        };
+        return format!("Microsoft · {services}");
+    }
     let Some((servers, services)) =
         sign_in.and_then(|sign_in| Some((sign_in.servers.as_ref()?, sign_in.services)))
     else {
@@ -204,6 +220,37 @@ impl SettingsWindow {
         self.sign_in_with_google(window, cx);
     }
 
+    /// Opens Microsoft in the browser to renew the sign-in of an account.
+    pub fn reconnect_microsoft(
+        &mut self,
+        account_id: AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_editing_account(account_id, window, cx);
+        if let Some(form) = &self.form {
+            form.setup
+                .update(cx, |setup, cx| setup.sign_in_with_microsoft(window, cx));
+        }
+    }
+
+    /// Opens Microsoft in the browser to add a service to an account.
+    fn connect_microsoft(
+        &mut self,
+        account_id: AccountId,
+        service: MicrosoftService,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_editing_account(account_id, window, cx);
+        if let Some(form) = &self.form {
+            form.setup.update(cx, |setup, cx| {
+                setup.ask_for_microsoft_service(service, window, cx);
+                setup.sign_in_with_microsoft(window, cx);
+            });
+        }
+    }
+
     fn disconnect_google(
         &mut self,
         account_id: AccountId,
@@ -211,11 +258,37 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirming = None;
         let disconnected = match service {
             GoogleService::Mail => self.backend.disconnect_google_mail_oauth(account_id),
             GoogleService::Calendar => self.backend.disconnect_google_calendar_oauth(account_id),
         };
+        self.finish_disconnecting(account_id, disconnected, window, cx);
+    }
+
+    fn disconnect_microsoft(
+        &mut self,
+        account_id: AccountId,
+        service: MicrosoftService,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let disconnected = match service {
+            MicrosoftService::Mail => self.backend.disconnect_microsoft_mail_oauth(account_id),
+            MicrosoftService::Calendar => {
+                self.backend.disconnect_microsoft_calendar_oauth(account_id)
+            }
+        };
+        self.finish_disconnecting(account_id, disconnected, window, cx);
+    }
+
+    fn finish_disconnecting(
+        &mut self,
+        account_id: AccountId,
+        disconnected: Result<(), BackendError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming = None;
         self.error = disconnected
             .err()
             .map(|err| err.message().to_string().into());
@@ -338,78 +411,29 @@ impl SettingsWindow {
     }
 
     /// Reads what each card needs. The Keychain is read only once for each account.
-    pub(crate) fn refresh_account_cards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_account_cards(&mut self) {
         self.sync_details = self.backend.account_sync_details();
         let connected: Vec<AccountId> = self.accounts.iter().map(|account| account.id).collect();
         self.sign_ins.retain(|account_id, sign_in| {
-            connected.contains(account_id) && sign_in.servers.is_some()
+            let is_known = sign_in.servers.is_some() || sign_in.microsoft.is_some();
+            connected.contains(account_id) && is_known
         });
-        self.signatures
-            .retain(|account_id, _| connected.contains(account_id));
         for account in &self.accounts {
             let account_id = account.id;
             self.sign_ins.entry(account_id).or_insert_with(|| {
                 let servers = self.backend.account_servers(account_id);
                 let services = self.backend.account_services(account_id);
+                let microsoft = microsoft_services(account, self.backend.as_ref());
                 AccountSignIn {
-                    is_google: is_google_account(account, servers.as_ref(), services),
+                    // A Microsoft account may have a Gmail address.
+                    is_google: microsoft.is_none()
+                        && is_google_account(account, servers.as_ref(), services),
+                    microsoft,
                     servers,
                     services,
                 }
             });
-            self.signatures
-                .entry(account_id)
-                .or_insert_with(|| Self::new_signature_editor(account_id, window, cx));
         }
-    }
-
-    fn new_signature_editor(
-        account_id: AccountId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> SignatureEditor {
-        let saved = Preferences::global(cx)
-            .signature_for(account_id)
-            .unwrap_or_default()
-            .to_string();
-        let input = cx.new(|cx| {
-            let mut input = MultilineTextInput::new(
-                "Added below every message you write",
-                px(SIGNATURE_MIN_HEIGHT),
-                px(SIGNATURE_MAX_HEIGHT),
-                window,
-                cx,
-            );
-            input.set_text(&saved, window, cx);
-            input
-        });
-        let subscription =
-            cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
-                if matches!(event, MultilineInputEvent::Changed) {
-                    Self::save_signature(account_id, input.read(cx).text().to_string(), cx);
-                } else if matches!(event, MultilineInputEvent::Cancelled) {
-                    this.root_focus.focus(window, cx);
-                }
-            });
-        SignatureEditor {
-            input,
-            _subscription: subscription,
-        }
-    }
-
-    fn save_signature(account_id: AccountId, signature: String, cx: &mut App) {
-        Preferences::update(cx, |preferences| {
-            let signatures = &mut preferences.account_signatures;
-            if signature.trim().is_empty() {
-                signatures.remove(&account_id);
-            } else {
-                signatures.insert(account_id, signature.clone());
-            }
-        });
-    }
-
-    pub fn signature_input(&self, account_id: AccountId) -> Option<&Entity<MultilineTextInput>> {
-        self.signatures.get(&account_id).map(|editor| &editor.input)
     }
 
     fn render_status(
@@ -475,8 +499,14 @@ impl SettingsWindow {
         let Some(SyncState::AuthRequired { reason }) = self.sync_states.get(&account_id) else {
             return None;
         };
-        let services = self.sign_ins.get(&account_id)?.services;
-        let button = if needs_google(services, reason) {
+        let sign_in = self.sign_ins.get(&account_id)?;
+        let button = if sign_in.microsoft.is_some() {
+            Button::primary(("account-reconnect", index), "Reconnect Microsoft…").on_click(
+                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.reconnect_microsoft(account_id, window, cx)
+                }),
+            )
+        } else if needs_google(sign_in.services, reason) {
             Button::primary(("account-reconnect", index), "Reconnect Google…").on_click(
                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.reconnect_google(account_id, window, cx)
@@ -497,9 +527,10 @@ impl SettingsWindow {
         )
     }
 
-    fn render_google_line(
-        icon: IconName,
-        text: &'static str,
+    /// One line of what an account connects: a service, or how it signs in.
+    fn render_service_line(
+        icon: impl IntoElement,
+        text: impl IntoElement,
         actions: impl IntoIterator<Item = AnyElement>,
         cx: &App,
     ) -> gpui::Div {
@@ -511,9 +542,130 @@ impl SettingsWindow {
             .gap(px(8.0))
             .text_size(px(TypeScale::XS))
             .text_color(colors.text_2)
-            .child(Icon::new(icon).size(12.0).color(colors.text_3))
+            .child(icon)
             .child(div().flex_1().min_w_0().child(text))
             .children(actions)
+    }
+
+    fn render_microsoft_service(
+        &self,
+        account_id: AccountId,
+        index: usize,
+        service: MicrosoftService,
+        connected: GoogleSignInServices,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let colors = cx.noon().colors;
+        let is_connected = service.is_in(connected);
+        let is_last = is_connected && !(connected.mail && connected.calendar);
+        let (connect_id, connect_label, disconnect_id, disconnect_label) = match service {
+            MicrosoftService::Mail => (
+                "connect-outlook-mail",
+                "Connect Outlook Mail…",
+                "disconnect-mail",
+                "Disconnect Mail…",
+            ),
+            MicrosoftService::Calendar => (
+                "connect-outlook-calendar",
+                "Connect Outlook Calendar…",
+                "disconnect-calendar",
+                "Disconnect Calendar…",
+            ),
+        };
+        let action = if !is_connected {
+            let button = microsoft_button(
+                (connect_id, index),
+                connect_label,
+                ButtonVariant::Outline,
+                ButtonSize::Xs,
+                cx,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.connect_microsoft(account_id, service, window, cx)
+            }));
+            Some((connect_id, button.into_any_element()))
+        } else if !is_last {
+            let button = Button::outline((disconnect_id, index), disconnect_label)
+                .size(ButtonSize::Xs)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let question = AccountQuestion::DisconnectMicrosoft(service);
+                    this.confirming = Some((account_id, question));
+                    cx.notify();
+                }));
+            Some((disconnect_id, button.into_any_element()))
+        } else {
+            None
+        };
+        let (badge, state) = if is_connected {
+            (Badge::new("Connected").tone(BadgeTone::Ok), "connected")
+        } else {
+            (Badge::new("Not connected"), "not-connected")
+        };
+        let text = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(service.product())
+            .child(
+                div()
+                    .debug_selector(move || format!("{}-{state}-{index}", service.product()))
+                    .child(badge),
+            );
+        Self::render_service_line(
+            Icon::new(service.icon()).size(12.0).color(colors.text_3),
+            text,
+            action.map(|(name, button)| {
+                div()
+                    .debug_selector(move || format!("{name}-{index}"))
+                    .child(button)
+                    .into_any_element()
+            }),
+            cx,
+        )
+    }
+
+    /// What Microsoft connects for the account, and how to change it.
+    fn render_microsoft_section(
+        &self,
+        account_id: AccountId,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let connected = self.sign_ins.get(&account_id)?.microsoft?;
+        // A refused sign-in shows the same button above, next to the reason.
+        let is_refused = matches!(
+            self.sync_states.get(&account_id),
+            Some(SyncState::AuthRequired { .. })
+        );
+        let reconnect = (!is_refused).then(|| {
+            div()
+                .debug_selector(move || format!("reconnect-microsoft-{index}"))
+                .child(
+                    Button::outline(("reconnect-microsoft", index), "Reconnect Microsoft…")
+                        .size(ButtonSize::Xs)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.reconnect_microsoft(account_id, window, cx)
+                        })),
+                )
+                .into_any_element()
+        });
+        let colors = cx.noon().colors;
+        Some(
+            div()
+                .debug_selector(move || format!("account-microsoft-{index}"))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(MicrosoftService::ALL.map(|service| {
+                    self.render_microsoft_service(account_id, index, service, connected, cx)
+                }))
+                .child(Self::render_service_line(
+                    microsoft_mark(colors.text_3),
+                    "Signs in with Microsoft",
+                    reconnect,
+                    cx,
+                )),
+        )
     }
 
     /// What Google connects for the account, and how to change it.
@@ -528,6 +680,8 @@ impl SettingsWindow {
             return None;
         }
         let services = sign_in.services;
+        let icon_color = cx.noon().colors.text_3;
+        let line_icon = |icon: IconName| Icon::new(icon).size(12.0).color(icon_color);
         let action = |name: &'static str, button: Button| {
             div()
                 .debug_selector(move || format!("{name}-{index}"))
@@ -618,8 +772,8 @@ impl SettingsWindow {
             action("reconnect-google", button)
         });
         let sign_in = services.uses_google_oauth().then(|| {
-            Self::render_google_line(
-                IconName::Google,
+            Self::render_service_line(
+                line_icon(IconName::Google),
                 if signs_in_only_with_google(services) {
                     "Signs in with Google"
                 } else {
@@ -636,14 +790,14 @@ impl SettingsWindow {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(Self::render_google_line(
-                    GoogleService::Mail.icon(),
+                .child(Self::render_service_line(
+                    line_icon(GoogleService::Mail.icon()),
                     mail_text,
                     mail_action,
                     cx,
                 ))
-                .child(Self::render_google_line(
-                    GoogleService::Calendar.icon(),
+                .child(Self::render_service_line(
+                    line_icon(GoogleService::Calendar.icon()),
                     calendar_text,
                     calendar_action,
                     cx,
@@ -721,6 +875,16 @@ impl SettingsWindow {
                 "Your events stay in Google Calendar. Changes that are not uploaded yet are lost.",
                 "Disconnect Calendar",
             ),
+            AccountQuestion::DisconnectMicrosoft(MicrosoftService::Mail) => (
+                format!("Disconnect Outlook Mail from {email}?"),
+                "Pigeon stops showing and sending its mail. Your messages stay in Outlook.",
+                "Disconnect Mail",
+            ),
+            AccountQuestion::DisconnectMicrosoft(MicrosoftService::Calendar) => (
+                format!("Disconnect Outlook Calendar from {email}?"),
+                "Your events stay in Outlook Calendar. Changes that are not uploaded yet are lost.",
+                "Disconnect Calendar",
+            ),
         };
         div()
             .flex()
@@ -761,58 +925,19 @@ impl SettingsWindow {
                                     AccountQuestion::Disconnect(service) => {
                                         this.disconnect_google(account_id, service, window, cx)
                                     }
+                                    AccountQuestion::DisconnectMicrosoft(service) => {
+                                        this.disconnect_microsoft(account_id, service, window, cx)
+                                    }
                                 }
                             })),
                     ),
             )
     }
 
-    fn render_signature(
-        &self,
-        account_id: AccountId,
-        window: &Window,
-        cx: &App,
-    ) -> Option<gpui::Div> {
-        let input = self.signature_input(account_id)?.clone();
-        let tokens = cx.noon();
-        let colors = tokens.colors;
-        let is_focused = input.focus_handle(cx).is_focused(window);
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(TypeScale::XS))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.text_3)
-                        .child("Signature"),
-                )
-                .child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(Radius::MD))
-                        .border_1()
-                        .border_color(if is_focused {
-                            colors.ring_color
-                        } else {
-                            colors.input
-                        })
-                        .when(is_focused, |el| {
-                            el.bg(colors.surface).shadow(tokens.shadows.ring)
-                        })
-                        .child(input),
-                ),
-        )
-    }
-
     fn render_account_card(
         &self,
         index: usize,
         account: &Account,
-        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.noon().colors;
@@ -865,24 +990,25 @@ impl SettingsWindow {
                 _ => identity,
             })
             .child(self.render_status(account_id, index, cx))
+            .children(self.render_identity(account, index, cx))
             .children(self.render_google_section(account_id, index, cx))
+            .children(self.render_microsoft_section(account_id, index, cx))
             .children(
                 account
                     .settings
                     .mail_enabled
-                    .then(|| self.render_signature(account_id, window, cx))
-                    .flatten(),
+                    .then(|| self.render_account_signature_line(account, index, cx)),
             )
             .into_any_element()
     }
 
-    pub(crate) fn render_accounts(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.noon().colors;
         let cards: Vec<AnyElement> = self
             .accounts
             .iter()
             .enumerate()
-            .map(|(index, account)| self.render_account_card(index, account, window, cx))
+            .map(|(index, account)| self.render_account_card(index, account, cx))
             .collect();
         div()
             .flex()
@@ -1017,6 +1143,14 @@ mod tests {
         let status = account_status(Some(&rejected), &details, now, str::to_string);
         assert_eq!(status.tone, DotKind::Danger);
         assert_eq!(status.text, "Sign-in required: Invalid credentials");
+
+        let expired = SyncState::AuthRequired {
+            reason: "Microsoft OAuth token rejected (invalid_grant)".to_string(),
+        };
+        assert_eq!(
+            text(expired, AccountSyncDetails::default()),
+            "Sign-in required: Microsoft sign-in expired"
+        );
     }
 
     #[test]

@@ -1,0 +1,19 @@
+schema = 1
+id = "API-084"
+type = "interface"
+title = "NoonColors::dark Graphite Ramp"
+description = "The dark values of NoonColors and CalendarColors, the field token for the inside of text fields, and the ThemeColors handed to the sandboxed web view."
+status = "active"
+created_at = 2026-12-25T09:00:00+09:00
+updated_at = 2026-12-25T09:00:00+09:00
+
+[metadata]
+paths = [
+  "crates/noon/src/tokens.rs",
+  "crates/pim-ui/src/theme.rs",
+  "crates/pim-ui/src/webview.rs",
+]
+
+[[relations]]
+to = "REQ-084"
+type = "implements"

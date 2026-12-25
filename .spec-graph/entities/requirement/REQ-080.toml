@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-080"
+type = "requirement"
+title = "Reusable HTML & Plain-Text Signature Templates with Multipart/Alternative Outbound Mail"
+description = "Provide reusable SignatureTemplate entities supporting both plain-text and sanitized HTML signatures, per-account default_new_signature_id and default_reply_signature_id in AccountSettings (preserving legacy single-string signatures), CRUD APIs on MailUiBackend and Preferences, and RFC 2046 multipart/alternative outbound MIME composition with signature_html/html_body and clean plain-text companion generation."
+status = "active"
+created_at = 2026-12-25T02:20:00+09:00
+updated_at = 2026-12-25T02:20:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha feature wave (PHS-009): reusable HTML + plain-text signature templates"
+
+[[relations]]
+to = "ACT-080"
+type = "has_criterion"

@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-113"
+type = "test"
+title = "SqliteMailUiBackend Microsoft Graph Service Modes & Live Reconfigure Tests"
+description = "Behavioral tests verifying Mail+Calendar, Mail-only, and Calendar-only Microsoft Graph account creation, begin_microsoft_sign_in, attaching and disconnecting Mail/Calendar live, rotated refresh_token persistence in CredentialVault, and account removal."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test backend_bridges microsoft"
+paths = [
+  "crates/pim-ui/tests/backend_bridges.rs",
+]
+
+[[relations]]
+to = "ACT-113"
+type = "verifies"
+
+[[relations]]
+to = "API-113"
+type = "verifies"

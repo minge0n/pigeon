@@ -1,0 +1,216 @@
+schema = 1
+id = "TSK-032"
+type = "task"
+title = "First-Tier Native Google REST API (Gmail API v1 + Google Calendar API v3)"
+description = "Implement granular Google OAuth scopes with legacy mail.google.com compatibility, ProviderKind::GoogleApi with SyncCursor::Gmail and zero-duplicate migration, native Gmail REST API v1 client and history.list delta/outbox/search driver, native Google Calendar REST API v3 client and syncToken delta/CRUD/RSVP connector, HTTPS REST verification in verify_google_oauth_account_for_services, and full AccountCoordinator and SqliteMailUiBackend integration across Mail+Calendar, Mail-only, and Calendar-only modes with live reconfigure."
+status = "resolved"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T03:08:00+09:00
+
+[metadata]
+acceptance = [
+  "GoogleOAuthScopes requests granular gmail.modify + gmail.send + gmail.settings.basic + calendar scopes and validates both granular gmail.modify and legacy https://mail.google.com/ tokens without forced re-login.",
+  "ProviderKind::GoogleApi, CollectionKind::GmailLabel, SyncCursor::Gmail, ProviderCapabilities::google_api_default(), and CalendarCapabilities::google_api_default() persist cleanly, and existing Google OAuth accounts auto-upgrade on startup without duplicate messages, threads, calendars, or events.",
+  "GmailApiClient and GmailApiDriver support profile + sendAs identity, labels -> nested Collections with multi-label membership, paginated initial sync & backfill with bounded concurrency and SyncProgress, history.list incremental delta with 404 expired historyId recovery, single-flight 401 token refresh, 429/5xx Retry-After backoff, native outbox mutations (Done, Reopen, Move, Read, Star, Trash, Untrash, Spam, DeleteForever with 403 fallback, Drafts, Send with threadId), and remote search.",
+  "GoogleCalendarClient and GoogleCalendarConnector support calendarList with accessRole read-only enforcement, initial and syncToken delta event sync with 410 Gone recovery, RRULE/override/EXDATE/VALARM/hangoutLink/conferenceData/attendees/cancelled tombstone mapping, native CRUD and recurring edits, and native attendee RSVP PATCH with sendUpdates=all.",
+  "verify_google_oauth_account_for_services probes Gmail API v1 and Google Calendar API v3 directly over HTTPS, and AccountCoordinator + SqliteMailUiBackend drive Mail+Calendar, Mail-only, Calendar-only, and live reconfigure while keeping ImapSmtpCalDav intact.",
+  "Comprehensive mock-server integration tests and full ./scripts/check.sh pass with 0 spec-graph issues, 11/11 doctor checks, and 6/6 public_repo_hygiene.",
+]
+instructions = [
+  "Update GoogleOAuthScopes and scope validation in crates/pim-connector/src/google_cal_oauth.rs for granular REST scopes and legacy mail.google.com compatibility.",
+  "Add ProviderKind::GoogleApi, CollectionKind::GmailLabel, SyncCursor::Gmail, and GoogleApi capabilities in crates/pim-core/src/model.rs, plus store dedup, flag update, and migration helpers in crates/pim-store.",
+  "Implement shared Google REST HTTP transport (single-flight 401 refresh, Retry-After backoff), Gmail API v1 client/driver, and Google Calendar API v3 client/connector in crates/pim-connector/src/google_api/.",
+  "Generalize CoordinatorCalendar to CalendarConnectorPort and wire ProviderKind::GoogleApi into verify.rs, coordinator.rs, and crates/pim-ui/src/sqlite_backend.rs.",
+  "Write mock-server integration tests in crates/pim-connector/tests/google_api_tests.rs and SqliteMailUiBackend tests, run ./scripts/check.sh, record redacted evidence, and resolve TSK-032 and PHS-010.",
+]
+must_not = [
+  "Do not edit crates/noon/ or any GPUI view files in crates/pim-ui/src/ outside sqlite_backend.rs and bridge.rs.",
+  "Do not bump Cargo.toml version away from 0.0.1.",
+  "Do not use spec-graph entity IDs below 090 or edit PHS-009 / TSK-031 files.",
+  "Never steal macOS focus or embed local user paths in code, tests, or evidence.",
+]
+order = 1.0
+qa = [
+  {command = "cargo test -p pim-core --test model_tests && cargo test -p pim-connector --test google_api_tests --test google_cal_oauth_tests --test verify_tests && cargo test -p pim-ui --lib sqlite_backend && cargo test -p pim-ui --test google_sign_in", evidence = ".spec-graph/evidence/TSK-032-google-api-tests.txt", expected = "All native Google REST API, OAuth scope, verification, and SQLite backend tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-032-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor, and 6/6 public_repo_hygiene"},
+]
+references = [
+  "crates/pim-core/src/model.rs",
+  "crates/pim-store/src/writer.rs",
+  "crates/pim-store/src/folder_copies.rs",
+  "crates/pim-store/src/outbox.rs",
+  "crates/pim-connector/src/google_cal_oauth.rs",
+  "crates/pim-connector/src/google_api/mod.rs",
+  "crates/pim-connector/src/google_api/http.rs",
+  "crates/pim-connector/src/google_api/gmail.rs",
+  "crates/pim-connector/src/google_api/gcal.rs",
+  "crates/pim-connector/src/verify.rs",
+  "crates/pim-connector/src/coordinator.rs",
+  "crates/pim-connector/src/driver.rs",
+  "crates/pim-connector/src/store_adapter.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "PHS-010"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-090"
+type = "covers"
+
+[[relations]]
+to = "ACT-090"
+type = "covers"
+
+[[relations]]
+to = "API-090"
+type = "covers"
+
+[[relations]]
+to = "TST-090"
+type = "covers"
+
+[[relations]]
+to = "REQ-091"
+type = "covers"
+
+[[relations]]
+to = "ACT-091"
+type = "covers"
+
+[[relations]]
+to = "API-091"
+type = "covers"
+
+[[relations]]
+to = "TST-091"
+type = "covers"
+
+[[relations]]
+to = "REQ-092"
+type = "covers"
+
+[[relations]]
+to = "ACT-092"
+type = "covers"
+
+[[relations]]
+to = "API-092"
+type = "covers"
+
+[[relations]]
+to = "TST-092"
+type = "covers"
+
+[[relations]]
+to = "REQ-093"
+type = "covers"
+
+[[relations]]
+to = "ACT-093"
+type = "covers"
+
+[[relations]]
+to = "API-093"
+type = "covers"
+
+[[relations]]
+to = "TST-093"
+type = "covers"
+
+[[relations]]
+to = "REQ-094"
+type = "covers"
+
+[[relations]]
+to = "ACT-094"
+type = "covers"
+
+[[relations]]
+to = "API-094"
+type = "covers"
+
+[[relations]]
+to = "TST-094"
+type = "covers"
+
+[[relations]]
+to = "REQ-090"
+type = "delivers"
+
+[[relations]]
+to = "ACT-090"
+type = "delivers"
+
+[[relations]]
+to = "API-090"
+type = "delivers"
+
+[[relations]]
+to = "TST-090"
+type = "delivers"
+
+[[relations]]
+to = "REQ-091"
+type = "delivers"
+
+[[relations]]
+to = "ACT-091"
+type = "delivers"
+
+[[relations]]
+to = "API-091"
+type = "delivers"
+
+[[relations]]
+to = "TST-091"
+type = "delivers"
+
+[[relations]]
+to = "REQ-092"
+type = "delivers"
+
+[[relations]]
+to = "ACT-092"
+type = "delivers"
+
+[[relations]]
+to = "API-092"
+type = "delivers"
+
+[[relations]]
+to = "TST-092"
+type = "delivers"
+
+[[relations]]
+to = "REQ-093"
+type = "delivers"
+
+[[relations]]
+to = "ACT-093"
+type = "delivers"
+
+[[relations]]
+to = "API-093"
+type = "delivers"
+
+[[relations]]
+to = "TST-093"
+type = "delivers"
+
+[[relations]]
+to = "REQ-094"
+type = "delivers"
+
+[[relations]]
+to = "ACT-094"
+type = "delivers"
+
+[[relations]]
+to = "API-094"
+type = "delivers"
+
+[[relations]]
+to = "TST-094"
+type = "delivers"

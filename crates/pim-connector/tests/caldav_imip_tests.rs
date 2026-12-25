@@ -2880,3 +2880,90 @@ async fn an_invitation_that_only_a_read_only_calendar_shows_is_answered_by_mail(
         "the calendar still says NEEDS-ACTION, and cannot be told"
     );
 }
+
+#[tokio::test]
+async fn imip_reply_and_organizer_request_use_send_as_name_not_account_label() {
+    let server = MailServer::start().await;
+    deliver_demo(&server, "first", ItipMethod::Request, 1, "20261220T080000Z");
+    let (_dir, store, account_id) = open_store();
+    let mut account = store.get_account(account_id).unwrap().unwrap();
+    account.display_name = "Work".to_string();
+    account.settings.send_as_name = Some("Mingeon Kim".to_string());
+    store.upsert_account(&account).expect("save identity");
+
+    let client = Client::resume(
+        store.clone(),
+        account_id,
+        imap_config(&server),
+        quiet_config(),
+    );
+    client.sync_ok().await;
+    answer(&client, "Mail first", RsvpStatus::Accepted).expect("accept");
+    client.flush().await;
+
+    let sent = server.sent();
+    assert_eq!(sent.len(), 1);
+    let parsed_reply = parse_mime_message(&sent[0]).expect("parse reply");
+    assert_eq!(parsed_reply.from[0].name.as_deref(), Some("Mingeon Kim"));
+    assert_eq!(parsed_reply.from[0].email, ME);
+    let reply_ics = parsed_reply.calendar_parts[0].raw_ics.replace("\r\n ", "");
+    assert!(
+        reply_ics.contains("CN=Mingeon Kim") || reply_ics.contains("CN=\"Mingeon Kim\""),
+        "{reply_ics}"
+    );
+    assert!(!reply_ics.contains("Work"), "{reply_ics}");
+
+    account.settings.send_as_name = Some(String::new());
+    store.upsert_account(&account).expect("clear send_as_name");
+    answer(&client, "Mail first", RsvpStatus::Tentative).expect("tentative");
+    client.flush().await;
+
+    let sent = server.sent();
+    assert_eq!(sent.len(), 2);
+    let bare_reply = parse_mime_message(&sent[1]).expect("parse bare reply");
+    assert_eq!(bare_reply.from[0].name, None);
+    assert_eq!(bare_reply.from[0].email, ME);
+    let bare_ics = bare_reply.calendar_parts[0].raw_ics.replace("\r\n ", "");
+    assert!(!bare_ics.contains("Work"), "{bare_ics}");
+    assert!(!bare_ics.contains("Mingeon Kim"), "{bare_ics}");
+    client.quit().await;
+
+    let mail2 = MailServer::start().await;
+    let caldav = CalDavServer::start(&ONE_CALENDAR).await;
+    let (_dir2, store2, account_id2) = open_store();
+    let mut org_account = store2.get_account(account_id2).unwrap().unwrap();
+    org_account.display_name = "Work".to_string();
+    org_account.settings.send_as_name = Some("Mingeon Kim".to_string());
+    store2
+        .upsert_account(&org_account)
+        .expect("save organizer identity");
+    let caldav_cfg = caldav
+        .config()
+        .with_display_name(org_account.outbound_sender_name().map(str::to_string));
+    let org_client = Client::resume_with_calendar(
+        store2,
+        account_id2,
+        imap_config(&mail2),
+        Some(caldav_cfg),
+        quiet_config(),
+    );
+    org_client.sync_ok().await;
+
+    let mut draft = standup(first_day(), &[BOB]);
+    draft.self_address = org_account.outbound_email_address();
+    let meeting = Meeting::plan(&org_client, &mail2, &draft);
+    let requests = meeting.mail_sent().await;
+    assert_eq!(requests.len(), 1);
+    let raw_req = mail2.sent();
+    let parsed_req = parse_mime_message(&raw_req[0]).expect("parse request");
+    assert_eq!(parsed_req.from[0].name.as_deref(), Some("Mingeon Kim"));
+    assert_eq!(parsed_req.from[0].email, ME);
+    let req_ics = &requests[0].ics;
+    assert!(
+        req_ics.contains("ORGANIZER;CN=\"Mingeon Kim\":mailto:me@example.com")
+            || req_ics.contains("ORGANIZER;CN=Mingeon Kim:mailto:me@example.com"),
+        "{req_ics}"
+    );
+    assert!(!req_ics.contains("Work"), "{req_ics}");
+    org_client.quit().await;
+}

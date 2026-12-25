@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-130"
+type = "requirement"
+title = "Opportunistic Gmail IMAP IDLE Real-Time Push Wake-Up with Silent REST Fallback"
+description = "Attach an opportunistic read-only IMAP IDLE wake-up channel (imap.gmail.com:993, XOAUTH2, EXAMINE INBOX) to GmailApiDriver while keeping 100% of mailbox data syncing, mutations, and search on Gmail REST API v1. Include https://mail.google.com/ alongside granular Gmail scopes on new mail OAuth flows while keeping gmail.modify-only tokens valid. On unsolicited IDLE events, wake AccountCoordinator immediately to run history.list and relax background polling to a low-frequency safety reconciliation timer. On any IMAP/XOAUTH2/EXAMINE/IDLE failure, silently fall back to adaptive REST history.list polling with zero AuthRequired or SyncState::Error banners."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-037): Opportunistic Gmail IMAP IDLE wake-up + silent REST fallback"
+
+[[relations]]
+to = "ACT-130"
+type = "has_criterion"

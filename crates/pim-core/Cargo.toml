@@ -11,13 +11,15 @@ workspace = true
 
 [dependencies]
 ammonia.workspace = true
+base64.workspace = true
 calcard-next.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+encoding_rs = "0.8"
 html5ever.workspace = true
 lol_html.workspace = true
 mail-builder.workspace = true
-mail-parser.workspace = true
+mail-parser = { workspace = true, features = ["full_encoding"] }
 pulldown-cmark.workspace = true
 rrule.workspace = true
 serde.workspace = true

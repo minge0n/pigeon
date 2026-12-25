@@ -11,11 +11,19 @@ use tokio::time::timeout;
 
 use crate::caldav::CalDavConfig;
 use crate::caldav::client::{CalDavError, CalDavTransport};
-use crate::driver::ConnectorError;
-use crate::google_cal_oauth::{BearerTokenProvider, google_caldav_v2_principal_url};
+use crate::driver::{AccountSyncDriver, CalendarSyncDriver, ConnectorError};
+use crate::google_api::{
+    DEFAULT_GCAL_API_BASE_URL, DEFAULT_GMAIL_API_BASE_URL, GmailApiClient, GmailApiConfig,
+    GoogleApiError, GoogleCalendarApiConfig, GoogleCalendarClient, GoogleHttpConfig,
+};
+use crate::google_cal_oauth::BearerTokenProvider;
 use crate::imap_smtp::{
     ImapAuth, ImapOpenError, ImapSession, ImapSmtpConfig, SmtpAuthOpenError,
     is_smtp_sign_in_rejection, open_authenticated_smtp_connection,
+};
+use crate::microsoft_graph::{
+    MicrosoftGraphCalendarConfig, MicrosoftGraphCalendarConnector, MicrosoftGraphMailConfig,
+    MicrosoftGraphMailDriver,
 };
 
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -280,41 +288,227 @@ pub async fn verify_google_oauth_account_for_services(
     services: GoogleSignInServices,
     timeouts: ProbeTimeouts,
 ) -> Result<ConnectionProbeReport, ConnectionProbeError> {
+    verify_google_oauth_account_for_services_with_endpoints(
+        email,
+        display_name,
+        token_source,
+        services,
+        DEFAULT_GMAIL_API_BASE_URL,
+        DEFAULT_GCAL_API_BASE_URL,
+        timeouts,
+    )
+    .await
+}
+
+pub async fn verify_google_oauth_account_for_services_with_endpoints(
+    _email: &str,
+    _display_name: Option<String>,
+    token_source: Arc<dyn BearerTokenProvider>,
+    services: GoogleSignInServices,
+    gmail_base_url: &str,
+    gcal_base_url: &str,
+    timeouts: ProbeTimeouts,
+) -> Result<ConnectionProbeReport, ConnectionProbeError> {
     if services.is_empty() {
         return Err(ConnectionProbeError {
             service: ProbeService::Imap,
-            endpoint: GMAIL_IMAP_HOST.to_string(),
+            endpoint: format!(
+                "{}/gmail/v1/users/me/profile",
+                gmail_base_url.trim_end_matches('/')
+            ),
             failure: ProbeFailure::UnexpectedReply(
                 "Choose at least Mail or Calendar to connect.".to_string(),
             ),
         });
     }
 
-    let caldav = services.calendar.then(|| {
-        CalDavConfig::dynamic_bearer(
-            google_caldav_v2_principal_url(email),
-            Arc::clone(&token_source),
-        )
-        .with_display_name(display_name.filter(|name| !name.is_empty()))
-    });
+    let step_timeout = timeouts.connect + timeouts.sign_in;
+    let http_config = GoogleHttpConfig {
+        timeout: step_timeout,
+        max_retries: 0,
+        retry_base_delay: Duration::from_millis(100),
+    };
 
-    if !services.mail {
-        let caldav = caldav.expect("calendar is enabled when mail is disabled");
-        let calendar_count = verify_google_caldav_oauth(&caldav, timeouts).await?;
-        return Ok(ConnectionProbeReport {
-            mailbox_count: 0,
-            calendar_count: Some(calendar_count),
+    let mailbox_count = if services.mail {
+        let gmail_endpoint = format!(
+            "{}/gmail/v1/users/me/profile",
+            gmail_base_url.trim_end_matches('/')
+        );
+        let client = GmailApiClient::new(
+            Arc::clone(&token_source),
+            GmailApiConfig::default()
+                .with_base_url(gmail_base_url)
+                .with_http_config(http_config.clone()),
+        )
+        .map_err(|err| ConnectionProbeError {
+            service: ProbeService::Imap,
+            endpoint: gmail_endpoint.clone(),
+            failure: reply_failure(&err),
+        })?;
+        within(step_timeout, async {
+            let _profile = client
+                .get_profile()
+                .await
+                .map_err(google_api_probe_failure)?;
+            let labels = client
+                .list_labels()
+                .await
+                .map_err(google_api_probe_failure)?;
+            Ok(labels.len().max(1))
+        })
+        .await
+        .map_err(|failure| ConnectionProbeError {
+            service: ProbeService::Imap,
+            endpoint: gmail_endpoint,
+            failure,
+        })?
+    } else {
+        0
+    };
+
+    let calendar_count = if services.calendar {
+        let gcal_endpoint = format!(
+            "{}/users/me/calendarList",
+            gcal_base_url.trim_end_matches('/')
+        );
+        let client = GoogleCalendarClient::new(
+            token_source,
+            GoogleCalendarApiConfig::default()
+                .with_base_url(gcal_base_url)
+                .with_http_config(http_config),
+        )
+        .map_err(|err| ConnectionProbeError {
+            service: ProbeService::CalDav,
+            endpoint: gcal_endpoint.clone(),
+            failure: reply_failure(&err),
+        })?;
+        let count = within(step_timeout, async {
+            let calendars = client
+                .list_calendars()
+                .await
+                .map_err(google_api_probe_failure)?;
+            Ok(calendars.len())
+        })
+        .await
+        .map_err(|failure| ConnectionProbeError {
+            service: ProbeService::CalDav,
+            endpoint: gcal_endpoint,
+            failure,
+        })?;
+        Some(count)
+    } else {
+        None
+    };
+
+    Ok(ConnectionProbeReport {
+        mailbox_count,
+        calendar_count,
+    })
+}
+
+fn google_api_probe_failure(err: GoogleApiError) -> ProbeFailure {
+    match err {
+        GoogleApiError::Http { status, .. } => ProbeFailure::HttpStatus(status),
+        GoogleApiError::Connector(connector_err) => reply_failure(&connector_err),
+    }
+}
+
+pub async fn verify_microsoft_graph_account_for_services(
+    email: &str,
+    graph_base_url: &str,
+    token_source: Arc<dyn BearerTokenProvider>,
+    services: GoogleSignInServices,
+    timeouts: ProbeTimeouts,
+) -> Result<ConnectionProbeReport, ConnectionProbeError> {
+    let endpoint = graph_base_url.trim().trim_end_matches('/').to_string();
+    if services.is_empty() {
+        return Err(ConnectionProbeError {
+            service: ProbeService::Imap,
+            endpoint,
+            failure: ProbeFailure::UnexpectedReply(
+                "Choose at least Mail or Calendar to connect.".to_string(),
+            ),
         });
     }
 
-    let imap_smtp = ImapSmtpConfig::standard(email, GMAIL_IMAP_HOST, "smtp.gmail.com");
-    let auth = ImapAuth::dynamic_xoauth2(email, token_source);
-    let connection = AccountConnection {
-        imap_smtp,
-        auth,
-        caldav,
+    let limit = timeouts.connect + timeouts.sign_in;
+    let mailbox_count = if services.mail {
+        let mail_cfg = MicrosoftGraphMailConfig::new(email, Arc::clone(&token_source))
+            .with_base_url(&endpoint);
+        let mut driver =
+            MicrosoftGraphMailDriver::new(mail_cfg).map_err(|err| ConnectionProbeError {
+                service: ProbeService::Imap,
+                endpoint: endpoint.clone(),
+                failure: reply_failure(&err),
+            })?;
+        within(limit, async {
+            let folders = driver
+                .list_collections()
+                .await
+                .map_err(|err| graph_probe_failure(&err))?;
+            Ok(folders.len())
+        })
+        .await
+        .map_err(|failure| ConnectionProbeError {
+            service: ProbeService::Imap,
+            endpoint: endpoint.clone(),
+            failure,
+        })?
+    } else {
+        0
     };
-    verify_imap_smtp_caldav_connection(&connection, timeouts).await
+
+    let calendar_count = if services.calendar {
+        let cal_cfg =
+            MicrosoftGraphCalendarConfig::new(email, token_source).with_base_url(&endpoint);
+        let mut connector =
+            MicrosoftGraphCalendarConnector::new(cal_cfg, pim_core::model::AccountId::new_v7())
+                .map_err(|err| ConnectionProbeError {
+                    service: ProbeService::CalDav,
+                    endpoint: endpoint.clone(),
+                    failure: reply_failure(&err),
+                })?;
+        let count = within(limit, async {
+            let calendars = connector
+                .list_calendars()
+                .await
+                .map_err(|err| graph_probe_failure(&err))?;
+            Ok(calendars.len())
+        })
+        .await
+        .map_err(|failure| ConnectionProbeError {
+            service: ProbeService::CalDav,
+            endpoint: endpoint.clone(),
+            failure,
+        })?;
+        Some(count)
+    } else {
+        None
+    };
+
+    Ok(ConnectionProbeReport {
+        mailbox_count,
+        calendar_count,
+    })
+}
+
+fn graph_probe_failure(err: &ConnectorError) -> ProbeFailure {
+    if err.is_auth_revoked() {
+        return ProbeFailure::SignInRejected {
+            server_reply: Some(tidy_reply(&err.detail())).filter(|text| !text.is_empty()),
+        };
+    }
+    let detail = err.detail();
+    if detail.contains("HTTP 403") {
+        return ProbeFailure::HttpStatus(403);
+    }
+    if detail.contains("HTTP 404") {
+        return ProbeFailure::HttpStatus(404);
+    }
+    if detail.contains("HTTP 429") {
+        return ProbeFailure::HttpStatus(429);
+    }
+    reply_failure(err)
 }
 
 async fn within<T>(
@@ -487,7 +681,28 @@ fn caldav_failure(err: CalDavError) -> ProbeFailure {
     match err {
         CalDavError::Status(status) => ProbeFailure::HttpStatus(status.as_u16()),
         CalDavError::Transport(source) => transport_failure(source.as_ref()),
-        CalDavError::Protocol(_) => ProbeFailure::NoCalendarService,
+        CalDavError::Protocol(connector_err) => {
+            if connector_err.is_auth_revoked() {
+                ProbeFailure::SignInRejected {
+                    server_reply: Some(tidy_reply(&connector_err.detail()))
+                        .filter(|text| !text.is_empty()),
+                }
+            } else {
+                let detail = connector_err.detail();
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("oauth")
+                    || lower.contains("token")
+                    || lower.contains("failed to parse caldav xml")
+                    || lower.contains("invalid utf-8 in propfind xml")
+                    || lower.contains("caldav xml response is not valid utf-8")
+                    || lower.contains("invalid caldav response")
+                {
+                    ProbeFailure::UnexpectedReply(tidy_reply(&detail))
+                } else {
+                    ProbeFailure::NoCalendarService
+                }
+            }
+        }
     }
 }
 

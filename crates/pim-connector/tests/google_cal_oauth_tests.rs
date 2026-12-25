@@ -11,10 +11,11 @@ use pim_connector::caldav::CalDavConfig;
 use pim_connector::caldav::client::{CalDavError, CalDavTransport};
 use pim_connector::driver::ConnectorError;
 use pim_connector::google_cal_oauth::{
-    BearerTokenProvider, GOOGLE_CALENDAR_OAUTH_SCOPE, GOOGLE_MAIL_OAUTH_SCOPE,
+    BearerTokenProvider, GOOGLE_CALENDAR_OAUTH_SCOPE, GOOGLE_GMAIL_MODIFY_SCOPE,
+    GOOGLE_GMAIL_SEND_SCOPE, GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE, GOOGLE_MAIL_OAUTH_SCOPE,
     GoogleOAuthClientConfig, GoogleOAuthScopes, GoogleOAuthTokenSource, fetch_google_userinfo_from,
     google_caldav_v2_principal_url, pkce_s256_challenge, resolve_google_oauth_client_with_dotenv,
-    start_loopback_flow, start_loopback_flow_with_scopes,
+    start_loopback_flow, start_loopback_flow_with_scopes, validate_granted_scopes,
 };
 use pim_connector::imap_smtp::{ImapAuth, ImapSmtpConfig, send_raw_smtp};
 use pim_connector::{
@@ -716,6 +717,9 @@ async fn mail_and_calendar_scope_and_userinfo_endpoint() {
     let parsed = Url::parse(&authorize_url).expect("parse authorize url");
     let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
     let scope = params.get("scope").expect("scope param");
+    assert!(scope.contains(GOOGLE_GMAIL_MODIFY_SCOPE));
+    assert!(scope.contains(GOOGLE_GMAIL_SEND_SCOPE));
+    assert!(scope.contains(GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE));
     assert!(scope.contains(GOOGLE_MAIL_OAUTH_SCOPE));
     assert!(scope.contains(GOOGLE_CALENDAR_OAUTH_SCOPE));
     assert!(scope.contains("openid"));
@@ -1209,9 +1213,9 @@ async fn unified_google_oauth_xoauth2_imap_smtp_caldav_refresh_and_app_password_
 #[tokio::test]
 async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404() {
     let server = MockServer::start().await;
-    let principal_encoded = "/caldav/v2/me%40mingeon.me/user";
-    let principal_decoded = "/caldav/v2/me@mingeon.me/user";
-    let home_decoded = "/caldav/v2/me@mingeon.me/";
+    let principal_encoded = "/caldav/v2/user%40example.com/user";
+    let principal_decoded = "/caldav/v2/user@example.com/user";
+    let home_decoded = "/caldav/v2/user@example.com/";
     let root_hits = Arc::new(AtomicUsize::new(0));
     let root_hits_clone = Arc::clone(&root_hits);
 
@@ -1245,7 +1249,7 @@ async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404
                             r#"<?xml version="1.0" encoding="utf-8"?>
 <D:multistatus xmlns:D="DAV:">
   <D:response>
-    <D:href>/caldav/v2/me@mingeon.me/user</D:href>
+    <D:href>/caldav/v2/user@example.com/user</D:href>
     <D:propstat>
       <D:prop><D:current-user-principal/></D:prop>
       <D:status>HTTP/1.1 404 Not Found</D:status>
@@ -1260,12 +1264,12 @@ async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404
                             r#"<?xml version="1.0" encoding="utf-8"?>
 <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
   <D:response>
-    <D:href>/caldav/v2/me@mingeon.me/user</D:href>
+    <D:href>/caldav/v2/user@example.com/user</D:href>
     <D:propstat>
       <D:prop>
         <C:calendar-home-set>
           <D:href>
-            /caldav/v2/me@mingeon.me/
+            /caldav/v2/user@example.com/
           </D:href>
         </C:calendar-home-set>
       </D:prop>
@@ -1311,7 +1315,7 @@ async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404
                     r#"<?xml version="1.0" encoding="utf-8"?>
 <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:A="http://apple.com/ns/ical/">
   <D:response>
-    <D:href>/caldav/v2/me@mingeon.me/</D:href>
+    <D:href>/caldav/v2/user@example.com/</D:href>
     <D:propstat>
       <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
@@ -1322,7 +1326,7 @@ async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404
     </D:propstat>
   </D:response>
   <D:response>
-    <D:href>/caldav/v2/me@mingeon.me/user</D:href>
+    <D:href>/caldav/v2/user@example.com/user</D:href>
     <D:propstat>
       <D:prop><D:resourcetype><D:principal/></D:resourcetype></D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
@@ -1333,14 +1337,14 @@ async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404
     </D:propstat>
   </D:response>
   <D:response>
-    <D:href>/caldav/v2/me@mingeon.me/outbox/</D:href>
+    <D:href>/caldav/v2/user@example.com/outbox/</D:href>
     <D:propstat>
       <D:prop><D:resourcetype><D:collection/><C:schedule-outbox/></D:resourcetype></D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
   </D:response>
   <D:response>
-    <D:href>/caldav/v2/me@mingeon.me/events/</D:href>
+    <D:href>/caldav/v2/user@example.com/events/</D:href>
     <D:propstat>
       <D:prop>
         <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
@@ -1399,7 +1403,7 @@ async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404
     assert_eq!(calendars.len(), 2);
     assert_eq!(
         calendars[0].collection.href,
-        "/caldav/v2/me@mingeon.me/events/"
+        "/caldav/v2/user@example.com/events/"
     );
     assert!(calendars[0].is_writable);
     assert_eq!(
@@ -1417,9 +1421,9 @@ async fn google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404
 #[tokio::test]
 async fn google_caldav_v2_falls_back_to_events_collection_when_home_propfind_returns_404() {
     let server = MockServer::start().await;
-    let principal_encoded = "/caldav/v2/me%40mingeon.me/user";
-    let home_decoded = "/caldav/v2/me@mingeon.me/";
-    let events_decoded = "/caldav/v2/me@mingeon.me/events/";
+    let principal_encoded = "/caldav/v2/user%40example.com/user";
+    let home_decoded = "/caldav/v2/user@example.com/";
+    let events_decoded = "/caldav/v2/user@example.com/events/";
 
     Mock::given(method("PROPFIND"))
         .and(path(principal_encoded))
@@ -1427,19 +1431,19 @@ async fn google_caldav_v2_falls_back_to_events_collection_when_home_propfind_ret
             ResponseTemplate::new(207)
                 .insert_header("content-type", "application/xml; charset=utf-8")
                 .set_body_string(google_principal_xml(
-                    "/caldav/v2/me@mingeon.me/user",
+                    "/caldav/v2/user@example.com/user",
                     home_decoded,
                 )),
         )
         .mount(&server)
         .await;
     Mock::given(method("PROPFIND"))
-        .and(path("/caldav/v2/me@mingeon.me/user"))
+        .and(path("/caldav/v2/user@example.com/user"))
         .respond_with(
             ResponseTemplate::new(207)
                 .insert_header("content-type", "application/xml; charset=utf-8")
                 .set_body_string(google_principal_xml(
-                    "/caldav/v2/me@mingeon.me/user",
+                    "/caldav/v2/user@example.com/user",
                     home_decoded,
                 )),
         )
@@ -1651,10 +1655,177 @@ fn google_oauth_scopes_map_all_service_combinations() {
     );
 
     let mail_only = GoogleOAuthScopes::MailOnly.as_scope_param();
+    assert!(mail_only.contains(GOOGLE_GMAIL_MODIFY_SCOPE));
+    assert!(mail_only.contains(GOOGLE_GMAIL_SEND_SCOPE));
+    assert!(mail_only.contains(GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE));
     assert!(mail_only.contains(GOOGLE_MAIL_OAUTH_SCOPE));
     assert!(!mail_only.contains(GOOGLE_CALENDAR_OAUTH_SCOPE));
 
     let cal_only = GoogleOAuthScopes::CalendarOnly.as_scope_param();
     assert!(cal_only.contains(GOOGLE_CALENDAR_OAUTH_SCOPE));
+    assert!(!cal_only.contains(GOOGLE_GMAIL_MODIFY_SCOPE));
     assert!(!cal_only.contains(GOOGLE_MAIL_OAUTH_SCOPE));
+
+    assert!(
+        validate_granted_scopes(
+            GoogleOAuthScopes::MailAndCalendar,
+            Some("https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.settings.basic https://www.googleapis.com/auth/calendar openid email profile"),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_granted_scopes(
+            GoogleOAuthScopes::MailAndCalendar,
+            Some("https://mail.google.com/ https://www.googleapis.com/auth/calendar openid email profile"),
+        )
+        .is_ok(),
+        "legacy v0.0.1 mail.google.com tokens must remain valid without forced re-login"
+    );
+    assert!(
+        validate_granted_scopes(
+            GoogleOAuthScopes::MailOnly,
+            Some("https://mail.google.com/ openid email"),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_granted_scopes(
+            GoogleOAuthScopes::MailOnly,
+            Some("https://www.googleapis.com/auth/gmail.modify openid email"),
+        )
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn google_oauth_rejects_partial_consent_when_required_scope_is_unchecked() {
+    for (granted_scope, expected_missing) in [
+        ("https://mail.google.com/ openid email", "Google Calendar"),
+        (
+            "https://www.googleapis.com/auth/calendar openid email",
+            "Gmail",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "ya29.partial",
+                "expires_in": 3600,
+                "refresh_token": "1//partial-refresh",
+                "scope": granted_scope,
+                "token_type": "Bearer"
+            })))
+            .mount(&server)
+            .await;
+
+        let mut config = GoogleOAuthClientConfig::new("test-client", Some("secret".to_string()));
+        config.token_endpoint = format!("{}/token", server.uri());
+        let (authorize_url, pending) = start_loopback_flow_with_scopes(
+            config,
+            Some("user@example.com"),
+            GoogleOAuthScopes::MailAndCalendar,
+        )
+        .await
+        .expect("start loopback flow");
+        let parsed = Url::parse(&authorize_url).expect("parse auth url");
+        let state = parsed
+            .query_pairs()
+            .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+            .expect("state");
+        let redirect_uri = pending.redirect_uri().to_string();
+
+        let callback_task = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let _ = client
+                .get(format!("{redirect_uri}?code=test-code&state={state}"))
+                .send()
+                .await;
+        });
+
+        let err = pending
+            .wait_and_exchange(CancellationToken::new(), Duration::from_secs(5))
+            .await
+            .expect_err("partial consent must fail");
+        let _ = callback_task.await;
+        assert!(
+            matches!(err, ConnectorError::AuthRevoked(_)),
+            "expected AuthRevoked, got: {err:?}"
+        );
+        assert!(
+            err.detail().contains(expected_missing),
+            "expected error mentioning {expected_missing}, got: {}",
+            err.detail()
+        );
+    }
+}
+
+#[tokio::test]
+async fn caldav_protocol_auth_and_xml_errors_map_to_truthful_probe_failures() {
+    use pim_connector::caldav::CalDavConfig;
+    use pim_connector::{ProbeFailure, ProbeTimeouts, verify_google_caldav_oauth};
+
+    struct RevokedTokenSource;
+    #[async_trait::async_trait]
+    impl BearerTokenProvider for RevokedTokenSource {
+        async fn bearer_token(&self) -> Result<zeroize::Zeroizing<String>, ConnectorError> {
+            Err(ConnectorError::AuthRevoked(
+                "invalid_grant: token expired or revoked".to_string(),
+            ))
+        }
+        async fn invalidate_and_refresh(
+            &self,
+        ) -> Result<zeroize::Zeroizing<String>, ConnectorError> {
+            self.bearer_token().await
+        }
+    }
+
+    let revoked_cfg = CalDavConfig::dynamic_bearer(
+        "http://127.0.0.1:9/caldav/v2/user%40example.com/user",
+        Arc::new(RevokedTokenSource),
+    );
+    let err = verify_google_caldav_oauth(&revoked_cfg, ProbeTimeouts::default())
+        .await
+        .expect_err("revoked oauth token must fail");
+    assert!(
+        matches!(err.failure, ProbeFailure::SignInRejected { .. }),
+        "expected SignInRejected, got: {:?}",
+        err.failure
+    );
+
+    let bad_xml_server = MockServer::start().await;
+    Mock::given(method("PROPFIND"))
+        .and(path("/caldav/v2/user@example.com/user"))
+        .respond_with(
+            ResponseTemplate::new(207)
+                .insert_header("content-type", "application/xml")
+                .set_body_string("<not-valid-xml"),
+        )
+        .mount(&bad_xml_server)
+        .await;
+    struct ValidTokenSource;
+    #[async_trait::async_trait]
+    impl BearerTokenProvider for ValidTokenSource {
+        async fn bearer_token(&self) -> Result<zeroize::Zeroizing<String>, ConnectorError> {
+            Ok(zeroize::Zeroizing::new("ya29.valid".to_string()))
+        }
+        async fn invalidate_and_refresh(
+            &self,
+        ) -> Result<zeroize::Zeroizing<String>, ConnectorError> {
+            self.bearer_token().await
+        }
+    }
+
+    let xml_cfg = CalDavConfig::dynamic_bearer(
+        format!("{}/caldav/v2/user%40example.com/user", bad_xml_server.uri()),
+        Arc::new(ValidTokenSource),
+    );
+    let xml_err = verify_google_caldav_oauth(&xml_cfg, ProbeTimeouts::default())
+        .await
+        .expect_err("malformed XML must fail");
+    assert!(
+        matches!(xml_err.failure, ProbeFailure::UnexpectedReply(_)),
+        "expected UnexpectedReply for XML parse error, got: {:?}",
+        xml_err.failure
+    );
 }

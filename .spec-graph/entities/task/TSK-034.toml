@@ -1,0 +1,108 @@
+schema = 1
+id = "TSK-034"
+type = "task"
+title = "Sign in with Microsoft Onboarding & Settings -> Accounts UI (Frontend)"
+description = "Wire Sign in with Microsoft buttons, Mail/Calendar service toggles, and Settings -> Accounts Microsoft controls in GPUI on top of TSK-033's MailUiBackend Microsoft OAuth APIs."
+status = "resolved"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T23:00:00+09:00
+
+[metadata]
+acceptance = [
+  "Onboarding and Add Account open Sign in with Microsoft for personal Microsoft addresses, for custom domains that DNS places on Exchange Online, and for a Microsoft choice in Change provider, when microsoft_sign_in_configured() is true. Mail and Calendar tiles are both chosen at first, and one always stays chosen.",
+  "Work and custom domains keep Use IMAP / App Password instead as a second way. A build without a Microsoft client explains that and offers manual servers.",
+  "The browser sign-in can be cancelled, which closes the loopback listener, and a refused sign-in shows a banner and saves nothing.",
+  "Settings -> Accounts shows Outlook Mail and Outlook Calendar as Connected or Not connected and supports Reconnect Microsoft, Connect, and Disconnect after a question, but never disconnects the last service.",
+  "Headless GPUI tests and Noon House Rules lint gates pass cleanly.",
+]
+instructions = [
+  "Add crates/pim-ui/src/microsoft_sign_in.rs beside google_sign_in.rs, and wire it into account_setup.rs and account_settings.rs through the MailUiBackend Microsoft OAuth methods.",
+  "Draw the four-pane Microsoft mark from GPUI quads, so crates/noon stays unchanged.",
+  "Add headless GPUI tests in crates/pim-ui/tests/microsoft_sign_in_ui.rs that drive SqliteMailUiBackend, and run ./scripts/check.sh.",
+]
+must_not = [
+  "Do not violate Noon House Rules.",
+  "Never steal macOS focus during QA.",
+  "Do not edit crates/noon, crates/gpui-mail or the view files that TSK-036 changes in parallel.",
+]
+order = 2.0
+qa = [
+  {command = "cargo test -p pim-ui --test microsoft_sign_in_ui --test google_sign_in --test app_windows", evidence = ".spec-graph/evidence/TSK-034-ui-tests.txt", expected = "All Microsoft, Google and onboarding UI tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-034-check.txt", expected = "Full workspace gate passes"},
+  {command = "cargo test -p pim-updater --test public_repo_hygiene", evidence = ".spec-graph/evidence/TSK-034-public-repo-hygiene.txt", expected = "6/6 hygiene tests pass"},
+]
+references = [
+  "crates/pim-ui/src/microsoft_sign_in.rs",
+  "crates/pim-ui/src/account_setup.rs",
+  "crates/pim-ui/src/account_settings.rs",
+  "crates/pim-ui/src/lib.rs",
+  "crates/pim-ui/tests/microsoft_sign_in_ui.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-114"
+type = "covers"
+
+[[relations]]
+to = "ACT-114"
+type = "covers"
+
+[[relations]]
+to = "API-114"
+type = "covers"
+
+[[relations]]
+to = "TST-114"
+type = "covers"
+
+[[relations]]
+to = "REQ-115"
+type = "covers"
+
+[[relations]]
+to = "ACT-115"
+type = "covers"
+
+[[relations]]
+to = "API-115"
+type = "covers"
+
+[[relations]]
+to = "TST-115"
+type = "covers"
+
+[[relations]]
+to = "REQ-114"
+type = "delivers"
+
+[[relations]]
+to = "ACT-114"
+type = "delivers"
+
+[[relations]]
+to = "API-114"
+type = "delivers"
+
+[[relations]]
+to = "TST-114"
+type = "delivers"
+
+[[relations]]
+to = "REQ-115"
+type = "delivers"
+
+[[relations]]
+to = "ACT-115"
+type = "delivers"
+
+[[relations]]
+to = "API-115"
+type = "delivers"
+
+[[relations]]
+to = "TST-115"
+type = "delivers"

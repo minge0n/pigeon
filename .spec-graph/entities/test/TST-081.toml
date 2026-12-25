@@ -1,0 +1,25 @@
+schema = 1
+id = "TST-081"
+type = "test"
+title = "Tests for Google Calendar RSVP HTML, Mini-Calendar Indicators & Round-4 Fable Closures"
+description = "Tests covering realistic Google Calendar RSVP HTML parsing/fallback/OriginalHtml/invite correlation, MailUiBackend::calendar_day_indicators with recurring/multi-day/hidden calendars, BlobStore cleanup on delete_account and delete_account_mail, CalDavError::Protocol classification, and Google OAuth partial-scope rejection."
+status = "active"
+created_at = 2026-12-25T02:20:00+09:00
+updated_at = 2026-12-25T02:20:00+09:00
+
+[metadata]
+command = "cargo test -p pim-core --test email_ast_tests && cargo test -p pim-store --test mail_and_cal_queries && cargo test -p pim-connector --test google_cal_oauth_tests && cargo test -p pim-ui --test calendar_backends"
+paths = [
+  "crates/pim-core/tests/email_ast_tests.rs",
+  "crates/pim-store/tests/mail_and_cal_queries.rs",
+  "crates/pim-connector/tests/google_cal_oauth_tests.rs",
+  "crates/pim-ui/tests/calendar_backends.rs",
+]
+
+[[relations]]
+to = "ACT-081"
+type = "verifies"
+
+[[relations]]
+to = "API-081"
+type = "verifies"

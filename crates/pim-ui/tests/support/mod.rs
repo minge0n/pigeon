@@ -26,8 +26,15 @@ use pim_store::{
 use pim_ui::notifications::{
     DesktopNotification, NotificationHost, NotificationManager, NotificationSink,
 };
-use pim_ui::{LaunchOptions, MailUiBackend, PigeonWorkspace, SqliteMailUiBackend, TokioRuntime};
+use pim_ui::{
+    LaunchOptions, MailUiBackend, NotificationStyle, PigeonWorkspace, Preferences,
+    SqliteMailUiBackend, TokioRuntime,
+};
 use tempfile::TempDir;
+
+mod windows;
+#[allow(unused_imports, reason = "not every test target opens a second window")]
+pub use windows::*;
 
 pub struct Mailbox {
     pub store: PimStore,
@@ -387,12 +394,16 @@ impl NotificationSink for DesktopRecorder {
     }
 }
 
+/// Notifications go to Notification Center, which the recorder stands in for.
 pub fn start_notifications(
     backend: Arc<dyn MailUiBackend>,
     cx: &mut TestAppContext,
 ) -> Arc<DesktopRecorder> {
     let desktop = Arc::new(DesktopRecorder::default());
     cx.update(|cx| {
+        Preferences::update(cx, |preferences| {
+            preferences.notification_style = NotificationStyle::NotificationCenter
+        });
         NotificationHost::configure(desktop.clone(), cx);
         NotificationManager::start(backend, cx);
     });

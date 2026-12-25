@@ -43,6 +43,8 @@ fn hello() -> &'static str {
         in_reply_to: None,
         references: Vec::new(),
         markdown_body: markdown.to_string(),
+        html_body: None,
+        signature_html: None,
         quoted_context: None,
         inline_resources: Vec::new(),
         attachments: Vec::new(),
@@ -162,6 +164,8 @@ fn compiles_reply_with_references_chain_and_collapsed_quote_context() {
         in_reply_to,
         references,
         markdown_body: "확인했습니다. 내일 반영하겠습니다.".to_string(),
+        html_body: None,
+        signature_html: None,
         quoted_context: Some(QuotedReplyContext {
             sender: alice,
             sent_at: Some(fixed_time()),
@@ -214,6 +218,8 @@ fn compiles_cid_related_and_mixed_multipart_with_nfc_normalized_attachment_filen
         in_reply_to: None,
         references: Vec::new(),
         markdown_body: "See diagram:\n\n![Architecture](cid:diagram-1@gpui-mail)".to_string(),
+        html_body: None,
+        signature_html: None,
         quoted_context: None,
         inline_resources: vec![OutgoingInlineResource {
             content_id: "diagram-1@gpui-mail".to_string(),
@@ -259,6 +265,8 @@ fn strips_unsafe_javascript_links_from_compiled_markdown_html() {
         in_reply_to: None,
         references: Vec::new(),
         markdown_body: "[Click](javascript:alert(1)) and [Safe](https://example.com)".to_string(),
+        html_body: None,
+        signature_html: None,
         quoted_context: None,
         inline_resources: Vec::new(),
         attachments: Vec::new(),
@@ -267,4 +275,63 @@ fn strips_unsafe_javascript_links_from_compiled_markdown_html() {
 
     assert!(!compiled.text_html.contains("javascript:"));
     assert!(compiled.text_html.contains("https://example.com"));
+}
+
+#[test]
+fn compiles_html_signature_as_multipart_alternative_with_stripped_plain_text_and_xss_removal() {
+    let sig_html = r#"
+        <table><tr><td>
+            <strong style="color:#111827">Mingeon Kim</strong><br>
+            <a href="https://example.com" onclick="alert(1)">Acme Engineering</a>
+            <script>steal()</script>
+        </td></tr></table>
+    "#;
+    let compiled = compile_markdown_to_mime(&MarkdownComposeRequest {
+        mode: ComposeMode::New,
+        message_id: Some("<html-sig@gpui-mail.acme.dev>".to_string()),
+        from: EmailAddress::new(Some("Mingeon Kim"), "user@example.com"),
+        to: vec![EmailAddress::new(Some("Alice"), "alice@example.com")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        subject: "HTML Signature".to_string(),
+        date: Some(fixed_time()),
+        in_reply_to: None,
+        references: Vec::new(),
+        markdown_body: "See attached notes.".to_string(),
+        html_body: None,
+        signature_html: Some(sig_html.to_string()),
+        quoted_context: None,
+        inline_resources: Vec::new(),
+        attachments: vec![OutgoingAttachment {
+            filename: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            bytes: b"hello".to_vec(),
+        }],
+    })
+    .expect("compile html signature email");
+
+    let raw_str = String::from_utf8_lossy(&compiled.raw_rfc5322);
+    assert!(raw_str.contains("multipart/mixed"));
+    assert!(raw_str.contains("multipart/alternative"));
+
+    let parsed = parse_mime_message(&compiled.raw_rfc5322).expect("parse mime");
+    let plain = parsed
+        .text_plain
+        .as_deref()
+        .expect("text/plain part")
+        .replace("\r\n", "\n");
+    assert!(plain.contains("See attached notes."), "{plain}");
+    assert!(plain.contains("-- \nMingeon Kim"), "{plain}");
+    assert!(plain.contains("Acme Engineering"), "{plain}");
+    assert!(!plain.contains("<table"), "{plain}");
+    assert!(!plain.contains("steal()"), "{plain}");
+
+    let html = parsed.text_html.as_deref().expect("text/html part");
+    assert!(html.contains("pigeon-signature"), "{html}");
+    assert!(html.contains("<table"), "{html}");
+    assert!(html.contains("Mingeon Kim"), "{html}");
+    assert!(html.contains("https://example.com"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    assert!(!html.contains("onclick"), "{html}");
 }

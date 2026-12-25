@@ -1,0 +1,1512 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use chrono::{TimeZone, Utc};
+use pim_connector::cal_store_adapter::PimStoreCalendarAdapter;
+use pim_connector::coordinator::{
+    AccountCoordinator, CoordinatorCalendar, CoordinatorConfig, CoordinatorConnection,
+};
+use pim_connector::driver::{ConnectorError, RemoteSearchQuery};
+use pim_connector::google_cal_oauth::BearerTokenProvider;
+use pim_connector::microsoft_graph::oauth::pkce_s256_challenge;
+use pim_connector::microsoft_graph::{
+    MicrosoftGraphCalendarConfig, MicrosoftGraphCalendarConnector, MicrosoftGraphMailConfig,
+    MicrosoftGraphMailDriver, MicrosoftOAuthClientConfig, MicrosoftOAuthScopes,
+    MicrosoftOAuthTokenSource, fetch_microsoft_userinfo_from, start_microsoft_loopback_flow,
+};
+use pim_connector::store_adapter::PimStoreMailAdapter;
+use pim_core::markdown_mime::{ComposeMode, MarkdownComposeRequest, compile_markdown_to_mime};
+use pim_core::model::{
+    Account, AccountId, AccountSettings, CalendarCapabilities, CalendarEvent, DirtyEvent,
+    EmailAddress, EventId, EventStatus, InboxFilterMode, ProviderCapabilities, ProviderKind,
+    RecurrenceScope, RsvpStatus, SyncCursor, SyncState, SystemRole,
+};
+use pim_core::recurrence::{EventSeries, OccurrenceWindow};
+use pim_store::{
+    CalendarRangeQuery, CalendarRsvpRequest, CalendarSeriesKey, DraftSaveRequest,
+    MemoryCredentialVault, PimStore, SendHoldRequest, StoreConfig, StoreError, ThreadListQuery,
+    parse_search_query,
+};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
+use url::{Url, form_urlencoded};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use zeroize::Zeroizing;
+
+struct StaticTokenProvider(String);
+
+#[async_trait]
+impl BearerTokenProvider for StaticTokenProvider {
+    async fn bearer_token(&self) -> Result<Zeroizing<String>, ConnectorError> {
+        Ok(Zeroizing::new(self.0.clone()))
+    }
+
+    async fn invalidate_and_refresh(&self) -> Result<Zeroizing<String>, ConnectorError> {
+        Ok(Zeroizing::new(self.0.clone()))
+    }
+}
+
+struct RotatingMockTokenProvider {
+    tokens: Mutex<Vec<String>>,
+}
+
+impl RotatingMockTokenProvider {
+    fn new(tokens: Vec<&str>) -> Self {
+        Self {
+            tokens: Mutex::new(tokens.into_iter().rev().map(str::to_string).collect()),
+        }
+    }
+}
+
+#[async_trait]
+impl BearerTokenProvider for RotatingMockTokenProvider {
+    async fn bearer_token(&self) -> Result<Zeroizing<String>, ConnectorError> {
+        let guard = self.tokens.lock().expect("token lock");
+        Ok(Zeroizing::new(
+            guard
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "expired".to_string()),
+        ))
+    }
+
+    async fn invalidate_and_refresh(&self) -> Result<Zeroizing<String>, ConnectorError> {
+        let mut guard = self.tokens.lock().expect("token lock");
+        if guard.len() > 1 {
+            guard.pop();
+        }
+        Ok(Zeroizing::new(
+            guard
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "refreshed".to_string()),
+        ))
+    }
+}
+
+async fn send_raw_http_get(addr: &str, target: &str) -> String {
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect loopback callback");
+    let req = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write callback request");
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp).await;
+    String::from_utf8_lossy(&resp).to_string()
+}
+
+fn open_test_store() -> (TempDir, PimStore) {
+    let dir = TempDir::new().expect("tempdir");
+    let store = PimStore::open(
+        StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+        Arc::new(MemoryCredentialVault::new()),
+    )
+    .expect("open store");
+    (dir, store)
+}
+
+fn microsoft_account(email: &str, display_name: &str, send_as: Option<&str>) -> Account {
+    Account {
+        id: AccountId::new_v7(),
+        provider: ProviderKind::MicrosoftGraph,
+        primary_email: email.to_string(),
+        display_name: display_name.to_string(),
+        accent_color_hex: 0x0078D4,
+        mail_sync_cursor: SyncCursor::None,
+        mail_capabilities: ProviderCapabilities::microsoft_graph_default(),
+        cal_capabilities: CalendarCapabilities::microsoft_graph_default(),
+        settings: AccountSettings {
+            send_as_name: send_as.map(str::to_string),
+            ..AccountSettings::default()
+        },
+        created_at: Utc::now(),
+    }
+}
+
+async fn wait_for_idle(dirty_rx: &async_channel::Receiver<DirtyEvent>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for SyncState::Idle"
+        );
+        let event = tokio::time::timeout(remaining, dirty_rx.recv())
+            .await
+            .expect("dirty recv timeout")
+            .expect("dirty channel open");
+        if matches!(
+            event,
+            DirtyEvent::SyncStatusChanged {
+                state: SyncState::Idle,
+                ..
+            }
+        ) {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_dual_stack_localhost_pkce_state_first_and_refresh_rotation() {
+    let server = MockServer::start().await;
+
+    let captured_exchange_body = Arc::new(Mutex::new(String::new()));
+    let captured_exchange_clone = Arc::clone(&captured_exchange_body);
+    let captured_refresh_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_refresh_clone = Arc::clone(&captured_refresh_bodies);
+
+    struct TokenResponder {
+        exchange_body: Arc<Mutex<String>>,
+        refresh_bodies: Arc<Mutex<Vec<String>>>,
+    }
+    impl Respond for TokenResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body = String::from_utf8_lossy(&request.body).to_string();
+            let params: HashMap<String, String> = form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .collect();
+            match params.get("grant_type").map(String::as_str) {
+                Some("authorization_code") => {
+                    *self.exchange_body.lock().expect("lock") = body;
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "token_type": "Bearer",
+                        "scope": "openid profile email offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite",
+                        "expires_in": 3600,
+                        "access_token": "ms-access-v1",
+                        "refresh_token": "ms-refresh-v1"
+                    }))
+                }
+                Some("refresh_token") => {
+                    let mut refreshes = self.refresh_bodies.lock().expect("lock");
+                    refreshes.push(body);
+                    let next_ver = refreshes.len() + 1;
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "access_token": format!("ms-access-v{next_ver}"),
+                        "refresh_token": format!("ms-refresh-v{next_ver}")
+                    }))
+                }
+                _ => ResponseTemplate::new(400),
+            }
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/common/oauth2/v2.0/token"))
+        .respond_with(TokenResponder {
+            exchange_body: captured_exchange_clone,
+            refresh_bodies: captured_refresh_clone,
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me"))
+        .and(header("authorization", "Bearer ms-access-v1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "displayName": "Alex Park",
+            "mail": null,
+            "userPrincipalName": "alex@contoso.example"
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = MicrosoftOAuthClientConfig::new("ms-public-client-id", None);
+    cfg.auth_endpoint = format!("{}/common/oauth2/v2.0/authorize", server.uri());
+    cfg.token_endpoint = format!("{}/common/oauth2/v2.0/token", server.uri());
+    cfg.graph_base_url = format!("{}/v1.0", server.uri());
+
+    let (auth_url, flow) = start_microsoft_loopback_flow(
+        cfg.clone(),
+        Some("alex@contoso.example"),
+        MicrosoftOAuthScopes::MailAndCalendar,
+    )
+    .await
+    .expect("start loopback flow");
+
+    let port = flow.port();
+    assert_eq!(flow.redirect_uri(), format!("http://localhost:{port}"));
+
+    let parsed_auth = Url::parse(&auth_url).expect("parse auth url");
+    let auth_params: HashMap<String, String> = parsed_auth.query_pairs().into_owned().collect();
+    assert_eq!(
+        auth_params.get("redirect_uri").map(String::as_str),
+        Some(flow.redirect_uri())
+    );
+    assert_eq!(
+        auth_params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    assert_eq!(
+        auth_params.get("login_hint").map(String::as_str),
+        Some("alex@contoso.example")
+    );
+    let expected_challenge = auth_params
+        .get("code_challenge")
+        .cloned()
+        .expect("code_challenge");
+    let expected_state = auth_params.get("state").cloned().expect("state");
+
+    let has_ipv6 = flow.has_ipv6_listener();
+    let cancel = CancellationToken::new();
+    let exchange_task =
+        tokio::spawn(async move { flow.wait_and_exchange(cancel, Duration::from_secs(5)).await });
+
+    // State must be validated before checking ?error=... so forged callbacks cannot abort sign-in.
+    let bad_state_resp = send_raw_http_get(
+        &format!("127.0.0.1:{port}"),
+        "/?error=access_denied&state=wrong-state",
+    )
+    .await;
+    assert!(bad_state_resp.starts_with("HTTP/1.1 400"));
+
+    // Deliver the real callback over IPv6 ::1 when available (matching macOS Safari/Chrome behavior).
+    let callback_addr = if has_ipv6 {
+        format!("[::1]:{port}")
+    } else {
+        format!("127.0.0.1:{port}")
+    };
+    let ok_resp = send_raw_http_get(
+        &callback_addr,
+        &format!("/?code=ms-auth-code-123&state={expected_state}"),
+    )
+    .await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200"));
+
+    let tokens = exchange_task
+        .await
+        .expect("join")
+        .expect("exchange succeeds");
+    assert_eq!(tokens.access_token.as_str(), "ms-access-v1");
+    assert_eq!(tokens.refresh_token.as_str(), "ms-refresh-v1");
+
+    let exchange_params: HashMap<String, String> =
+        form_urlencoded::parse(captured_exchange_body.lock().expect("lock").as_bytes())
+            .into_owned()
+            .collect();
+    assert!(!exchange_params.contains_key("client_secret"));
+    assert_eq!(
+        pkce_s256_challenge(exchange_params.get("code_verifier").expect("code_verifier")),
+        expected_challenge
+    );
+
+    let userinfo = fetch_microsoft_userinfo_from(&cfg.graph_base_url, &tokens.access_token)
+        .await
+        .expect("fetch /me");
+    assert_eq!(userinfo.email, "alex@contoso.example");
+    assert_eq!(userinfo.display_name.as_deref(), Some("Alex Park"));
+
+    // Verify rotated refresh_token is stored and used on subsequent refreshes.
+    let persisted_rotations = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rotations_clone = Arc::clone(&persisted_rotations);
+    let source =
+        MicrosoftOAuthTokenSource::new(cfg.clone(), tokens.refresh_token.as_str(), None, None)
+            .expect("token source")
+            .with_refresh_callback(Arc::new(move |updated| {
+                rotations_clone
+                    .lock()
+                    .expect("lock")
+                    .push(updated.refresh_token.to_string());
+            }));
+
+    let first_refreshed = source.bearer_token().await.expect("first refresh");
+    assert_eq!(first_refreshed.as_str(), "ms-access-v2");
+    assert_eq!(
+        source.current_refresh_token().await.as_str(),
+        "ms-refresh-v2"
+    );
+
+    let second_refreshed = source
+        .invalidate_and_refresh()
+        .await
+        .expect("second refresh");
+    assert_eq!(second_refreshed.as_str(), "ms-access-v3");
+    assert_eq!(
+        source.current_refresh_token().await.as_str(),
+        "ms-refresh-v3"
+    );
+    assert_eq!(
+        persisted_rotations.lock().expect("lock").as_slice(),
+        &["ms-refresh-v2".to_string(), "ms-refresh-v3".to_string()]
+    );
+
+    {
+        let refresh_bodies = captured_refresh_bodies.lock().expect("lock");
+        let second_params: HashMap<String, String> =
+            form_urlencoded::parse(refresh_bodies[1].as_bytes())
+                .into_owned()
+                .collect();
+        assert_eq!(
+            second_params.get("refresh_token").map(String::as_str),
+            Some("ms-refresh-v2")
+        );
+    }
+
+    // Also verify IPv4 127.0.0.1 callback works directly on a second flow.
+    let (auth_url_v4, flow_v4) =
+        start_microsoft_loopback_flow(cfg, None, MicrosoftOAuthScopes::MailOnly)
+            .await
+            .expect("start v4 flow");
+    let port_v4 = flow_v4.port();
+    let state_v4 = Url::parse(&auth_url_v4)
+        .expect("parse")
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.to_string())
+        .expect("state");
+    let cancel_v4 = CancellationToken::new();
+    let task_v4 = tokio::spawn(async move {
+        flow_v4
+            .wait_and_exchange(cancel_v4, Duration::from_secs(5))
+            .await
+    });
+    let resp_v4 = send_raw_http_get(
+        &format!("127.0.0.1:{port_v4}"),
+        &format!("/?code=v4-code&state={state_v4}"),
+    )
+    .await;
+    assert!(resp_v4.starts_with("HTTP/1.1 200"));
+    assert!(task_v4.await.expect("join").is_ok());
+}
+
+#[tokio::test]
+async fn oauth_rejects_missing_granted_mail_or_calendar_scopes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "token_type": "Bearer",
+            "scope": "openid profile email offline_access User.Read Mail.ReadWrite",
+            "expires_in": 3600,
+            "access_token": "partial-access",
+            "refresh_token": "partial-refresh"
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cfg = MicrosoftOAuthClientConfig::new("ms-client", None);
+    cfg.auth_endpoint = format!("{}/authorize", server.uri());
+    cfg.token_endpoint = format!("{}/token", server.uri());
+
+    let (auth_url, flow) =
+        start_microsoft_loopback_flow(cfg, None, MicrosoftOAuthScopes::MailAndCalendar)
+            .await
+            .expect("start flow");
+    let port = flow.port();
+    let state = Url::parse(&auth_url)
+        .expect("parse")
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .map(|(_, v)| v.to_string())
+        .expect("state");
+    let cancel = CancellationToken::new();
+    let task =
+        tokio::spawn(async move { flow.wait_and_exchange(cancel, Duration::from_secs(5)).await });
+
+    let _ = send_raw_http_get(
+        &format!("127.0.0.1:{port}"),
+        &format!("/?code=partial&state={state}"),
+    )
+    .await;
+
+    let err = task
+        .await
+        .expect("join")
+        .expect_err("missing Calendars.ReadWrite must fail");
+    assert!(err.is_auth_revoked(), "expected AuthRevoked, got {err:?}");
+}
+
+#[tokio::test]
+async fn mail_coordinator_delta_sync_flags_removed_410_recovery_and_search() {
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account("alex@contoso.example", "Work", Some("Alex Park"));
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-inbox", "displayName": "받은 편지함", "wellKnownName": "inbox", "childFolderCount": 0, "totalItemCount": 2},
+                {"id": "fld-archive", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0, "totalItemCount": 0},
+                {"id": "fld-sent", "displayName": "Sent Items", "wellKnownName": "sentitems", "childFolderCount": 0, "totalItemCount": 0},
+                {"id": "fld-drafts", "displayName": "Drafts", "wellKnownName": "drafts", "childFolderCount": 0, "totalItemCount": 0},
+                {"id": "fld-trash", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0, "totalItemCount": 0},
+                {"id": "fld-junk", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0, "totalItemCount": 0},
+                {"id": "fld-projects", "displayName": "Projects", "childFolderCount": 1, "totalItemCount": 0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-projects/childFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-alpha", "displayName": "Alpha", "childFolderCount": 0, "totalItemCount": 0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    for empty_folder in [
+        "fld-archive",
+        "fld-sent",
+        "fld-drafts",
+        "fld-trash",
+        "fld-junk",
+        "fld-projects",
+        "fld-alpha",
+    ] {
+        let delta_link =
+            format!("{base}/me/mailFolders/{empty_folder}/messages/delta?deltatoken=empty");
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/me/mailFolders/{empty_folder}/messages/delta"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [],
+                "@odata.deltaLink": delta_link
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    let delta_calls = Arc::new(Mutex::new(0usize));
+    let delta_calls_clone = Arc::clone(&delta_calls);
+    let base_for_delta = base.clone();
+    struct InboxDeltaResponder {
+        calls: Arc<Mutex<usize>>,
+        base: String,
+    }
+    impl Respond for InboxDeltaResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
+            if query.get("skiptoken").map(String::as_str) == Some("page2") {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [{
+                        "id": "msg-2",
+                        "conversationId": "conv-2",
+                        "parentFolderId": "fld-inbox",
+                        "isRead": false,
+                        "isDraft": false,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-24T10:05:00Z"
+                    }],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/fld-inbox/messages/delta?deltatoken=tok1", self.base)
+                }));
+            }
+            if query.get("deltatoken").map(String::as_str) == Some("tok1") {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [
+                        {
+                            "id": "msg-1",
+                            "conversationId": "conv-1",
+                            "parentFolderId": "fld-inbox",
+                            "isRead": true,
+                            "isDraft": false,
+                            "flag": {"flagStatus": "flagged"}
+                        },
+                        {
+                            "id": "msg-2",
+                            "@removed": {"reason": "deleted"}
+                        }
+                    ],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/fld-inbox/messages/delta?deltatoken=tok2", self.base)
+                }));
+            }
+            if query.get("deltatoken").map(String::as_str) == Some("tok2") {
+                return ResponseTemplate::new(410).set_body_json(json!({
+                    "error": {"code": "syncStateNotFound", "message": "Delta token expired"}
+                }));
+            }
+
+            let mut count = self.calls.lock().expect("lock");
+            *count += 1;
+            if *count == 1 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [{
+                        "id": "msg-1",
+                        "conversationId": "conv-1",
+                        "parentFolderId": "fld-inbox",
+                        "isRead": false,
+                        "isDraft": false,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-24T10:00:00Z"
+                    }],
+                    "@odata.nextLink": format!("{}/me/mailFolders/fld-inbox/messages/delta?skiptoken=page2", self.base)
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [{
+                        "id": "msg-1",
+                        "conversationId": "conv-1",
+                        "parentFolderId": "fld-inbox",
+                        "isRead": true,
+                        "isDraft": false,
+                        "flag": {"flagStatus": "flagged"},
+                        "receivedDateTime": "2026-12-24T10:00:00Z"
+                    }],
+                    "@odata.deltaLink": format!("{}/me/mailFolders/fld-inbox/messages/delta?deltatoken=tok3", self.base)
+                }))
+            }
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-inbox/messages/delta"))
+        .respond_with(InboxDeltaResponder {
+            calls: delta_calls_clone,
+            base: base_for_delta,
+        })
+        .mount(&server)
+        .await;
+
+    let mime1_fetches = Arc::new(Mutex::new(0usize));
+    let mime1_fetches_clone = Arc::clone(&mime1_fetches);
+    struct CountingFullMessageResponder {
+        count: Arc<Mutex<usize>>,
+        body: serde_json::Value,
+    }
+    impl Respond for CountingFullMessageResponder {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            *self.count.lock().expect("lock") += 1;
+            ResponseTemplate::new(200).set_body_json(self.body.clone())
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/msg-1"))
+        .respond_with(CountingFullMessageResponder {
+            count: mime1_fetches_clone,
+            body: json!({
+                "id": "msg-1",
+                "conversationId": "conv-1",
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": "<msg-1@fabrikam.example>",
+                "subject": "프로젝트 보고서",
+                "from": {"emailAddress": {"name": "Sender One", "address": "sender1@fabrikam.example"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex Park", "address": "alex@contoso.example"}}],
+                "isRead": false,
+                "isDraft": false,
+                "flag": {"flagStatus": "flagged"},
+                "receivedDateTime": "2026-12-24T10:00:00Z",
+                "bodyPreview": "프로젝트 보고서 확인 부탁드립니다.",
+                "body": {"contentType": "text", "content": "프로젝트 보고서 확인 부탁드립니다."},
+                "attachments": []
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/msg-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg-2",
+            "conversationId": "conv-2",
+            "parentFolderId": "fld-inbox",
+            "internetMessageId": "<msg-2@fabrikam.example>",
+            "subject": "Second Message",
+            "from": {"emailAddress": {"name": "Sender Two", "address": "sender2@fabrikam.example"}},
+            "toRecipients": [{"emailAddress": {"name": "Alex Park", "address": "alex@contoso.example"}}],
+            "isRead": true,
+            "isDraft": false,
+            "flag": {"flagStatus": "notFlagged"},
+            "receivedDateTime": "2026-12-24T10:05:00Z",
+            "bodyPreview": "Will be removed on delta.",
+            "body": {"contentType": "text", "content": "Will be removed on delta."},
+            "attachments": []
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages"))
+        .and(header("consistencylevel", "eventual"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{
+                "id": "msg-old-search",
+                "conversationId": "conv-old",
+                "parentFolderId": "fld-archive",
+                "isRead": true,
+                "isDraft": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": "2026-11-01T08:00:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/msg-old-search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg-old-search",
+            "conversationId": "conv-old",
+            "parentFolderId": "fld-archive",
+            "internetMessageId": "<msg-old@fabrikam.example>",
+            "subject": "Quarterly Budget",
+            "from": {"emailAddress": {"name": "Archive Bot", "address": "bot@fabrikam.example"}},
+            "toRecipients": [{"emailAddress": {"name": "Alex Park", "address": "alex@contoso.example"}}],
+            "isRead": true,
+            "isDraft": false,
+            "flag": {"flagStatus": "notFlagged"},
+            "receivedDateTime": "2026-11-01T08:00:00Z",
+            "bodyPreview": "Budget numbers attached.",
+            "body": {"contentType": "text", "content": "Budget numbers attached."},
+            "attachments": []
+        })))
+        .mount(&server)
+        .await;
+
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("ms-token".to_string())),
+        )
+        .with_base_url(&base),
+    )
+    .expect("mail driver");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig::default(),
+    );
+
+    // 1. Initial sync: discovers well-known + nested folders and paginates 2 pages of Inbox.
+    handle.sync_now().await.expect("sync 1");
+    wait_for_idle(&dirty_rx).await;
+
+    let cols = store.list_collections(account.id).expect("collections");
+    assert!(
+        cols.iter()
+            .any(|c| c.remote_id == "fld-inbox" && c.system_role == Some(SystemRole::Inbox))
+    );
+    assert!(
+        cols.iter()
+            .any(|c| c.remote_id == "fld-alpha" && c.path.parents == vec!["Projects".to_string()])
+    );
+
+    let inbox_threads = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 50,
+            cursor: None,
+        })
+        .expect("list threads")
+        .items;
+    assert_eq!(inbox_threads.len(), 2);
+    assert_eq!(*mime1_fetches.lock().expect("lock"), 1);
+
+    // Hangul FTS5 search works on raw MIME ingested from Graph $value.
+    let hangul_hits = store
+        .search_threads(&parse_search_query("프로젝트"), 20)
+        .expect("hangul search");
+    assert_eq!(hangul_hits.len(), 1);
+
+    // 2. Incremental delta sync: updates flags on msg-1 (without re-fetching $value) and removes msg-2.
+    handle.sync_now().await.expect("sync 2");
+    wait_for_idle(&dirty_rx).await;
+
+    let inbox_after_delta = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 50,
+            cursor: None,
+        })
+        .expect("list after delta")
+        .items;
+    assert_eq!(inbox_after_delta.len(), 1);
+    assert_eq!(inbox_after_delta[0].unread_count, 0);
+    assert!(inbox_after_delta[0].is_starred);
+    assert_eq!(
+        *mime1_fetches.lock().expect("lock"),
+        1,
+        "flag-only delta update must not re-download raw MIME"
+    );
+
+    // 3. 410 syncStateNotFound recovery resets deltaLink and persists tok3.
+    handle.sync_now().await.expect("sync 3 (410 recovery)");
+    wait_for_idle(&dirty_rx).await;
+    let saved_account = store
+        .get_account(account.id)
+        .expect("get account")
+        .expect("exists");
+    match saved_account.mail_sync_cursor {
+        SyncCursor::MicrosoftGraph { folder_delta_links } => {
+            assert!(
+                folder_delta_links
+                    .get("fld-inbox")
+                    .is_some_and(|link| link.contains("deltatoken=tok3")),
+                "expected recovered deltatoken=tok3, got {folder_delta_links:?}"
+            );
+        }
+        other => panic!("expected MicrosoftGraph cursor, got {other:?}"),
+    }
+
+    // 4. Remote $search hydrates older server-only message.
+    let search_hits = handle
+        .search_remote_threads(
+            RemoteSearchQuery {
+                text: vec!["Budget".to_string()],
+                ..RemoteSearchQuery::default()
+            },
+            10,
+        )
+        .await
+        .expect("remote search");
+    assert_eq!(search_hits.len(), 1);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn mail_coordinator_outbox_mutations_mime_sendmail_401_and_429_recovery() {
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account("alex@contoso.example", "Work", Some("Alex Park"));
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-inbox", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
+                {"id": "fld-archive", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0},
+                {"id": "fld-sent", "displayName": "Sent Items", "wellKnownName": "sentitems", "childFolderCount": 0},
+                {"id": "fld-drafts", "displayName": "Drafts", "wellKnownName": "drafts", "childFolderCount": 0},
+                {"id": "fld-trash", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0},
+                {"id": "fld-junk", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    for folder in [
+        "fld-archive",
+        "fld-sent",
+        "fld-drafts",
+        "fld-trash",
+        "fld-junk",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/me/mailFolders/{folder}/messages/delta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [],
+                "@odata.deltaLink": format!("{base}/me/mailFolders/{folder}/messages/delta?deltatoken=d0")
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-inbox/messages/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{
+                "id": "msg-mut",
+                "conversationId": "conv-mut",
+                "parentFolderId": "fld-inbox",
+                "isRead": false,
+                "isDraft": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": "2026-12-24T11:00:00Z"
+            }],
+            "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d1")
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/msg-mut"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg-mut",
+            "conversationId": "conv-mut",
+            "parentFolderId": "fld-inbox",
+            "internetMessageId": "<msg-mut@fabrikam.example>",
+            "subject": "Action Item",
+            "from": {"emailAddress": {"name": "Partner", "address": "partner@fabrikam.example"}},
+            "toRecipients": [{"emailAddress": {"name": "Alex Park", "address": "alex@contoso.example"}}],
+            "isRead": false,
+            "isDraft": false,
+            "flag": {"flagStatus": "notFlagged"},
+            "receivedDateTime": "2026-12-24T11:00:00Z",
+            "bodyPreview": "Please triage.",
+            "body": {"contentType": "text", "content": "Please triage."},
+            "attachments": []
+        })))
+        .mount(&server)
+        .await;
+
+    let move_destinations = Arc::new(Mutex::new(Vec::<String>::new()));
+    let move_dest_clone = Arc::clone(&move_destinations);
+    let move_attempts = Arc::new(Mutex::new(0usize));
+    let move_attempts_clone = Arc::clone(&move_attempts);
+    struct MoveResponder {
+        destinations: Arc<Mutex<Vec<String>>>,
+        attempts: Arc<Mutex<usize>>,
+    }
+    impl Respond for MoveResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let mut attempts = self.attempts.lock().expect("lock");
+            *attempts += 1;
+            // First call tests 401 -> single-flight refresh retry.
+            if *attempts == 1 {
+                return ResponseTemplate::new(401);
+            }
+            // Second call tests 429 Retry-After: 0 inline retry.
+            if *attempts == 2 {
+                return ResponseTemplate::new(429).insert_header("Retry-After", "0");
+            }
+            let json: serde_json::Value = serde_json::from_slice(&request.body).expect("move json");
+            let dest = json["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            self.destinations.lock().expect("lock").push(dest);
+            ResponseTemplate::new(201).set_body_json(json!({"id": "msg-mut"}))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/v1.0/me/messages/msg-mut/move"))
+        .respond_with(MoveResponder {
+            destinations: move_dest_clone,
+            attempts: move_attempts_clone,
+        })
+        .mount(&server)
+        .await;
+
+    let patch_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let patch_bodies_clone = Arc::clone(&patch_bodies);
+    struct PatchRecorder(Arc<Mutex<Vec<serde_json::Value>>>);
+    impl Respond for PatchRecorder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let json: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("patch json");
+            self.0.lock().expect("lock").push(json);
+            ResponseTemplate::new(200).set_body_json(json!({"id": "msg-mut"}))
+        }
+    }
+    Mock::given(method("PATCH"))
+        .and(path("/v1.0/me/messages/msg-mut"))
+        .respond_with(PatchRecorder(patch_bodies_clone))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1.0/me/messages"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "draft-remote-1",
+            "conversationId": "conv-draft-1"
+        })))
+        .mount(&server)
+        .await;
+
+    let captured_sent_mime = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let captured_sent_clone = Arc::clone(&captured_sent_mime);
+    struct SendMailRecorder(Arc<Mutex<Vec<u8>>>);
+    impl Respond for SendMailRecorder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let ct = request
+                .headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(
+                ct.starts_with("text/plain"),
+                "Graph MIME sendMail requires text/plain, got {ct}"
+            );
+            let decoded = BASE64_STANDARD
+                .decode(&request.body)
+                .expect("base64-encoded RFC 5322 MIME");
+            *self.0.lock().expect("lock") = decoded;
+            ResponseTemplate::new(202)
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path("/v1.0/me/sendMail"))
+        .respond_with(SendMailRecorder(captured_sent_clone))
+        .mount(&server)
+        .await;
+
+    let token_provider = Arc::new(RotatingMockTokenProvider::new(vec![
+        "expired-tok",
+        "fresh-tok",
+    ]));
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(&account.primary_email, token_provider)
+            .with_base_url(&base)
+            .with_max_inline_retry_wait(Duration::from_secs(1)),
+    )
+    .expect("mail driver");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig::default(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_idle(&dirty_rx).await;
+
+    let thread_id = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 50,
+            cursor: None,
+        })
+        .expect("threads")
+        .items[0]
+        .id;
+
+    // Done (archive), Read, Star, Trash, Draft, and MIME Send with send_as_name + HTML signature.
+    store
+        .mark_done_archive(account.id, thread_id)
+        .expect("done");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain done");
+
+    store
+        .set_unread(account.id, thread_id, false)
+        .expect("read");
+    store
+        .set_starred(account.id, thread_id, true)
+        .expect("star");
+    store.move_to_trash(account.id, thread_id).expect("trash");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain triage");
+
+    let compiled_send = compile_markdown_to_mime(&MarkdownComposeRequest {
+        mode: ComposeMode::New,
+        message_id: None,
+        from: account.outbound_email_address(),
+        to: vec![EmailAddress::new(Some("Peer"), "peer@fabrikam.example")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        subject: "Quarterly Update".to_string(),
+        date: Some(Utc::now()),
+        in_reply_to: None,
+        references: Vec::new(),
+        markdown_body: "Hello **team**.".to_string(),
+        html_body: None,
+        signature_html: Some("<strong>Alex Park</strong><br>Engineering".to_string()),
+        quoted_context: None,
+        inline_resources: Vec::new(),
+        attachments: Vec::new(),
+    })
+    .expect("compile mime");
+    let raw_blob = store
+        .blobs()
+        .write_raw_eml(account.id, &compiled_send.raw_rfc5322)
+        .expect("write eml");
+
+    store
+        .save_draft(DraftSaveRequest {
+            account_id: account.id,
+            draft_message_id: None,
+            thread_id: None,
+            remote_draft_id: None,
+            from: account.outbound_email_address(),
+            to: vec![EmailAddress::new(Some("Peer"), "peer@fabrikam.example")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Draft Subject".to_string(),
+            snippet: "Draft".to_string(),
+            raw_eml_relpath: raw_blob.relpath.clone(),
+            now: Utc::now(),
+        })
+        .expect("save draft");
+
+    store
+        .enqueue_send_with_hold(SendHoldRequest {
+            account_id: account.id,
+            thread_id: None,
+            from: account.outbound_email_address(),
+            to: vec![EmailAddress::new(Some("Peer"), "peer@fabrikam.example")],
+            subject: "Quarterly Update".to_string(),
+            snippet: "Hello team.".to_string(),
+            rfc_message_id: compiled_send.rfc_message_id,
+            raw_eml_relpath: raw_blob.relpath,
+            associated_remote_draft_id: None,
+            hold_duration_secs: 0,
+            now: Utc::now(),
+        })
+        .expect("enqueue send");
+
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain draft and send");
+
+    assert_eq!(
+        move_destinations.lock().expect("lock").as_slice(),
+        &["fld-archive".to_string(), "fld-trash".to_string()]
+    );
+    {
+        let patches = patch_bodies.lock().expect("lock");
+        assert!(patches.iter().any(|p| p == &json!({"isRead": true})));
+        assert!(
+            patches
+                .iter()
+                .any(|p| p == &json!({"flag": {"flagStatus": "flagged"}}))
+        );
+    }
+
+    let sent_bytes = captured_sent_mime.lock().expect("lock").clone();
+    let parsed_sent = pim_core::mime::parse_mime_message(&sent_bytes).expect("parse sent MIME");
+    assert_eq!(parsed_sent.from.len(), 1);
+    assert_eq!(parsed_sent.from[0].name.as_deref(), Some("Alex Park"));
+    assert_eq!(parsed_sent.from[0].email, "alex@contoso.example");
+    assert!(
+        parsed_sent.text_html.as_deref().is_some_and(|html| html
+            .contains("<strong>Alex Park</strong>")
+            && html.contains("Engineering")),
+        "expected HTML signature in multipart/alternative HTML part, got {:?}",
+        parsed_sent.text_html
+    );
+    assert!(
+        store
+            .list_pending_mail_outbox(account.id)
+            .expect("pending")
+            .is_empty()
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn calendar_coordinator_discovery_readonly_guard_delta_crud_and_native_rsvp() {
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account("alex@contoso.example", "Work", Some("Alex Park"));
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/calendars"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "cal-primary",
+                    "name": "Calendar",
+                    "hexColor": "#0078D4",
+                    "canEdit": true,
+                    "isDefaultCalendar": true
+                },
+                {
+                    "id": "cal-holidays",
+                    "name": "Company Holidays",
+                    "hexColor": "#107C10",
+                    "canEdit": false,
+                    "isDefaultCalendar": false
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/calendars/cal-holidays/events/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [],
+            "@odata.deltaLink": format!("{base}/me/calendars/cal-holidays/events/delta?deltatoken=h1")
+        })))
+        .mount(&server)
+        .await;
+
+    let base_for_cal = base.clone();
+    struct CalendarDeltaResponder(String);
+    impl Respond for CalendarDeltaResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let query: HashMap<String, String> = request.url.query_pairs().into_owned().collect();
+            if query.get("deltatoken").map(String::as_str) == Some("c1") {
+                return ResponseTemplate::new(200).set_body_json(json!({
+                    "value": [
+                        {
+                            "id": "ev-to-remove",
+                            "@removed": {"reason": "deleted"}
+                        }
+                    ],
+                    "@odata.deltaLink": format!("{}/me/calendars/cal-primary/events/delta?deltatoken=c2", self.0)
+                }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": [
+                    {
+                        "id": "ev-teams",
+                        "iCalUId": "uid-teams-1",
+                        "changeKey": "etag-1",
+                        "subject": "Architecture Review",
+                        "body": {"contentType": "html", "content": "<p>Review Graph v1.0</p>"},
+                        "start": {"dateTime": "2026-12-26T10:00:00.0000000", "timeZone": "UTC"},
+                        "end": {"dateTime": "2026-12-26T11:00:00.0000000", "timeZone": "UTC"},
+                        "isAllDay": false,
+                        "originalStartTimeZone": "Korea Standard Time",
+                        "location": {"displayName": "Room 4A"},
+                        "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/review"},
+                        "organizer": {"emailAddress": {"name": "Organizer", "address": "organizer@contoso.example"}},
+                        "attendees": [
+                            {"emailAddress": {"name": "Alex Park", "address": "alex@contoso.example"}, "status": {"response": "notResponded"}}
+                        ],
+                        "responseStatus": {"response": "notResponded"},
+                        "type": "singleInstance",
+                        "showAs": "busy",
+                        "isCancelled": false,
+                        "isReminderOn": true,
+                        "reminderMinutesBeforeStart": 15
+                    },
+                    {
+                        "id": "ev-allday",
+                        "iCalUId": "uid-allday-1",
+                        "subject": "Offsite Day",
+                        "start": {"dateTime": "2026-12-27T00:00:00.0000000", "timeZone": "UTC"},
+                        "end": {"dateTime": "2026-12-28T00:00:00.0000000", "timeZone": "UTC"},
+                        "isAllDay": true,
+                        "type": "singleInstance"
+                    },
+                    {
+                        "id": "ev-recurring",
+                        "iCalUId": "uid-recurring-1",
+                        "subject": "Weekly Sync",
+                        "start": {"dateTime": "2026-12-28T09:00:00.0000000", "timeZone": "UTC"},
+                        "end": {"dateTime": "2026-12-28T09:30:00.0000000", "timeZone": "UTC"},
+                        "isAllDay": false,
+                        "type": "seriesMaster",
+                        "recurrence": {
+                            "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday", "wednesday"]},
+                            "range": {"type": "numbered", "startDate": "2026-12-28", "numberOfOccurrences": 4}
+                        }
+                    },
+                    {
+                        "id": "ev-to-remove",
+                        "iCalUId": "uid-remove-1",
+                        "subject": "Ephemeral Sync",
+                        "start": {"dateTime": "2026-12-29T14:00:00.0000000", "timeZone": "UTC"},
+                        "end": {"dateTime": "2026-12-29T14:30:00.0000000", "timeZone": "UTC"},
+                        "isAllDay": false,
+                        "type": "singleInstance"
+                    }
+                ],
+                "@odata.deltaLink": format!("{}/me/calendars/cal-primary/events/delta?deltatoken=c1", self.0)
+            }))
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/calendars/cal-primary/events/delta"))
+        .respond_with(CalendarDeltaResponder(base_for_cal))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1.0/me/calendars/cal-primary/events"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "id": "ev-created-remote",
+            "changeKey": "ck-created"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/v1.0/me/events/ev-created-remote"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "ev-created-remote",
+            "changeKey": "ck-updated"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/v1.0/me/events/ev-created-remote"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let rsvp_actions = Arc::new(Mutex::new(Vec::<String>::new()));
+    for action in ["accept", "tentativelyAccept", "decline"] {
+        let log = Arc::clone(&rsvp_actions);
+        let action_name = action.to_string();
+        struct RsvpRecorder {
+            log: Arc<Mutex<Vec<String>>>,
+            action: String,
+        }
+        impl Respond for RsvpRecorder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).expect("rsvp json");
+                assert_eq!(body["sendResponse"], json!(true));
+                self.log.lock().expect("lock").push(self.action.clone());
+                ResponseTemplate::new(202)
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path(format!("/v1.0/me/events/ev-teams/{action}")))
+            .respond_with(RsvpRecorder {
+                log,
+                action: action_name,
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let cal_adapter = Arc::new(PimStoreCalendarAdapter::new(store.clone()));
+    let cal_connector = MicrosoftGraphCalendarConnector::new(
+        MicrosoftGraphCalendarConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("ms-cal-token".to_string())),
+        )
+        .with_base_url(&base),
+        account.id,
+    )
+    .expect("cal connector");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: None,
+            calendar: Some(CoordinatorCalendar {
+                connector: Box::new(cal_connector),
+                store: cal_adapter,
+            }),
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig::default(),
+    );
+
+    // 1. Initial calendar sync.
+    handle.sync_now().await.expect("cal sync 1");
+    wait_for_idle(&dirty_rx).await;
+
+    let calendars = store.list_calendars(Some(account.id)).expect("calendars");
+    assert_eq!(calendars.len(), 2);
+    let primary = calendars
+        .iter()
+        .find(|c| c.remote_id_or_href == "cal-primary")
+        .expect("primary");
+    let holidays = calendars
+        .iter()
+        .find(|c| c.remote_id_or_href == "cal-holidays")
+        .expect("holidays");
+    assert!(primary.is_writable && primary.is_primary);
+    assert_eq!(primary.color_hex, 0x0078D4);
+    assert!(!holidays.is_writable);
+
+    // Read-only calendar enforces StoreError::ReadOnlyCalendar.
+    let window = OccurrenceWindow {
+        start: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        end: Utc.with_ymd_and_hms(2027, 2, 1, 0, 0, 0).unwrap(),
+        display_tz: pim_core::ical::Tz::UTC,
+    };
+    let ro_err = store
+        .change_calendar_series(
+            CalendarSeriesKey {
+                account_id: account.id,
+                calendar_id: holidays.id,
+                ical_uid: "forbidden-uid".to_string(),
+            },
+            window,
+            |_| Ok(EventSeries::from_members(Vec::new())),
+        )
+        .expect_err("read-only calendar must reject edits");
+    assert!(matches!(ro_err, StoreError::ReadOnlyCalendar));
+
+    // Verify synced events: Teams URL, timezone normalization, all-day, and recurring occurrences.
+    let teams_ev = store
+        .get_calendar_event_by_remote(primary.id, "ev-teams")
+        .expect("get teams")
+        .expect("teams exists");
+    assert_eq!(
+        teams_ev.conference_url.as_deref(),
+        Some("https://teams.microsoft.com/l/meetup-join/review")
+    );
+    assert_eq!(teams_ev.timezone_iana, "Asia/Seoul");
+    assert!(teams_ev.raw_ics_relpath.is_some());
+
+    let recurring_ev = store
+        .get_calendar_event_by_remote(primary.id, "ev-recurring")
+        .expect("get recurring")
+        .expect("recurring exists");
+    assert_eq!(
+        recurring_ev.rrule.as_deref(),
+        Some("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=4")
+    );
+    let occs = store
+        .list_calendar_occurrences(&CalendarRangeQuery {
+            window_start: Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap(),
+            window_end: Utc.with_ymd_and_hms(2027, 1, 15, 0, 0, 0).unwrap(),
+            visible_only: true,
+        })
+        .expect("occurrences");
+    assert_eq!(
+        occs.iter()
+            .filter(|o| o.ical_uid == "uid-recurring-1")
+            .count(),
+        4
+    );
+
+    // 2. Delta sync removes @removed event.
+    handle.sync_now().await.expect("cal sync 2");
+    wait_for_idle(&dirty_rx).await;
+    assert!(
+        store
+            .get_calendar_event_by_remote(primary.id, "ev-to-remove")
+            .expect("query removed")
+            .is_none()
+    );
+
+    // 3. Create, Update, and Delete an event via CalendarOutbox.
+    let created_key = CalendarSeriesKey {
+        account_id: account.id,
+        calendar_id: primary.id,
+        ical_uid: "uid-new-local".to_string(),
+    };
+    let created_id = EventId::new_v7();
+    let new_ev = CalendarEvent {
+        id: created_id,
+        calendar_id: primary.id,
+        account_id: account.id,
+        remote_id_or_href: format!("local-ev-{created_id}"),
+        remote_etag: None,
+        ical_uid: created_key.ical_uid.clone(),
+        recurrence_id_utc: None,
+        sequence: 0,
+        summary: "Created on Pigeon".to_string(),
+        description: "Body".to_string(),
+        location: Some("HQ".to_string()),
+        conference_url: None,
+        start_utc: Utc.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap(),
+        end_utc: Utc.with_ymd_and_hms(2026, 12, 30, 11, 0, 0).unwrap(),
+        timezone_iana: "UTC".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: None,
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        organizer_dtstamp_utc: None,
+        self_rsvp: None,
+        raw_ics_relpath: None,
+    };
+    store
+        .change_calendar_series(created_key.clone(), window, move |_| {
+            Ok(EventSeries::from_members(vec![
+                pim_core::model::CalendarSeriesMember {
+                    event: new_ev,
+                    attendees: Vec::new(),
+                },
+            ]))
+        })
+        .expect("enqueue create");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain create");
+
+    let synced_created = store
+        .get_calendar_event(created_id)
+        .expect("get created")
+        .expect("exists");
+    assert_eq!(synced_created.remote_id_or_href, "ev-created-remote");
+    assert_eq!(synced_created.remote_etag.as_deref(), Some("ck-created"));
+
+    store
+        .change_calendar_series(created_key.clone(), window, |series| {
+            let mut members = series.into_members();
+            members[0].event.summary = "Updated Title".to_string();
+            Ok(EventSeries::from_members(members))
+        })
+        .expect("enqueue update");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain update");
+
+    store
+        .change_calendar_series(created_key, window, |_| {
+            Ok(EventSeries::from_members(Vec::new()))
+        })
+        .expect("enqueue delete");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain delete");
+
+    // 4. Native RSVP: Accept, Tentative, Decline via /accept, /tentativelyAccept, /decline.
+    for response in [
+        RsvpStatus::Accepted,
+        RsvpStatus::Tentative,
+        RsvpStatus::Declined,
+    ] {
+        store
+            .enqueue_calendar_rsvp(CalendarRsvpRequest {
+                account_id: account.id,
+                calendar_id: primary.id,
+                event_id: teams_ev.id,
+                ical_uid: teams_ev.ical_uid.clone(),
+                sequence: 0,
+                scope: RecurrenceScope::EntireSeries,
+                response,
+                comment: Some("See you there".to_string()),
+                source_message_id: None,
+            })
+            .expect("enqueue rsvp");
+        handle
+            .flush_all_holds_and_drain()
+            .await
+            .expect("drain rsvp");
+    }
+
+    assert_eq!(
+        rsvp_actions.lock().expect("lock").as_slice(),
+        &[
+            "accept".to_string(),
+            "tentativelyAccept".to_string(),
+            "decline".to_string()
+        ]
+    );
+    assert!(
+        store
+            .list_pending_mail_outbox(account.id)
+            .expect("no duplicate imip mail")
+            .is_empty()
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}

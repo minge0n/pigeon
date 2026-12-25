@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-115"
+type = "criterion"
+title = "Every Way to a Microsoft Account Ends in the Production Loopback Sign-In"
+description = "Through SqliteMailUiBackend and the real loopback PKCE listener: outlook.com and an MX of *.mail.protection.outlook.com open the same sign-in screen; Mail and Calendar, Mail only and Calendar only ask Microsoft for exactly those scopes and connect exactly those services; Cancel closes the listener; a denied or mismatched sign-in shows a banner and saves nothing; Settings connects, disconnects after a question, never offers to disconnect the last service, and renews a refused sign-in."
+status = "active"
+created_at = 2026-12-25T23:00:00+09:00
+updated_at = 2026-12-25T23:00:00+09:00

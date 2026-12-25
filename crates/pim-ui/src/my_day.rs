@@ -74,8 +74,9 @@ impl PigeonWorkspace {
             .when(is_past, |el| el.opacity(0.55))
             .cursor_pointer()
             .hover(|style| style.bg(colors.surface_2))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_event(opened.clone(), window, cx)
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                this.calendar.press_became_drag = false;
+                this.open_clicked_event(&opened, click, window, cx)
             }))
             .on_mouse_down(
                 MouseButton::Right,

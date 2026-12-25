@@ -1,239 +1,11 @@
-use std::sync::Arc;
+#[path = "support/calendar.rs"]
+mod harness;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
-use gpui::{
-    Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px,
-    size,
-};
-use pim_core::ical::Tz;
-use pim_core::model::{CalendarOutboxOp, RecurrenceScope, RsvpStatus};
+use chrono::{Duration, Utc};
+use gpui::{Modifiers, TestAppContext, point, px, size};
+use harness::{Calendar, span};
+use pim_core::model::{CalendarOutboxOp, RsvpStatus};
 use pim_ui::calendar::CalendarViewMode;
-use pim_ui::{
-    CalendarEventCardVm, CalendarEventUpsertRequest, InMemoryDemoBackend, LaunchOptions,
-    MailUiBackend, PigeonWorkspace, WorkspaceMode,
-};
-
-const PIXELS_PER_HOUR: f32 = 52.0;
-
-struct Calendar<'a> {
-    workspace: Entity<PigeonWorkspace>,
-    backend: InMemoryDemoBackend,
-    cx: &'a mut VisualTestContext,
-    tz: Tz,
-    /// Monday of the week on screen, one week from now.
-    monday: NaiveDate,
-}
-
-impl<'a> Calendar<'a> {
-    /// The week after this one, in a window tall enough to show the whole day.
-    fn open(cx: &'a mut TestAppContext) -> Self {
-        cx.update(|cx| pim_ui::register_ui(cx).expect("register Pigeon UI"));
-        let backend = InMemoryDemoBackend::seeded();
-        let shared: Arc<dyn MailUiBackend> = Arc::new(backend.clone());
-        let (workspace, cx) = cx.add_window_view(|window, cx| {
-            let options = LaunchOptions {
-                initial_mode: WorkspaceMode::Calendar,
-                ..LaunchOptions::default()
-            };
-            PigeonWorkspace::new(shared, options, window, cx)
-        });
-        cx.simulate_resize(size(px(1500.0), px(1420.0)));
-        cx.run_until_parked();
-        cx.simulate_keystrokes("]");
-        let anchor = workspace.read_with(cx, |ws, _| ws.calendar().anchor);
-        let monday = anchor - Duration::days(i64::from(anchor.weekday().num_days_from_monday()));
-        let tz = backend.display_timezone();
-        let mut calendar = Self {
-            workspace,
-            backend,
-            cx,
-            tz,
-            monday,
-        };
-        calendar.redraw();
-        calendar
-    }
-
-    fn redraw(&mut self) {
-        self.cx.update(|window, _| window.refresh());
-        self.cx.run_until_parked();
-    }
-
-    fn day(&self, offset: i64) -> NaiveDate {
-        self.monday + Duration::days(offset)
-    }
-
-    fn at(&self, day: i64, hour: u32, minute: u32) -> DateTime<Utc> {
-        let time = NaiveTime::from_hms_opt(hour, minute, 0).expect("valid time");
-        self.tz
-            .from_local_datetime(&self.day(day).and_time(time))
-            .earliest()
-            .expect("valid local time")
-            .with_timezone(&Utc)
-    }
-
-    /// Saves an event without going through the editor.
-    fn add_event(&mut self, summary: &str, start: DateTime<Utc>, minutes: i64) {
-        self.add(summary, start, start + Duration::minutes(minutes), |_| {});
-    }
-
-    fn add(
-        &mut self,
-        summary: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-        adjust: impl FnOnce(&mut CalendarEventUpsertRequest),
-    ) {
-        let calendar = self.backend.calendars().remove(0);
-        let mut request = CalendarEventUpsertRequest {
-            account_id: calendar.account_id,
-            calendar_id: calendar.id,
-            existing: None,
-            scope: RecurrenceScope::EntireSeries,
-            summary: summary.to_string(),
-            description: String::new(),
-            location: None,
-            conference_url: None,
-            start_utc: start,
-            end_utc: end,
-            is_all_day: false,
-            rrule: None,
-            guests: Vec::new(),
-        };
-        adjust(&mut request);
-        self.backend
-            .upsert_calendar_event(request)
-            .expect("add event");
-        self.cx.run_until_parked();
-        self.redraw();
-    }
-
-    fn shown(&mut self, summary: &str) -> Vec<CalendarEventCardVm> {
-        self.workspace.read_with(self.cx, |ws, _| {
-            let mut events: Vec<_> = ws
-                .calendar()
-                .events()
-                .iter()
-                .filter(|event| event.summary == summary)
-                .cloned()
-                .collect();
-            events.sort_by_key(|event| event.start_utc);
-            events
-        })
-    }
-
-    fn only(&mut self, summary: &str) -> CalendarEventCardVm {
-        let events = self.shown(summary);
-        assert_eq!(events.len(), 1, "exactly one {summary}");
-        events[0].clone()
-    }
-
-    fn spans(&mut self, summary: &str) -> Vec<(String, String)> {
-        let tz = self.tz;
-        self.shown(summary)
-            .into_iter()
-            .map(|event| {
-                (
-                    event
-                        .start_utc
-                        .with_timezone(&tz)
-                        .format("%a %H:%M")
-                        .to_string(),
-                    event
-                        .end_utc
-                        .with_timezone(&tz)
-                        .format("%a %H:%M")
-                        .to_string(),
-                )
-            })
-            .collect()
-    }
-
-    fn bounds(&mut self, selector: String) -> gpui::Bounds<Pixels> {
-        self.find(selector.clone())
-            .unwrap_or_else(|| panic!("{selector} is on screen"))
-    }
-
-    fn find(&mut self, selector: String) -> Option<gpui::Bounds<Pixels>> {
-        self.cx.debug_bounds(Box::leak(selector.into_boxed_str()))
-    }
-
-    fn grid_point(&mut self, day: i64, hour: u32, minute: u32) -> Point<Pixels> {
-        let column = self.bounds(format!("day-column-{}", self.day(day)));
-        let hours = hour as f32 + minute as f32 / 60.0;
-        point(
-            column.center().x,
-            column.top() + px(hours * PIXELS_PER_HOUR + 1.0),
-        )
-    }
-
-    fn click(&mut self, position: Point<Pixels>) {
-        self.cx.simulate_click(position, Modifiers::none());
-    }
-
-    fn click_on(&mut self, selector: &str) {
-        let bounds = self.bounds(selector.to_string());
-        self.click(bounds.center());
-    }
-
-    fn right_click(&mut self, position: Point<Pixels>) {
-        self.cx
-            .simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
-        self.cx
-            .simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
-    }
-
-    fn press(&mut self, position: Point<Pixels>) {
-        self.cx
-            .simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
-    }
-
-    fn drag_over(&mut self, position: Point<Pixels>, modifiers: Modifiers) {
-        self.cx
-            .simulate_mouse_move(position, MouseButton::Left, modifiers);
-        self.redraw();
-    }
-
-    fn release(&mut self, position: Point<Pixels>) {
-        self.cx
-            .simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
-    }
-
-    fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>, modifiers: Modifiers) {
-        self.press(from);
-        self.drag_over(from + (to - from) * 0.5, modifiers);
-        self.drag_over(to, modifiers);
-        self.release(to);
-        self.redraw();
-    }
-
-    fn is_editing(&mut self) -> bool {
-        self.workspace
-            .read_with(self.cx, |ws, _| ws.is_event_editor_open())
-    }
-
-    fn keys(&mut self, keystrokes: &str) {
-        self.cx.simulate_keystrokes(keystrokes);
-        self.redraw();
-    }
-
-    fn type_text(&mut self, text: &str) {
-        self.cx.simulate_input(text);
-    }
-
-    fn replace_text(&mut self, text: &str) {
-        self.keys("cmd-a");
-        self.type_text(text);
-    }
-
-    fn uploads(&self) -> usize {
-        self.backend.calendar_outbox_ops().len()
-    }
-}
-
-fn span(start: &str, end: &str) -> (String, String) {
-    (start.to_string(), end.to_string())
-}
 
 #[gpui::test]
 async fn dragging_an_empty_slot_prefills_the_editor(cx: &mut TestAppContext) {
@@ -278,7 +50,7 @@ async fn dragging_an_empty_slot_prefills_the_editor(cx: &mut TestAppContext) {
     calendar.keys("enter");
     assert_eq!(
         calendar.spans("One click"),
-        [span("Thu 11:00", "Thu 11:30")]
+        [span("Thu 11:00", "Thu 12:00")]
     );
 }
 
@@ -364,7 +136,7 @@ async fn a_press_that_hardly_moves_still_opens_the_event(cx: &mut TestAppContext
     calendar.add_event("Design review", start, 60);
     let grab = calendar.grid_point(1, 13, 20);
     calendar.drag(grab, grab + point(px(2.0), px(2.0)), Modifiers::none());
-    assert!(calendar.is_editing());
+    assert!(calendar.find("event-popover".to_string()).is_some());
     calendar.keys("escape");
     assert_eq!(calendar.only("Design review").start_utc, start);
 }
@@ -438,6 +210,18 @@ async fn moving_a_repeating_event_asks_how_much_to_move(cx: &mut TestAppContext)
 
     calendar.drag(grab, target, Modifiers::none());
     calendar.keys("down enter");
+    let following_moved = [
+        original[0].clone(),
+        original[1].clone(),
+        span("Wed 15:00", "Wed 16:00"),
+        span("Thu 15:00", "Thu 16:00"),
+    ];
+    assert_eq!(calendar.spans("Lab hours"), following_moved);
+    calendar.keys("cmd-z");
+    assert_eq!(calendar.spans("Lab hours"), original);
+
+    calendar.drag(grab, target, Modifiers::none());
+    calendar.keys("down down enter");
     let all_moved: Vec<_> = ["Mon", "Tue", "Wed", "Thu"]
         .map(|day| span(&format!("{day} 15:00"), &format!("{day} 16:00")))
         .to_vec();
@@ -490,7 +274,7 @@ async fn moving_the_start_in_the_editor_keeps_the_length(cx: &mut TestAppContext
     let start = calendar.at(1, 22, 0);
     calendar.add_event("Deploy", start, 180);
     let card = calendar.grid_point(1, 22, 30);
-    calendar.click(card);
+    calendar.edit(card);
     calendar.keys("tab tab");
     calendar.replace_text("20:30");
     calendar.keys("enter");
@@ -499,7 +283,7 @@ async fn moving_the_start_in_the_editor_keeps_the_length(cx: &mut TestAppContext
     calendar.keys("cmd-z");
     assert_eq!(calendar.spans("Deploy"), [span("Tue 22:00", "Wed 01:00")]);
     let uploads = calendar.uploads();
-    calendar.click(card);
+    calendar.edit(card);
     calendar.keys("enter");
     assert_eq!(
         calendar.uploads(),
@@ -519,11 +303,11 @@ async fn opening_an_event_never_rewrites_text_from_the_provider(cx: &mut TestApp
     let original = calendar.only("Site visit");
     let card = calendar.grid_point(1, 13, 20);
     let uploads = calendar.uploads();
-    calendar.click(card);
+    calendar.edit(card);
     calendar.keys("enter");
     assert_eq!(calendar.uploads(), uploads);
 
-    calendar.click(card);
+    calendar.edit(card);
     calendar.keys("end");
     calendar.type_text(" (moved)");
     calendar.keys("enter");
@@ -538,7 +322,7 @@ async fn an_event_can_be_made_to_repeat_and_to_stop(cx: &mut TestAppContext) {
     let start = calendar.at(1, 13, 0);
     calendar.add_event("Stretch", start, 60);
     let card = calendar.grid_point(1, 13, 20);
-    calendar.click(card);
+    calendar.edit(card);
     calendar.click_on("event-repeat");
     calendar.keys("down enter enter");
     assert!(!calendar.is_editing());
@@ -553,7 +337,7 @@ async fn an_event_can_be_made_to_repeat_and_to_stop(cx: &mut TestAppContext) {
     );
 
     let thursday = calendar.grid_point(3, 13, 20);
-    calendar.click(thursday);
+    calendar.edit(thursday);
     calendar.click_on("event-repeat");
     calendar.keys("up enter enter");
     assert!(
@@ -574,7 +358,7 @@ async fn saving_one_occurrence_keeps_the_others_and_escape_returns_to_the_editor
         request.rrule = Some("FREQ=DAILY;COUNT=3".to_string());
     });
     let card = calendar.grid_point(1, 13, 20);
-    calendar.click(card);
+    calendar.edit(card);
     calendar.replace_text("Open lab");
     calendar.keys("enter");
     assert!(calendar.find("scope-all-events".to_string()).is_some());
@@ -648,7 +432,7 @@ async fn invitations_are_joined_and_answered_from_the_menu(cx: &mut TestAppConte
     let standup = calendar.shown("Daily Engineering Standup")[0].clone();
     let card = calendar.grid_point(0, 10, 10);
     calendar.right_click(card);
-    calendar.keys("down down enter");
+    calendar.keys("down down down enter");
     assert_eq!(
         calendar.cx.cx.opened_url(),
         standup.conference_url,
@@ -657,7 +441,7 @@ async fn invitations_are_joined_and_answered_from_the_menu(cx: &mut TestAppConte
     assert!(!calendar.is_editing());
 
     calendar.right_click(card);
-    calendar.keys("down down down down down enter");
+    calendar.keys("down down down down down down enter");
     assert_eq!(
         calendar.shown("Daily Engineering Standup")[0].self_rsvp,
         Some(RsvpStatus::Declined)
@@ -730,8 +514,7 @@ async fn all_day_events_cover_whole_days_and_move_between_them(cx: &mut TestAppC
     let slot = calendar.grid_point(1, 11, 5);
     calendar.click(slot);
     calendar.type_text("Offsite");
-    let switch = calendar.bounds("event-all-day-switch".to_string());
-    calendar.click(point(switch.right() - px(12.0), switch.center().y));
+    calendar.click_on("event-all-day-switch");
     calendar.keys("tab tab");
     let thursday = calendar.day(3).to_string();
     calendar.replace_text(&thursday);

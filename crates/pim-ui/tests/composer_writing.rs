@@ -44,15 +44,16 @@ fn open_demo(cx: &mut TestAppContext) -> Harness<'_> {
 }
 
 impl Harness<'_> {
+    fn front(&mut self) -> VisualTestContext {
+        support::front(self.cx)
+    }
+
     fn composer(&mut self) -> Entity<Composer> {
-        self.workspace
-            .read_with(self.cx, |ws, _| ws.composer().cloned())
-            .expect("composer open")
+        support::composer(self.cx).expect("composer open")
     }
 
     fn is_composing(&mut self) -> bool {
-        self.workspace
-            .read_with(self.cx, |ws, _| ws.composer().is_some())
+        support::composer(self.cx).is_some()
     }
 
     fn body(&mut self) -> String {
@@ -62,11 +63,11 @@ impl Harness<'_> {
 
     /// Opens a new message to one valid recipient, with the caret in the message text.
     fn start_message(&mut self, subject: &str) {
-        self.cx.simulate_keystrokes("cmd-n");
-        self.cx.simulate_input("minji@example.com");
-        self.cx.simulate_keystrokes("tab");
-        self.cx.simulate_input(subject);
-        self.cx.simulate_keystrokes("tab");
+        self.front().simulate_keystrokes("cmd-n");
+        self.front().simulate_input("minji@example.com");
+        self.front().simulate_keystrokes("tab");
+        self.front().simulate_input(subject);
+        self.front().simulate_keystrokes("tab");
     }
 
     fn drafts(&self) -> Vec<ThreadSummary> {
@@ -94,8 +95,9 @@ impl Harness<'_> {
     }
 
     fn click(&mut self, selector: &'static str) {
-        let bounds = self.cx.debug_bounds(selector).expect(selector);
-        self.cx.simulate_click(bounds.center(), Modifiers::none());
+        let bounds = self.front().debug_bounds(selector).expect(selector);
+        self.front()
+            .simulate_click(bounds.center(), Modifiers::none());
     }
 }
 
@@ -103,42 +105,42 @@ impl Harness<'_> {
 async fn formatting_keys_edit_the_message_and_undo_in_one_step(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     app.start_message("Plan");
-    app.cx.simulate_input("lunch");
-    app.cx.simulate_keystrokes("alt-shift-left cmd-b");
+    app.front().simulate_input("lunch");
+    app.front().simulate_keystrokes("alt-shift-left cmd-b");
     assert_eq!(app.body(), "**lunch**");
-    app.cx.simulate_keystrokes("cmd-i");
+    app.front().simulate_keystrokes("cmd-i");
     assert_eq!(app.body(), "***lunch***");
-    app.cx.simulate_keystrokes("cmd-b cmd-shift-x");
+    app.front().simulate_keystrokes("cmd-b cmd-shift-x");
     assert_eq!(app.body(), "*~~lunch~~*");
-    app.cx.simulate_keystrokes("cmd-z cmd-z cmd-z cmd-z");
+    app.front().simulate_keystrokes("cmd-z cmd-z cmd-z cmd-z");
     assert_eq!(app.body(), "lunch");
 
-    app.cx.simulate_keystrokes("cmd-e cmd-` cmd-shift-k");
+    app.front().simulate_keystrokes("cmd-e cmd-` cmd-shift-k");
     assert_eq!(app.body(), "[lunch](url)");
-    app.cx.simulate_input("https://pigeon.dev");
+    app.front().simulate_input("https://pigeon.dev");
     assert_eq!(app.body(), "[lunch](https://pigeon.dev)", "url is selected");
 
-    app.cx.simulate_keystrokes("cmd-a backspace");
-    app.cx.simulate_input("one");
-    app.cx.simulate_keystrokes("cmd-* enter");
-    app.cx.simulate_input("two");
-    app.cx.simulate_keystrokes("tab");
+    app.front().simulate_keystrokes("cmd-a backspace");
+    app.front().simulate_input("one");
+    app.front().simulate_keystrokes("cmd-* enter");
+    app.front().simulate_input("two");
+    app.front().simulate_keystrokes("tab");
     assert_eq!(app.body(), "- one\n  - two");
-    app.cx.simulate_keystrokes("shift-tab cmd-a cmd-&");
+    app.front().simulate_keystrokes("shift-tab cmd-a cmd-&");
     assert_eq!(app.body(), "1. one\n2. two");
-    app.cx.simulate_keystrokes("cmd-a cmd->");
+    app.front().simulate_keystrokes("cmd-a cmd->");
     assert_eq!(app.body(), "> 1. one\n> 2. two");
 
-    app.cx.simulate_keystrokes("cmd-a");
-    app.cx.simulate_input("bold");
-    app.cx.simulate_keystrokes("cmd-a");
+    app.front().simulate_keystrokes("cmd-a");
+    app.front().simulate_input("bold");
+    app.front().simulate_keystrokes("cmd-a");
     let strip = app
-        .cx
+        .front()
         .debug_bounds("composer-format-strip")
         .expect("format buttons");
     let bold_button = strip.origin + point(px(27.0), px(21.0));
-    app.cx.simulate_click(bold_button, Modifiers::none());
-    app.cx.simulate_input("er");
+    app.front().simulate_click(bold_button, Modifiers::none());
+    app.front().simulate_input("er");
     assert_eq!(app.body(), "**er**", "the message keeps the focus");
 }
 
@@ -146,9 +148,9 @@ async fn formatting_keys_edit_the_message_and_undo_in_one_step(cx: &mut TestAppC
 async fn preview_shows_the_rendered_message_and_escape_returns_to_writing(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     app.start_message("Plan");
-    app.cx
+    app.front()
         .simulate_input("**안녕**\nBest\n\n| a | b |\n| - | - |\n| 1 | 2 |");
-    app.cx.simulate_keystrokes("cmd-shift-p");
+    app.front().simulate_keystrokes("cmd-shift-p");
 
     app.composer().read_with(app.cx, |composer, _| {
         assert_eq!(composer.pane(), ComposerPane::Preview);
@@ -166,11 +168,11 @@ async fn preview_shows_the_rendered_message_and_escape_returns_to_writing(cx: &m
                 if headers == &["a", "b"] && rows == &[["1", "2"]]
         )));
     });
-    assert!(app.cx.debug_bounds("composer-preview-body").is_some());
+    assert!(app.front().debug_bounds("composer-preview-body").is_some());
 
-    app.cx.simulate_keystrokes("cmd-b escape");
+    app.front().simulate_keystrokes("cmd-b escape");
     assert!(app.is_composing(), "escape only leaves the preview");
-    app.cx.simulate_input("!");
+    app.front().simulate_input("!");
     assert!(app.body().ends_with("| 1 | 2 |!"), "the caret did not move");
 }
 
@@ -186,8 +188,8 @@ async fn attached_files_reach_the_sent_message_and_huge_ones_are_refused(cx: &mu
         .expect("sparse file");
 
     app.start_message("Report");
-    app.cx.simulate_keystrokes("cmd-shift-u");
-    app.cx.simulate_path_prompt_response(|options| {
+    app.front().simulate_keystrokes("cmd-shift-u");
+    app.front().simulate_path_prompt_response(|options| {
         assert!(options.files && options.multiple && !options.directories);
         Some(vec![report, huge])
     });
@@ -199,7 +201,7 @@ async fn attached_files_reach_the_sent_message_and_huge_ones_are_refused(cx: &mu
         assert_eq!(composer.attachment_names(), ["보고서.pdf"]);
     });
 
-    app.cx.simulate_keystrokes("cmd-enter");
+    app.front().simulate_keystrokes("cmd-enter");
     assert!(!app.is_composing());
     app.backend.flush_all_holds_on_quit().expect("send now");
     let sent = app.backend.sent_messages();
@@ -218,15 +220,20 @@ async fn dropped_files_and_pasted_images_attach_too(cx: &mut TestAppContext) {
     std::fs::write(&notes, b"notes").expect("write");
     app.start_message("Files");
 
-    let position = app.cx.debug_bounds("composer").expect("composer").center();
-    app.cx.simulate_event(FileDropEvent::Entered {
+    let position = app
+        .front()
+        .debug_bounds("composer")
+        .expect("composer")
+        .center();
+    app.front().simulate_event(FileDropEvent::Entered {
         position,
         paths: ExternalPaths(vec![notes].into()),
     });
-    app.cx.simulate_event(FileDropEvent::Submit { position });
+    app.front()
+        .simulate_event(FileDropEvent::Submit { position });
     let image = Image::from_bytes(ImageFormat::Png, b"png".to_vec());
     app.cx.write_to_clipboard(ClipboardItem::new_image(&image));
-    app.cx.simulate_keystrokes("cmd-v");
+    app.front().simulate_keystrokes("cmd-v");
     app.composer().read_with(app.cx, |composer, cx| {
         assert_eq!(
             composer.attachment_names(),
@@ -239,26 +246,30 @@ async fn dropped_files_and_pasted_images_attach_too(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn an_incomplete_address_is_flagged_at_once_and_blocks_sending(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.cx.simulate_keystrokes("cmd-n");
-    app.cx
+    app.front().simulate_keystrokes("cmd-n");
+    app.front()
         .simulate_input("\"Kim, Minji\" <minji@example.com>, zoe@");
-    assert!(app.cx.debug_bounds("composer-invalid-recipient").is_none());
-    app.cx.simulate_keystrokes("tab");
-    let warning = app.cx.debug_bounds("composer-invalid-recipient");
+    assert!(
+        app.front()
+            .debug_bounds("composer-invalid-recipient")
+            .is_none()
+    );
+    app.front().simulate_keystrokes("tab");
+    let warning = app.front().debug_bounds("composer-invalid-recipient");
     assert!(warning.is_some(), "shown as soon as the address is done");
 
-    app.cx.simulate_keystrokes("cmd-enter");
+    app.front().simulate_keystrokes("cmd-enter");
     assert!(app.is_composing());
     assert!(app.error().expect("inline error").contains("zoe@"));
     assert!(!app.backend.has_pending_hold_sends());
 
-    app.cx.simulate_keystrokes("backspace");
+    app.front().simulate_keystrokes("backspace");
     let recipients = app
         .composer()
         .read_with(app.cx, |composer, cx| composer.recipients(cx));
     assert_eq!(recipients.len(), 1);
     assert_eq!(recipients[0].name.as_deref(), Some("Kim, Minji"));
-    app.cx.simulate_keystrokes("cmd-enter");
+    app.front().simulate_keystrokes("cmd-enter");
     assert!(app.backend.has_pending_hold_sends());
 }
 
@@ -266,10 +277,10 @@ async fn an_incomplete_address_is_flagged_at_once_and_blocks_sending(cx: &mut Te
 async fn shift_tab_walks_the_fields_backwards(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     app.start_message("Subject");
-    app.cx.simulate_keystrokes("shift-tab");
-    app.cx.simulate_input(" line");
-    app.cx.simulate_keystrokes("shift-tab");
-    app.cx.simulate_input("bob@example.com,");
+    app.front().simulate_keystrokes("shift-tab");
+    app.front().simulate_input(" line");
+    app.front().simulate_keystrokes("shift-tab");
+    app.front().simulate_input("bob@example.com,");
     app.composer().read_with(app.cx, |composer, cx| {
         assert_eq!(composer.recipients(cx).len(), 2);
     });
@@ -282,11 +293,11 @@ async fn drafts_autosave_after_a_pause_and_discard_deletes_them(cx: &mut TestApp
     let mut app = open_demo(cx);
     let before = app.drafts().len();
     app.start_message("Autosave");
-    app.cx.simulate_input("half a thought");
+    app.front().simulate_input("half a thought");
     app.wait(AUTOSAVE_DELAY - Duration::from_millis(100));
     assert_eq!(app.drafts().len(), before, "still typing");
 
-    app.cx.simulate_input("!");
+    app.front().simulate_input("!");
     app.wait(AUTOSAVE_DELAY - Duration::from_millis(100));
     assert_eq!(app.drafts().len(), before, "each edit restarts the wait");
     app.wait(Duration::from_millis(100));
@@ -295,7 +306,7 @@ async fn drafts_autosave_after_a_pause_and_discard_deletes_them(cx: &mut TestApp
         assert_eq!(composer.draft_status(), DraftStatus::Saved);
     });
 
-    app.cx.simulate_input(" and more");
+    app.front().simulate_input(" and more");
     app.wait(AUTOSAVE_DELAY);
     assert_eq!(app.drafts().len(), before + 1, "it updates the same draft");
 
@@ -307,7 +318,7 @@ async fn drafts_autosave_after_a_pause_and_discard_deletes_them(cx: &mut TestApp
     app.wait(AUTOSAVE_DELAY * 2);
     assert_eq!(app.drafts().len(), before, "no late save brings it back");
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.front().simulate_keystrokes("cmd-z");
     assert_eq!(app.body(), "half a thought! and more");
 }
 
@@ -317,14 +328,14 @@ async fn sending_removes_the_autosaved_draft_for_good(cx: &mut TestAppContext) {
     app.start_message("Sent soon");
     app.wait(AUTOSAVE_DELAY);
     assert_eq!(app.drafts_titled("Sent soon"), 1);
-    app.cx.simulate_input("bye");
-    app.cx.simulate_keystrokes("cmd-enter");
+    app.front().simulate_input("bye");
+    app.front().simulate_keystrokes("cmd-enter");
     app.wait(AUTOSAVE_DELAY * 2);
     assert_eq!(app.drafts_titled("Sent soon"), 0);
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.front().simulate_keystrokes("cmd-z");
     assert_eq!(app.body(), "bye");
-    app.cx.simulate_keystrokes("escape");
+    app.front().simulate_keystrokes("escape");
     assert_eq!(app.drafts_titled("Sent soon"), 1, "undoing keeps a draft");
 }
 
@@ -332,11 +343,11 @@ async fn sending_removes_the_autosaved_draft_for_good(cx: &mut TestAppContext) {
 async fn emptying_a_message_leaves_no_draft_behind(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     let before = app.drafts().len();
-    app.cx.simulate_keystrokes("r");
-    app.cx.simulate_input("never mind");
+    app.front().simulate_keystrokes("r");
+    app.front().simulate_input("never mind");
     app.wait(AUTOSAVE_DELAY);
     assert_eq!(app.drafts().len(), before + 1);
-    app.cx.simulate_keystrokes("cmd-a backspace escape");
+    app.front().simulate_keystrokes("cmd-a backspace escape");
     assert_eq!(app.drafts().len(), before);
 }
 
@@ -347,13 +358,14 @@ async fn a_saved_reply_reopens_with_its_markdown_files_and_quote(cx: &mut TestAp
     let notes = dir.path().join("notes.txt");
     std::fs::write(&notes, b"notes").expect("write");
 
-    app.cx.simulate_keystrokes("r");
-    app.cx.simulate_input("**Yes**, see [this](https://x.dev)");
+    app.front().simulate_keystrokes("r");
+    app.front()
+        .simulate_input("**Yes**, see [this](https://x.dev)");
     app.composer().update_in(app.cx, |composer, window, cx| {
         composer.attach_paths(vec![notes], window, cx)
     });
     app.cx.run_until_parked();
-    app.cx.simulate_keystrokes("escape");
+    app.front().simulate_keystrokes("escape");
     assert!(!app.is_composing());
 
     let saved = app.workspace.read_with(app.cx, |ws, _| {
@@ -371,11 +383,11 @@ async fn a_saved_reply_reopens_with_its_markdown_files_and_quote(cx: &mut TestAp
 #[gpui::test]
 async fn forwarding_brings_the_attachments_along(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.cx.simulate_keystrokes("f");
+    app.front().simulate_keystrokes("f");
     app.composer().read_with(app.cx, |composer, _| {
         assert_eq!(composer.attachment_names(), ["회의록-2026-12.pdf"]);
     });
-    app.cx.simulate_keystrokes("escape");
+    app.front().simulate_keystrokes("escape");
     assert!(
         app.workspace
             .read_with(app.cx, |ws, _| ws.toast_messages())
@@ -391,7 +403,7 @@ async fn the_from_menu_switches_the_sending_account(cx: &mut TestAppContext) {
     app.wait(AUTOSAVE_DELAY);
     let accounts = app.backend.accounts();
     app.click("composer-from");
-    app.cx.simulate_keystrokes("down enter");
+    app.front().simulate_keystrokes("down enter");
     app.composer().read_with(app.cx, |composer, _| {
         assert_eq!(composer.account_id(), accounts[1].id);
     });
@@ -405,13 +417,13 @@ async fn the_from_menu_switches_the_sending_account(cx: &mut TestAppContext) {
     assert_eq!(moved[0].account_id, accounts[1].id);
 
     app.click("composer-from");
-    app.cx.simulate_keystrokes("escape");
+    app.front().simulate_keystrokes("escape");
     assert!(app.is_composing(), "escape closes only the menu");
     app.click("composer-from");
-    let from = app.cx.debug_bounds("composer-from").expect("trigger");
+    let from = app.front().debug_bounds("composer-from").expect("trigger");
     let outside = from.origin + point(px(0.0), px(300.0));
-    app.cx.simulate_click(outside, Modifiers::none());
-    app.cx.simulate_keystrokes("cmd-enter");
+    app.front().simulate_click(outside, Modifiers::none());
+    app.front().simulate_keystrokes("cmd-enter");
     app.backend.flush_all_holds_on_quit().expect("send now");
     let raw = app.backend.sent_messages()[0].raw_rfc5322.clone();
     let sent = parse_mime_message(&raw).expect("valid MIME");
@@ -486,10 +498,11 @@ async fn the_undo_send_choice_sets_how_long_mail_is_held(cx: &mut TestAppContext
         let subject = format!("held for {seconds}");
         let asked_at = Utc::now();
         cx.simulate_keystrokes("cmd-n");
-        cx.simulate_input("minji@example.com");
-        cx.simulate_keystrokes("tab");
-        cx.simulate_input(&subject);
-        cx.simulate_keystrokes("cmd-enter");
+        let mut message = support::front(cx);
+        message.simulate_input("minji@example.com");
+        message.simulate_keystrokes("tab");
+        message.simulate_input(&subject);
+        message.simulate_keystrokes("cmd-enter");
         cx.run_until_parked();
 
         let queued = queued_sends();
@@ -514,9 +527,8 @@ async fn the_undo_send_choice_sets_how_long_mail_is_held(cx: &mut TestAppContext
         } else {
             assert_eq!(toast, format!("Sending in {seconds}s"));
             assert!(left.is_empty(), "undo takes the message back");
-            workspace.read_with(cx, |ws, _| {
-                assert!(ws.composer().is_some(), "the message is open again")
-            });
+            assert!(support::composer(cx).is_some(), "the message is open again");
+            support::front(cx).simulate_keystrokes("escape");
         }
     }
 }

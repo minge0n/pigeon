@@ -9,7 +9,8 @@ use std::sync::Arc;
 use google::{APP_PASSWORD, AuthorizePage, CLIENT_ID, FakeGoogle};
 use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 use pim_connector::google_cal_oauth::{
-    GOOGLE_CALENDAR_OAUTH_SCOPE, GOOGLE_MAIL_OAUTH_SCOPE, GoogleOAuthClientConfig,
+    GOOGLE_CALENDAR_OAUTH_SCOPE, GOOGLE_GMAIL_MODIFY_SCOPE, GOOGLE_GMAIL_SEND_SCOPE,
+    GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE, GOOGLE_MAIL_OAUTH_SCOPE, GoogleOAuthClientConfig,
 };
 use pim_core::model::{Account, SyncState};
 use pim_store::{
@@ -17,9 +18,9 @@ use pim_store::{
     imap_password_key,
 };
 use pim_ui::{
-    AccountField, GoogleSignInServices, ImapCalDavAccountRequest, LaunchOptions, MailUiBackend,
-    OnboardingWindow, PigeonWorkspace, SettingsTab, SettingsWindow, SqliteMailUiBackend,
-    TokioRuntime, WorkspaceMode, open_launch_window, show_settings,
+    AccountField, ComposerWindow, GoogleSignInServices, ImapCalDavAccountRequest, LaunchOptions,
+    MailUiBackend, OnboardingWindow, PigeonWorkspace, SettingsTab, SettingsWindow,
+    SqliteMailUiBackend, TokioRuntime, WorkspaceMode, open_launch_window, show_settings,
 };
 use support::{eventually, wait_until};
 use tempfile::TempDir;
@@ -157,6 +158,7 @@ impl App {
         self.backend
             .add_imap_caldav_account(ImapCalDavAccountRequest {
                 display_name: "Min".to_string(),
+                send_as_name: None,
                 email: "min@gmail.com".to_string(),
                 username: None,
                 imap_host: "imap.gmail.com".to_string(),
@@ -204,7 +206,7 @@ impl App {
 
 fn asks_for(page: &AuthorizePage) -> GoogleSignInServices {
     GoogleSignInServices {
-        mail: page.param("scope").contains(GOOGLE_MAIL_OAUTH_SCOPE),
+        mail: page.param("scope").contains(GOOGLE_GMAIL_MODIFY_SCOPE),
         calendar: page.param("scope").contains(GOOGLE_CALENDAR_OAUTH_SCOPE),
     }
 }
@@ -243,7 +245,12 @@ fn one_click_connects_gmail_and_google_calendar(cx: &mut TestAppContext) {
 
     click(onboarding, "sign-in-with-google", cx);
     let page = app.browser(None, cx);
-    for scope in [GOOGLE_MAIL_OAUTH_SCOPE, GOOGLE_CALENDAR_OAUTH_SCOPE] {
+    for scope in [
+        GOOGLE_GMAIL_MODIFY_SCOPE,
+        GOOGLE_GMAIL_SEND_SCOPE,
+        GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE,
+        GOOGLE_CALENDAR_OAUTH_SCOPE,
+    ] {
         assert!(page.param("scope").contains(scope), "{scope}");
     }
     assert_eq!(page.param("client_id"), CLIENT_ID);
@@ -357,6 +364,7 @@ fn an_app_password_account_adds_google_calendar_later(cx: &mut TestAppContext) {
     click(settings, "connect-google-calendar-0", cx);
     let page = app.browser(None, cx);
     assert!(page.param("scope").contains(GOOGLE_CALENDAR_OAUTH_SCOPE));
+    assert!(!page.param("scope").contains(GOOGLE_GMAIL_MODIFY_SCOPE));
     assert!(!page.param("scope").contains(GOOGLE_MAIL_OAUTH_SCOPE));
     app.approve(&page, "min@gmail.com");
     let backend = app.backend.clone();
@@ -514,9 +522,9 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
     assert_eq!(mode(workspace, cx), WorkspaceMode::Calendar);
 
     keys(workspace, "cmd-n", cx);
+    assert!(find::<ComposerWindow>(cx).is_none());
     workspace
         .read_with(cx, |workspace, _| {
-            assert!(workspace.composer().is_none());
             assert_eq!(
                 workspace.toast_messages(),
                 ["Connect a mail account in Settings to send email"]

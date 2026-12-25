@@ -1,20 +1,16 @@
-use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Utc};
 use gpui::{
-    AnimationExt, AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseButton,
-    MouseDownEvent, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*,
-    px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseButton, MouseDownEvent,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
-use noon::utils::dissolve::DissolveEffect;
-use noon::utils::motion::lerp;
 use noon::{
-    Badge, BadgeTone, Button, ButtonSize, CubicBezier, EmptyBlock, Icon, IconName, MotionDuration,
-    MotionExt, NoonAppExt, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl, SegmentedSize,
-    TypeScale, tabular_nums,
+    Badge, BadgeTone, Button, ButtonSize, EmptyBlock, Icon, IconName, MotionDuration, MotionExt,
+    NoonAppExt, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl, SegmentedSize, TypeScale,
+    tabular_nums,
 };
 use pim_core::ical::Tz;
 use pim_core::model::{
@@ -26,9 +22,11 @@ use crate::bridge::{MailboxScope, ThreadDetail, ThreadListQuery};
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::folder_actions::drag_label;
 use crate::folder_tree::folder_name;
-use crate::preferences::Preferences;
+use crate::preferences::{MarkAsRead, Preferences};
+use crate::rsvp::answer_badge;
 use crate::settings::SettingsTab;
 use crate::text_input::{TextInput, TextInputEvent};
+use crate::thread_list_exit::{RowExits, RowOffsets};
 use crate::thread_list_selection::MultiSelection;
 use crate::thread_pages::{Listing, ThreadPages};
 use crate::webview::WebViewClearElement;
@@ -41,9 +39,10 @@ pub const THREAD_LIST_WIDTH_COMPACT_PX: f32 = 380.0;
 pub const THREAD_LIST_WIDTH_ULTRA_DENSE_PX: f32 = 560.0;
 const THREAD_LIST_MIN_WIDTH_PX: f32 = 340.0;
 const READER_MIN_WIDTH_PX: f32 = 340.0;
+/// How long a conversation has to stay open to count as read, when the user wants a moment.
+const READING_TIME: Duration = Duration::from_secs(2);
 /// A narrower list has no room for the word "Inbox" next to its filter.
 const INBOX_TITLE_MIN_WIDTH_PX: f32 = 370.0;
-pub const DISSOLVE_MS: u64 = 520;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -251,31 +250,6 @@ pub fn format_thread_timestamp(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) ->
     }
 }
 
-pub struct CompletingThread {
-    pub index: usize,
-    pub summary: ThreadSummary,
-    pub effect: Arc<DissolveEffect>,
-}
-
-/// Rows below a finished dissolve slide up into the freed space.
-#[derive(Debug, Clone)]
-pub(crate) struct GapClose {
-    /// Where the removed rows were, in list order.
-    pub(crate) removed: Vec<usize>,
-    pub(crate) generation: u64,
-}
-
-impl GapClose {
-    /// How many rows disappeared above the one that is now at `index`.
-    fn rows_above(&self, index: usize) -> usize {
-        self.removed
-            .iter()
-            .enumerate()
-            .take_while(|(already_gone, removed)| **removed <= index + already_gone)
-            .count()
-    }
-}
-
 pub struct MailState {
     pub folder: MailFolder,
     pub account_filter: Option<AccountId>,
@@ -290,10 +264,12 @@ pub struct MailState {
     pub search_input: Entity<TextInput>,
     pub search_query: String,
     pub scroll: UniformListScrollHandle,
-    pub completing: HashMap<ThreadId, CompletingThread>,
-    pub(crate) gap_close: Option<GapClose>,
-    pub(crate) gap_generation: u64,
+    pub(crate) exits: RowExits,
     pub(crate) pages: ThreadPages,
+    /// Where the list goes on when no conversation is open, after the open one was filed.
+    pub(crate) resting_at: Option<usize>,
+    /// Marks the open conversation read once the user has looked at it for a while.
+    pub(crate) reading: Option<Task<()>>,
 }
 
 impl MailState {
@@ -320,10 +296,10 @@ impl MailState {
             search_input,
             search_query: String::new(),
             scroll: UniformListScrollHandle::new(),
-            completing: HashMap::new(),
-            gap_close: None,
-            gap_generation: 0,
+            exits: RowExits::default(),
             pages: ThreadPages::default(),
+            resting_at: None,
+            reading: None,
         }
     }
 
@@ -406,8 +382,10 @@ impl PigeonWorkspace {
         &self.mail.search_input
     }
 
-    pub fn is_thread_completing(&self, thread_id: ThreadId) -> bool {
-        self.mail.completing.contains_key(&thread_id)
+    /// Reads the open conversation again after something of it arrived.
+    pub(crate) fn refresh_detail(&mut self, cx: &mut Context<Self>) {
+        self.reload_detail(cx);
+        cx.notify();
     }
 
     pub(crate) fn reload_detail(&mut self, cx: &mut Context<Self>) {
@@ -447,15 +425,50 @@ impl PigeonWorkspace {
         }
         self.mail.selected = Some(thread_id);
         self.reload_detail(cx);
-        if let Some(summary) = self.mail.selected_summary()
-            && summary.unread_count > 0
-            && self.backend.set_thread_unread(thread_id, false).is_ok()
-        {
-            self.reload_threads(cx);
-        }
+        self.note_reading(cx);
         self.scroll_to_selected();
         self.ensure_valid_focus(window, cx);
         cx.notify();
+    }
+
+    /// Marks the open conversation read, now or in a moment, unless the user does that by hand.
+    pub(crate) fn note_reading(&mut self, cx: &mut Context<Self>) {
+        self.mail.reading = None;
+        let Some(thread_id) = self.mail.selected else {
+            return;
+        };
+        match Preferences::global(cx).mark_as_read {
+            MarkAsRead::Manually => {}
+            MarkAsRead::WhenOpened => self.mark_open_thread_read(cx),
+            MarkAsRead::AfterTwoSeconds => {
+                self.mail.reading = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(READING_TIME).await;
+                    this.update(cx, |this, cx| {
+                        if this.mail.selected == Some(thread_id) {
+                            this.mark_open_thread_read(cx);
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }));
+            }
+        }
+    }
+
+    fn mark_open_thread_read(&mut self, cx: &mut Context<Self>) {
+        let unread = self
+            .mail
+            .detail
+            .as_ref()
+            .filter(|detail| detail.summary.unread_count > 0);
+        if let Some(detail) = unread
+            && self
+                .backend
+                .set_thread_unread(detail.summary.id, false)
+                .is_ok()
+        {
+            self.reload_threads(cx);
+        }
     }
 
     pub(crate) fn scroll_to_selected(&self) {
@@ -484,9 +497,11 @@ impl PigeonWorkspace {
             .mail
             .selected
             .and_then(|id| candidates.iter().position(|candidate| *candidate == id));
-        let next = match current {
-            Some(index) => index.saturating_add_signed(delta).min(last),
-            None => 0,
+        let next = match (current, self.mail.resting_at) {
+            (Some(index), _) => index.saturating_add_signed(delta).min(last),
+            (None, Some(index)) if delta < 0 => index.saturating_sub(1).min(last),
+            (None, Some(index)) => index.min(last),
+            (None, None) => 0,
         };
         self.select_thread(candidates[next], window, cx);
     }
@@ -500,7 +515,7 @@ impl PigeonWorkspace {
             self.select_next(0, window, cx);
         }
         if self.mail.folder == MailFolder::Drafts {
-            self.resume_draft(window, cx);
+            self.resume_draft(cx);
             return;
         }
         self.focus_primary(window, cx);
@@ -936,10 +951,14 @@ impl PigeonWorkspace {
                 uniform_list(
                     "thread-list",
                     self.mail.threads.len(),
-                    cx.processor(|this, range: Range<usize>, _window, cx| {
+                    cx.processor(|this, range: Range<usize>, window, cx| {
                         this.load_more_near(range.end, cx);
+                        let offsets = this.advance_row_exits(&range, cx);
+                        if offsets.is_some() {
+                            window.request_animation_frame();
+                        }
                         range
-                            .map(|index| this.render_thread_row(index, cx))
+                            .map(|index| this.render_thread_row(index, offsets.as_ref(), cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -956,19 +975,16 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    fn render_thread_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_row_content(
+        &self,
+        summary: &ThreadSummary,
+        is_marked: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
         let colors = cx.noon().colors;
-        let Some(summary) = self.mail.threads.get(index) else {
-            return div().into_any_element();
-        };
         let tz = self.backend.display_timezone();
-        let dragged = self.dragged_threads(summary);
         let row = ThreadRowVm::from_summary(summary, Utc::now(), tz);
         let thread_id = row.id;
-        let is_marked = self.mail.selection.contains(thread_id);
-        let selected = is_marked || self.mail.selected == Some(thread_id);
-        let is_menu_target = self.menu_thread() == Some(thread_id);
-        let density = self.density;
         let show_done_badge = row.archived
             && self.mail.folder == MailFolder::Inbox
             && matches!(
@@ -1005,7 +1021,7 @@ impl PigeonWorkspace {
                         .color(colors.text_3),
                 )
             })
-            .when(row.has_invite, |el| el.child(rsvp_badge(row.invite)))
+            .when(row.has_invite, |el| el.child(invite_badge(row.invite)))
             .when(show_done_badge, |el| {
                 el.child(
                     div()
@@ -1051,7 +1067,7 @@ impl PigeonWorkspace {
             colors.text_2
         };
 
-        let content = match density {
+        match self.density {
             ThreadListDensity::Compact => div()
                 .size_full()
                 .flex()
@@ -1155,19 +1171,38 @@ impl PigeonWorkspace {
                 )
                 .child(badges)
                 .child(div().w(px(52.0)).flex().justify_end().child(timestamp)),
-        };
+        }
+    }
 
-        let mut element = div()
+    fn render_thread_row(
+        &mut self,
+        index: usize,
+        offsets: Option<&RowOffsets>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.noon().colors;
+        let Some(summary) = self.mail.threads.get(index) else {
+            return div().into_any_element();
+        };
+        let thread_id = summary.id;
+        let dragged = self.dragged_threads(summary);
+        let is_marked = self.mail.selection.contains(thread_id);
+        let selected = is_marked || self.mail.selected == Some(thread_id);
+        let is_menu_target = self.menu_thread() == Some(thread_id);
+        let content = self.render_row_content(summary, is_marked, cx);
+
+        let row = div()
             .id(SharedString::from(format!("thread-row-{thread_id}")))
+            .debug_selector(move || format!("thread-row-{thread_id}"))
             .relative()
-            .h(px(density.row_height()))
+            .h(px(self.density.row_height()))
             .w_full()
             .overflow_hidden()
             .border_b_1()
             .border_color(colors.border)
             .when(is_marked, |el| el.bg(colors.info.soft))
             .when(selected && !is_marked, |el| el.bg(colors.surface_2))
-            .when(!selected, |el| el.hover(|style| style.bg(colors.surface)))
+            .when(!selected, |el| el.hover(|style| style.bg(colors.tint)))
             .cursor_pointer()
             .on_drag(dragged, |dragged, _, _, cx| drag_label(dragged, cx))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1190,44 +1225,19 @@ impl PigeonWorkspace {
                 )
             });
 
-        if let Some(completing) = self.mail.completing.get(&thread_id) {
-            let effect = completing.effect.clone();
-            let reduce_motion = noon::prefers_reduced_motion(cx);
-            element = element.child(div().absolute().inset_0().bg(colors.bg).with_animation(
-                SharedString::from(format!("dissolve-{thread_id}")),
-                CubicBezier::EASE.animation(Duration::from_millis(DISSOLVE_MS)),
-                move |el, t| {
-                    let elapsed = (t * DISSOLVE_MS as f32) as u64;
-                    el.opacity((t * 4.0).min(1.0))
-                        .child(effect.clone().render_canvas(elapsed, reduce_motion))
-                },
-            ));
-        }
-
-        let gap = self.mail.gap_close.as_ref();
-        match gap.map(|gap| (gap.generation, gap.rows_above(index))) {
-            Some((generation, rows)) if rows > 0 => {
-                let distance = density.row_height() * rows as f32;
-                element
-                    .with_animation(
-                        SharedString::from(format!("gap-close-{generation}-{thread_id}")),
-                        CubicBezier::EASE_OUT.animation(MotionDuration::PANEL),
-                        move |el, t| el.top(px(lerp(distance, 0.0, t))),
-                    )
-                    .into_any_element()
-            }
-            _ => element.into_any_element(),
+        let row = row.into_any_element();
+        match offsets {
+            Some(offsets) => self.place_moving_row(index, thread_id, row, offsets, cx),
+            None => row,
         }
     }
 }
 
-fn rsvp_badge(status: Option<RsvpStatus>) -> Badge {
+fn invite_badge(status: Option<RsvpStatus>) -> Badge {
     match status {
-        Some(RsvpStatus::Accepted) => Badge::new("Going").tone(BadgeTone::Ok),
-        Some(RsvpStatus::Tentative) => Badge::new("Maybe").tone(BadgeTone::Warn),
-        Some(RsvpStatus::Declined) => Badge::new("Declined").tone(BadgeTone::Secondary),
-        Some(RsvpStatus::NeedsAction) | None => Badge::new("Invite")
+        Some(RsvpStatus::NeedsAction) | None => Badge::new("RSVP")
             .tone(BadgeTone::Info)
             .icon(IconName::Calendar),
+        Some(answer) => answer_badge(answer),
     }
 }

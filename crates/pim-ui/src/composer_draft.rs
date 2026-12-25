@@ -5,13 +5,14 @@ use pim_core::markdown_mime::{
     compute_reply_recipients, strip_quoted_plain_body,
 };
 use pim_core::mime::{OutgoingAttachment, ParsedMimeMessage, parse_mime_message};
-use pim_core::model::{Account, AccountId, EmailAddress, normalize_message_id};
+use pim_core::model::{Account, EmailAddress, SignatureTemplate, normalize_message_id};
 
 use crate::bridge::{
     BackendError, ComposerDraftPayload, MailUiBackend, MessageDetail, ThreadDetail,
 };
 use crate::preferences::Preferences;
 use crate::recipient_field::parse_recipient;
+use crate::signatures::plain_form_at_end;
 use crate::webview::MailtoTarget;
 
 fn spans_text(spans: &[InlineSpan]) -> String {
@@ -72,7 +73,17 @@ pub fn blocks_to_plain_text(blocks: &[EmailBlock]) -> String {
     paragraphs.join("\n\n")
 }
 
+/// The account that new mail comes from.
+pub(crate) fn default_sender<'a>(accounts: &'a [Account], cx: &App) -> Option<&'a Account> {
+    let chosen = Preferences::global(cx).default_sender;
+    accounts
+        .iter()
+        .find(|account| Some(account.id) == chosen)
+        .or(accounts.first())
+}
+
 pub(crate) fn blank_draft(account: &Account, mode: ComposeMode, cx: &App) -> ComposerDraftPayload {
+    let signature = Preferences::global(cx).resolve_signature_for(account, mode);
     ComposerDraftPayload {
         account_id: account.id,
         draft_message_id: None,
@@ -84,7 +95,9 @@ pub(crate) fn blank_draft(account: &Account, mode: ComposeMode, cx: &App) -> Com
         subject: String::new(),
         in_reply_to: None,
         references: Vec::new(),
-        markdown_body: signature_block(account.id, cx),
+        markdown_body: signature_block(signature.as_ref()),
+        html_body: None,
+        signature_html: signature_html(signature.as_ref()),
         quoted_context: None,
         attachments: Vec::new(),
     }
@@ -97,10 +110,12 @@ pub(crate) fn response_draft(
     parent: Option<&MessageDetail>,
     cx: &App,
 ) -> Option<ComposerDraftPayload> {
-    let account = accounts
-        .iter()
-        .find(|account| account.id == thread.summary.account_id)
-        .or(accounts.first())?;
+    let receiver = Preferences::global(cx)
+        .reply_from_receiving_account
+        .then_some(thread.summary.account_id);
+    let account = receiver
+        .and_then(|id| accounts.iter().find(|account| account.id == id))
+        .or_else(|| default_sender(accounts, cx))?;
     let mut draft = blank_draft(account, mode, cx);
     let Some(parent) = parent else {
         return Some(draft);
@@ -117,7 +132,9 @@ pub(crate) fn response_draft(
     let (in_reply_to, references) =
         build_reply_headers(mode, message.rfc_message_id.as_deref(), &message.references);
 
-    draft.thread_id = (mode != ComposeMode::Forward).then_some(thread.summary.id);
+    // A reply from another account cannot join a conversation in the mailbox of this one.
+    let joins_thread = mode != ComposeMode::Forward && account.id == thread.summary.account_id;
+    draft.thread_id = joins_thread.then_some(thread.summary.id);
     draft.to = to;
     draft.cc = cc;
     draft.subject = build_reply_subject(mode, &message.subject);
@@ -127,12 +144,66 @@ pub(crate) fn response_draft(
     Some(draft)
 }
 
-/// The signature as it sits below an empty message.
-pub(crate) fn signature_block(account_id: AccountId, cx: &App) -> String {
-    Preferences::global(cx)
-        .signature_for(account_id)
-        .map(|signature| format!("\n\n{}", signature.trim()))
+/// A plain-text signature as it sits in the text of an empty message. One in HTML goes with the
+/// message instead, because its tags have no place in the text.
+pub(crate) fn signature_block(signature: Option<&SignatureTemplate>) -> String {
+    signature
+        .filter(|signature| !signature.is_html && !signature.is_empty())
+        .map(|signature| format!("\n\n{}", signature.body.trim()))
         .unwrap_or_default()
+}
+
+pub(crate) fn signature_html(signature: Option<&SignatureTemplate>) -> Option<String> {
+    signature
+        .filter(|signature| signature.is_html)
+        .map(SignatureTemplate::sanitized_html_body)
+        .filter(|html| !html.is_empty())
+}
+
+/// The signature a message was written with. A draft from the Drafts folder has only the plain form
+/// of an HTML signature in its text, which is taken out here and sent as HTML again.
+pub(crate) fn signature_of_draft(
+    draft: &mut ComposerDraftPayload,
+    account: Option<&Account>,
+    preferences: &Preferences,
+) -> Option<SignatureTemplate> {
+    let default =
+        account.and_then(|account| preferences.resolve_signature_for(account, draft.mode));
+    if let Some(html) = &draft.signature_html {
+        let templates = default.iter().chain(&preferences.signature_templates);
+        let known = templates
+            .filter(|template| template.is_html)
+            .find(|template| template.sanitized_html_body() == *html);
+        return Some(
+            known
+                .cloned()
+                .unwrap_or_else(|| SignatureTemplate::new("From this draft", html.clone(), true)),
+        );
+    }
+    let candidates: Vec<SignatureTemplate> = default
+        .into_iter()
+        .chain(preferences.signature_templates.iter().cloned())
+        .filter(|template| !template.is_empty())
+        .collect();
+    let in_text = candidates
+        .iter()
+        .find(|template| {
+            !template.is_html
+                && draft
+                    .markdown_body
+                    .ends_with(&signature_block(Some(template)))
+        })
+        .cloned();
+    if in_text.is_some() || draft.draft_message_id.is_none() {
+        return in_text;
+    }
+    let (template, range) = candidates.into_iter().find_map(|template| {
+        let range = plain_form_at_end(&draft.markdown_body, &template)?;
+        Some((template, range))
+    })?;
+    draft.markdown_body.truncate(range.start);
+    draft.signature_html = signature_html(Some(&template));
+    Some(template)
 }
 
 fn quoted_context(parent: &MessageDetail) -> Option<QuotedReplyContext> {
@@ -208,6 +279,8 @@ pub fn draft_from_saved_message(
         in_reply_to: source.in_reply_to,
         references: source.references,
         markdown_body,
+        html_body: None,
+        signature_html: None,
         quoted_context,
         attachments: source
             .attachments

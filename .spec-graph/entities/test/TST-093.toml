@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-093"
+type = "test"
+title = "Google Calendar API v3 Mock-Server Sync, 410 Recovery, CRUD & RSVP Tests"
+description = "Mock HTTP server integration tests exercising Google Calendar API v3 calendarList, reader read-only enforcement, syncToken delta sync, 410 Gone recovery, RRULE/override/hangoutLink/cancelled tombstone mapping, event CRUD, and native attendee RSVP PATCH."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test google_api_tests"
+paths = [
+  "crates/pim-connector/tests/google_api_tests.rs",
+]
+
+[[relations]]
+to = "ACT-093"
+type = "verifies"
+
+[[relations]]
+to = "API-093"
+type = "verifies"

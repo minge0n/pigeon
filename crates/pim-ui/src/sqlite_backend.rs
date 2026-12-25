@@ -13,6 +13,10 @@ use pim_connector::coordinator::{
 use pim_connector::driver::{
     AccountSyncDriver, ConnectorError, RemoteAttachmentRef, RemoteSearchQuery,
 };
+use pim_connector::google_api::{
+    DEFAULT_GCAL_API_BASE_URL, DEFAULT_GMAIL_API_BASE_URL, GmailApiClient, GmailApiConfig,
+    GmailApiDriver, GoogleCalendarApiConfig, GoogleCalendarConnector, GoogleHttpConfig,
+};
 use pim_connector::google_cal_oauth::{
     BearerTokenProvider, GOOGLE_OAUTH_USERINFO_ENDPOINT, GoogleCalendarOAuthTokens,
     GoogleOAuthClientConfig, GoogleOAuthScopes, GoogleOAuthTokenSource, fetch_google_userinfo_from,
@@ -20,13 +24,21 @@ use pim_connector::google_cal_oauth::{
 };
 use pim_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
 use pim_connector::imap_smtp::{
-    ImapAuth, ImapSmtpConfig, ImapSmtpConnector, ImapTlsMode, SmtpTlsMode,
+    ImapAuth, ImapIdleConfig, ImapSmtpConfig, ImapSmtpConnector, ImapTlsMode, SmtpTlsMode,
+};
+use pim_connector::microsoft_graph::{
+    MICROSOFT_GRAPH_BASE_URL, MicrosoftGraphCalendarConfig, MicrosoftGraphCalendarConnector,
+    MicrosoftGraphMailConfig, MicrosoftGraphMailDriver, MicrosoftOAuthClientConfig,
+    MicrosoftOAuthCredentials, MicrosoftOAuthScopes, MicrosoftOAuthTokenSource,
+    MicrosoftOAuthTokens, fetch_microsoft_userinfo_from, resolve_microsoft_oauth_client,
+    start_microsoft_loopback_flow,
 };
 use pim_connector::{
     AccountConnection, ConnectionProbeError, ConnectionProbeReport, DEFAULT_AUTODISCOVER_TIMEOUT,
     DetectedProvider, DnsError, InviteAnswer, InviteAnswerError, PimStoreCalendarAdapter,
     PimStoreMailAdapter, ProbeTimeouts, answer_invite, autodiscover_domain, normalize_app_password,
     verify_google_oauth_account_for_services, verify_imap_smtp_caldav_connection,
+    verify_microsoft_graph_account_for_services,
 };
 use pim_core::email_ast::{CalendarInviteBanner, EmailAst, EmailBodyInput, build_email_ast};
 use pim_core::ical::{
@@ -40,8 +52,9 @@ use pim_core::model::{
     BodyCacheState, Calendar, CalendarCapabilities, CalendarEvent, CalendarId, CalendarOccurrence,
     Collection, CollectionId, ContactFrecency, DirtyEvent, EmailAddress, EventAttendee, EventId,
     EventStatus, GoogleSignInServices, InboxFilterMode, InviteLink, Message, MessageId, MutationId,
-    OutboxOp, ProviderCapabilities, ProviderKind, RecurrenceScope, RsvpStatus, SenderPreference,
-    SyncCursor, SyncState, SystemRole, ThreadId, ThreadSummary, normalize_filename_nfc,
+    OutboxOp, ProviderCapabilities, ProviderKind, PushTransportMode, RecurrenceScope, RsvpStatus,
+    SenderPreference, SignatureTemplate, SyncCursor, SyncState, SystemRole, ThreadId,
+    ThreadSummary, normalize_filename_nfc,
 };
 use pim_core::recurrence::{EventSeries, NewEventIds, SeriesError};
 use pim_store::{
@@ -49,25 +62,30 @@ use pim_store::{
     ConflictQuery, DraftSaveRequest, FolderScope, InviteKey, MailboxFolderCounts, OutboxPause,
     ParsedSearchQuery, PimStore, SearchFolder, SendHoldRequest, StoreError, ThreadListPage,
     ThreadListQuery as StoreThreadListQuery, ThreadPageCursor, caldav_password_key, get_vault_json,
-    imap_password_key, parse_search_query, set_vault_json, smtp_password_key,
+    imap_password_key, microsoft_oauth_key, parse_search_query, set_vault_json, smtp_password_key,
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::bridge::{
-    AbortOnDrop, AccountServers, AccountSyncDetails, AccountVerificationError, BackendError,
-    CalendarConflictVm, CalendarEventCardVm, CalendarEventUpsertRequest, CalendarRsvpAction,
-    ComposerDraftPayload, ConnectionProbe, ConnectionVerifier, CorrelatedInviteVm,
-    DraftSavedReceipt, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
-    GoogleCalendarOAuthSession, ImapCalDavAccountRequest, ImapCalDavRegistrationHook,
-    InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail, SearchChip, SendQueuedReceipt,
-    StagedAttachmentPreview, ThreadDetail, ThreadListQuery, UndoAction, UndoReceipt,
-    reject_duplicate_account, rejected,
+    AbortOnDrop, AccountServers, AccountSyncDetails, AccountTransportDiagnostic,
+    AccountVerificationError, BackendError, CalendarConflictVm, CalendarEventCardVm,
+    CalendarEventUpsertRequest, CalendarRsvpAction, ComposerDraftPayload, ConnectionProbe,
+    ConnectionVerifier, CorrelatedInviteVm, DeveloperDiagnostics, DraftSavedReceipt,
+    GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest, GoogleCalendarOAuthSession,
+    ImapCalDavAccountRequest, ImapCalDavRegistrationHook, InviteRsvpAction, MailUiBackend,
+    MailboxScope, MessageDetail, MicrosoftOAuthOutcome, MicrosoftOAuthRequest,
+    MicrosoftOAuthSession, SearchChip, SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail,
+    ThreadListQuery, UndoAction, UndoReceipt, default_is_alpha_build, reject_duplicate_account,
+    rejected,
 };
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
     CalendarEventRef, CalendarUndoReceipt, delete_in_scope, edit_in_scope, event_draft, is_stored,
     occurrence_card, stored_occurrence_window,
+};
+use crate::calendar_split::{
+    SplitSeries, end_series_before, occurrence_in, recurrence_id_in, split_series, starts_with,
 };
 use crate::folder_tree::folder_name;
 use crate::mail_provider::{AddressDomain, MailProvider};
@@ -85,6 +103,52 @@ const REMOTE_SEARCH_RESULTS: usize = 100;
 const REMEMBERED_SEARCHES: usize = 32;
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const ACCOUNT_ACCENT_PALETTE: [u32; 4] = [0x3b82f6, 0x10b981, 0xf59e0b, 0x8b5cf6];
+const SIGNATURE_TEMPLATES_FILE_NAME: &str = "signature_templates.json";
+
+fn signature_templates_path(store: &PimStore) -> std::path::PathBuf {
+    let blobs_root = store.blobs().root();
+    blobs_root
+        .parent()
+        .unwrap_or(blobs_root)
+        .join(SIGNATURE_TEMPLATES_FILE_NAME)
+}
+
+fn read_signature_templates(path: &std::path::Path) -> Vec<SignatureTemplate> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn write_signature_templates(
+    path: &std::path::Path,
+    templates: &[SignatureTemplate],
+) -> Result<(), BackendError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| BackendError::Failed(err.to_string()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(BackendError::Failed(err.to_string()));
+        }
+        _ => {}
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let bytes = serde_json::to_vec_pretty(templates)
+        .map_err(|err| BackendError::Failed(err.to_string()))?;
+    std::io::Write::write_all(
+        &mut opts
+            .open(&tmp)
+            .map_err(|err| BackendError::Failed(err.to_string()))?,
+        &bytes,
+    )
+    .map_err(|err| BackendError::Failed(err.to_string()))?;
+    std::fs::rename(&tmp, path).map_err(|err| BackendError::Failed(err.to_string()))
+}
 
 fn endpoints_key(account_id: AccountId) -> String {
     format!("imap_caldav_endpoints:{account_id}")
@@ -93,15 +157,18 @@ fn endpoints_key(account_id: AccountId) -> String {
 /// Everything needed to sign in, for both the first check and every later sync.
 fn account_connection(
     email: &str,
-    display_name: &str,
+    sender_name: Option<&str>,
     servers: AccountServers,
     password: Zeroizing<String>,
 ) -> AccountConnection {
     let username = servers.username.unwrap_or_else(|| email.to_string());
     let caldav = servers.caldav_url.map(|url| {
         let config = CalDavConfig::basic(url, username.clone(), password.as_str());
-        let display_name = Some(display_name.to_string()).filter(|name| !name.is_empty());
-        config.with_display_name(display_name)
+        let sender_name = sender_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        config.with_display_name(sender_name)
     });
     let mut imap_smtp = ImapSmtpConfig::standard(email, servers.imap_host, servers.smtp_host);
     imap_smtp.imap_port = servers.imap_port;
@@ -117,10 +184,12 @@ fn account_connection(
 
 fn live_connection_verifier(tokio_handle: tokio::runtime::Handle) -> ConnectionVerifier {
     Arc::new(move |req| {
+        let sender_name = req.outbound_sender_name().map(str::to_string);
+        let servers = req.servers();
         let connection = account_connection(
             req.email.trim(),
-            req.display_name.trim(),
-            req.servers(),
+            sender_name.as_deref(),
+            servers,
             Zeroizing::new(req.app_password),
         );
         let mut check = AbortOnDrop(tokio_handle.spawn(async move {
@@ -213,10 +282,75 @@ async fn verify_google_account(
     .await
 }
 
+enum SavedMailConnection {
+    ImapSmtp(Box<ImapSmtpConfig>, ImapAuth),
+    GmailApi(Arc<dyn BearerTokenProvider>),
+}
+
+enum SavedCalendarConnection {
+    CalDav(CalDavConfig),
+    GoogleCalendarApi {
+        token_source: Arc<dyn BearerTokenProvider>,
+        display_name: Option<String>,
+    },
+}
+
+pub struct MicrosoftAccountCheck {
+    pub email: String,
+    pub display_name: Option<String>,
+    pub graph_base_url: String,
+    pub scopes: MicrosoftOAuthScopes,
+    pub token_source: Arc<dyn BearerTokenProvider>,
+}
+
+pub type MicrosoftAccountVerifier = Arc<
+    dyn Fn(
+            MicrosoftAccountCheck,
+        ) -> BoxFuture<'static, Result<ConnectionProbeReport, ConnectionProbeError>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct MicrosoftServices {
+    pub client: Option<MicrosoftOAuthClientConfig>,
+    pub graph_base_url: String,
+    pub verifier: MicrosoftAccountVerifier,
+}
+
+impl MicrosoftServices {
+    pub fn live() -> Self {
+        let client = resolve_microsoft_oauth_client(None);
+        let graph_base_url = client
+            .as_ref()
+            .map(|cfg| cfg.graph_base_url.clone())
+            .unwrap_or_else(|| MICROSOFT_GRAPH_BASE_URL.to_string());
+        Self {
+            client,
+            graph_base_url,
+            verifier: Arc::new(|check| Box::pin(verify_microsoft_account(check))),
+        }
+    }
+}
+
+async fn verify_microsoft_account(
+    check: MicrosoftAccountCheck,
+) -> Result<ConnectionProbeReport, ConnectionProbeError> {
+    verify_microsoft_graph_account_for_services(
+        &check.email,
+        &check.graph_base_url,
+        check.token_source,
+        check.scopes.services(),
+        ProbeTimeouts::default(),
+    )
+    .await
+}
+
 struct SavedAccountConnection {
     email: String,
-    mail: Option<(ImapSmtpConfig, ImapAuth)>,
-    caldav: Option<CalDavConfig>,
+    recent_full_body_count: usize,
+    mail: Option<SavedMailConnection>,
+    calendar: Option<SavedCalendarConnection>,
 }
 
 #[derive(Clone)]
@@ -225,11 +359,15 @@ pub struct SqliteMailUiBackend {
     tokio_handle: tokio::runtime::Handle,
     image_proxy: Option<RemoteImageProxy>,
     coordinators: Arc<RwLock<HashMap<AccountId, CoordinatorHandle>>>,
+    coordinator_joins: Arc<Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>>,
     sync_states: Arc<RwLock<HashMap<AccountId, SyncState>>>,
     last_synced_at: Arc<RwLock<HashMap<AccountId, DateTime<Utc>>>>,
     connection_verifier: ConnectionVerifier,
     domain_lookup: DomainLookup,
     google: GoogleServices,
+    gmail_api_base_url: String,
+    gcal_api_base_url: String,
+    microsoft: MicrosoftServices,
     power_focus: Arc<RwLock<PowerFocusState>>,
     coord_dirty_tx: async_channel::Sender<DirtyEvent>,
     imap_caldav_hook: Arc<RwLock<Option<ImapCalDavRegistrationHook>>>,
@@ -247,6 +385,15 @@ impl SqliteMailUiBackend {
         let mut initial_states = HashMap::new();
         if let Ok(accounts) = store.list_accounts() {
             for account in accounts {
+                if should_upgrade_account_to_google_api(&store, &account)
+                    && let Err(err) = store.migrate_account_to_google_api(account.id)
+                {
+                    tracing::warn!(
+                        account_id = %account.id,
+                        error = %err,
+                        "failed auto-upgrading Google OAuth account to native GoogleApi"
+                    );
+                }
                 initial_states.insert(account.id, SyncState::Idle);
             }
         }
@@ -293,9 +440,13 @@ impl SqliteMailUiBackend {
                 )
             }),
             google: GoogleServices::live(),
+            gmail_api_base_url: DEFAULT_GMAIL_API_BASE_URL.to_string(),
+            gcal_api_base_url: DEFAULT_GCAL_API_BASE_URL.to_string(),
+            microsoft: MicrosoftServices::live(),
             tokio_handle,
             image_proxy,
             coordinators: Arc::new(RwLock::new(HashMap::new())),
+            coordinator_joins: Arc::new(Mutex::new(HashMap::new())),
             sync_states,
             last_synced_at,
             power_focus: Arc::new(RwLock::new(PowerFocusState::Focused)),
@@ -349,6 +500,21 @@ impl SqliteMailUiBackend {
         self
     }
 
+    pub fn with_google_api_endpoints(
+        mut self,
+        gmail_base_url: impl Into<String>,
+        gcal_base_url: impl Into<String>,
+    ) -> Self {
+        self.gmail_api_base_url = gmail_base_url.into().trim_end_matches('/').to_string();
+        self.gcal_api_base_url = gcal_base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_microsoft_services(mut self, microsoft: MicrosoftServices) -> Self {
+        self.microsoft = microsoft;
+        self
+    }
+
     pub fn with_image_proxy(mut self, proxy: RemoteImageProxy) -> Self {
         self.image_proxy = Some(proxy);
         self
@@ -375,6 +541,9 @@ impl SqliteMailUiBackend {
         if let Ok(mut guard) = self.coordinators.write() {
             guard.remove(&account_id);
         }
+        if let Ok(mut guard) = self.coordinator_joins.lock() {
+            guard.remove(&account_id);
+        }
     }
 
     pub fn spawn_imap_caldav_coordinator(
@@ -386,12 +555,17 @@ impl SqliteMailUiBackend {
         coordinator_config: CoordinatorConfig,
     ) -> Result<CoordinatorHandle, BackendError> {
         let email = imap_config.account_email.clone();
+        let recent_full_body_count = imap_config.eager_body_messages;
         let connection = self.coordinator_connection(
             account_id,
             SavedAccountConnection {
                 email,
-                mail: Some((imap_config, imap_auth)),
-                caldav: caldav_config,
+                recent_full_body_count,
+                mail: Some(SavedMailConnection::ImapSmtp(
+                    Box::new(imap_config),
+                    imap_auth,
+                )),
+                calendar: caldav_config.map(SavedCalendarConnection::CalDav),
             },
         )?;
         self.spawn_coordinator_connection(account_id, connection, coordinator_config)
@@ -402,8 +576,7 @@ impl SqliteMailUiBackend {
         account: &Account,
         coordinator_config: CoordinatorConfig,
     ) -> Result<CoordinatorHandle, BackendError> {
-        let saved = self.saved_connection(account)?;
-        let connection = self.coordinator_connection(account.id, saved)?;
+        let connection = self.coordinator_connection_for_account(account)?;
         self.spawn_coordinator_connection(account.id, connection, coordinator_config)
     }
 
@@ -414,7 +587,7 @@ impl SqliteMailUiBackend {
         coordinator_config: CoordinatorConfig,
     ) -> Result<CoordinatorHandle, BackendError> {
         let _enter = self.tokio_handle.enter();
-        let (handle, _join) = AccountCoordinator::spawn_connection(
+        let (handle, join) = AccountCoordinator::spawn_connection(
             account_id,
             connection,
             Arc::new(PimStoreMailAdapter::new(self.store.clone())),
@@ -422,6 +595,9 @@ impl SqliteMailUiBackend {
             coordinator_config,
         );
         self.register_coordinator(account_id, handle.clone());
+        if let Ok(mut guard) = self.coordinator_joins.lock() {
+            guard.insert(account_id, join);
+        }
         let power_focus = self.power_focus();
         if power_focus != PowerFocusState::Focused {
             let handle = handle.clone();
@@ -450,23 +626,134 @@ impl SqliteMailUiBackend {
             .publish_dirty(DirtyEvent::SyncStatusChanged { account_id, state });
     }
 
+    fn coordinator_connection_for_account(
+        &self,
+        account: &Account,
+    ) -> Result<CoordinatorConnection, BackendError> {
+        if account.provider == ProviderKind::MicrosoftGraph {
+            return self.microsoft_coordinator_connection(account);
+        }
+        let saved = self.saved_connection(account)?;
+        self.coordinator_connection(account.id, saved)
+    }
+
+    fn microsoft_coordinator_connection(
+        &self,
+        account: &Account,
+    ) -> Result<CoordinatorConnection, BackendError> {
+        let Some(creds) = self.saved_microsoft_oauth(account.id)? else {
+            return Err(BackendError::NotFound(
+                "The Keychain has no saved Microsoft sign-in for this account.".to_string(),
+            ));
+        };
+        let mail_enabled = account.settings.mail_enabled && creds.mail_enabled;
+        let calendar_enabled = creds.calendar_enabled;
+        if !mail_enabled && !calendar_enabled {
+            return Err(BackendError::Failed(
+                "This account has neither Mail nor Calendar enabled.".to_string(),
+            ));
+        }
+        let graph_base_url = creds
+            .graph_base_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .unwrap_or_else(|| self.microsoft.graph_base_url.clone());
+        let token_source = self.microsoft_token_source_for_account(account.id, &creds)?;
+        let driver = if mail_enabled {
+            let imap_token_source: Arc<dyn BearerTokenProvider> =
+                Arc::new(token_source.imap_idle_token_source());
+            let config = MicrosoftGraphMailConfig::new(
+                account.primary_email.clone(),
+                Arc::clone(&token_source) as Arc<dyn BearerTokenProvider>,
+            )
+            .with_base_url(&graph_base_url)
+            .with_recent_full_body_count(account.settings.recent_full_body_count as usize)
+            .with_imap_idle(
+                ImapIdleConfig::outlook(account.primary_email.clone()),
+                imap_token_source,
+            );
+            let mail_driver = MicrosoftGraphMailDriver::new(config)
+                .map_err(|err| BackendError::Failed(err.detail()))?
+                .with_sleep_wake_receiver(self.subscribe_sleep_wake());
+            Some(Box::new(mail_driver) as Box<dyn AccountSyncDriver>)
+        } else {
+            None
+        };
+        let calendar = if calendar_enabled {
+            let store = Arc::new(PimStoreCalendarAdapter::new(self.store.clone()));
+            let config = MicrosoftGraphCalendarConfig::new(
+                account.primary_email.clone(),
+                token_source as Arc<dyn BearerTokenProvider>,
+            )
+            .with_base_url(&graph_base_url)
+            .with_display_name(account.outbound_sender_name().map(str::to_string));
+            let cal_connector = MicrosoftGraphCalendarConnector::new(config, account.id)
+                .map_err(|err| BackendError::Failed(err.detail()))?;
+            Some(CoordinatorCalendar {
+                connector: Box::new(cal_connector),
+                store,
+            })
+        } else {
+            None
+        };
+        Ok(CoordinatorConnection {
+            driver,
+            calendar,
+            forgets_sync_cursor: false,
+        })
+    }
+
     fn coordinator_connection(
         &self,
         account_id: AccountId,
         connection: SavedAccountConnection,
     ) -> Result<CoordinatorConnection, BackendError> {
-        let driver = connection.mail.map(|(imap_smtp, auth)| {
-            Box::new(
-                ImapSmtpConnector::new(imap_smtp, auth)
-                    .with_sleep_wake_receiver(self.subscribe_sleep_wake()),
-            ) as Box<dyn AccountSyncDriver>
-        });
-        let calendar = match connection.caldav {
-            Some(config) => {
+        let driver = match connection.mail {
+            Some(SavedMailConnection::ImapSmtp(mut imap_smtp, auth)) => {
+                imap_smtp.eager_body_messages = connection.recent_full_body_count;
+                Some(Box::new(
+                    ImapSmtpConnector::new(*imap_smtp, auth)
+                        .with_sleep_wake_receiver(self.subscribe_sleep_wake()),
+                ) as Box<dyn AccountSyncDriver>)
+            }
+            Some(SavedMailConnection::GmailApi(token_source)) => {
+                let config = GmailApiConfig::default()
+                    .with_base_url(&self.gmail_api_base_url)
+                    .with_recent_full_body_count(connection.recent_full_body_count)
+                    .with_imap_idle(ImapIdleConfig::gmail(connection.email.clone()));
+                let driver = GmailApiDriver::new(token_source, config)
+                    .map_err(|err| BackendError::Failed(err.detail()))?
+                    .with_sleep_wake_receiver(self.subscribe_sleep_wake());
+                Some(Box::new(driver) as Box<dyn AccountSyncDriver>)
+            }
+            None => None,
+        };
+        let calendar = match connection.calendar {
+            Some(SavedCalendarConnection::CalDav(config)) => {
                 let store = Arc::new(PimStoreCalendarAdapter::new(self.store.clone()));
                 let connector = CalDavConnector::new(config, account_id, connection.email)
                     .map_err(|err| BackendError::Failed(err.detail()))?
                     .with_pim_store_adapter(Arc::clone(&store));
+                Some(CoordinatorCalendar {
+                    connector: Box::new(connector),
+                    store,
+                })
+            }
+            Some(SavedCalendarConnection::GoogleCalendarApi {
+                token_source,
+                display_name,
+            }) => {
+                let store = Arc::new(PimStoreCalendarAdapter::new(self.store.clone()));
+                let config = GoogleCalendarApiConfig::default()
+                    .with_base_url(&self.gcal_api_base_url)
+                    .with_display_name(display_name);
+                let connector = GoogleCalendarConnector::new(
+                    token_source,
+                    config,
+                    account_id,
+                    connection.email,
+                )
+                .map_err(|err| BackendError::Failed(err.detail()))?;
                 Some(CoordinatorCalendar {
                     connector: Box::new(connector),
                     store,
@@ -504,6 +791,74 @@ impl SqliteMailUiBackend {
         ))
     }
 
+    fn saved_microsoft_oauth(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Option<MicrosoftOAuthCredentials>, BackendError> {
+        get_vault_json(
+            self.store.vault().as_ref(),
+            &microsoft_oauth_key(account_id),
+        )
+        .map_err(map_store_err)
+    }
+
+    fn save_microsoft_oauth(
+        &self,
+        account_id: AccountId,
+        credentials: &MicrosoftOAuthCredentials,
+    ) -> Result<(), BackendError> {
+        set_vault_json(
+            self.store.vault().as_ref(),
+            &microsoft_oauth_key(account_id),
+            credentials,
+        )
+        .map_err(map_store_err)
+    }
+
+    fn saved_microsoft_client(&self, account_id: AccountId) -> Option<MicrosoftOAuthClientConfig> {
+        let credentials = self.saved_microsoft_oauth(account_id).ok()??;
+        Some(credentials.client_config())
+    }
+
+    fn microsoft_token_source_for_account(
+        &self,
+        account_id: AccountId,
+        creds: &MicrosoftOAuthCredentials,
+    ) -> Result<Arc<MicrosoftOAuthTokenSource>, BackendError> {
+        let client_config = creds.client_config();
+        let scopes = MicrosoftOAuthScopes::from_services(creds.services());
+        let mut source = MicrosoftOAuthTokenSource::new(
+            client_config,
+            creds.refresh_token.as_str(),
+            creds.access_token.clone(),
+            creds.expires_at,
+        )
+        .map_err(|err| BackendError::Failed(err.detail()))?;
+        if let Some(scopes) = scopes {
+            source = source.with_scopes(scopes);
+        }
+        let vault = Arc::clone(self.store.vault());
+        let key = microsoft_oauth_key(account_id);
+        let fallback_creds = creds.clone();
+        source = source.with_refresh_callback(Arc::new(move |updated: &MicrosoftOAuthTokens| {
+            let mut next: MicrosoftOAuthCredentials = get_vault_json(vault.as_ref(), &key)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| fallback_creds.clone());
+            next.refresh_token = updated.refresh_token.to_string();
+            next.access_token = Some(updated.access_token.to_string());
+            next.expires_at = Some(updated.expires_at);
+            if let Err(err) = set_vault_json(vault.as_ref(), &key, &next) {
+                tracing::warn!(
+                    account_id = %account_id,
+                    error = %err,
+                    "failed persisting rotated Microsoft OAuth refresh token"
+                );
+            }
+        }));
+        Ok(Arc::new(source))
+    }
+
     fn saved_connection(&self, account: &Account) -> Result<SavedAccountConnection, BackendError> {
         let Some(servers) = self.saved_servers(account.id)? else {
             return Err(BackendError::NotFound(
@@ -521,7 +876,7 @@ impl SqliteMailUiBackend {
                 oauth_creds.client_id.clone(),
                 oauth_creds.client_secret.clone(),
             );
-            let token_source = Arc::new(
+            let token_source: Arc<dyn BearerTokenProvider> = Arc::new(
                 GoogleOAuthTokenSource::new(
                     client_config,
                     oauth_creds.refresh_token.as_str(),
@@ -530,32 +885,20 @@ impl SqliteMailUiBackend {
                 )
                 .map_err(|err| BackendError::Failed(err.detail()))?,
             );
-            let display_name = Some(account.display_name.clone()).filter(|name| !name.is_empty());
-            let caldav = servers.caldav_url.clone().map(|caldav_url| {
-                CalDavConfig::dynamic_bearer(
-                    caldav_url,
-                    Arc::clone(&token_source) as Arc<dyn BearerTokenProvider>,
-                )
-                .with_display_name(display_name.clone())
-            });
+            let sender_name = account.outbound_sender_name().map(str::to_string);
+            let calendar =
+                servers
+                    .caldav_url
+                    .as_ref()
+                    .map(|_| SavedCalendarConnection::GoogleCalendarApi {
+                        token_source: Arc::clone(&token_source),
+                        display_name: sender_name.clone(),
+                    });
 
             let mail = if !account.settings.mail_enabled {
                 None
             } else if oauth_creds.mail_xoauth2 {
-                let username = servers
-                    .username
-                    .clone()
-                    .unwrap_or_else(|| account.primary_email.clone());
-                let mut imap_smtp = ImapSmtpConfig::standard(
-                    &account.primary_email,
-                    servers.imap_host,
-                    servers.smtp_host,
-                );
-                imap_smtp.imap_port = servers.imap_port;
-                imap_smtp.imap_tls = ImapTlsMode::for_port(servers.imap_port);
-                imap_smtp.smtp_port = servers.smtp_port;
-                imap_smtp.smtp_tls = SmtpTlsMode::for_port(servers.smtp_port);
-                Some((imap_smtp, ImapAuth::dynamic_xoauth2(username, token_source)))
+                Some(SavedMailConnection::GmailApi(token_source))
             } else {
                 let Some(password) = self.saved_password(account.id)? else {
                     return Err(BackendError::NotFound(
@@ -564,22 +907,26 @@ impl SqliteMailUiBackend {
                 };
                 let conn = account_connection(
                     &account.primary_email,
-                    &account.display_name,
+                    account.outbound_sender_name(),
                     servers,
                     password,
                 );
-                Some((conn.imap_smtp, conn.auth))
+                Some(SavedMailConnection::ImapSmtp(
+                    Box::new(conn.imap_smtp),
+                    conn.auth,
+                ))
             };
 
-            if mail.is_none() && caldav.is_none() {
+            if mail.is_none() && calendar.is_none() {
                 return Err(BackendError::Failed(
                     "This account has neither Mail nor Calendar enabled.".to_string(),
                 ));
             }
             return Ok(SavedAccountConnection {
                 email: account.primary_email.clone(),
+                recent_full_body_count: account.settings.recent_full_body_count as usize,
                 mail,
-                caldav,
+                calendar,
             });
         }
 
@@ -590,17 +937,21 @@ impl SqliteMailUiBackend {
         };
         let conn = account_connection(
             &account.primary_email,
-            &account.display_name,
+            account.outbound_sender_name(),
             servers,
             password,
         );
         Ok(SavedAccountConnection {
             email: account.primary_email.clone(),
+            recent_full_body_count: account.settings.recent_full_body_count as usize,
             mail: account
                 .settings
                 .mail_enabled
-                .then_some((conn.imap_smtp, conn.auth)),
-            caldav: conn.caldav,
+                .then_some(SavedMailConnection::ImapSmtp(
+                    Box::new(conn.imap_smtp),
+                    conn.auth,
+                )),
+            calendar: conn.caldav.map(SavedCalendarConnection::CalDav),
         })
     }
 
@@ -699,13 +1050,15 @@ impl SqliteMailUiBackend {
         };
 
         let services = scopes.services();
-        let token_source = GoogleOAuthTokenSource::from_tokens(client.clone(), &tokens)
-            .map_err(|err| google_sign_in_error(&err))?;
+        let token_source: Arc<dyn BearerTokenProvider> = Arc::new(
+            GoogleOAuthTokenSource::from_tokens(client.clone(), &tokens)
+                .map_err(|err| google_sign_in_error(&err))?,
+        );
         let report = (self.google.verifier)(GoogleAccountCheck {
             email: email.clone(),
             display_name: display_name.clone(),
             scopes,
-            token_source: Arc::new(token_source),
+            token_source: Arc::clone(&token_source),
         })
         .await
         .map_err(|err| {
@@ -716,6 +1069,28 @@ impl SqliteMailUiBackend {
                 google_connection_error(&err)
             }
         })?;
+
+        let mut display_name = display_name;
+        if services.mail
+            && let Ok(gmail_client) = GmailApiClient::new(
+                token_source,
+                GmailApiConfig::default()
+                    .with_base_url(&self.gmail_api_base_url)
+                    .with_http_config(GoogleHttpConfig {
+                        timeout: std::time::Duration::from_secs(5),
+                        max_retries: 0,
+                        retry_base_delay: std::time::Duration::from_millis(50),
+                    }),
+            )
+            && let Ok(Some(primary_send_as)) = gmail_client.primary_send_as().await
+            && let Some(send_as_display) = primary_send_as
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        {
+            display_name = Some(send_as_display.to_string());
+        }
 
         let credentials = CalDavOAuthCredentials {
             client_id: client.client_id,
@@ -737,6 +1112,85 @@ impl SqliteMailUiBackend {
             services,
             email,
             display_name,
+            mailbox_count: services.mail.then_some(report.mailbox_count),
+            calendar_count: report.calendar_count.unwrap_or(0),
+            credentials,
+        })
+    }
+
+    async fn finish_microsoft_sign_in(
+        &self,
+        account_id: Option<AccountId>,
+        email_hint: String,
+        scopes: MicrosoftOAuthScopes,
+        client: MicrosoftOAuthClientConfig,
+        tokens: MicrosoftOAuthTokens,
+    ) -> Result<MicrosoftOAuthOutcome, BackendError> {
+        let graph_base_url = client.graph_base_url.clone();
+        let userinfo = fetch_microsoft_userinfo_from(&graph_base_url, &tokens.access_token).await;
+        let (signed_in_as, display_name) = match userinfo {
+            Ok(info) => (Some(info.email), info.display_name),
+            Err(err) if email_hint.is_empty() => return Err(microsoft_sign_in_error(&err)),
+            Err(err) => {
+                tracing::warn!(error = %err, "Microsoft Graph /me did not return account identity");
+                (None, None)
+            }
+        };
+
+        let is_other_account = account_id.is_some()
+            && !email_hint.is_empty()
+            && signed_in_as
+                .as_ref()
+                .is_some_and(|email| !email.trim().eq_ignore_ascii_case(email_hint.trim()));
+        if is_other_account {
+            return Err(BackendError::Failed(format!(
+                "You signed in to Microsoft as {}. Choose {email_hint} in the browser.",
+                signed_in_as.as_deref().unwrap_or("another account")
+            )));
+        }
+
+        let email = match (account_id, &signed_in_as) {
+            (None, Some(email)) => email.clone(),
+            (Some(_), _) if !email_hint.is_empty() => email_hint.clone(),
+            (_, Some(email)) => email.clone(),
+            (_, None) => email_hint.clone(),
+        };
+
+        let services = scopes.services();
+        let token_source = MicrosoftOAuthTokenSource::from_tokens(client.clone(), &tokens)
+            .map_err(|err| microsoft_sign_in_error(&err))?
+            .with_scopes(scopes);
+        let report = (self.microsoft.verifier)(MicrosoftAccountCheck {
+            email: email.clone(),
+            display_name: display_name.clone(),
+            graph_base_url: graph_base_url.clone(),
+            scopes,
+            token_source: Arc::new(token_source),
+        })
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, "Microsoft accepted sign-in, but a service check failed");
+            BackendError::Failed(err.to_string())
+        })?;
+
+        let credentials = MicrosoftOAuthCredentials {
+            client_id: client.client_id,
+            client_secret: client.client_secret,
+            refresh_token: tokens.refresh_token.to_string(),
+            access_token: Some(tokens.access_token.to_string()),
+            expires_at: Some(tokens.expires_at),
+            mail_enabled: services.mail,
+            calendar_enabled: services.calendar,
+            token_endpoint: Some(client.token_endpoint),
+            graph_base_url: Some(graph_base_url),
+        };
+        if let Some(account_id) = account_id {
+            self.attach_microsoft_oauth_services(account_id, credentials.clone(), services)?;
+        }
+        Ok(MicrosoftOAuthOutcome {
+            email,
+            display_name,
+            services,
             mailbox_count: services.mail.then_some(report.mailbox_count),
             calendar_count: report.calendar_count.unwrap_or(0),
             credentials,
@@ -797,7 +1251,7 @@ impl SqliteMailUiBackend {
                 draft_message_id: draft.draft_message_id,
                 thread_id: draft.thread_id,
                 remote_draft_id: None,
-                from: EmailAddress::new(Some(account.display_name), account.primary_email),
+                from: account.outbound_email_address(),
                 to: draft.to,
                 cc: draft.cc,
                 bcc: draft.bcc,
@@ -903,36 +1357,54 @@ impl SqliteMailUiBackend {
             _ => folder.system_role == role,
         };
         for account in self.accounts() {
-            let SyncCursor::Imap { folders } = &account.mail_sync_cursor else {
-                continue;
-            };
             let Some(handle) = self.coordinator_handles(Some(account.id)).pop() else {
                 continue;
             };
-            let folder = self
-                .store
-                .list_collections(account.id)
-                .unwrap_or_default()
-                .into_iter()
-                .find(is_in_scope)
-                .filter(|folder| {
-                    folders
-                        .get(&folder.remote_id)
-                        .and_then(|cursor| cursor.min_synced_uid)
-                        .is_some_and(|uid| uid > 1)
-                });
-            let Some(folder) = folder else {
-                continue;
-            };
-            self.tokio_handle.spawn(async move {
-                let request = BackfillRequest {
-                    collection_remote_id: Some(folder.remote_id),
-                    since: None,
-                    max_messages: SCROLL_BACKFILL_MESSAGES,
-                    page_token: None,
-                };
-                let _ = handle.request_backfill(request).await;
-            });
+            match &account.mail_sync_cursor {
+                SyncCursor::Imap { folders } => {
+                    let folder = self
+                        .store
+                        .list_collections(account.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(is_in_scope)
+                        .filter(|folder| {
+                            folders
+                                .get(&folder.remote_id)
+                                .and_then(|cursor| cursor.min_synced_uid)
+                                .is_some_and(|uid| uid > 1)
+                        });
+                    let Some(folder) = folder else {
+                        continue;
+                    };
+                    self.tokio_handle.spawn(async move {
+                        let request = BackfillRequest {
+                            collection_remote_id: Some(folder.remote_id),
+                            since: None,
+                            max_messages: SCROLL_BACKFILL_MESSAGES,
+                            page_token: None,
+                        };
+                        let _ = handle.request_backfill(request).await;
+                    });
+                }
+                SyncCursor::Gmail {
+                    backfill_page_token: Some(page_token),
+                    ..
+                } => {
+                    let page_token = page_token.clone();
+                    self.tokio_handle.spawn(async move {
+                        let request = BackfillRequest {
+                            collection_remote_id: Some("All Mail".to_string()),
+                            since: None,
+                            max_messages: SCROLL_BACKFILL_MESSAGES,
+                            page_token: Some(page_token),
+                        };
+                        let _ = handle.request_backfill(request).await;
+                    });
+                }
+                SyncCursor::None | SyncCursor::Gmail { .. } | SyncCursor::MicrosoftGraph { .. } => {
+                }
+            }
         }
     }
 
@@ -1555,7 +2027,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .get_account(req.account_id)
             .map_err(map_store_err)?
             .ok_or_else(|| BackendError::NotFound(req.account_id.to_string()))?;
-        let self_address = EmailAddress::new(Some(account.display_name), account.primary_email);
+        let self_address = account.outbound_email_address();
         let draft = event_draft(&req, tz, self_address);
         let target = |ical_uid: String| CalendarSeriesKey {
             account_id: req.account_id,
@@ -1616,6 +2088,84 @@ impl MailUiBackend for SqliteMailUiBackend {
             .store
             .change_calendar_series(event.series_key(), window, move |series| {
                 delete_in_scope(series, recurrence_id, scope, Utc::now())
+            })
+            .map_err(map_store_err)?;
+        self.flush_outbox(Some(event.account_id));
+        Ok(CalendarUndoReceipt {
+            changes: vec![change],
+        })
+    }
+
+    fn change_following_events(
+        &self,
+        req: CalendarEventUpsertRequest,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        let tz = self.display_timezone();
+        let window = stored_occurrence_window(tz);
+        let (existing, recurrence_id) = occurrence_in(&req)?;
+        let old_key = existing.series_key();
+        let series = self
+            .store
+            .calendar_series(old_key.calendar_id, &old_key.ical_uid)
+            .map_err(map_store_err)?;
+        if starts_with(&series, recurrence_id) {
+            return self.upsert_calendar_event(CalendarEventUpsertRequest {
+                scope: RecurrenceScope::EntireSeries,
+                ..req
+            });
+        }
+        let account = self
+            .store
+            .get_account(req.account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound(req.account_id.to_string()))?;
+        let draft = event_draft(&req, tz, account.outbound_email_address());
+        let target = (req.account_id, req.calendar_id);
+        let SplitSeries { earlier, later } =
+            split_series(series, recurrence_id, target, &draft, Utc::now()).map_err(rejected)?;
+        let ical_uid = later
+            .members()
+            .next()
+            .map(|member| member.event.ical_uid.clone())
+            .ok_or_else(|| rejected(SeriesError::EventNotFound))?;
+        let new_key = CalendarSeriesKey {
+            account_id: req.account_id,
+            calendar_id: req.calendar_id,
+            ical_uid,
+        };
+
+        let created = self
+            .store
+            .change_calendar_series(new_key, window, move |_| Ok(later))
+            .map_err(map_store_err)?;
+        let ended = self
+            .store
+            .change_calendar_series(old_key, window, move |_| Ok(earlier));
+        let changes = match ended {
+            Ok(ended) => vec![created, ended],
+            Err(err) => {
+                self.undo_calendar_change(&CalendarUndoReceipt {
+                    changes: vec![created],
+                })?;
+                return Err(map_store_err(err));
+            }
+        };
+        for change in &changes {
+            self.flush_outbox(Some(change.key.account_id));
+        }
+        Ok(CalendarUndoReceipt { changes })
+    }
+
+    fn delete_following_events(
+        &self,
+        event: &CalendarEventRef,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        let window = stored_occurrence_window(self.display_timezone());
+        let recurrence_id = recurrence_id_in(event)?;
+        let change = self
+            .store
+            .change_calendar_series(event.series_key(), window, move |series| {
+                end_series_before(series, recurrence_id)
             })
             .map_err(map_store_err)?;
         self.flush_outbox(Some(event.account_id));
@@ -2377,7 +2927,7 @@ impl MailUiBackend for SqliteMailUiBackend {
                 SendHoldRequest {
                     account_id: account.id,
                     thread_id: draft.thread_id,
-                    from: EmailAddress::new(Some(account.display_name), account.primary_email),
+                    from: account.outbound_email_address(),
                     to: draft.to.clone(),
                     subject: draft.subject.clone(),
                     snippet,
@@ -2492,6 +3042,15 @@ impl MailUiBackend for SqliteMailUiBackend {
             .map_err(map_store_err)
     }
 
+    fn trusted_image_senders(&self) -> Vec<String> {
+        self.store
+            .list_trusted_image_senders()
+            .unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "could not read the trusted senders");
+                Vec::new()
+            })
+    }
+
     fn trigger_sync(&self, account_id: Option<AccountId>) -> Result<(), BackendError> {
         let handles = self.coordinator_handles(account_id);
         for handle in handles {
@@ -2529,6 +3088,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             imap_password_key(account_id),
             smtp_password_key(account_id),
             caldav_password_key(account_id),
+            microsoft_oauth_key(account_id),
             endpoints_key(account_id),
         ] {
             vault.delete_secret(&key).map_err(map_store_err)?;
@@ -2559,7 +3119,10 @@ impl MailUiBackend for SqliteMailUiBackend {
             mail_sync_cursor: SyncCursor::None,
             mail_capabilities: ProviderCapabilities::imap_smtp_default(),
             cal_capabilities: CalendarCapabilities::caldav_default(),
-            settings: AccountSettings::default(),
+            settings: AccountSettings {
+                send_as_name: req.send_as_name.as_deref().map(|s| s.trim().to_string()),
+                ..AccountSettings::default()
+            },
             created_at: Utc::now(),
         };
 
@@ -2624,6 +3187,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .saved_servers(account_id)?
             .is_none_or(|saved| saved.imap_host != servers.imap_host);
         self.save_sign_in(account_id, &servers, &req.app_password)?;
+        let mut switched_from_google_api = false;
         if !req.app_password.is_empty()
             && let Some(mut oauth_creds) = self
                 .store
@@ -2637,15 +3201,28 @@ impl MailUiBackend for SqliteMailUiBackend {
                 .vault()
                 .set_caldav_oauth(account_id, &oauth_creds)
                 .map_err(map_store_err)?;
+            if account.provider == ProviderKind::GoogleApi {
+                account.provider = ProviderKind::ImapSmtpCalDav;
+                account.mail_capabilities = ProviderCapabilities::imap_smtp_default();
+                account.mail_sync_cursor = SyncCursor::None;
+                self.store.upsert_account(&account).map_err(map_store_err)?;
+                switched_from_google_api = true;
+            }
         }
         account.display_name = req.display_name.trim().to_string();
+        if let Some(send_as_name) = req.send_as_name.as_deref() {
+            account.settings.send_as_name = Some(send_as_name.trim().to_string());
+            self.store
+                .set_account_settings(account_id, &account.settings)
+                .map_err(map_store_err)?;
+        }
         self.store
             .set_account_display_name(account_id, &account.display_name)
             .map_err(map_store_err)?;
 
         let mut connection =
             self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
-        connection.forgets_sync_cursor = is_new_mail_server;
+        connection.forgets_sync_cursor = is_new_mail_server || switched_from_google_api;
         self.set_sync_state(account_id, SyncState::Idle);
 
         let has_calendars = connection.calendar.is_some();
@@ -2672,6 +3249,160 @@ impl MailUiBackend for SqliteMailUiBackend {
                 self.run_registration_hook(&account, &req)?;
             }
         }
+        Ok(account)
+    }
+
+    fn update_account_identity(
+        &self,
+        account_id: AccountId,
+        display_name: String,
+        send_as_name: Option<String>,
+    ) -> Result<Account, BackendError> {
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+
+        let previous_sender = account.outbound_sender_name().map(str::to_string);
+        let trimmed_display = display_name.trim();
+        account.display_name = if trimmed_display.is_empty() {
+            account.primary_email.clone()
+        } else {
+            trimmed_display.to_string()
+        };
+        account.settings.send_as_name = send_as_name.map(|name| name.trim().to_string());
+
+        self.store.upsert_account(&account).map_err(map_store_err)?;
+
+        let updated_sender = account.outbound_sender_name().map(str::to_string);
+        if previous_sender != updated_sender
+            && let Some(handle) = self.coordinator_handles(Some(account_id)).pop()
+            && let Ok(connection) = self.coordinator_connection_for_account(&account)
+        {
+            self.tokio_handle.spawn(async move {
+                if let Err(err) = handle.reconfigure(connection).await {
+                    tracing::error!(
+                        error = %err,
+                        "could not refresh coordinator identity after account update"
+                    );
+                }
+            });
+        }
+
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(account)
+    }
+
+    fn signature_templates(&self) -> Vec<SignatureTemplate> {
+        read_signature_templates(&signature_templates_path(&self.store))
+    }
+
+    fn upsert_signature_template(
+        &self,
+        template: SignatureTemplate,
+    ) -> Result<SignatureTemplate, BackendError> {
+        let normalized = template.normalized();
+        if normalized.name.is_empty() {
+            return Err(BackendError::Failed(
+                "Enter a name for this signature template.".to_string(),
+            ));
+        }
+        let path = signature_templates_path(&self.store);
+        let mut templates = read_signature_templates(&path);
+        if let Some(existing) = templates.iter_mut().find(|item| item.id == normalized.id) {
+            *existing = normalized.clone();
+        } else {
+            templates.push(normalized.clone());
+        }
+        write_signature_templates(&path, &templates)?;
+        Ok(normalized)
+    }
+
+    fn delete_signature_template(&self, template_id: &str) -> Result<bool, BackendError> {
+        let path = signature_templates_path(&self.store);
+        let mut templates = read_signature_templates(&path);
+        let before = templates.len();
+        templates.retain(|item| item.id != template_id);
+        let removed = templates.len() != before;
+        if !removed {
+            return Ok(false);
+        }
+        write_signature_templates(&path, &templates)?;
+
+        for mut account in self.store.list_accounts().map_err(map_store_err)? {
+            let mut changed = false;
+            if account.settings.default_new_signature_id.as_deref() == Some(template_id) {
+                account.settings.default_new_signature_id = None;
+                changed = true;
+            }
+            if account.settings.default_reply_signature_id.as_deref() == Some(template_id) {
+                account.settings.default_reply_signature_id = None;
+                changed = true;
+            }
+            if changed {
+                self.store
+                    .set_account_settings(account.id, &account.settings)
+                    .map_err(map_store_err)?;
+                self.store.publish_dirty(DirtyEvent::CollectionsChanged {
+                    account_id: account.id,
+                });
+            }
+        }
+        Ok(true)
+    }
+
+    fn set_account_default_signatures(
+        &self,
+        account_id: AccountId,
+        default_new_signature_id: Option<String>,
+        default_reply_signature_id: Option<String>,
+    ) -> Result<Account, BackendError> {
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        let clean = |id: Option<String>| {
+            id.map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        account.settings.default_new_signature_id = clean(default_new_signature_id);
+        account.settings.default_reply_signature_id = clean(default_reply_signature_id);
+        self.store
+            .set_account_settings(account_id, &account.settings)
+            .map_err(map_store_err)?;
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(account)
+    }
+
+    fn save_account_settings(
+        &self,
+        account_id: AccountId,
+        settings: AccountSettings,
+    ) -> Result<Account, BackendError> {
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        let changes_sync =
+            account.settings.recent_full_body_count != settings.recent_full_body_count;
+        self.store
+            .set_account_settings(account_id, &settings)
+            .map_err(map_store_err)?;
+        account.settings = settings;
+        if changes_sync && !self.coordinator_handles(Some(account_id)).is_empty() {
+            let config = CoordinatorConfig {
+                display_tz: self.display_timezone(),
+                ..CoordinatorConfig::default()
+            };
+            self.spawn_saved_imap_caldav_coordinator(&account, config)?;
+        }
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
         Ok(account)
     }
 
@@ -2825,25 +3556,26 @@ impl MailUiBackend for SqliteMailUiBackend {
         reject_duplicate_account(&connected, &email)?;
         let accent = ACCOUNT_ACCENT_PALETTE[connected.len() % ACCOUNT_ACCENT_PALETTE.len()];
         let account_id = AccountId::new_v7();
-        let display_name = {
-            let trimmed = display_name.trim();
-            if trimmed.is_empty() {
-                email.clone()
-            } else {
-                trimmed.to_string()
-            }
+        let trimmed_name = display_name.trim();
+        let (display_name, send_as_name) = if trimmed_name.is_empty() {
+            (email.clone(), None)
+        } else {
+            let name = trimmed_name.to_string();
+            let send_as = (!trimmed_name.eq_ignore_ascii_case(&email)).then(|| name.clone());
+            (name, send_as)
         };
         let account = Account {
             id: account_id,
-            provider: ProviderKind::ImapSmtpCalDav,
+            provider: ProviderKind::GoogleApi,
             primary_email: email.clone(),
             display_name: display_name.clone(),
             accent_color_hex: accent,
             mail_sync_cursor: SyncCursor::None,
-            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
-            cal_capabilities: CalendarCapabilities::caldav_default(),
+            mail_capabilities: ProviderCapabilities::google_api_default(),
+            cal_capabilities: CalendarCapabilities::google_api_default(),
             settings: AccountSettings {
                 mail_enabled: services.mail,
+                send_as_name,
                 ..AccountSettings::default()
             },
             created_at: Utc::now(),
@@ -2915,6 +3647,18 @@ impl MailUiBackend for SqliteMailUiBackend {
                 .map_err(map_store_err)?;
         }
 
+        let upgraded_mail_to_google_api =
+            services.mail && account.provider != ProviderKind::GoogleApi;
+        if upgraded_mail_to_google_api {
+            self.store
+                .migrate_account_to_google_api(account_id)
+                .map_err(map_store_err)?;
+            account.provider = ProviderKind::GoogleApi;
+            account.mail_capabilities = ProviderCapabilities::google_api_default();
+            account.cal_capabilities = CalendarCapabilities::google_api_default();
+            account.mail_sync_cursor = SyncCursor::None;
+        }
+
         vault
             .set_caldav_oauth(account_id, &credentials)
             .map_err(map_store_err)?;
@@ -2923,8 +3667,9 @@ impl MailUiBackend for SqliteMailUiBackend {
         self.set_sync_state(account_id, SyncState::Idle);
         match self.coordinator_handles(Some(account_id)).pop() {
             Some(handle) => {
-                let connection =
+                let mut connection =
                     self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
+                connection.forgets_sync_cursor = upgraded_mail_to_google_api;
                 self.tokio_handle.spawn(async move {
                     if let Err(err) = handle.reconfigure(connection).await {
                         tracing::error!(error = %err, "could not reconfigure account with Google OAuth");
@@ -3052,6 +3797,359 @@ impl MailUiBackend for SqliteMailUiBackend {
                 }
             });
         }
+        Ok(())
+    }
+
+    fn microsoft_sign_in_configured(&self) -> bool {
+        self.microsoft.client.is_some()
+    }
+
+    fn has_microsoft_mail_oauth(&self, account_id: AccountId) -> bool {
+        self.saved_microsoft_oauth(account_id)
+            .ok()
+            .flatten()
+            .is_some_and(|creds| creds.mail_enabled)
+            && self
+                .store
+                .get_account(account_id)
+                .ok()
+                .flatten()
+                .is_some_and(|account| {
+                    account.provider == ProviderKind::MicrosoftGraph
+                        && account.settings.mail_enabled
+                })
+    }
+
+    fn has_microsoft_calendar_oauth(&self, account_id: AccountId) -> bool {
+        self.saved_microsoft_oauth(account_id)
+            .ok()
+            .flatten()
+            .is_some_and(|creds| creds.calendar_enabled)
+            && self
+                .store
+                .get_account(account_id)
+                .ok()
+                .flatten()
+                .is_some_and(|account| account.provider == ProviderKind::MicrosoftGraph)
+    }
+
+    fn start_microsoft_oauth(
+        &self,
+        request: MicrosoftOAuthRequest,
+    ) -> BoxFuture<'static, Result<MicrosoftOAuthSession, BackendError>> {
+        let account_id = request.account_id;
+        let email_hint = {
+            let trimmed = request.email.trim().to_string();
+            if trimmed.is_empty()
+                && let Some(id) = account_id
+                && let Ok(Some(account)) = self.store.get_account(id)
+            {
+                account.primary_email
+            } else {
+                trimmed
+            }
+        };
+        let saved_client = || account_id.and_then(|id| self.saved_microsoft_client(id));
+        let Some(mut client_config) = request
+            .custom_client
+            .or_else(|| self.microsoft.client.clone())
+            .or_else(saved_client)
+        else {
+            return Box::pin(std::future::ready(Err(BackendError::Failed(
+                "Microsoft OAuth client ID is not configured.".to_string(),
+            ))));
+        };
+        if client_config.graph_base_url.trim().is_empty() {
+            client_config.graph_base_url = self.microsoft.graph_base_url.clone();
+        }
+        let tokio_handle = self.tokio_handle.clone();
+        let backend = self.clone();
+        let scopes = request.scopes;
+        let mut start_task = AbortOnDrop(tokio_handle.spawn(async move {
+            let hint_opt = (!email_hint.is_empty()).then_some(email_hint.as_str());
+            let (authorize_url, pending_flow) =
+                start_microsoft_loopback_flow(client_config.clone(), hint_opt, scopes)
+                    .await
+                    .map_err(|err| microsoft_sign_in_error(&err))?;
+            let cancel = CancellationToken::new();
+            let cancel_for_task = cancel.clone();
+            let completion_handle = backend.tokio_handle.clone();
+            let mut completion_task = AbortOnDrop(completion_handle.spawn(async move {
+                let tokens = pending_flow
+                    .wait_and_exchange(cancel_for_task, std::time::Duration::from_secs(300))
+                    .await
+                    .map_err(|err| microsoft_sign_in_error(&err))?;
+                backend
+                    .finish_microsoft_sign_in(account_id, email_hint, scopes, client_config, tokens)
+                    .await
+            }));
+            let completion = Box::pin(async move {
+                match (&mut completion_task.0).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(BackendError::Failed(
+                        "Microsoft sign-in was cancelled".to_string(),
+                    )),
+                }
+            });
+            Ok(MicrosoftOAuthSession {
+                authorize_url,
+                cancel,
+                completion,
+            })
+        }));
+        Box::pin(async move {
+            match (&mut start_task.0).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(BackendError::Failed(
+                    "Microsoft sign-in was cancelled".to_string(),
+                )),
+            }
+        })
+    }
+
+    fn add_microsoft_oauth_account_with_services(
+        &self,
+        display_name: String,
+        email: String,
+        mut credentials: MicrosoftOAuthCredentials,
+        services: GoogleSignInServices,
+    ) -> Result<Account, BackendError> {
+        if services.is_empty() {
+            return Err(BackendError::Failed(
+                "Choose at least Mail or Calendar to connect.".to_string(),
+            ));
+        }
+        let email = email.trim().to_string();
+        if email.is_empty() {
+            return Err(BackendError::Failed(
+                "Enter a Microsoft email address.".to_string(),
+            ));
+        }
+        let connected = self.store.list_accounts().map_err(map_store_err)?;
+        reject_duplicate_account(&connected, &email)?;
+        let accent = ACCOUNT_ACCENT_PALETTE[connected.len() % ACCOUNT_ACCENT_PALETTE.len()];
+        let account_id = AccountId::new_v7();
+        let trimmed_name = display_name.trim();
+        let (display_name, send_as_name) = if trimmed_name.is_empty() {
+            (email.clone(), None)
+        } else {
+            let name = trimmed_name.to_string();
+            let send_as = (!trimmed_name.eq_ignore_ascii_case(&email)).then(|| name.clone());
+            (name, send_as)
+        };
+        let account = Account {
+            id: account_id,
+            provider: ProviderKind::MicrosoftGraph,
+            primary_email: email.clone(),
+            display_name,
+            accent_color_hex: accent,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::microsoft_graph_default(),
+            cal_capabilities: CalendarCapabilities::microsoft_graph_default(),
+            settings: AccountSettings {
+                mail_enabled: services.mail,
+                send_as_name,
+                ..AccountSettings::default()
+            },
+            created_at: Utc::now(),
+        };
+        credentials.mail_enabled = services.mail;
+        credentials.calendar_enabled = services.calendar;
+        if credentials
+            .graph_base_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            credentials.graph_base_url = Some(self.microsoft.graph_base_url.clone());
+        }
+
+        self.save_microsoft_oauth(account_id, &credentials)?;
+        self.store.upsert_account(&account).map_err(map_store_err)?;
+        if let Ok(mut guard) = self.sync_states.write() {
+            guard.insert(account_id, SyncState::Idle);
+        }
+        self.run_registration_hook(
+            &account,
+            &password_free_request(&account, AccountServers::default()),
+        )?;
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(account)
+    }
+
+    fn attach_microsoft_oauth_services(
+        &self,
+        account_id: AccountId,
+        mut credentials: MicrosoftOAuthCredentials,
+        services: GoogleSignInServices,
+    ) -> Result<(), BackendError> {
+        if services.is_empty() {
+            return Err(BackendError::Failed(
+                "Choose at least Mail or Calendar to connect.".to_string(),
+            ));
+        }
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        let existing = self.saved_microsoft_oauth(account_id)?;
+        let keep_mail = existing.as_ref().is_some_and(|creds| creds.mail_enabled);
+        let keep_calendar = existing
+            .as_ref()
+            .is_some_and(|creds| creds.calendar_enabled);
+
+        credentials.mail_enabled = services.mail || keep_mail;
+        credentials.calendar_enabled = services.calendar || keep_calendar;
+        if credentials
+            .graph_base_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            credentials.graph_base_url = existing
+                .as_ref()
+                .and_then(|creds| creds.graph_base_url.clone())
+                .or_else(|| Some(self.microsoft.graph_base_url.clone()));
+        }
+
+        if services.mail && !account.settings.mail_enabled {
+            account.settings.mail_enabled = true;
+            self.store
+                .set_account_settings(account_id, &account.settings)
+                .map_err(map_store_err)?;
+        }
+
+        self.save_microsoft_oauth(account_id, &credentials)?;
+        self.set_sync_state(account_id, SyncState::Idle);
+        match self.coordinator_handles(Some(account_id)).pop() {
+            Some(handle) => {
+                let connection = self.coordinator_connection_for_account(&account)?;
+                self.tokio_handle.spawn(async move {
+                    if let Err(err) = handle.reconfigure(connection).await {
+                        tracing::error!(
+                            error = %err,
+                            "could not reconfigure account with Microsoft OAuth"
+                        );
+                    }
+                });
+            }
+            None => {
+                self.run_registration_hook(
+                    &account,
+                    &password_free_request(&account, AccountServers::default()),
+                )?;
+            }
+        }
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(())
+    }
+
+    fn disconnect_microsoft_calendar_oauth(
+        &self,
+        account_id: AccountId,
+    ) -> Result<(), BackendError> {
+        let account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        if !account.settings.mail_enabled {
+            return Err(BackendError::Failed(
+                "Remove the account instead, or connect Mail first.".to_string(),
+            ));
+        }
+        let Some(mut creds) = self.saved_microsoft_oauth(account_id)? else {
+            return Err(BackendError::NotFound(
+                "No Microsoft sign-in is saved for this account.".to_string(),
+            ));
+        };
+        creds.calendar_enabled = false;
+        self.save_microsoft_oauth(account_id, &creds)?;
+
+        match self.coordinator_handles(Some(account_id)).pop() {
+            Some(handle) => {
+                let connection = self.coordinator_connection_for_account(&account)?;
+                let store = self.store.clone();
+                self.tokio_handle.spawn(async move {
+                    if let Err(err) = handle.reconfigure(connection).await {
+                        tracing::error!(
+                            error = %err,
+                            "could not disconnect Microsoft Calendar OAuth"
+                        );
+                    }
+                    if let Err(err) = store.delete_account_calendars(account_id) {
+                        tracing::error!(error = %err, "could not remove calendars");
+                    }
+                });
+            }
+            None => {
+                self.store
+                    .delete_account_calendars(account_id)
+                    .map_err(map_store_err)?;
+            }
+        }
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(())
+    }
+
+    fn disconnect_microsoft_mail_oauth(&self, account_id: AccountId) -> Result<(), BackendError> {
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        let Some(mut creds) = self.saved_microsoft_oauth(account_id)? else {
+            return Err(BackendError::NotFound(
+                "No Microsoft sign-in is saved for this account.".to_string(),
+            ));
+        };
+        if !creds.calendar_enabled {
+            return Err(BackendError::Failed(
+                "Remove the account instead, or connect Calendar first.".to_string(),
+            ));
+        }
+        let pending_mail = self
+            .store
+            .list_pending_mail_outbox(account_id)
+            .map_err(map_store_err)?;
+        if !pending_mail.is_empty() {
+            return Err(BackendError::Failed(
+                "A message is still sending. Try again in a moment".to_string(),
+            ));
+        }
+
+        creds.mail_enabled = false;
+        self.save_microsoft_oauth(account_id, &creds)?;
+        account.settings.mail_enabled = false;
+        self.store
+            .set_account_settings(account_id, &account.settings)
+            .map_err(map_store_err)?;
+        self.store
+            .delete_account_mail(account_id)
+            .map_err(map_store_err)?;
+
+        if let Some(handle) = self.coordinator_handles(Some(account_id)).pop() {
+            let connection = self.coordinator_connection_for_account(&account)?;
+            let store = self.store.clone();
+            self.tokio_handle.spawn(async move {
+                if let Err(err) = handle.reconfigure(connection).await {
+                    tracing::error!(error = %err, "could not disconnect Microsoft Mail OAuth");
+                }
+                if store
+                    .get_account(account_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|acc| !acc.settings.mail_enabled)
+                    && let Err(err) = store.delete_account_mail(account_id)
+                {
+                    tracing::error!(error = %err, "could not purge disconnected account mail");
+                }
+            });
+        }
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
         Ok(())
     }
 
@@ -3235,6 +4333,221 @@ impl MailUiBackend for SqliteMailUiBackend {
     fn subscribe_dirty(&self) -> async_channel::Receiver<DirtyEvent> {
         self.store.subscribe_dirty()
     }
+
+    fn reset_all_local_data(&self) -> BoxFuture<'static, Result<(), BackendError>> {
+        let backend = self.clone();
+        Box::pin(async move {
+            backend.stop_all_coordinators().await;
+
+            let accounts = backend.store.list_accounts().map_err(map_store_err)?;
+            let vault = backend.store.vault();
+            for account in &accounts {
+                for key in [
+                    imap_password_key(account.id),
+                    smtp_password_key(account.id),
+                    caldav_password_key(account.id),
+                    microsoft_oauth_key(account.id),
+                    endpoints_key(account.id),
+                ] {
+                    vault.delete_secret(&key).map_err(map_store_err)?;
+                }
+                vault
+                    .delete_caldav_oauth(account.id)
+                    .map_err(map_store_err)?;
+            }
+
+            let removed_ids = backend.store.wipe_all_local_data().map_err(map_store_err)?;
+
+            let data_dir = backend
+                .store
+                .blobs()
+                .root()
+                .parent()
+                .map(std::path::Path::to_path_buf);
+            if let Some(dir) = data_dir {
+                let prefs_path = dir.join(crate::preferences::PREFERENCES_FILE_NAME);
+                if prefs_path.exists()
+                    && let Ok(bytes) =
+                        serde_json::to_vec_pretty(&crate::preferences::Preferences::default())
+                {
+                    let _ = std::fs::write(&prefs_path, bytes);
+                }
+                let sig_path = dir.join(SIGNATURE_TEMPLATES_FILE_NAME);
+                if sig_path.exists() {
+                    let _ = write_signature_templates(&sig_path, &[]);
+                }
+            }
+
+            if let Ok(mut guard) = backend.sync_states.write() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = backend.last_synced_at.write() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = backend.remote_searches.lock() {
+                guard.found.clear();
+                guard.running = None;
+            }
+            if let Ok(mut guard) = backend.downloads.lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = backend.alarm_files.lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = backend.occurrences_extended_on.lock() {
+                *guard = None;
+            }
+            if removed_ids.is_empty() {
+                backend.store.publish_dirty(DirtyEvent::CollectionsChanged {
+                    account_id: AccountId::new_v7(),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_local_sync_cache(&self) -> BoxFuture<'static, Result<(), BackendError>> {
+        let backend = self.clone();
+        Box::pin(async move {
+            backend.stop_all_coordinators().await;
+
+            let account_ids = backend
+                .store
+                .clear_local_sync_cache()
+                .map_err(map_store_err)?;
+
+            if let Ok(mut guard) = backend.last_synced_at.write() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = backend.remote_searches.lock() {
+                guard.found.clear();
+                guard.running = None;
+            }
+            if let Ok(mut guard) = backend.downloads.lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = backend.alarm_files.lock() {
+                guard.clear();
+            }
+            if let Ok(mut guard) = backend.occurrences_extended_on.lock() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = backend.sync_states.write() {
+                for id in &account_ids {
+                    guard.insert(*id, SyncState::Idle);
+                }
+            }
+
+            let accounts = backend.store.list_accounts().map_err(map_store_err)?;
+            for account in accounts {
+                match backend
+                    .spawn_saved_imap_caldav_coordinator(&account, CoordinatorConfig::default())
+                {
+                    Ok(handle) => {
+                        let _ = handle.sync_now().await;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            account_id = %account.id,
+                            error = %err,
+                            "skipped restarting coordinator after local cache clear"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn rebuild_email_ast_cache(&self) -> Result<usize, BackendError> {
+        self.store.rebuild_email_ast_cache().map_err(map_store_err)
+    }
+
+    fn developer_diagnostics(&self) -> DeveloperDiagnostics {
+        let counts = self.store.storage_diagnostics().unwrap_or_default();
+        let sync_states = self.sync_states();
+        let coordinators = self
+            .coordinators
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let accounts = self
+            .accounts()
+            .into_iter()
+            .map(|account| {
+                let push_mode = coordinators
+                    .get(&account.id)
+                    .map(CoordinatorHandle::push_transport_mode)
+                    .unwrap_or(PushTransportMode::PollingFallback);
+                let sync_state = sync_states
+                    .get(&account.id)
+                    .cloned()
+                    .unwrap_or(SyncState::Idle);
+                AccountTransportDiagnostic {
+                    account_id: account.id,
+                    provider: account.provider,
+                    push_mode,
+                    sync_state,
+                }
+            })
+            .collect();
+        let data_dir = self
+            .store
+            .blobs()
+            .root()
+            .parent()
+            .map(std::path::Path::to_path_buf);
+
+        DeveloperDiagnostics {
+            is_alpha_build: default_is_alpha_build(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            data_dir,
+            sqlite_bytes: self.store.sqlite_bytes(),
+            blobs_bytes: self.store.blobs().total_bytes(),
+            total_messages: counts.total_messages,
+            hydrated_messages: counts.hydrated_messages,
+            header_only_messages: counts.header_only_messages,
+            pending_outbox_mutations: counts.pending_outbox_mutations,
+            accounts,
+        }
+    }
+}
+
+impl SqliteMailUiBackend {
+    async fn stop_all_coordinators(&self) {
+        let handles: Vec<CoordinatorHandle> = self
+            .coordinators
+            .write()
+            .map(|mut guard| guard.drain().map(|(_, handle)| handle).collect())
+            .unwrap_or_default();
+        let joins: Vec<tokio::task::JoinHandle<()>> = self
+            .coordinator_joins
+            .lock()
+            .map(|mut guard| guard.drain().map(|(_, join)| join).collect())
+            .unwrap_or_default();
+
+        for handle in handles {
+            let _ = handle.shutdown().await;
+        }
+        for mut join in joins {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut join)
+                .await
+                .is_err()
+            {
+                join.abort();
+            }
+        }
+    }
+}
+
+fn should_upgrade_account_to_google_api(store: &PimStore, account: &Account) -> bool {
+    if account.provider != ProviderKind::ImapSmtpCalDav {
+        return false;
+    }
+    let Some(oauth) = store.vault().get_caldav_oauth(account.id).ok().flatten() else {
+        return false;
+    };
+    oauth.mail_xoauth2 || !account.settings.mail_enabled
 }
 
 fn gmail_servers() -> AccountServers {
@@ -3244,6 +4557,7 @@ fn gmail_servers() -> AccountServers {
 fn password_free_request(account: &Account, servers: AccountServers) -> ImapCalDavAccountRequest {
     ImapCalDavAccountRequest {
         display_name: account.display_name.clone(),
+        send_as_name: account.settings.send_as_name.clone(),
         email: account.primary_email.clone(),
         username: servers.username,
         imap_host: servers.imap_host,
@@ -3279,6 +4593,25 @@ fn google_sign_in_error(err: &ConnectorError) -> BackendError {
 
 fn google_connection_error(err: &ConnectionProbeError) -> BackendError {
     BackendError::Failed(google_connection_problem(err))
+}
+
+fn microsoft_sign_in_error(err: &ConnectorError) -> BackendError {
+    tracing::warn!(error = %err, "Microsoft sign-in did not finish");
+    let detail = err.detail();
+    let lower = detail.to_ascii_lowercase();
+    let message = if lower.contains("cancelled") {
+        "Microsoft sign-in was cancelled".to_string()
+    } else if lower.contains("denied") {
+        "Pigeon did not get access. Sign in again and allow access in the browser.".to_string()
+    } else if lower.contains("timed out") {
+        "The sign-in in the browser took too long. Try again.".to_string()
+    } else if err.is_transient() {
+        "Pigeon could not reach Microsoft. Check your internet connection, then try again."
+            .to_string()
+    } else {
+        detail
+    };
+    BackendError::Failed(message)
 }
 
 fn map_store_err(err: StoreError) -> BackendError {
@@ -3353,7 +4686,6 @@ fn load_message_ast(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pim_connector::caldav::CalDavAuth;
     use pim_store::MemoryCredentialVault;
 
     fn test_backend() -> (
@@ -3381,6 +4713,7 @@ mod tests {
         let account = backend
             .add_imap_caldav_account(ImapCalDavAccountRequest {
                 display_name: "Ada".to_string(),
+                send_as_name: None,
                 email: "ada@gmail.com".to_string(),
                 username: None,
                 imap_host: "imap.gmail.com".to_string(),
@@ -3397,7 +4730,7 @@ mod tests {
             backend
                 .saved_connection(&account)
                 .expect("saved connection")
-                .caldav
+                .calendar
                 .is_none()
         );
 
@@ -3427,15 +4760,15 @@ mod tests {
             .saved_connection(&account)
             .expect("startup connection");
         assert!(matches!(
-            startup_conn.mail.expect("mail connection").1,
-            ImapAuth::Login { .. }
+            startup_conn.mail.expect("mail connection"),
+            SavedMailConnection::ImapSmtp(_, ImapAuth::Login { .. })
         ));
-        let caldav = startup_conn.caldav.expect("dynamic bearer caldav config");
-        assert_eq!(
-            caldav.base_url,
-            "https://apidata.googleusercontent.com/caldav/v2/ada%40gmail.com/user"
-        );
-        assert!(matches!(caldav.auth, CalDavAuth::DynamicBearer { .. }));
+        assert!(matches!(
+            startup_conn
+                .calendar
+                .expect("google calendar api connection"),
+            SavedCalendarConnection::GoogleCalendarApi { .. }
+        ));
 
         backend
             .disconnect_google_calendar_oauth(account.id)
@@ -3452,7 +4785,7 @@ mod tests {
             backend
                 .saved_connection(&account)
                 .expect("saved connection")
-                .caldav
+                .calendar
                 .is_none()
         );
     }
@@ -3476,6 +4809,7 @@ mod tests {
             )
             .expect("add full google oauth account");
 
+        assert_eq!(account.provider, ProviderKind::GoogleApi);
         assert!(backend.has_google_calendar_oauth(account.id));
         assert!(backend.has_google_mail_oauth(account.id));
 
@@ -3483,17 +4817,22 @@ mod tests {
             .saved_connection(&account)
             .expect("startup connection without app password");
         assert!(matches!(
-            startup_conn.mail.expect("mail connection").1,
-            ImapAuth::DynamicXOAuth2 { ref username, .. } if username == "grace@gmail.com"
+            startup_conn.mail.expect("gmail api connection"),
+            SavedMailConnection::GmailApi(_)
         ));
-        let caldav = startup_conn.caldav.expect("caldav config");
-        assert!(matches!(caldav.auth, CalDavAuth::DynamicBearer { .. }));
+        assert!(matches!(
+            startup_conn
+                .calendar
+                .expect("google calendar api connection"),
+            SavedCalendarConnection::GoogleCalendarApi { .. }
+        ));
 
-        backend
+        let updated = backend
             .update_imap_caldav_account(
                 account.id,
                 ImapCalDavAccountRequest {
                     display_name: "Grace Hopper".to_string(),
+                    send_as_name: None,
                     email: "grace@gmail.com".to_string(),
                     username: None,
                     imap_host: "imap.gmail.com".to_string(),
@@ -3509,18 +4848,19 @@ mod tests {
             )
             .expect("fallback to app password");
 
+        assert_eq!(updated.provider, ProviderKind::ImapSmtpCalDav);
         assert!(!backend.has_google_mail_oauth(account.id));
         assert!(backend.has_google_calendar_oauth(account.id));
         let fallback_conn = backend
-            .saved_connection(&account)
+            .saved_connection(&updated)
             .expect("fallback connection");
         assert!(matches!(
-            fallback_conn.mail.expect("mail connection").1,
-            ImapAuth::Login { .. }
+            fallback_conn.mail.expect("mail connection"),
+            SavedMailConnection::ImapSmtp(_, ImapAuth::Login { .. })
         ));
         assert!(matches!(
-            fallback_conn.caldav.expect("caldav still oauth").auth,
-            CalDavAuth::DynamicBearer { .. }
+            fallback_conn.calendar.expect("calendar still oauth"),
+            SavedCalendarConnection::GoogleCalendarApi { .. }
         ));
     }
 
@@ -3545,7 +4885,17 @@ mod tests {
         assert!(
             session
                 .authorize_url
-                .contains("https%3A%2F%2Fmail.google.com%2F")
+                .contains("https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.modify")
+        );
+        assert!(
+            session
+                .authorize_url
+                .contains("https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.send")
+        );
+        assert!(
+            session
+                .authorize_url
+                .contains("https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.settings.basic")
         );
         assert!(
             session
@@ -3614,11 +4964,8 @@ mod tests {
         let conn = backend
             .saved_connection(&mail_only)
             .expect("mail-only conn");
-        assert!(matches!(
-            conn.mail,
-            Some((_, ImapAuth::DynamicXOAuth2 { .. }))
-        ));
-        assert!(conn.caldav.is_none());
+        assert!(matches!(conn.mail, Some(SavedMailConnection::GmailApi(_))));
+        assert!(conn.calendar.is_none());
         assert!(backend.disconnect_google_mail_oauth(mail_only.id).is_err());
 
         // Upgrade Mail-only -> Mail+Calendar
@@ -3647,9 +4994,9 @@ mod tests {
             .expect("gmail xoauth2 must remain usable after disconnecting calendar");
         assert!(matches!(
             mail_still_works.mail,
-            Some((_, ImapAuth::DynamicXOAuth2 { .. }))
+            Some(SavedMailConnection::GmailApi(_))
         ));
-        assert!(mail_still_works.caldav.is_none());
+        assert!(mail_still_works.calendar.is_none());
 
         // 2) Calendar-only Google account -> excluded from mail_accounts, rejects mail sends, upgrades to Mail+Calendar, then disconnects Mail cleanly.
         let cal_only = backend
@@ -3679,8 +5026,8 @@ mod tests {
         let cal_conn = backend.saved_connection(&cal_only).expect("cal-only conn");
         assert!(cal_conn.mail.is_none());
         assert!(matches!(
-            cal_conn.caldav.expect("caldav").auth,
-            CalDavAuth::DynamicBearer { .. }
+            cal_conn.calendar.expect("google calendar api"),
+            SavedCalendarConnection::GoogleCalendarApi { .. }
         ));
         assert!(
             backend
@@ -3699,6 +5046,8 @@ mod tests {
             in_reply_to: None,
             references: Vec::new(),
             markdown_body: "Hi".to_string(),
+            html_body: None,
+            signature_html: None,
             quoted_context: None,
             attachments: Vec::new(),
         };
@@ -3737,7 +5086,7 @@ mod tests {
             .saved_connection(&cal_account)
             .expect("calendar-only connection after mail disconnect");
         assert!(reverted_conn.mail.is_none());
-        assert!(reverted_conn.caldav.is_some());
+        assert!(reverted_conn.calendar.is_some());
     }
 
     #[test]
@@ -3962,5 +5311,368 @@ mod tests {
         assert!(same_google_account("Me@Acme.com", "me@acme.com"));
         assert!(!same_google_account("m.e@acme.com", "me@acme.com"));
         assert!(!same_google_account("alice@gmail.com", "bob@gmail.com"));
+    }
+
+    #[test]
+    fn startup_auto_upgrades_legacy_google_oauth_account_with_zero_duplicates() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use pim_core::model::{
+            Calendar, CalendarEvent, CollectionKind, EventId, EventStatus, FolderPath,
+            ImapFolderCursor, Message, SyncCursor,
+        };
+        use pim_store::StoreConfig;
+        use pim_store::writer::{
+            CalendarSyncBatch, IngestCalendarEvent, IngestMessage, MailSyncBatch,
+        };
+        use serde_json::json;
+        use tempfile::TempDir;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = TempDir::new().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let store = PimStore::open(
+            StoreConfig::new(dir.path().join("pigeon.db"), dir.path().join("blobs")),
+            Arc::new(MemoryCredentialVault::new()),
+        )
+        .expect("open store");
+
+        let account_id = AccountId::new_v7();
+        let legacy_account = Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "min@gmail.com".to_string(),
+            display_name: "Min".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::Imap {
+                folders: std::collections::BTreeMap::from([(
+                    "INBOX".to_string(),
+                    ImapFolderCursor {
+                        uid_validity: 7,
+                        uid_next: 50,
+                        highest_modseq: Some(10),
+                        min_synced_uid: Some(1),
+                    },
+                )]),
+            },
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        };
+        store
+            .upsert_account(&legacy_account)
+            .expect("upsert legacy account");
+        store
+            .vault()
+            .set_caldav_oauth(
+                account_id,
+                &CalDavOAuthCredentials {
+                    client_id: "test-client".to_string(),
+                    client_secret: Some("test-secret".to_string()),
+                    refresh_token: "1//legacy-refresh".to_string(),
+                    access_token: Some("ya29.legacy-mail-google-com-token".to_string()),
+                    expires_at: Some(Utc::now() + Duration::hours(1)),
+                    mail_xoauth2: true,
+                },
+            )
+            .expect("save oauth");
+        set_vault_json(
+            store.vault().as_ref(),
+            &endpoints_key(account_id),
+            &AccountServers {
+                caldav_url: Some(google_caldav_v2_principal_url("min@gmail.com")),
+                ..gmail_servers()
+            },
+        )
+        .expect("save endpoints");
+
+        // Seed legacy IMAP message + copy and legacy CalDAV calendar + event
+        let inbox_id = CollectionId::new_v7();
+        let existing_msg_id = MessageId::new_v7();
+        let now = Utc::now();
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    collections: vec![Collection {
+                        id: inbox_id,
+                        account_id,
+                        remote_id: "INBOX".to_string(),
+                        display_name: "Inbox".to_string(),
+                        kind: CollectionKind::ImapFolder,
+                        system_role: Some(SystemRole::Inbox),
+                        unread_threads: 1,
+                        total_threads: 1,
+                        imap_uid_validity: Some(7),
+                        imap_uid_next: Some(50),
+                        imap_highest_modseq: Some(10),
+                        imap_min_synced_uid: Some(1),
+                        path: FolderPath::default(),
+                    }],
+                    upserted_messages: vec![IngestMessage {
+                        message: Message {
+                            id: existing_msg_id,
+                            thread_id: ThreadId::new_v7(),
+                            account_id,
+                            remote_id: format!("imap:{existing_msg_id}"),
+                            rfc_message_id: Some("<existing@example.test>".to_string()),
+                            header_fingerprint: "fp-existing".to_string(),
+                            orphaned_at: None,
+                            in_reply_to: None,
+                            references: Vec::new(),
+                            from: vec![EmailAddress::new(Some("Sender"), "sender@example.test")],
+                            to: vec![EmailAddress::new(Some("Min"), "min@gmail.com")],
+                            cc: Vec::new(),
+                            bcc: Vec::new(),
+                            reply_to: Vec::new(),
+                            subject: "Migrated Subject".to_string(),
+                            novel_snippet: "Hello before migration".to_string(),
+                            plain_search_text: "Hello before migration".to_string(),
+                            sent_at: now,
+                            received_at: now,
+                            is_unread: true,
+                            is_starred: false,
+                            is_draft: false,
+                            is_optimistic_send: false,
+                            body_cache_state: BodyCacheState::BodyCached,
+                            sanitized_html_relpath: None,
+                            quoted_html_relpath: None,
+                            raw_eml_relpath: None,
+                        },
+                        remote_thread_id: None,
+                        collection_ids: vec![(inbox_id, Some(42))],
+                        attachments: Vec::new(),
+                        invite_links: Vec::new(),
+                    }],
+                    ..MailSyncBatch::default()
+                },
+            )
+            .expect("seed imap message");
+
+        let cal_id = CalendarId::new_v7();
+        let existing_ev_id = EventId::new_v7();
+        store
+            .apply_calendar_sync_batch(
+                account_id,
+                CalendarSyncBatch {
+                    calendars: vec![Calendar {
+                        id: cal_id,
+                        account_id,
+                        remote_id_or_href:
+                            "https://apidata.googleusercontent.com/caldav/v2/min%40gmail.com/events/"
+                                .to_string(),
+                        display_name: "Min".to_string(),
+                        color_hex: 0x3b82f6,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: true,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: Some("old-ctag".to_string()),
+                    }],
+                    upserted_events: vec![IngestCalendarEvent {
+                        event: CalendarEvent {
+                            id: existing_ev_id,
+                            calendar_id: cal_id,
+                            account_id,
+                            remote_id_or_href:
+                                "https://apidata.googleusercontent.com/caldav/v2/min%40gmail.com/events/ev-1.ics"
+                                    .to_string(),
+                            remote_etag: Some("\"old-etag\"".to_string()),
+                            ical_uid: "ev-1@google.com".to_string(),
+                            recurrence_id_utc: None,
+                            sequence: 0,
+                            summary: "Standup".to_string(),
+                            description: String::new(),
+                            location: None,
+                            conference_url: None,
+                            start_utc: now,
+                            end_utc: now + Duration::hours(1),
+                            timezone_iana: "UTC".to_string(),
+                            is_all_day: false,
+                            all_day_start_date: None,
+                            all_day_end_date: None,
+                            rrule: None,
+                            rdates_utc: Vec::new(),
+                            exdates_utc: Vec::new(),
+                            status: EventStatus::Confirmed,
+                            organizer: None,
+                            organizer_dtstamp_utc: None,
+                            self_rsvp: None,
+                            raw_ics_relpath: None,
+                        },
+                        attendees: Vec::new(),
+                        occurrences: Vec::new(),
+                    }],
+                    ..CalendarSyncBatch::default()
+                },
+            )
+            .expect("seed caldav event");
+
+        // Startup must auto-upgrade legacy Google OAuth account to ProviderKind::GoogleApi
+        let server = rt.block_on(MockServer::start());
+        rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/profile"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "emailAddress": "min@gmail.com",
+                    "historyId": "300"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/labels"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "labels": [{ "id": "INBOX", "name": "INBOX", "type": "system" }]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "messages": [{ "id": "gmail-msg-1", "threadId": "gmail-thr-1" }]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/messages/gmail-msg-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "gmail-msg-1",
+                    "threadId": "gmail-thr-1",
+                    "labelIds": ["INBOX"],
+                    "payload": {
+                        "mimeType": "text/plain",
+                        "headers": [
+                            { "name": "From", "value": "Sender <sender@example.test>" },
+                            { "name": "To", "value": "min@gmail.com" },
+                            { "name": "Subject", "value": "Migrated Subject" },
+                            { "name": "Date", "value": "Fri, 25 Dec 2026 09:00:00 +0000" },
+                            { "name": "Message-ID", "value": "<existing@example.test>" }
+                        ],
+                        "body": {
+                            "size": 22,
+                            "data": URL_SAFE_NO_PAD.encode(b"Hello before migration")
+                        }
+                    }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/users/me/calendarList"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "items": [{
+                        "id": "min@gmail.com",
+                        "summary": "Min",
+                        "backgroundColor": "#4285f4",
+                        "timeZone": "UTC",
+                        "accessRole": "owner",
+                        "primary": true
+                    }]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/calendars/min%40gmail.com/events"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "timeZone": "UTC",
+                    "nextSyncToken": "gcal-sync-1",
+                    "items": [{
+                        "id": "gcal-ev-1",
+                        "etag": "\"gcal-etag-1\"",
+                        "status": "confirmed",
+                        "summary": "Standup",
+                        "start": { "dateTime": "2026-12-28T09:00:00Z" },
+                        "end": { "dateTime": "2026-12-28T10:00:00Z" },
+                        "iCalUID": "ev-1@google.com"
+                    }]
+                })))
+                .mount(&server)
+                .await;
+        });
+
+        let backend = SqliteMailUiBackend::new(store.clone(), rt.handle().clone())
+            .with_google_api_endpoints(server.uri(), server.uri());
+
+        let upgraded = store.get_account(account_id).unwrap().unwrap();
+        assert_eq!(upgraded.provider, ProviderKind::GoogleApi);
+        assert_eq!(upgraded.mail_sync_cursor, SyncCursor::None);
+        let migrated_cal = store.get_calendar(cal_id).unwrap().unwrap();
+        assert_eq!(migrated_cal.remote_id_or_href, "min@gmail.com");
+        assert_eq!(migrated_cal.sync_token_or_ctag, None);
+
+        let handle = backend
+            .spawn_saved_imap_caldav_coordinator(&upgraded, CoordinatorConfig::default())
+            .expect("spawn upgraded google api coordinator");
+        rt.block_on(async {
+            handle.sync_now().await.expect("sync upgraded account");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let acc = store.get_account(account_id).unwrap().unwrap();
+                let cal = store.get_calendar(cal_id).unwrap().unwrap();
+                if matches!(
+                    acc.mail_sync_cursor,
+                    SyncCursor::Gmail {
+                        history_id: Some(_),
+                        ..
+                    }
+                ) && cal.sync_token_or_ctag.as_deref() == Some("gcal-sync-1")
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for migrated GoogleApi sync"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            handle.shutdown().await.expect("shutdown");
+        });
+
+        // Verify ZERO duplicate messages, threads, calendars, or events!
+        let threads = store
+            .list_threads(&StoreThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::All,
+                limit: 50,
+                cursor: None,
+            })
+            .expect("list threads");
+        assert_eq!(
+            threads.items.len(),
+            1,
+            "zero duplicate threads after migration"
+        );
+        assert_eq!(
+            threads.items[0].remote_thread_id.as_deref(),
+            Some("gmail-thr-1")
+        );
+        let msg_count: i64 = store
+            .read_pool()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE account_id = ?1",
+                    [account_id.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count messages");
+        assert_eq!(msg_count, 1, "zero duplicate messages after migration");
+        assert_eq!(
+            store
+                .find_message_id_by_remote(account_id, "gmail-msg-1")
+                .unwrap(),
+            Some(existing_msg_id)
+        );
+
+        let cals = store.list_calendars(Some(account_id)).unwrap();
+        assert_eq!(cals.len(), 1, "zero duplicate calendars after migration");
+        let events = store.list_calendar_events(cal_id).unwrap();
+        assert_eq!(events.len(), 1, "zero duplicate events after migration");
+        assert_eq!(events[0].remote_id_or_href, "gcal-ev-1");
     }
 }

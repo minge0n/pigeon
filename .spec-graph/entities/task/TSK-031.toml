@@ -1,0 +1,198 @@
+schema = 1
+id = "TSK-031"
+type = "task"
+title = "Calendar Bars & Legibility, Event Popup, RSVP, Mini-Calendar Dots, Native Reader, Signatures, Identity & Row Motion (Frontend)"
+description = "Build the complete 0.0.2-alpha GPUI frontend on top of TSK-030's backend contracts across all 11 UI deliverables for Claude Opus 5.6."
+status = "resolved"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T22:00:00+09:00
+
+[metadata]
+acceptance = [
+  "1. Multi-day all-day and timed events render as continuous bars with collision-free lanes in Month rows and in the header strip of Week, Work Week and Day, open at week edges, and overnight events are split flush at midnight.",
+  "2. Event cards, bars, grid lines, today and the current time are clearly distinct in both themes, from Noon tokens whose contrast is tested.",
+  "3. Work Week shows the configured work days, non-workdays and off-hours are shaded, and Settings -> General edits Work days and Working hours.",
+  "4. Events are created and edited in a centered popup with an unsaved-changes question, Command-Return to save, and the scopes This event, This and following, and All events.",
+  "5. Every mini-calendar date with events shows up to 3 calendar-colored dots, legible on the today and selected dates.",
+  "6. The Calendar toolbar shows Previous, Next, the range label and Today in this order, and paging never moves a button.",
+  "7. Settings -> Accounts, account setup and Composer keep Account label and Send-as name apart for Google and IMAP accounts.",
+  "8. Settings -> Signatures manages plain-text and HTML templates with a live preview and per-account defaults, and Composer switches between them and sends signature_html.",
+  "9. Accept, Maybe and Decline under an RSVP heading replace the Going? label in the reader and in the event popup.",
+  "10. The native reader shows complex mail well on its own: detail tables as label and value lists, data tables with columns sized to their content, neighboring buttons in one row, long addresses shortened and blocked icons left out. The web view opens only on request, on a light page with a Light and Dark switch.",
+  "11. Done and Reopen slide the row out and close it while the list and the selection are already final, and Reduce Motion skips it.",
+  "12. The dark theme is a ramp of pure grays from #111111 to #222222 with #EAEAEA text, and every text color keeps WCAG AA on it.",
+  "13. Headless GPUI tests and the Noon House Rules gates cover the new flows, and ./scripts/check.sh passes.",
+]
+instructions = [
+  "Add calendar tokens, EventSurface and ToggleChip to crates/noon, and centering and an exit to ModalOverlay.",
+  "Pack intervals into lanes in calendar_lanes.rs and draw Month and Week from it.",
+  "Read Preferences.work_schedule for columns and shading, and MailUiBackend::calendar_day_indicators for the mini-calendar.",
+  "Save identity through update_account_identity and signatures through the MailUiBackend template APIs, mirrored into Preferences for resolve_signature_for.",
+  "Split series in pim-ui with EventSeries, without a change to pim-core, pim-store or pim-connector.",
+  "Fix tables, buttons, links and blocked icons in reader_body.rs. Never open the web view without a request, also when requires_webview_fallback is set.",
+]
+must_not = [
+  "Do not violate Noon House Rules (no raw hex outside tokens.rs, no emoji, no <11px fonts, no icons >24px).",
+  "Never steal macOS focus during QA.",
+  "Do not edit crates/pim-core, crates/pim-store or crates/pim-connector, which PHS-010 changes in parallel.",
+]
+order = 2.0
+qa = [
+  {command = "cargo test -p noon && cargo test -p pim-ui", evidence = ".spec-graph/evidence/TSK-031-ui-tests.txt", expected = "All Noon and pim-ui tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-031-check.txt", expected = "Full workspace gate passes"},
+]
+references = [
+  "crates/noon/src/tokens.rs",
+  "crates/noon/src/domain/event_surface.rs",
+  "crates/pim-ui/src/calendar.rs",
+  "crates/pim-ui/src/calendar_lanes.rs",
+  "crates/pim-ui/src/calendar_month.rs",
+  "crates/pim-ui/src/calendar_week.rs",
+  "crates/pim-ui/src/calendar_editor.rs",
+  "crates/pim-ui/src/calendar_split.rs",
+  "crates/pim-ui/src/rsvp.rs",
+  "crates/pim-ui/src/mini_calendar.rs",
+  "crates/pim-ui/src/reader_table.rs",
+  "crates/pim-ui/src/reader_body.rs",
+  "crates/pim-ui/src/reader_original.rs",
+  "crates/pim-ui/src/signatures.rs",
+  "crates/pim-ui/src/signature_settings.rs",
+  "crates/pim-ui/src/account_identity.rs",
+  "crates/pim-ui/src/account_settings.rs",
+  "crates/pim-ui/src/account_setup.rs",
+  "crates/pim-ui/src/composer_view.rs",
+  "crates/pim-ui/src/composer_draft.rs",
+  "crates/pim-ui/src/thread_list_exit.rs",
+]
+
+[[relations]]
+to = "PHS-009"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-079"
+type = "covers"
+
+[[relations]]
+to = "ACT-079"
+type = "covers"
+
+[[relations]]
+to = "API-079"
+type = "covers"
+
+[[relations]]
+to = "TST-079"
+type = "covers"
+
+[[relations]]
+to = "REQ-082"
+type = "covers"
+
+[[relations]]
+to = "ACT-082"
+type = "covers"
+
+[[relations]]
+to = "API-082"
+type = "covers"
+
+[[relations]]
+to = "TST-082"
+type = "covers"
+
+[[relations]]
+to = "REQ-083"
+type = "covers"
+
+[[relations]]
+to = "ACT-083"
+type = "covers"
+
+[[relations]]
+to = "API-083"
+type = "covers"
+
+[[relations]]
+to = "TST-083"
+type = "covers"
+
+[[relations]]
+to = "REQ-079"
+type = "delivers"
+
+[[relations]]
+to = "ACT-079"
+type = "delivers"
+
+[[relations]]
+to = "API-079"
+type = "delivers"
+
+[[relations]]
+to = "TST-079"
+type = "delivers"
+
+[[relations]]
+to = "REQ-082"
+type = "delivers"
+
+[[relations]]
+to = "ACT-082"
+type = "delivers"
+
+[[relations]]
+to = "API-082"
+type = "delivers"
+
+[[relations]]
+to = "TST-082"
+type = "delivers"
+
+[[relations]]
+to = "REQ-083"
+type = "delivers"
+
+[[relations]]
+to = "ACT-083"
+type = "delivers"
+
+[[relations]]
+to = "API-083"
+type = "delivers"
+
+[[relations]]
+to = "TST-083"
+type = "delivers"
+
+[[relations]]
+to = "REQ-084"
+type = "covers"
+
+[[relations]]
+to = "ACT-084"
+type = "covers"
+
+[[relations]]
+to = "API-084"
+type = "covers"
+
+[[relations]]
+to = "TST-084"
+type = "covers"
+
+[[relations]]
+to = "REQ-084"
+type = "delivers"
+
+[[relations]]
+to = "ACT-084"
+type = "delivers"
+
+[[relations]]
+to = "API-084"
+type = "delivers"
+
+[[relations]]
+to = "TST-084"
+type = "delivers"

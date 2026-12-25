@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-106"
+type = "requirement"
+title = "Legacy & Korean (EUC-KR / CP949 / ks_c_5601-1987) MIME Charset Decoding"
+description = "Decode RFC 2047 headers, MIME body parts, attachment filenames, and HTML <meta charset> declarations using encoding_rs across EUC-KR, CP949, ks_c_5601-1987, ISO-2022-JP, Shift_JIS, Windows-125x, and other legacy charsets without producing U+FFFD mojibake."
+status = "active"
+created_at = 2026-12-25T21:30:00+09:00
+updated_at = 2026-12-25T21:30:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha wave (PHS-009 / TSK-035): EUC-KR/CP949 and legacy MIME charset decoding"
+
+[[relations]]
+to = "ACT-106"
+type = "has_criterion"

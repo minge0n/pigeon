@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-131"
+type = "requirement"
+title = "Opportunistic Microsoft Graph IMAP IDLE Wake-Up, Shared Rotated Refresh Token & Silent Graph Fallback"
+description = "Attach an opportunistic read-only IMAP IDLE wake-up channel (outlook.office365.com:993, XOAUTH2, EXAMINE INBOX) to MicrosoftGraphMailDriver using a dedicated MicrosoftImapIdleTokenSource that shares the rotated refresh_token mutex atomically with MicrosoftOAuthTokenSource and requests scope=https://outlook.office.com/IMAP.AccessAsUser.All offline_access without mixing audiences or overwriting the cached Graph access token. On IDLE push events, wake AccountCoordinator immediately to run Graph messages/delta and relax polling to a safety heartbeat. On any token rejection (consent_required/AADSTS65001/invalid_grant) or IMAP failure, preserve the Graph token and silently fall back to Graph delta polling with zero auth/sync error banners."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-037): Opportunistic Microsoft IMAP IDLE wake-up + shared rotated refresh token"
+
+[[relations]]
+to = "ACT-131"
+type = "has_criterion"

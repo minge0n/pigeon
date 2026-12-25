@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-131"
+type = "criterion"
+title = "Microsoft IMAP IDLE Wake-Up, Atomic Rotated Refresh Token Sharing & Silent Graph Fallback"
+description = "MicrosoftImapIdleTokenSource mints Exchange IMAP tokens via refresh_token grant with atomic mutex sharing so any rotated refresh_token is propagated to MicrosoftOAuthTokenSource and persisted via on_refresh without clobbering the Graph access token; live IDLE * EXISTS wakes AccountCoordinator in <500ms to run Graph messages/delta; AADSTS65001 consent_required or IMAP rejection emits zero SyncState::Error/AuthRequired and falls back to Graph delta polling."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00

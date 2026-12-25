@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-083"
+type = "criterion"
+title = "Rapid Triage Drops No Keystroke and Rows Never Jump"
+description = "Three quick presses of E file three conversations and select the fourth before any animation has ended; rows below start where they were and end one row higher for each filed row, also when exits overlap; with Reduce Motion the rows are at their final place at once."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00

@@ -1,0 +1,20 @@
+schema = 1
+id = "API-091"
+type = "interface"
+title = "ProviderKind::GoogleApi, SyncCursor::Gmail & Store Migration Support"
+description = "ProviderKind::GoogleApi, CollectionKind::GmailLabel, SyncCursor::Gmail, ProviderCapabilities::google_api_default(), CalendarCapabilities::google_api_default() in pim-core, plus remote flag updates, identity deduplication across provider migration, and calendar cursor/id migration in pim-store."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-core/src/model.rs",
+  "crates/pim-store/src/writer.rs",
+  "crates/pim-store/src/folder_copies.rs",
+  "crates/pim-store/src/outbox.rs",
+]
+
+[[relations]]
+to = "REQ-091"
+type = "implements"

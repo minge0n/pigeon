@@ -2323,6 +2323,7 @@ dependencies = [
  "gpui_platform_macos",
  "gpui_platform_web",
  "gpui_platform_windows",
+ "gpui_renderer_wgpu",
 ]
 
 [[package]]
@@ -2534,6 +2535,7 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2552,6 +2554,7 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "log",
@@ -3748,6 +3751,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6379255df2007202a5aa9999f2fccbff6d74607e04a5692d708eda01c366a1c7"
 dependencies = [
  "encodify",
+ "encoding_rs",
  "hashify 0.3.2",
  "memchr",
  "simdutf8",
@@ -4929,9 +4933,11 @@ name = "pim-core"
 version = "0.0.1"
 dependencies = [
  "ammonia",
+ "base64 0.22.1",
  "calcard-next",
  "chrono",
  "chrono-tz",
+ "encoding_rs",
  "html5ever",
  "insta",
  "lol_html",
@@ -4983,6 +4989,7 @@ dependencies = [
  "chrono",
  "futures",
  "gpui",
+ "gpui_platform",
  "noon",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

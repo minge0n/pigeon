@@ -34,7 +34,7 @@ impl RenderOnce for Kbd {
                 18.0,
             )
         } else {
-            (colors.surface_2, colors.border, colors.text_3, 20.0)
+            (colors.surface_2, colors.border, colors.text_2, 20.0)
         };
 
         let mut el = div()

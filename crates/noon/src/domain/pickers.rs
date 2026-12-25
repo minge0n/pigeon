@@ -42,9 +42,10 @@ pub fn shift_year_month(year: i32, month: u32, delta_months: i32) -> (i32, u32) 
     (next_year, next_month)
 }
 
-pub fn month_grid_dates(year: i32, month: u32) -> [String; 42] {
+/// Six weeks around a month. `first_weekday` counts from Sunday, which is 0.
+pub fn month_grid_dates(year: i32, month: u32, first_weekday: u32) -> [String; 42] {
     let first = format!("{year:04}-{:02}-01", month.clamp(1, 12));
-    let lead = i64::from(weekday(&first).unwrap_or(0));
+    let lead = i64::from((weekday(&first).unwrap_or(0) + 7 - first_weekday % 7) % 7);
     let start_day = to_day(&first).unwrap_or(0) - lead;
     std::array::from_fn(|i| from_day(start_day + i as i64))
 }
@@ -65,6 +66,7 @@ pub struct DatePickerPanel {
     range_start: Option<String>,
     range_end: Option<String>,
     min_date: Option<String>,
+    first_weekday: u32,
     event_dates: HashSet<String>,
     show_quick_picks: bool,
     clearable: bool,
@@ -88,6 +90,7 @@ impl DatePickerPanel {
             range_start: None,
             range_end: None,
             min_date: None,
+            first_weekday: 0,
             event_dates: HashSet::new(),
             show_quick_picks: true,
             clearable: true,
@@ -123,6 +126,12 @@ impl DatePickerPanel {
 
     pub fn min_date(mut self, min_date: Option<String>) -> Self {
         self.min_date = min_date;
+        self
+    }
+
+    /// The day weeks start on, counted from Sunday, which is 0.
+    pub fn first_weekday(mut self, first_weekday: u32) -> Self {
+        self.first_weekday = first_weekday % 7;
         self
     }
 
@@ -185,7 +194,7 @@ impl RenderOnce for DatePickerPanel {
         let cursor_prefix = format!("{:04}-{:02}", self.year, self.month);
         let today_prefix = self.today.get(0..7).unwrap_or("");
         let away_from_today = cursor_prefix != today_prefix;
-        let grid = month_grid_dates(self.year, self.month);
+        let grid = month_grid_dates(self.year, self.month, self.first_weekday);
 
         let mut panel = div()
             .id(self.id.clone())
@@ -360,7 +369,8 @@ impl RenderOnce for DatePickerPanel {
         panel = panel.child(cal_header);
 
         let mut wd_row = div().flex().w_full();
-        for wd in WEEKDAY_LABELS {
+        for offset in 0..7 {
+            let wd = WEEKDAY_LABELS[(self.first_weekday as usize + offset) % 7];
             wd_row = wd_row.child(
                 div()
                     .flex_1()

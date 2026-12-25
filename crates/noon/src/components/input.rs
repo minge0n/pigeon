@@ -99,7 +99,7 @@ impl RenderOnce for InputBox {
             .rounded(px(Radius::MD))
             .border_1()
             .border_color(border)
-            .bg(colors.input_bg)
+            .bg(colors.field)
             .text_size(px(TypeScale::BASE))
             .text_color(colors.text_1);
 
@@ -246,7 +246,7 @@ impl RenderOnce for TextareaChrome {
             .rounded(px(Radius::MD))
             .border_1()
             .border_color(border)
-            .bg(colors.input_bg)
+            .bg(colors.field)
             .text_size(px(TypeScale::BASE))
             .text_color(colors.text_1);
 

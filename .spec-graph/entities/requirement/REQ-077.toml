@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-077"
+type = "requirement"
+title = "Separate Account Display Name & Outbound Send-As Sender Name"
+description = "Allow each account to maintain an in-app UI label (Account.display_name) independently from the outbound recipient-visible sender name (AccountSettings.send_as_name) used in RFC 5322 From headers, RFC 5546/6047 iMIP ORGANIZER/ATTENDEE CN parameters, and CalDAV scheduling identity, supporting three states: unset fallback, explicit sender name, and explicit blank (bare email address)."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:10:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha feature wave (PHS-009): separate display_name and send_as_name"
+
+[[relations]]
+to = "ACT-077"
+type = "has_criterion"

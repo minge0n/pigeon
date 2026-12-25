@@ -124,11 +124,40 @@ fn sql_and_ical_enum_string_round_trips() {
         ProviderKind::ImapSmtpCalDav
     );
     assert_eq!(ProviderKind::ImapSmtpCalDav.as_str(), "imap_smtp_caldav");
+    assert_eq!(
+        ProviderKind::from_str("google_api").unwrap(),
+        ProviderKind::GoogleApi
+    );
+    assert_eq!(ProviderKind::GoogleApi.as_str(), "google_api");
 
     assert_eq!(
         CollectionKind::from_str("imap_folder").unwrap(),
         CollectionKind::ImapFolder
     );
+    assert_eq!(
+        CollectionKind::from_str("gmail_label").unwrap(),
+        CollectionKind::GmailLabel
+    );
+    assert_eq!(CollectionKind::GmailLabel.as_str(), "gmail_label");
+
+    let gmail_cursor = pim_core::model::SyncCursor::Gmail {
+        history_id: Some("42001".to_string()),
+        backfill_page_token: Some("next-page".to_string()),
+    };
+    let encoded_cursor = serde_json::to_string(&gmail_cursor).expect("serialize gmail cursor");
+    let decoded_cursor: pim_core::model::SyncCursor =
+        serde_json::from_str(&encoded_cursor).expect("deserialize gmail cursor");
+    assert_eq!(decoded_cursor, gmail_cursor);
+
+    let mail_caps = pim_core::model::ProviderCapabilities::google_api_default();
+    assert_eq!(mail_caps.provider_kind, ProviderKind::GoogleApi);
+    assert!(mail_caps.supports_multi_membership);
+    assert!(mail_caps.supports_server_thread_id);
+    assert!(mail_caps.supports_native_query_syntax);
+
+    let cal_caps = pim_core::model::CalendarCapabilities::google_api_default();
+    assert!(cal_caps.supports_sync_token);
+    assert!(cal_caps.supports_caldav_auto_schedule);
     assert_eq!(
         SystemRole::from_str("all_mail").unwrap(),
         SystemRole::AllMail

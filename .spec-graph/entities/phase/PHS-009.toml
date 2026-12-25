@@ -1,0 +1,16 @@
+schema = 1
+id = "PHS-009"
+type = "phase"
+title = "Phase 9 — 0.0.2-alpha: Send-As Identity, Work Schedule, HTML Signatures, Calendar & Reader Fidelity"
+description = "Deliver the 0.0.2-alpha feature wave and Round-4 Fable P2/P3 closures: separate in-app account labels from outbound Send-As sender names, configurable Work Days and working hours, reusable HTML + plain-text signature templates with multipart/alternative outbound MIME, high-fidelity HTML/Google Calendar RSVP parsing and WebView fallback, mini-calendar event day indicators, continuous multi-day spanning event bars, and commercial-grade Calendar legibility."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00
+
+[metadata]
+goal = "Users can separate in-app account labels from outbound Send-As names, configure Work Days and working hours, manage reusable HTML and plain-text signature templates, read complex HTML and Google Calendar RSVP emails cleanly, see mini-calendar event dots and continuous multi-day spanning bars on a legible Calendar, and all Round-4 Fable P2/P3 findings are closed."
+order = 9.0
+
+[[relations]]
+to = "PLN-002"
+type = "belongs_to"

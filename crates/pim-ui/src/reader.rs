@@ -6,24 +6,27 @@ use gpui::{
     prelude::*, px, relative,
 };
 use noon::{
-    Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconButton,
-    IconName, Kbd, MotionDuration, MotionExt, NoonAppExt, NoonColors, OVERLAY_RISE_PX, Radius,
-    SETTLE_RISE_PX, ToastTone, TypeScale, tabular_nums,
+    Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconName, Kbd,
+    MotionDuration, MotionExt, NoonAppExt, NoonColors, Radius, SETTLE_RISE_PX, ToastTone,
+    TypeScale, tabular_nums,
 };
 use pim_core::email_ast::ImageSource;
 use pim_core::ical::Tz;
 use pim_core::markdown_mime::ComposeMode;
-use pim_core::model::{AttachmentMeta, EmailAddress, MessageId, ThreadId};
+use pim_core::model::{AttachmentMeta, EmailAddress, MessageId};
 
-use crate::attachment_files::human_size;
 use crate::bridge::{MessageDetail, ThreadDetail};
 use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group};
 use crate::composer::{ComposeRequest, draft_from_saved_message};
 use crate::invite_card::FailedReply;
+use crate::preferences::{MessageView, Preferences};
+use crate::reader_attachments::AttachmentDownloads;
 use crate::reader_body::{BodyRenderer, QuoteKey};
 use crate::reader_images::{ReaderImages, sender_of};
 use crate::reader_original::OriginalView;
 use crate::reader_selection::ReaderText;
+use crate::secondary_windows::is_being_written;
+use crate::theme::ThemeMode;
 use crate::webview::WebViewClearElement;
 use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::MenuPlacement;
@@ -39,7 +42,6 @@ const RECIPIENT_PREVIEW_LIMIT: usize = 12;
 #[derive(Debug, Default)]
 pub struct ReaderState {
     pub html_view: bool,
-    thread: Option<ThreadId>,
     initially_expanded: HashSet<MessageId>,
     message_overrides: HashMap<MessageId, bool>,
     fully_listed_recipients: HashSet<MessageId>,
@@ -49,7 +51,11 @@ pub struct ReaderState {
     pub(crate) text: ReaderText,
     pub(crate) images: ReaderImages,
     pub(crate) original: OriginalView,
+    /// The page that the Original HTML view of this conversation is drawn on, when the user picked
+    /// one.
+    pub(crate) chosen_page: Option<ThemeMode>,
     pub(crate) failed_reply: Option<FailedReply>,
+    pub(crate) downloads: AttachmentDownloads,
 }
 
 impl ReaderState {
@@ -184,23 +190,6 @@ impl PigeonWorkspace {
             .flex_col()
             .bg(colors.bg);
 
-        let docked_composer = self
-            .composer
-            .as_ref()
-            .filter(|composer| !composer.read(cx).is_modal())
-            .map(|composer| {
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .min_w_0()
-                    .child(composer.clone())
-                    .rise_in(
-                        SharedString::from(format!("docked-composer-{}", composer.entity_id())),
-                        OVERLAY_RISE_PX,
-                        MotionDuration::OVERLAY,
-                    )
-            });
-
         let picked = self
             .is_multi_selecting()
             .then(|| self.selected_threads().len());
@@ -210,14 +199,15 @@ impl PigeonWorkspace {
                 None => self.render_reader_empty(colors),
             };
             return root
-                .child(
-                    toolbar("reader-toolbar", colors)
-                        .justify_end()
-                        .px(px(8.0))
-                        .child(self.render_trailing_toolbar(width, cx)),
-                )
+                .when(self.viewed_thread.is_none(), |el| {
+                    el.child(
+                        toolbar("reader-toolbar", colors)
+                            .justify_end()
+                            .px(px(8.0))
+                            .child(self.render_trailing_toolbar(width, cx)),
+                    )
+                })
                 .child(placeholder)
-                .children(docked_composer)
                 .child(WebViewClearElement)
                 .into_any_element();
         };
@@ -238,7 +228,6 @@ impl PigeonWorkspace {
 
         root.child(action_bar)
             .child(body)
-            .children(docked_composer)
             .when(!shows_document, |el| el.child(WebViewClearElement))
             .into_any_element()
     }
@@ -279,6 +268,7 @@ impl PigeonWorkspace {
     }
 
     fn render_reader_empty(&self, colors: NoonColors) -> AnyElement {
+        let is_viewer = self.viewed_thread.is_some();
         div()
             .flex_1()
             .min_h_0()
@@ -294,20 +284,26 @@ impl PigeonWorkspace {
                     .text_size(px(TypeScale::SM))
                     .text_color(colors.text_2)
                     .text_center()
-                    .child("No conversation selected"),
+                    .child(if is_viewer {
+                        "This conversation is no longer here"
+                    } else {
+                        "No conversation selected"
+                    }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_size(px(TypeScale::XS))
-                    .text_color(colors.text_3)
-                    .child(Kbd::new("j"))
-                    .child("/")
-                    .child(Kbd::new("k"))
-                    .child("to move"),
-            )
+            .when(!is_viewer, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(TypeScale::XS))
+                        .text_color(colors.text_3)
+                        .child(Kbd::new("j"))
+                        .child("/")
+                        .child(Kbd::new("k"))
+                        .child("to move"),
+                )
+            })
             .into_any_element()
     }
 
@@ -351,7 +347,7 @@ impl PigeonWorkspace {
                 keys: "R",
                 active: false,
                 disabled: false,
-                run: |this, window, cx| this.open_reply(ComposeMode::Reply, window, cx),
+                run: |this, _, cx| this.open_reply(ComposeMode::Reply, cx),
             },
         ];
         let secondary = [
@@ -362,7 +358,7 @@ impl PigeonWorkspace {
                 keys: "A",
                 active: false,
                 disabled: false,
-                run: |this, window, cx| this.open_reply(ComposeMode::ReplyAll, window, cx),
+                run: |this, _, cx| this.open_reply(ComposeMode::ReplyAll, cx),
             },
             BarAction {
                 id: "reader-forward",
@@ -371,7 +367,7 @@ impl PigeonWorkspace {
                 keys: "F",
                 active: false,
                 disabled: false,
-                run: |this, window, cx| this.open_reply(ComposeMode::Forward, window, cx),
+                run: |this, _, cx| this.open_reply(ComposeMode::Forward, cx),
             },
         ];
         let toggles = [
@@ -434,9 +430,14 @@ impl PigeonWorkspace {
         let icon_slots = if shows_labels {
             usize::MAX
         } else {
-            let palette_and_my_day = if self.my_day.open { 1.0 } else { 2.0 };
+            // Open in New Window, the palette and My Day, which has the last one while it is open.
+            let trailing_buttons = match (self.viewed_thread, self.my_day.open) {
+                (Some(_), _) => 0.0,
+                (None, true) => 2.0,
+                (None, false) => 3.0,
+            };
             let slot = TOOLBAR_BUTTON_SIZE + ACTION_GAP_PX;
-            let room = width - TOOLBAR_INSET_PX * 2.0 - palette_and_my_day * (slot + 4.0);
+            let room = width - TOOLBAR_INSET_PX * 2.0 - trailing_buttons * (slot + 4.0);
             (room / slot).max(0.0) as usize
         };
         let labeled = |action: BarAction, cx: &mut Context<Self>| {
@@ -504,8 +505,36 @@ impl PigeonWorkspace {
             .justify_between()
             .px(px(TOOLBAR_INSET_PX))
             .child(toolbar_group().gap(px(ACTION_GAP_PX)).children(actions))
-            .child(self.render_trailing_toolbar(width, cx))
+            .when(self.viewed_thread.is_none(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(self.render_open_window_button(cx))
+                        .child(self.render_trailing_toolbar(width, cx)),
+                )
+            })
             .into_any_element()
+    }
+
+    fn render_open_window_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        toolbar_group().child(
+            div()
+                .debug_selector(|| "reader-open-window".to_string())
+                .child(
+                    toolbar_button("reader-open-window", IconName::External)
+                        .icon_size(15.0)
+                        .tooltip("Open in New Window")
+                        .shortcut("⌘O")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(thread_id) = this.mail.selected {
+                                this.view_thread(thread_id, cx);
+                            }
+                        })),
+                ),
+        )
     }
 
     fn render_reader_column(
@@ -566,7 +595,7 @@ impl PigeonWorkspace {
         } else {
             summary.subject.clone()
         };
-        let message_count = self.shown_messages(detail, cx).count();
+        let message_count = self.shown_messages(detail, cx).len();
         let people = participants(detail);
 
         let mut badges: Vec<AnyElement> = Vec::new();
@@ -651,29 +680,22 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    /// The draft that is open in the composer is not also listed as a message.
-    fn shown_messages<'a>(
-        &self,
-        detail: &'a ThreadDetail,
-        cx: &App,
-    ) -> impl Iterator<Item = &'a MessageDetail> + use<'a> {
-        let being_written = self
-            .composer
-            .as_ref()
-            .and_then(|composer| composer.read(cx).saved_draft_id());
+    /// The drafts that are open in composers are not also listed as messages.
+    fn shown_messages<'a>(&self, detail: &'a ThreadDetail, cx: &App) -> Vec<&'a MessageDetail> {
         detail
             .messages
             .iter()
-            .filter(move |message| Some(message.message.id) != being_written)
+            .filter(|message| !is_being_written(message.message.id, cx))
+            .collect()
     }
 
     fn render_messages(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.noon().colors;
-        let newest = self
-            .shown_messages(detail, cx)
+        let shown = self.shown_messages(detail, cx);
+        let newest = shown
+            .iter()
             .max_by_key(|message| message.message.sent_at)
             .map(|message| message.message.id);
-        let shown: Vec<&MessageDetail> = self.shown_messages(detail, cx).collect();
         let toggleable = shown.len() > 1;
         self.reader.text.texts.clear();
         let mut list = div().flex().flex_col().min_w_0();
@@ -912,7 +934,7 @@ impl PigeonWorkspace {
         let blocks = body_renderer.blocks(&message.ast.blocks, cx);
         let attachments: Vec<AnyElement> = previewable_attachments(detail)
             .filter(|attachment| attachment.message_id == message_id)
-            .map(|attachment| self.render_attachment_chip(attachment, colors, cx))
+            .map(|attachment| self.render_attachment_chip(attachment, cx))
             .collect();
 
         let body = div()
@@ -932,9 +954,9 @@ impl PigeonWorkspace {
                             .size(ButtonSize::Sm)
                             .leading_icon(IconName::SquarePen)
                             .kbd("↵")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.resume_draft(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.resume_draft(cx)),
+                            ),
                     ),
                 )
             })
@@ -1067,91 +1089,12 @@ impl PigeonWorkspace {
         )
     }
 
-    fn render_attachment_chip(
-        &self,
-        attachment: &AttachmentMeta,
-        colors: NoonColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let attachment_id = attachment.id;
-        let (saved, menu_target) = (attachment.clone(), attachment.clone());
-        div()
-            .id(SharedString::from(format!("attachment-{attachment_id}")))
-            .debug_selector(|| "attachment-chip".to_string())
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .max_w_full()
-            .min_w_0()
-            .h(px(34.0))
-            .pl(px(10.0))
-            .pr(px(4.0))
-            .rounded(px(noon::Radius::SM))
-            .border_1()
-            .border_color(colors.border)
-            .line_height(relative(1.2))
-            .cursor_pointer()
-            .hover(|style| {
-                style
-                    .bg(colors.surface_2)
-                    .border_color(colors.border_strong)
-            })
-            .tooltip(|_, cx| noon::tooltip_view("Quick Look", Some("Space".into()), cx))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.preview_attachment(attachment_id, cx)
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_attachment_menu(menu_target.clone(), event.position, window, cx)
-                }),
-            )
-            .child(
-                Icon::new(IconName::Paperclip)
-                    .size(14.0)
-                    .color(colors.text_3),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w(px(260.0))
-                    .truncate()
-                    .text_size(px(TypeScale::SM))
-                    .text_color(colors.text_1)
-                    .child(attachment.filename.clone()),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(TypeScale::XS))
-                    .text_color(colors.text_3)
-                    .font_features(tabular_nums())
-                    .child(human_size(attachment.byte_size)),
-            )
-            .child(
-                IconButton::new(
-                    SharedString::from(format!("save-attachment-{attachment_id}")),
-                    IconName::Download,
-                )
-                .size(26.0)
-                .icon_size(14.0)
-                .tooltip("Save attachment as…")
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.save_attachment(&saved, window, cx)
-                })),
-            )
-            .into_any_element()
-    }
-
-    pub(crate) fn resume_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn resume_draft(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.mail.detail.as_ref() else {
             return;
         };
         match draft_from_saved_message(detail, self.backend.as_ref()) {
-            Ok(Some(draft)) => {
-                self.open_composer(ComposeRequest::Restore(Box::new(draft)), window, cx)
-            }
+            Ok(Some(draft)) => self.open_composer(ComposeRequest::Restore(Box::new(draft)), cx),
             Ok(None) => {}
             Err(err) => self.push_toast(
                 format!("Couldn't open the draft: {err}"),
@@ -1173,10 +1116,6 @@ impl PigeonWorkspace {
 
     pub(crate) fn reader_thread_changed(&mut self, cx: &mut Context<Self>) {
         let detail = self.mail.detail.as_ref();
-        let previous = std::mem::replace(
-            &mut self.reader.thread,
-            detail.map(|detail| detail.summary.id),
-        );
         self.reader.initially_expanded = detail
             .map(|detail| {
                 detail
@@ -1194,9 +1133,8 @@ impl PigeonWorkspace {
         self.reader.failed_reply = None;
         self.reader.text.start_over();
         self.reader.images.clear(cx);
-        if previous.is_some() {
-            self.reader.html_view = false;
-        }
+        self.reader.chosen_page = None;
+        self.reader.html_view = Preferences::global(cx).message_view == MessageView::OriginalHtml;
         cx.notify();
     }
 }

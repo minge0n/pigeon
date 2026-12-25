@@ -17,6 +17,8 @@ name: Release
 #   Optional compile-time Google Desktop OAuth secrets:
 #     PIGEON_GOOGLE_CLIENT_ID, PIGEON_GOOGLE_CLIENT_SECRET,
 #     PIGEON_GOOGLE_CALENDAR_CLIENT_ID, PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET
+#   Optional compile-time Microsoft Entra ID public client ID:
+#     PIGEON_MICROSOFT_CLIENT_ID
 # Optional repository variables:
 #   PIGEON_UPDATER_PUBKEY, PIGEON_BUNDLE_ID, PIGEON_TRUSTED_TEAM_IDS
 
@@ -91,6 +93,7 @@ jobs:
           PIGEON_UPDATER_SIGNING_KEY: ${{ secrets.PIGEON_UPDATER_SIGNING_KEY }}
           PIGEON_GOOGLE_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CLIENT_ID }}
           PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
+          PIGEON_MICROSOFT_CLIENT_ID: ${{ secrets.PIGEON_MICROSOFT_CLIENT_ID }}
         run: |
           set +x
           set -euo pipefail
@@ -101,6 +104,11 @@ jobs:
           elif [[ -z "$PIGEON_GOOGLE_CLIENT_ID" || -z "$PIGEON_GOOGLE_CLIENT_SECRET" ]]; then
             echo "::error::Both PIGEON_GOOGLE_CLIENT_ID and PIGEON_GOOGLE_CLIENT_SECRET must be set together."
             exit 1
+          fi
+          if [[ -z "$PIGEON_MICROSOFT_CLIENT_ID" ]]; then
+            warn="PIGEON_MICROSOFT_CLIENT_ID is not set in the release environment; this build will ship without Sign in with Microsoft."
+            echo "::warning::$warn"
+            echo "$warn" >> "$GITHUB_STEP_SUMMARY"
           fi
           missing=()
           for name in APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD \
@@ -172,6 +180,7 @@ jobs:
           PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
           PIGEON_GOOGLE_CALENDAR_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_ID }}
           PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET }}
+          PIGEON_MICROSOFT_CLIENT_ID: ${{ secrets.PIGEON_MICROSOFT_CLIENT_ID }}
         run: |
           set +x
           set -euo pipefail

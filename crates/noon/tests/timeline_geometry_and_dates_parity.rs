@@ -216,10 +216,13 @@ fn interval_clustering_assigns_minimal_lanes_and_positions() {
 
 #[test]
 fn picker_month_grid_time_slots_and_signals_odds_match_spec() {
-    let grid = month_grid_dates(2026, 12);
+    let grid = month_grid_dates(2026, 12, 0);
     assert_eq!(grid.len(), 42);
     assert_eq!(grid[0], "2026-11-29");
     assert_eq!(grid[2], "2026-12-01");
+    let from_monday = month_grid_dates(2026, 12, 1);
+    assert_eq!(from_monday[0], "2026-11-30");
+    assert_eq!(month_grid_dates(2026, 11, 1)[0], "2026-10-26");
     assert_eq!(shift_year_month(2026, 12, 1), (2027, 1));
     assert_eq!(shift_year_month(2026, 1, -1), (2025, 12));
 

@@ -1167,3 +1167,59 @@ fn mail_disabled_account_is_excluded_from_counts_lists_and_search() {
     assert_eq!(acc1_row.mail_sync_cursor, SyncCursor::None);
     assert_eq!(store.list_calendars(Some(acc1)).expect("cals").len(), 1);
 }
+
+#[test]
+fn delete_account_and_delete_account_mail_remove_account_blobs_on_disk() {
+    let (_dir, store) = make_store();
+    let (acc_mixed, _, _) = seed_account(&store, "mixed@example.com");
+    let (acc_mail_only, _, _) = seed_account(&store, "mailonly@example.com");
+
+    store
+        .blobs()
+        .write_raw_eml(acc_mixed, b"From: a@example.com\r\n\r\nhi")
+        .expect("write mixed eml");
+    store
+        .blobs()
+        .write_attachment(acc_mixed, "file.txt", b"data")
+        .expect("write mixed attachment");
+    let ics = store
+        .blobs()
+        .write_ics(acc_mixed, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+        .expect("write mixed ics");
+    store
+        .blobs()
+        .write_raw_eml(acc_mail_only, b"From: b@example.com\r\n\r\nhi")
+        .expect("write mail-only eml");
+
+    let mixed_dir = store.blobs().root().join(acc_mixed.to_string());
+    let mail_only_dir = store.blobs().root().join(acc_mail_only.to_string());
+    assert!(mixed_dir.join("eml").exists());
+    assert!(mixed_dir.join("ics").exists());
+    assert!(mail_only_dir.exists());
+
+    store
+        .delete_account_mail(acc_mail_only)
+        .expect("delete mail-only blobs");
+    assert!(
+        !mail_only_dir.exists(),
+        "blobs/<account_id> removed when account has no calendar ics blobs"
+    );
+
+    store
+        .delete_account_mail(acc_mixed)
+        .expect("delete mixed mail blobs");
+    assert!(!mixed_dir.join("eml").exists());
+    assert!(!mixed_dir.join("attachments").exists());
+    assert!(
+        store.blobs().read_ics(&ics.relpath, None).is_ok(),
+        "calendar ics blobs survive mail-only disconnect"
+    );
+
+    store
+        .delete_account(acc_mixed)
+        .expect("delete entire account");
+    assert!(
+        !mixed_dir.exists(),
+        "delete_account removes entire blobs/<account_id> directory"
+    );
+}

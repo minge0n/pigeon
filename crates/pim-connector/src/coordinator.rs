@@ -1,30 +1,120 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pim_core::ical::Tz;
 use pim_core::model::{
     AccountId, BackfillRequest, DirtyEvent, HydrationMode, MessageId, MutationId, OutboxMutation,
-    SyncCursor, SyncDeltaItem, SyncProgress, SyncState, ThreadId,
+    PushTransportMode, SyncCursor, SyncDeltaItem, SyncProgress, SyncState, ThreadId,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::caldav::{CalDavConnector, CalDavStoreExt};
+use crate::caldav::{CalDavConnector, CalDavStoreExt, CalendarDrain, ImipMailOutboxPort};
 use crate::driver::{
-    AccountSyncDriver, CalendarExpansionWindow, ConnectorError, DeltaApplyReport, MailStorePort,
-    PortError, PullScope, RealtimeWakeReason, RemoteAttachmentRef, RemoteMutation,
-    RemoteSearchQuery, SyncBatchSink, SyncContext, SyncProgressSink,
+    AccountSyncDriver, CalendarDeltaApplyReport, CalendarExpansionWindow, ConnectorError,
+    DeltaApplyReport, MailStorePort, PortError, PullScope, RealtimeWakeReason, RemoteAttachmentRef,
+    RemoteMutation, RemoteSearchQuery, SyncBatchSink, SyncContext, SyncProgressSink,
 };
+use crate::google_api::GoogleCalendarConnector;
+use crate::microsoft_graph::MicrosoftGraphCalendarConnector;
+
+#[async_trait]
+pub trait CalendarConnectorPort: Send {
+    async fn sync_all_calendars(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        window: CalendarExpansionWindow,
+    ) -> Result<Vec<CalendarDeltaApplyReport>, ConnectorError>;
+
+    async fn drain_calendar_outbox(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        imip_outbox: Option<&dyn ImipMailOutboxPort>,
+        now: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> Result<CalendarDrain, ConnectorError>;
+}
+
+#[async_trait]
+impl CalendarConnectorPort for CalDavConnector {
+    async fn sync_all_calendars(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        window: CalendarExpansionWindow,
+    ) -> Result<Vec<CalendarDeltaApplyReport>, ConnectorError> {
+        CalDavConnector::sync_all_calendars(self, store, window).await
+    }
+
+    async fn drain_calendar_outbox(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        imip_outbox: Option<&dyn ImipMailOutboxPort>,
+        now: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> Result<CalendarDrain, ConnectorError> {
+        CalDavConnector::drain_calendar_outbox(self, store, imip_outbox, now, max_attempts).await
+    }
+}
+
+#[async_trait]
+impl CalendarConnectorPort for GoogleCalendarConnector {
+    async fn sync_all_calendars(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        window: CalendarExpansionWindow,
+    ) -> Result<Vec<CalendarDeltaApplyReport>, ConnectorError> {
+        GoogleCalendarConnector::sync_all_calendars(self, store, window).await
+    }
+
+    async fn drain_calendar_outbox(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        imip_outbox: Option<&dyn ImipMailOutboxPort>,
+        now: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> Result<CalendarDrain, ConnectorError> {
+        GoogleCalendarConnector::drain_calendar_outbox(self, store, imip_outbox, now, max_attempts)
+            .await
+    }
+}
+
+#[async_trait]
+impl CalendarConnectorPort for MicrosoftGraphCalendarConnector {
+    async fn sync_all_calendars(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        window: CalendarExpansionWindow,
+    ) -> Result<Vec<CalendarDeltaApplyReport>, ConnectorError> {
+        MicrosoftGraphCalendarConnector::sync_all_calendars(self, store, window).await
+    }
+
+    async fn drain_calendar_outbox(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        imip_outbox: Option<&dyn ImipMailOutboxPort>,
+        now: DateTime<Utc>,
+        max_attempts: u32,
+    ) -> Result<CalendarDrain, ConnectorError> {
+        MicrosoftGraphCalendarConnector::drain_calendar_outbox(
+            self,
+            store,
+            imip_outbox,
+            now,
+            max_attempts,
+        )
+        .await
+    }
+}
 
 pub struct CoordinatorCalendar {
-    pub connector: Box<CalDavConnector>,
+    pub connector: Box<dyn CalendarConnectorPort>,
     pub store: Arc<dyn CalDavStoreExt>,
 }
 
@@ -62,6 +152,8 @@ pub struct CoordinatorConfig {
     pub focused_status_interval: Duration,
     pub background_ac_status_interval: Duration,
     pub battery_status_interval: Duration,
+    pub opportunistic_push_reconcile_interval: Duration,
+    pub opportunistic_push_retry_cooldown: Duration,
     /// How long a change waits for others made at the same time, so that they go out together.
     pub outbox_batch_delay: Duration,
     /// How many older messages one backfill step adds, and the pause before the next one.
@@ -83,6 +175,8 @@ impl Default for CoordinatorConfig {
             focused_status_interval: Duration::from_secs(30),
             background_ac_status_interval: Duration::from_secs(120),
             battery_status_interval: Duration::from_secs(600),
+            opportunistic_push_reconcile_interval: Duration::from_secs(12 * 60),
+            opportunistic_push_retry_cooldown: Duration::from_secs(15 * 60),
             outbox_batch_delay: Duration::from_millis(20),
             backfill_window_messages: 100,
             backfill_pause: Duration::from_millis(100),
@@ -165,9 +259,14 @@ pub struct CoordinatorHandle {
     cmd_tx: mpsc::Sender<CoordinatorCommand>,
     pull_interrupt: Arc<Notify>,
     yield_requested: Arc<AtomicBool>,
+    push_mode: Arc<AtomicU8>,
 }
 
 impl CoordinatorHandle {
+    pub fn push_transport_mode(&self) -> PushTransportMode {
+        PushTransportMode::from_u8(self.push_mode.load(Ordering::Relaxed))
+    }
+
     pub async fn sync_now(&self) -> Result<(), ConnectorError> {
         self.send(CoordinatorCommand::SyncNow).await
     }
@@ -468,6 +567,7 @@ pub struct AccountCoordinator {
     push_failures: u32,
     push_resumes_at: Option<Instant>,
     is_push_refused: bool,
+    push_mode: Arc<AtomicU8>,
 }
 
 impl AccountCoordinator {
@@ -504,7 +604,7 @@ impl AccountCoordinator {
 
     pub fn spawn_connection(
         account_id: AccountId,
-        connection: CoordinatorConnection,
+        mut connection: CoordinatorConnection,
         store: Arc<dyn MailStorePort>,
         dirty_tx: async_channel::Sender<DirtyEvent>,
         config: CoordinatorConfig,
@@ -512,6 +612,10 @@ impl AccountCoordinator {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let pull_interrupt = Arc::new(Notify::new());
         let yield_requested = Arc::new(AtomicBool::new(false));
+        let push_mode = Arc::new(AtomicU8::new(PushTransportMode::PollingFallback.as_u8()));
+        if let Some(driver) = connection.driver.as_mut() {
+            driver.attach_push_mode_sink(Arc::clone(&push_mode));
+        }
         let initial_interval = config.poll_interval_for(PowerFocusState::Focused);
         let now = Instant::now();
         let actor = Self {
@@ -543,6 +647,7 @@ impl AccountCoordinator {
             push_failures: 0,
             push_resumes_at: None,
             is_push_refused: false,
+            push_mode: Arc::clone(&push_mode),
         };
         let join = tokio::spawn(actor.run());
         (
@@ -550,6 +655,7 @@ impl AccountCoordinator {
                 cmd_tx,
                 pull_interrupt,
                 yield_requested,
+                push_mode,
             },
             join,
         )
@@ -663,9 +769,24 @@ impl AccountCoordinator {
             && !self.is_push_refused
     }
 
+    fn is_opportunistic_push(&self) -> bool {
+        self.driver
+            .as_ref()
+            .is_some_and(|driver| driver.is_opportunistic_push())
+    }
+
+    fn is_push_paused(&self) -> bool {
+        self.push_resumes_at
+            .is_some_and(|resumes_at| resumes_at > Instant::now())
+    }
+
     fn poll_interval(&self) -> Duration {
-        if self.has_push() && !self.can_backfill() {
-            self.config.status_interval_for(self.power_focus)
+        if self.has_push() && !self.is_push_paused() && !self.can_backfill() {
+            if self.is_opportunistic_push() {
+                self.config.opportunistic_push_reconcile_interval
+            } else {
+                self.config.status_interval_for(self.power_focus)
+            }
         } else {
             self.config.poll_interval_for(self.power_focus)
         }
@@ -679,7 +800,10 @@ impl AccountCoordinator {
                 self.resume_pull = None;
                 self.sync(PullScope::AllFolders).await;
             }
-            CoordinatorCommand::Reconfigure(connection, switched) => {
+            CoordinatorCommand::Reconfigure(mut connection, switched) => {
+                if let Some(driver) = connection.driver.as_mut() {
+                    driver.attach_push_mode_sink(Arc::clone(&self.push_mode));
+                }
                 self.driver = connection.driver;
                 self.calendar = connection.calendar;
                 let _ = switched.send(());
@@ -760,6 +884,10 @@ impl AccountCoordinator {
         self.push_failures = 0;
         self.push_resumes_at = None;
         self.is_push_refused = false;
+        self.push_mode.store(
+            PushTransportMode::PollingFallback.as_u8(),
+            Ordering::Relaxed,
+        );
     }
 
     async fn forget_server(&mut self) -> Result<(), PortError> {
@@ -849,6 +977,44 @@ impl AccountCoordinator {
     }
 
     async fn handle_push(&mut self, outcome: Result<RealtimeWakeReason, ConnectorError>) {
+        if self.is_opportunistic_push() {
+            match outcome {
+                Ok(RealtimeWakeReason::RemoteChangeDetected) => {
+                    self.push_failures = 0;
+                    self.push_resumes_at = None;
+                    self.sync(PullScope::Inbox).await;
+                }
+                Ok(RealtimeWakeReason::HeartbeatElapsed | RealtimeWakeReason::Cancelled) => {
+                    self.push_failures = 0;
+                }
+                Ok(RealtimeWakeReason::SystemWoke) => {
+                    self.push_mode.store(
+                        PushTransportMode::PollingFallback.as_u8(),
+                        Ordering::Relaxed,
+                    );
+                    self.sync(PullScope::ChangedFolders).await;
+                }
+                Err(err) if err.is_transient() => {
+                    self.push_mode.store(
+                        PushTransportMode::PollingFallback.as_u8(),
+                        Ordering::Relaxed,
+                    );
+                    self.push_failures = self.push_failures.saturating_add(1);
+                    self.push_resumes_at =
+                        Some(Instant::now() + self.config.opportunistic_push_retry_cooldown);
+                    self.next_poll_deadline = Instant::now() + self.poll_interval();
+                }
+                Err(_) => {
+                    self.push_mode.store(
+                        PushTransportMode::PollingFallback.as_u8(),
+                        Ordering::Relaxed,
+                    );
+                    self.is_push_refused = true;
+                    self.next_poll_deadline = Instant::now() + self.poll_interval();
+                }
+            }
+            return;
+        }
         match outcome {
             Ok(RealtimeWakeReason::RemoteChangeDetected) => {
                 self.push_failures = 0;
@@ -857,8 +1023,18 @@ impl AccountCoordinator {
             Ok(RealtimeWakeReason::HeartbeatElapsed | RealtimeWakeReason::Cancelled) => {
                 self.push_failures = 0;
             }
-            Ok(RealtimeWakeReason::SystemWoke) => self.sync(PullScope::ChangedFolders).await,
+            Ok(RealtimeWakeReason::SystemWoke) => {
+                self.push_mode.store(
+                    PushTransportMode::PollingFallback.as_u8(),
+                    Ordering::Relaxed,
+                );
+                self.sync(PullScope::ChangedFolders).await;
+            }
             Err(err) if err.is_transient() => {
+                self.push_mode.store(
+                    PushTransportMode::PollingFallback.as_u8(),
+                    Ordering::Relaxed,
+                );
                 self.push_failures = self.push_failures.saturating_add(1);
                 if self.push_failures == 1 {
                     self.sync(PullScope::ChangedFolders).await;
@@ -868,8 +1044,18 @@ impl AccountCoordinator {
                 self.push_resumes_at = Some(resumes_at);
                 self.next_poll_deadline = self.next_poll_deadline.min(resumes_at);
             }
-            Err(err) if err.is_auth_revoked() => self.handle_sync_error(err).await,
+            Err(err) if err.is_auth_revoked() => {
+                self.push_mode.store(
+                    PushTransportMode::PollingFallback.as_u8(),
+                    Ordering::Relaxed,
+                );
+                self.handle_sync_error(err).await;
+            }
             Err(err) => {
+                self.push_mode.store(
+                    PushTransportMode::PollingFallback.as_u8(),
+                    Ordering::Relaxed,
+                );
                 warn!(account_id = %self.account_id, error = %err, "the server does not push changes");
                 self.is_push_refused = true;
                 self.next_poll_deadline = Instant::now() + self.poll_interval();
@@ -924,7 +1110,9 @@ impl AccountCoordinator {
             self.last_poll_at = Instant::now();
         }
         self.sync_failures = 0;
-        self.push_resumes_at = None;
+        if !self.is_opportunistic_push() {
+            self.push_resumes_at = None;
+        }
         if scope != PullScope::Inbox {
             self.next_poll_deadline = self.last_poll_at + self.poll_interval();
         }
@@ -1125,14 +1313,27 @@ impl AccountCoordinator {
         )
         .with_progress_sink(&mut progress_sink);
         let outcome = driver.backfill_window(&mut context, request).await?;
-        if let SyncCursor::Imap { folders } = &mut cursor
-            && let Some(folder) = folders.get_mut(&folder)
-            && outcome.min_synced_uid.is_some()
-        {
-            folder.min_synced_uid = outcome.min_synced_uid;
-            self.store
-                .save_sync_cursor(self.account_id, &cursor)
-                .await?;
+        match &mut cursor {
+            SyncCursor::Imap { folders } => {
+                if let Some(folder) = folders.get_mut(&folder)
+                    && outcome.min_synced_uid.is_some()
+                {
+                    folder.min_synced_uid = outcome.min_synced_uid;
+                    self.store
+                        .save_sync_cursor(self.account_id, &cursor)
+                        .await?;
+                }
+            }
+            SyncCursor::Gmail {
+                backfill_page_token,
+                ..
+            } => {
+                *backfill_page_token = outcome.next_page_token.clone();
+                self.store
+                    .save_sync_cursor(self.account_id, &cursor)
+                    .await?;
+            }
+            SyncCursor::None | SyncCursor::MicrosoftGraph { .. } => {}
         }
         Ok(outcome.exhausted)
     }
@@ -1551,15 +1752,23 @@ impl AccountCoordinator {
 }
 
 fn incomplete_folders(cursor: &SyncCursor) -> Vec<String> {
-    let SyncCursor::Imap { folders } = cursor else {
-        return Vec::new();
-    };
-    let incomplete: BTreeSet<&String> = folders
-        .iter()
-        .filter(|(_, folder)| folder.min_synced_uid.is_some_and(|uid| uid > 1))
-        .map(|(name, _)| name)
-        .collect();
-    let (inbox, others): (Vec<&String>, Vec<&String>) =
-        incomplete.into_iter().partition(|name| *name == "INBOX");
-    inbox.into_iter().chain(others).cloned().collect()
+    match cursor {
+        SyncCursor::Imap { folders } => {
+            let incomplete: BTreeSet<&String> = folders
+                .iter()
+                .filter(|(_, folder)| folder.min_synced_uid.is_some_and(|uid| uid > 1))
+                .map(|(name, _)| name)
+                .collect();
+            let (inbox, others): (Vec<&String>, Vec<&String>) =
+                incomplete.into_iter().partition(|name| *name == "INBOX");
+            inbox.into_iter().chain(others).cloned().collect()
+        }
+        SyncCursor::Gmail {
+            backfill_page_token: Some(_),
+            ..
+        } => vec!["All Mail".to_string()],
+        SyncCursor::Gmail { .. } | SyncCursor::MicrosoftGraph { .. } | SyncCursor::None => {
+            Vec::new()
+        }
+    }
 }

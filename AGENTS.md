@@ -55,7 +55,7 @@ Enforced layers:
 
 Never steal keyboard or window focus from the user on macOS:
 - Default to headless `#[gpui::test]` or offscreen verification.
-- When launching the app for visual QA (e.g. `./scripts/capture-window-screenshot.sh`), pass `--qa-background` or set `PIGEON_QA_BACKGROUND=1` so windows open on a secondary monitor with `WindowOptions { focus: false, .. }`.
+- When launching the app for QA, pass `--qa-background` or set `PIGEON_QA_BACKGROUND=1` so every window opens with `WindowOptions { show: false, focus: false, .. }`. `./scripts/capture-window-screenshot.sh` also sets `PIGEON_QA_SCREENSHOT=1`, which shows the windows on a secondary monitor only.
 - Never call `cx.activate(true)` in QA flows, never run `open` without `-g`, and never inject global `.cghidEventTap` events.
 
 ## 5. Workspace Crate Map

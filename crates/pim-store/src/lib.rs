@@ -27,8 +27,8 @@ pub use imap_reconcile::SOFT_ORPHAN_RETENTION_DAYS;
 pub use invite_states::{InviteKey, InviteRevision, InviteStatus, MailedAnswer, MailedAnswerUndo};
 pub use keychain::{
     CalDavOAuthCredentials, CredentialVault, MacOsKeychainVault, MemoryCredentialVault,
-    caldav_oauth_key, caldav_password_key, get_vault_json, imap_password_key, set_vault_json,
-    smtp_password_key,
+    caldav_oauth_key, caldav_password_key, get_vault_json, imap_password_key, microsoft_oauth_key,
+    set_vault_json, smtp_password_key,
 };
 pub use mail_queries::{
     FolderScope, MailboxFolderCounts, ThreadDetail, ThreadListPage, ThreadListQuery,
@@ -42,6 +42,6 @@ pub use outbox::{
 pub use search::{ParsedSearchQuery, SearchFolder, SearchOrder, parse_search_query};
 pub use writer::{
     CalendarSyncBatch, CopyFlagChange, DirtyHub, IngestCalendarEvent, IngestMessage, LocatedCopy,
-    MailSyncBatch, MessageCollectionDelta, OutboxPause, PimStore, PooledReader, StoreConfig,
-    StoreReadPool, StoreWriter, WalCheckpointStats,
+    MailSyncBatch, MessageCollectionDelta, OutboxPause, PimStore, PooledReader, RemoteFlagChange,
+    StoreConfig, StoreDiagnosticsCounts, StoreReadPool, StoreWriter, WalCheckpointStats,
 };

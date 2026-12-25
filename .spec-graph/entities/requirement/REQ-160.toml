@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-160"
+type = "requirement"
+title = "Styled Studio-White Retina macOS DMG Installer Built 100% Headlessly"
+description = "Build Pigeon's macOS DMG installer (Pigeon-<version>-macos-aarch64.dmg) using a two-stage headless HFS+ UDRW-to-UDZO pipeline with zero Finder AppleScript or focus theft: pure #FFFFFF @1x/@2x Retina background TIFF (.background/background.tiff) with a crisp centered arrow and subtle drag-to-Applications caption, UF_HIDDEN dotfile protection, ditto signature preservation, and a strictly sorted Bud1 .DS_Store (bwsp, icvp with HFS+ alis v2, Foundation pBBk bookmark, vSrn, vstl, and exact icon coordinates for Pigeon.app and Applications)."
+status = "active"
+created_at = 2026-12-25T22:12:00+09:00
+updated_at = 2026-12-25T22:12:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-038): Commercial studio-white Retina macOS DMG installer"
+
+[[relations]]
+to = "ACT-160"
+type = "has_criterion"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-111"
+type = "criterion"
+title = "Graph Mail Delta Sync, Raw MIME Ingest, Outbox Mutations, MIME sendMail & 410 Recovery"
+description = "MicrosoftGraphMailDriver discovers well-known and nested folders, syncs initial and incremental delta pages with @removed and flag updates, ingests raw RFC 5322 $value MIME into PimStore with threading/attachments/FTS5/invites, executes Done/Reopen/Trash/Spam/Move/Read/Star/Delete/Draft mutations and base64 MIME POST /me/sendMail preserving send_as_name and HTML signatures, recovers cleanly from 410 delta expiry, and supports $search."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00

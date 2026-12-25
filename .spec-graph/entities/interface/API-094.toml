@@ -1,0 +1,18 @@
+schema = 1
+id = "API-094"
+type = "interface"
+title = "Google REST Verification & SqliteMailUiBackend GoogleApi Integration"
+description = "HTTPS REST verification in verify_google_oauth_account_for_services, startup auto-upgrade of Google OAuth accounts to ProviderKind::GoogleApi, and 3-mode coordinator wiring in crates/pim-connector/src/verify.rs and crates/pim-ui/src/sqlite_backend.rs."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-connector/src/verify.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "REQ-094"
+type = "implements"

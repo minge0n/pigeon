@@ -1530,6 +1530,15 @@ fn build_reply_attendee_entry(
         if let Some(cn) = entry
             .parameter(&ICalendarParameterName::Cn)
             .and_then(ICalendarParameterValue::as_text)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                identity
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
         {
             params.push(ICalendarParameter::cn(cn.to_string()));
         }

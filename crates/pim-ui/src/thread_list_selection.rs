@@ -62,12 +62,7 @@ impl PigeonWorkspace {
     }
 
     pub(crate) fn selectable_ids(&self) -> Vec<ThreadId> {
-        self.mail
-            .threads
-            .iter()
-            .map(|thread| thread.id)
-            .filter(|id| !self.mail.completing.contains_key(id))
-            .collect()
+        self.mail.threads.iter().map(|thread| thread.id).collect()
     }
 
     pub(crate) fn click_thread(
@@ -86,8 +81,12 @@ impl PigeonWorkspace {
         } else {
             self.clear_multi_selection(cx);
             self.select_thread(thread_id, window, cx);
-            if event.click_count() == 2 && self.mail.folder == MailFolder::Drafts {
-                self.resume_draft(window, cx);
+            if event.click_count() == 2 {
+                if self.mail.folder == MailFolder::Drafts {
+                    self.resume_draft(cx);
+                } else {
+                    self.view_thread(thread_id, cx);
+                }
             }
         }
     }

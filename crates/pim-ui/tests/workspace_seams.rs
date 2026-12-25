@@ -1,5 +1,7 @@
 #[path = "../../pim-updater/tests/support/mod.rs"]
 mod support;
+#[path = "support/windows.rs"]
+mod windows;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,15 +45,22 @@ fn open_workspace(cx: &mut TestAppContext) -> App<'_> {
 }
 
 impl App<'_> {
+    /// The composer that is open, or else the main window.
+    fn front(&mut self) -> VisualTestContext {
+        windows::front(self.cx)
+    }
+
+    /// Each key goes to the window that is in front by then.
     fn keys(&mut self, keystrokes: &str) {
-        self.cx.simulate_keystrokes(keystrokes);
-        self.cx.run_until_parked();
+        for keystroke in keystrokes.split(' ') {
+            self.front().simulate_keystrokes(keystroke);
+        }
     }
 
     fn click(&mut self, selector: &'static str) {
-        let bounds = self.cx.debug_bounds(selector).expect(selector);
-        self.cx.simulate_click(bounds.center(), Modifiers::none());
-        self.cx.run_until_parked();
+        let mut front = self.front();
+        let bounds = front.debug_bounds(selector).expect(selector);
+        front.simulate_click(bounds.center(), Modifiers::none());
     }
 
     fn mode(&mut self) -> WorkspaceMode {
@@ -66,9 +75,7 @@ impl App<'_> {
     }
 
     fn composer(&mut self) -> Entity<Composer> {
-        self.workspace
-            .read_with(self.cx, |ws, _| ws.composer().cloned())
-            .expect("composer open")
+        windows::composer(self.cx).expect("composer open")
     }
 
     fn body(&mut self) -> String {
@@ -141,7 +148,7 @@ fn checking_from_the_palette_shows_the_update_in_settings_and_the_sidebar(cx: &m
     assert!(app.cx.debug_bounds("update-banner").is_none());
 
     app.keys("cmd-k");
-    app.cx.simulate_input("check for upd");
+    app.front().simulate_input("check for upd");
     app.keys("enter");
     let deadline = Instant::now() + Duration::from_secs(20);
     while !updater.read_with(app.cx, |updater, _| {
@@ -185,13 +192,13 @@ fn the_from_switcher_swaps_the_signature_until_the_user_changes_it(cx: &mut Test
     app.sign(1, "민건");
 
     app.keys("cmd-n tab tab");
-    app.cx.simulate_input("Hello");
+    app.front().simulate_input("Hello");
     let work = app.sender();
     assert_eq!(app.body(), "Hello\n\nBest,\nMin at Acme");
     app.send_from_next_account();
     assert_ne!(app.sender(), work);
     assert_eq!(app.body(), "Hello\n\n민건");
-    app.cx.simulate_input("!");
+    app.front().simulate_input("!");
     assert_eq!(app.body(), "Hello!\n\n민건", "the caret stays in the text");
 
     app.sign(0, "Min, from the train");
@@ -200,7 +207,7 @@ fn the_from_switcher_swaps_the_signature_until_the_user_changes_it(cx: &mut Test
     assert_eq!(app.body(), "Hello!\n\nMin, from the train");
 
     app.keys("cmd-down");
-    app.cx.simulate_input(" (late)");
+    app.front().simulate_input(" (late)");
     app.send_from_next_account();
     app.send_from_next_account();
     app.send_from_next_account();
@@ -214,7 +221,7 @@ fn a_reopened_draft_still_swaps_its_signature(cx: &mut TestAppContext) {
     app.sign(0, "Acme");
     app.sign(1, "Home");
     app.keys("cmd-n tab");
-    app.cx.simulate_input("Only a subject");
+    app.front().simulate_input("Only a subject");
     app.keys("escape");
     app.click("folder-Drafts");
     let is_newest = app.workspace.read_with(app.cx, |ws, _| {
@@ -235,7 +242,7 @@ fn the_preview_follows_the_from_switcher(cx: &mut TestAppContext) {
     let mut app = open_workspace(cx);
     app.sign(1, "Home");
     app.keys("cmd-n tab tab");
-    app.cx.simulate_input("Hello");
+    app.front().simulate_input("Hello");
     app.keys("cmd-shift-p");
     app.send_from_next_account();
 
@@ -256,7 +263,7 @@ fn undo_takes_back_mail_and_calendar_changes_in_reverse_order(cx: &mut TestAppCo
     };
     let archived = selected(&mut app);
     app.keys("e cmd-2 cmd-shift-n");
-    app.cx.simulate_input("Offsite");
+    app.front().simulate_input("Offsite");
     app.keys("enter cmd-1");
     let starred = selected(&mut app);
     let was_starred = app.thread(starred).is_starred;
@@ -279,15 +286,15 @@ fn undo_takes_back_mail_and_calendar_changes_in_reverse_order(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn undoing_a_sent_reply_from_the_calendar_shows_the_reply_again(cx: &mut TestAppContext) {
+fn undoing_a_sent_reply_opens_the_reply_again_wherever_the_main_window_is(cx: &mut TestAppContext) {
     register(cx);
     let mut app = open_workspace(cx);
     app.keys("r");
-    app.cx.simulate_input("On my way");
+    app.front().simulate_input("On my way");
     app.keys("cmd-enter cmd-2");
     assert_eq!(app.mode(), WorkspaceMode::Calendar);
     app.keys("cmd-z");
-    assert_eq!(app.mode(), WorkspaceMode::Mail);
+    assert_eq!(app.mode(), WorkspaceMode::Calendar);
     assert!(app.body().starts_with("On my way"));
-    assert!(app.cx.debug_bounds("composer").is_some());
+    assert!(app.front().debug_bounds("composer").is_some());
 }

@@ -19,7 +19,8 @@ use pim_core::model::{
 use pim_core::recurrence::{EventSeries, OccurrenceWindow};
 use pim_store::{
     CalendarSeriesKey, CopyFlagChange, CopyFlags, IngestMessage, InviteKey, InviteRevision,
-    LocatedCopy, MailSyncBatch, MessageCollectionDelta, MessageIdentity, PimStore, StoreError,
+    LocatedCopy, MailSyncBatch, MessageCollectionDelta, MessageIdentity, PimStore,
+    RemoteFlagChange, StoreError,
 };
 
 use crate::cal_store_adapter::apply_calendar_delta_blocking;
@@ -274,6 +275,14 @@ impl MailStorePort for PimStoreMailAdapter {
         tokio::task::spawn_blocking(move || resolve_remote_mutation_blocking(&store, &op))
             .await
             .map_err(map_join_err)?
+    }
+
+    async fn mutation_message_remote_ids(
+        &self,
+        mutation_id: MutationId,
+    ) -> Result<Vec<String>, PortError> {
+        self.blocking(move |store| store.message_remote_ids_for_mutation(mutation_id))
+            .await
     }
 
     async fn mark_mutation_in_flight(&self, mutation_id: MutationId) -> Result<(), PortError> {
@@ -582,6 +591,12 @@ fn apply_delta_batch_blocking(
                             is_starred,
                         },
                     });
+                } else {
+                    batch.remote_flag_changes.push(RemoteFlagChange {
+                        remote_id,
+                        is_unread: Some(is_unread),
+                        is_starred: Some(is_starred),
+                    });
                 }
             }
             SyncDeltaItem::MessageLocated {
@@ -851,6 +866,29 @@ fn read_full_message(
             .collect();
     }
 
+    for deferred in &payload.deferred_attachments {
+        if attachments
+            .iter()
+            .any(|existing| existing.remote_part_id == deferred.remote_part_id)
+        {
+            continue;
+        }
+        attachments.push(AttachmentMeta {
+            id: AttachmentId::new_v7(),
+            message_id,
+            thread_id: message.thread_id,
+            remote_part_id: deferred.remote_part_id.clone(),
+            filename: deferred.filename.clone(),
+            mime_type: deferred.mime_type.clone(),
+            byte_size: deferred.byte_size,
+            content_id: deferred.content_id.clone(),
+            is_inline: deferred.is_inline,
+            is_calendar_invite: deferred.is_calendar_invite,
+            sha256_hex: None,
+            local_cache_relpath: None,
+        });
+    }
+
     Ok(IngestMessage {
         message,
         remote_thread_id: payload.remote_thread_id.clone(),
@@ -873,8 +911,8 @@ pub(crate) fn account_identity(
         .get_account(account_id)
         .map_err(map_store_err)?
         .ok_or_else(|| PortError::NotFound(format!("account {account_id}")))?;
-    let display_name = Some(account.display_name).filter(|name| !name.is_empty());
-    Ok(AttendeeIdentitySet::new(account.primary_email).with_display_name(display_name))
+    let sender_name = account.outbound_sender_name().map(str::to_string);
+    Ok(AttendeeIdentitySet::new(account.primary_email).with_display_name(sender_name))
 }
 
 /// Applies an emailed invitation, reply or cancellation.
@@ -1177,13 +1215,21 @@ fn resolve_remote_mutation_blocking(
             copies: copies()?,
             restore_to_inbox: *restore_to_inbox,
         }),
-        OutboxOp::SetThreadsSpam { is_spam, .. } => Ok(RemoteMutation::SetThreadsSpam {
+        OutboxOp::SetThreadsSpam {
+            thread_ids,
+            is_spam,
+        } => Ok(RemoteMutation::SetThreadsSpam {
+            remote_thread_ids: remote_threads(thread_ids)?,
             copies: copies()?,
             is_spam: *is_spam,
         }),
-        OutboxOp::DeleteThreadsForever { .. } => {
-            Ok(RemoteMutation::DeleteForever { copies: copies()? })
-        }
+        OutboxOp::DeleteThreadsForever { thread_ids } => Ok(RemoteMutation::DeleteForever {
+            remote_thread_ids: remote_threads(thread_ids)?,
+            remote_message_ids: store
+                .resolve_thread_message_remote_ids(thread_ids)
+                .map_err(map_store_err)?,
+            copies: copies()?,
+        }),
         OutboxOp::EmptyCollection {
             collection_id,
             thread_ids,
@@ -1194,6 +1240,9 @@ fn resolve_remote_mutation_blocking(
                 .map_err(map_store_err)?;
             Ok(RemoteMutation::EmptyFolder {
                 collection_remote_id: folder.into_iter().next().unwrap_or_default(),
+                remote_message_ids: store
+                    .resolve_collection_message_remote_ids(*collection_id, thread_ids)
+                    .map_err(map_store_err)?,
                 uids: store
                     .copies_in_collection(*collection_id, thread_ids)
                     .map_err(map_store_err)?,

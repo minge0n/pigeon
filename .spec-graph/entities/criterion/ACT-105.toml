@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-105"
+type = "criterion"
+title = "Native EmailAst Overhaul Preserves Structured HTML Email Layout & Content"
+description = "All 5 native EmailAst HTML-to-AST fixes in dom.rs, sanitize.rs, and mod.rs preserve structured content, links, images, spacing, and readable blocks without regressing XSS sanitization or fallback classification."
+status = "active"
+created_at = 2026-12-25T21:30:00+09:00
+updated_at = 2026-12-25T21:30:00+09:00

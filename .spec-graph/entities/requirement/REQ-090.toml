@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-090"
+type = "requirement"
+title = "Granular First-Tier Google OAuth Scopes with v0.0.1 Legacy Token Compatibility"
+description = "Request granular Gmail REST API scopes (gmail.modify, gmail.send, gmail.settings.basic) alongside calendar and OIDC identity scopes on new Google OAuth sign-ins, while accepting either gmail.modify or legacy https://mail.google.com/ in scope validation and runtime token refresh so v0.0.1 users upgrade with zero forced re-login."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+source = "PHS-010 / TSK-032: First-Tier Native Google REST API"
+
+[[relations]]
+to = "ACT-090"
+type = "has_criterion"

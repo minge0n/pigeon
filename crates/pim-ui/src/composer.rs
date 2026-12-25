@@ -8,12 +8,14 @@ use std::time::Duration;
 use chrono::Utc;
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, PathPromptOptions,
-    SharedString, Subscription, Task, Window, prelude::*, px,
+    Pixels, SharedString, Subscription, Task, Window, prelude::*, px,
 };
 use pim_core::email_ast::{EmailAst, EmailBodyInput, build_email_ast};
 use pim_core::markdown_mime::{ComposeMode, compile_markdown_to_mime};
 use pim_core::mime::OutgoingAttachment;
-use pim_core::model::{Account, AccountId, AttachmentMeta, EmailAddress, MessageId, ThreadId};
+use pim_core::model::{
+    Account, AccountId, AttachmentMeta, EmailAddress, MessageId, SignatureTemplate, ThreadId,
+};
 use pim_core::text_buffer::TextEdit;
 
 use crate::attachment_files::{
@@ -24,13 +26,17 @@ use crate::bridge::{
     ThreadDetail,
 };
 use crate::composer_autosave::DraftSlot;
-use crate::composer_draft::{blank_draft, mailto_draft, response_draft, signature_block};
+use crate::composer_draft::{
+    blank_draft, default_sender, mailto_draft, response_draft, signature_block, signature_html,
+    signature_of_draft,
+};
 pub use crate::composer_draft::{blocks_to_plain_text, draft_from_saved_message};
 use crate::composer_format::{MarkdownFormat, continue_block, shift_list_level, toggle_format};
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
-use crate::preferences::Preferences;
+use crate::preferences::{PreferenceStore, Preferences};
 use crate::reader_body::{MessageBodyHost, QuoteKey};
 use crate::recipient_field::{RecipientField, RecipientFieldEvent, is_deliverable};
+use crate::select::{Select, SelectEvent, SelectOption};
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::webview::MailtoTarget;
 
@@ -49,6 +55,54 @@ pub enum ComposeRequest {
         message_id: Option<MessageId>,
     },
     Restore(Box<ComposerDraftPayload>),
+}
+
+/// What a composer opens with.
+#[derive(Debug, Clone)]
+pub struct ComposerStart {
+    pub(crate) draft: ComposerDraftPayload,
+    /// Whether the draft holds something that no mailbox has yet.
+    is_unsaved: bool,
+    forwarded: Vec<AttachmentMeta>,
+}
+
+impl ComposeRequest {
+    /// Returns `None` when there is no account to write from.
+    pub fn prepare(self, accounts: &[Account], cx: &App) -> Option<ComposerStart> {
+        let mut forwarded = Vec::new();
+        let (draft, is_unsaved) = match self {
+            Self::New => {
+                let sender = default_sender(accounts, cx)?;
+                (blank_draft(sender, ComposeMode::New, cx), false)
+            }
+            Self::Mailto(target) => {
+                let sender = default_sender(accounts, cx)?;
+                (mailto_draft(sender, target, cx), false)
+            }
+            Self::Respond {
+                mode,
+                thread,
+                message_id,
+            } => {
+                let parent = answered_message(&thread, message_id);
+                if let Some(parent) = parent
+                    && mode == ComposeMode::Forward
+                {
+                    forwarded = attachments_of(&thread, parent.message.id);
+                }
+                (response_draft(accounts, mode, &thread, parent, cx)?, false)
+            }
+            Self::Restore(draft) => {
+                let is_unsaved = draft.draft_message_id.is_none();
+                (*draft, is_unsaved)
+            }
+        };
+        (!accounts.is_empty()).then_some(ComposerStart {
+            draft,
+            is_unsaved,
+            forwarded,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,8 +137,15 @@ pub struct Composer {
     pub(crate) draft: ComposerDraftPayload,
     /// The account whose mailbox holds the conversation this message answers.
     thread_account: AccountId,
-    /// The signature Pigeon last put below the message. The user may have changed the text since.
-    placed_signature: String,
+    pub(crate) signature: Option<SignatureTemplate>,
+    /// The signature Pigeon last put into the text. The user may have changed the text since. `None`
+    /// when a restored draft ends in something else.
+    placed_signature: Option<String>,
+    /// Whether the user chose the signature, so that another sender keeps it.
+    has_chosen_signature: bool,
+    pub(crate) signature_picker: Entity<Select>,
+    /// What the picker offers after "No signature".
+    signature_choices: Vec<SignatureTemplate>,
     was_edited: bool,
     has_unsaved_edits: bool,
     pub(crate) draft_status: DraftStatus,
@@ -112,55 +173,47 @@ pub struct Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
-    /// Returns `None` when there is no account to write from.
     pub fn open(
         backend: Arc<dyn MailUiBackend>,
         accounts: Vec<Account>,
-        request: ComposeRequest,
+        start: ComposerStart,
         window: &mut Window,
-        cx: &mut App,
-    ) -> Option<Entity<Self>> {
-        let mut forwarded = Vec::new();
-        let (draft, is_unsaved) = match request {
-            ComposeRequest::New => (blank_draft(accounts.first()?, ComposeMode::New, cx), false),
-            ComposeRequest::Mailto(target) => (mailto_draft(accounts.first()?, target, cx), false),
-            ComposeRequest::Respond {
-                mode,
-                thread,
-                message_id,
-            } => {
-                let parent = answered_message(&thread, message_id);
-                if let Some(parent) = parent
-                    && mode == ComposeMode::Forward
-                {
-                    forwarded = attachments_of(&thread, parent.message.id);
-                }
-                (response_draft(&accounts, mode, &thread, parent, cx)?, false)
-            }
-            ComposeRequest::Restore(draft) => {
-                let is_unsaved = draft.draft_message_id.is_none();
-                (*draft, is_unsaved)
-            }
-        };
-        Some(cx.new(|cx| {
-            let mut composer = Self::new(backend, accounts, draft, window, cx);
-            if is_unsaved {
-                composer.mark_edited(cx);
-            }
-            composer.attach_forwarded(forwarded, window, cx);
-            composer
-        }))
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut composer = Self::new(backend, accounts, start.draft, window, cx);
+        if start.is_unsaved {
+            composer.mark_edited(cx);
+        }
+        composer.attach_forwarded(start.forwarded, window, cx);
+        composer
     }
 
     fn new(
         backend: Arc<dyn MailUiBackend>,
         accounts: Vec<Account>,
-        draft: ComposerDraftPayload,
+        mut draft: ComposerDraftPayload,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let sender = accounts
+            .iter()
+            .find(|account| account.id == draft.account_id);
+        let preferences = Preferences::global(cx);
+        let expects_text_signature = sender
+            .and_then(|sender| preferences.resolve_signature_for(sender, draft.mode))
+            .is_some_and(|signature| !signature.is_html);
+        let signature = signature_of_draft(&mut draft, sender, preferences);
+        let placed_signature = match &signature {
+            Some(signature) => Some(signature_block(Some(signature))),
+            None if expects_text_signature => None,
+            None => Some(String::new()),
+        };
+        let signature_picker = cx.new(|cx| {
+            Select::new("composer-signature", "Signature", Vec::new(), 0, cx)
+                .quiet()
+                .prefix("Signature")
+        });
         let contacts: Rc<[_]> = backend.search_contacts("", CONTACT_POOL_LIMIT).into();
-        let is_modal = draft.mode == ComposeMode::New;
         let recipient_field =
             |label, addresses: &[EmailAddress], window: &mut Window, cx: &mut App| {
                 cx.new(|cx| {
@@ -175,16 +228,15 @@ impl Composer {
             input.set_text(draft.subject.clone(), window, cx);
             input
         });
-        let (preferred_height, max_height) = body_heights(draft.mode);
         let body = cx.new(|cx| {
             let mut input = MultilineTextInput::new(
                 "Write your message. Markdown works.",
-                px(preferred_height),
-                px(max_height),
+                px(MIN_BODY_HEIGHT),
+                Pixels::MAX,
                 window,
                 cx,
             )
-            .shrinking_to(px(MIN_BODY_HEIGHT))
+            .filling()
             .with_newline_rule(continue_block);
             input.set_text(&draft.markdown_body, window, cx);
             input
@@ -192,7 +244,7 @@ impl Composer {
 
         let active_input = if draft.to.is_empty() {
             to.focus_handle(cx)
-        } else if is_modal && draft.subject.is_empty() {
+        } else if draft.mode == ComposeMode::New && draft.subject.is_empty() {
             subject.focus_handle(cx)
         } else {
             body.focus_handle(cx)
@@ -200,6 +252,8 @@ impl Composer {
         let mut subscriptions = vec![
             cx.subscribe_in(&subject, window, Self::on_subject_event),
             cx.subscribe_in(&body, window, Self::on_body_event),
+            cx.subscribe_in(&signature_picker, window, Self::on_signature_picked),
+            cx.observe_global::<PreferenceStore>(|this, cx| this.refresh_signature_choices(cx)),
         ];
         for field in [&to, &cc, &bcc] {
             subscriptions.push(cx.subscribe_in(field, window, Self::on_recipient_event));
@@ -217,13 +271,17 @@ impl Composer {
             }));
         }
 
-        Self {
+        let mut composer = Self {
             slot: Arc::new(DraftSlot::new(backend.clone(), &draft)),
             backend,
             accounts,
             shows_copies: !draft.cc.is_empty() || !draft.bcc.is_empty(),
             thread_account: draft.account_id,
-            placed_signature: signature_block(draft.account_id, cx),
+            signature,
+            placed_signature,
+            has_chosen_signature: false,
+            signature_picker,
+            signature_choices: Vec::new(),
             draft_status: if draft.draft_message_id.is_some() {
                 DraftStatus::Saved
             } else {
@@ -250,18 +308,28 @@ impl Composer {
             is_sending: false,
             error: None,
             _subscriptions: subscriptions,
+        };
+        composer.refresh_signature_choices(cx);
+        composer
+    }
+
+    /// The name of the window: the subject, once there is one.
+    pub(crate) fn window_title(&self, cx: &App) -> String {
+        let subject = self.subject.read(cx).text().trim();
+        if subject.is_empty() {
+            self.kind().to_string()
+        } else {
+            subject.to_string()
         }
     }
 
-    pub fn is_modal(&self) -> bool {
-        self.draft.mode == ComposeMode::New
-    }
-
-    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.fields(cx)
-            .into_iter()
-            .chain([self.preview_focus.clone(), self.from_menu_focus.clone()])
-            .any(|handle| handle.is_focused(window))
+    pub(crate) fn kind(&self) -> &'static str {
+        match self.draft.mode {
+            ComposeMode::New => "New Message",
+            ComposeMode::Reply => "Reply",
+            ComposeMode::ReplyAll => "Reply All",
+            ComposeMode::Forward => "Forward",
+        }
     }
 
     pub fn body_text(&self, cx: &App) -> String {
@@ -319,16 +387,6 @@ impl Composer {
 
     pub(crate) fn shows_subject(&self) -> bool {
         !matches!(self.draft.mode, ComposeMode::Reply | ComposeMode::ReplyAll)
-    }
-
-    fn fields(&self, cx: &App) -> [FocusHandle; 5] {
-        [
-            self.to.focus_handle(cx),
-            self.cc.focus_handle(cx),
-            self.bcc.focus_handle(cx),
-            self.subject.focus_handle(cx),
-            self.body.focus_handle(cx),
-        ]
     }
 
     /// The fields on screen, in tab order.
@@ -569,35 +627,128 @@ impl Composer {
             return;
         }
         self.draft.account_id = account_id;
-        self.swap_signature(signature_block(account_id, cx), window, cx);
+        if !self.has_chosen_signature {
+            let signature = self.default_signature(cx);
+            self.place_signature(signature, window, cx);
+        }
         if self.pane == ComposerPane::Preview {
             self.refresh_preview(cx);
         }
         self.mark_edited(cx);
     }
 
-    fn swap_signature(&mut self, new: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn default_signature(&self, cx: &App) -> Option<SignatureTemplate> {
+        let sender = self.sending_account()?;
+        Preferences::global(cx).resolve_signature_for(sender, self.draft.mode)
+    }
+
+    fn refresh_signature_choices(&mut self, cx: &mut Context<Self>) {
+        let mut choices: Vec<SignatureTemplate> = Preferences::global(cx)
+            .signature_templates
+            .iter()
+            .filter(|template| !template.is_empty())
+            .cloned()
+            .collect();
+        for extra in [self.default_signature(cx), self.signature.clone()] {
+            if let Some(extra) = extra
+                && choices.iter().all(|choice| choice.id != extra.id)
+            {
+                choices.push(extra);
+            }
+        }
+        let selected = self
+            .signature
+            .as_ref()
+            .and_then(|signature| choices.iter().position(|choice| choice.id == signature.id))
+            .map_or(0, |index| index + 1);
+        let options = std::iter::once(SelectOption::new("No signature"))
+            .chain(choices.iter().map(|choice| {
+                let option = SelectOption::new(choice.name.clone());
+                if choice.is_html {
+                    option.hint("HTML")
+                } else {
+                    option
+                }
+            }))
+            .collect();
+        self.signature_choices = choices;
+        self.signature_picker
+            .update(cx, |picker, cx| picker.set_options(options, selected, cx));
+    }
+
+    /// The signature under the message, by the name of its template.
+    pub fn signature_name(&self) -> Option<&str> {
+        let signature = self.signature.as_ref()?;
+        Some(&signature.name)
+    }
+
+    pub fn signature_picker(&self) -> &Entity<Select> {
+        &self.signature_picker
+    }
+
+    fn on_signature_picked(
+        &mut self,
+        _: &Entity<Select>,
+        event: &SelectEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SelectEvent::Picked(index) = *event;
+        let chosen = index
+            .checked_sub(1)
+            .and_then(|index| self.signature_choices.get(index).cloned());
+        self.has_chosen_signature = true;
+        // The user asked for this one, so it goes in even below a signature that was edited.
+        self.placed_signature.get_or_insert_default();
+        let placed = self.placed_signature.clone().unwrap_or_default();
+        if !self.body.read(cx).text().ends_with(&placed) {
+            self.placed_signature = Some(String::new());
+        }
+        self.place_signature(chosen, window, cx);
+        if self.pane == ComposerPane::Preview {
+            self.refresh_preview(cx);
+        }
+        self.mark_edited(cx);
+        self.active_input.focus(window, cx);
+    }
+
+    /// Replaces the signature as long as the user left it as it was.
+    fn place_signature(
+        &mut self,
+        signature: Option<SignatureTemplate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.body.update(cx, |body, cx| {
             body.commit_preedit(window, cx);
         });
         let body = self.body.read(cx);
-        let Some(message) = body.text().strip_suffix(self.placed_signature.as_str()) else {
+        let Some(message) = self
+            .placed_signature
+            .as_ref()
+            .and_then(|placed| body.text().strip_suffix(placed.as_str()))
+        else {
             return;
         };
-        let signature = message.len()..body.text().len();
-        let caret = body.caret_offset().min(signature.start);
-        self.placed_signature = new.clone();
+        let old = message.len()..body.text().len();
+        let caret = body.caret_offset().min(old.start);
+        let block = signature_block(signature.as_ref());
+        self.placed_signature = Some(block.clone());
+        self.draft.signature_html = signature_html(signature.as_ref());
+        self.signature = signature;
+        self.refresh_signature_choices(cx);
         self.body.update(cx, |body, cx| {
             body.apply_edit(
                 TextEdit {
                     selection: caret..caret,
-                    range: signature,
-                    replacement: new,
+                    range: old,
+                    replacement: block,
                 },
                 window,
                 cx,
             );
         });
+        cx.notify();
     }
 
     /// A reply sent from another account cannot join a conversation in this account's mailbox. It
@@ -623,7 +774,8 @@ impl Composer {
     /// Whether the user has put nothing of their own into the message yet.
     fn is_blank(&self, draft: &ComposerDraftPayload) -> bool {
         let body = draft.markdown_body.trim();
-        let has_text = !body.is_empty() && body != self.placed_signature.trim();
+        let placed = self.placed_signature.as_deref().unwrap_or_default();
+        let has_text = !body.is_empty() && body != placed.trim();
         let has_envelope = match draft.mode {
             ComposeMode::New => {
                 !draft.subject.is_empty()
@@ -1002,19 +1154,6 @@ impl Composer {
             self.set_account(account_id, window, cx);
         }
         self.close_from_menu(window, cx);
-    }
-
-    pub(crate) fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus_handle(cx).focus(window, cx);
-    }
-}
-
-/// The height the message text asks for, and the height where it starts to scroll.
-pub(crate) fn body_heights(mode: ComposeMode) -> (f32, f32) {
-    if mode == ComposeMode::New {
-        (200.0, 340.0)
-    } else {
-        (MIN_BODY_HEIGHT, 200.0)
     }
 }
 

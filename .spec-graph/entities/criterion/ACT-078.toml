@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-078"
+type = "criterion"
+title = "WorkSchedule Defaults, Validation Invariants & Preferences Persistence Work End-to-End"
+description = "WorkSchedule defaults to Mon-Fri 09:00-18:00, refuses or normalizes all-false work days to keep at least one work day enabled, enforces start_hour < end_hour within 0..=23 / 1..=24, provides ordered_weekdays/is_work_day/is_working_hour helpers, upgrades legacy preferences.json seamlessly, and survives save/reload."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:10:00+09:00

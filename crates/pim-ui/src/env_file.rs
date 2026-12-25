@@ -8,6 +8,7 @@ use pim_core::app_identity::{ACTIVE_BUNDLE_ID, locate_data_dir, resolve_and_migr
 pub const DATA_DIR_KEYS: [&str; 2] = ["PIGEON_DATA_DIR", "GPUI_MAIL_DATA_DIR"];
 pub const MEMORY_VAULT_KEYS: [&str; 2] = ["PIGEON_MEMORY_VAULT", "GPUI_MAIL_MEMORY_VAULT"];
 pub const QA_BACKGROUND_KEY: &str = "PIGEON_QA_BACKGROUND";
+pub const QA_SCREENSHOT_KEY: &str = "PIGEON_QA_SCREENSHOT";
 pub const DOTENV_FILE_NAME: &str = ".env";
 
 /// Launch configuration merged from the process environment and `.env` files.
@@ -77,6 +78,11 @@ impl PigeonEnv {
     /// See [`crate::windows::BackgroundQa`].
     pub fn runs_background_qa(&self) -> bool {
         self.is_on(&[QA_BACKGROUND_KEY])
+    }
+
+    /// See [`crate::windows::ScreenshotQa`].
+    pub fn takes_qa_screenshots(&self) -> bool {
+        self.is_on(&[QA_SCREENSHOT_KEY])
     }
 
     /// Shortens paths under the home folder to `~`.

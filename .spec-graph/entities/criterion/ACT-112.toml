@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-112"
+type = "criterion"
+title = "Graph Calendar Discovery, Read-Only Enforcement, Event Delta Sync, CRUD & Native RSVP"
+description = "MicrosoftGraphCalendarConnector discovers calendars with hexColor and canEdit (enforcing StoreError::ReadOnlyCalendar when false), syncs timed, all-day, recurring RRULE, Teams onlineMeeting, and @removed events into PimStore, and drains CalendarOutboxOp for event create/update/delete, recurring scopes, and native /accept, /tentativelyAccept, /decline RSVP endpoints."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00

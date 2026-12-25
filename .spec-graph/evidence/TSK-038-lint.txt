@@ -1,0 +1,2 @@
+$ uvx --from shellcheck-py shellcheck scripts/*.sh && uvx --from actionlint-py actionlint
+exit=0

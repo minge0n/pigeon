@@ -1,3 +1,5 @@
+mod support;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,8 +61,8 @@ async fn single_key_triage_moves_marks_done_and_undoes(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("e");
     workspace.read_with(cx, |ws, _| {
         assert!(
-            ws.is_thread_completing(first_id),
-            "done row dissolves before leaving"
+            ws.threads().iter().all(|thread| thread.id != first_id),
+            "a done conversation leaves the Active list at once"
         );
         assert_ne!(
             ws.selected_thread_id(),
@@ -68,13 +70,6 @@ async fn single_key_triage_moves_marks_done_and_undoes(cx: &mut TestAppContext) 
             "selection advances"
         );
     });
-    cx.executor().advance_clock(Duration::from_millis(700));
-    cx.run_until_parked();
-    assert!(
-        workspace.read_with(cx, |ws, _| ws.threads().iter().all(|t| t.id != first_id)),
-        "the archived thread leaves the Active list after the dissolve"
-    );
-
     cx.simulate_keystrokes("cmd-z");
     assert!(
         workspace.read_with(cx, |ws, _| ws.threads().iter().any(|t| t.id == first_id)),
@@ -281,21 +276,22 @@ async fn message_menu_shortcuts_cannot_reach_a_thread_while_writing(cx: &mut Tes
     let before = thread_count(cx);
 
     cx.simulate_keystrokes("r");
-    cx.simulate_input("half a thought");
-    cx.simulate_keystrokes("cmd-backspace");
-    let body = workspace.read_with(cx, |ws, cx| {
-        ws.composer().expect("reply open").read(cx).body_text(cx)
-    });
+    let mut reply = support::front(cx);
+    reply.simulate_input("half a thought");
+    reply.simulate_keystrokes("cmd-backspace");
+    let composer = support::composer(cx).expect("reply open");
+    let body = composer.read_with(cx, |composer, cx| composer.body_text(cx));
     assert_eq!(body, "", "cmd-backspace deletes to the start of the line");
     let is_available =
-        cx.update(|window, cx| window.is_action_available(&pim_ui::actions::MoveToTrash, cx));
+        reply.update(|window, cx| window.is_action_available(&pim_ui::actions::MoveToTrash, cx));
     assert!(
         !is_available,
         "the menu dims Move to Trash while a reply has focus"
     );
     assert_eq!(thread_count(cx), before);
 
-    cx.simulate_keystrokes("escape cmd-backspace");
+    reply.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("cmd-backspace");
     assert_eq!(thread_count(cx), before - 1);
     cx.simulate_keystrokes("cmd-z cmd-k");
     cx.simulate_input("mark done");
@@ -332,14 +328,14 @@ async fn folder_keys_stay_text_while_someone_types(cx: &mut TestAppContext) {
     assert!(is_untouched(cx), "a syllable is still being composed");
     cx.simulate_keystrokes("escape escape");
 
-    cx.simulate_keystrokes("cmd-n tab tab v !");
-    let body = workspace.read_with(cx, |ws, cx| {
-        let composer = ws.composer().expect("a new message").read(cx);
-        composer.body_text(cx)
-    });
+    cx.simulate_keystrokes("cmd-n");
+    let mut message = support::front(cx);
+    message.simulate_keystrokes("tab tab v !");
+    let composer = support::composer(cx).expect("a new message");
+    let body = composer.read_with(cx, |composer, cx| composer.body_text(cx));
     assert!(body.starts_with("v!"), "{body:?}");
     assert!(is_untouched(cx));
-    cx.simulate_keystrokes("escape");
+    message.simulate_keystrokes("escape");
 
     cx.simulate_keystrokes("v");
     assert!(workspace.read_with(cx, |ws, _| ws.folder_picker().is_some()));

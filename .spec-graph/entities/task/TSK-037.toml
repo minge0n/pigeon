@@ -1,0 +1,186 @@
+schema = 1
+id = "TSK-037"
+type = "task"
+title = "Opportunistic IMAP IDLE Push Wake-Up, Two-Tier Mail Sync & Alpha Developer Backend Actions"
+description = "Deliver opportunistic read-only IMAP IDLE push wake-up with silent REST polling fallback for both GmailApiDriver and MicrosoftGraphMailDriver (including atomic shared rotated refresh_token handling), two-tier recent-N full-body sync + older header/metadata-only list sync + on-demand hydration across IMAP, Gmail API v1, and Microsoft Graph v1.0, and alpha-only Settings -> Developer backend actions (local-only factory reset, sync cache rebuild, AST cache rebuild, and transport/storage diagnostics)."
+status = "resolved"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T22:21:00+09:00
+
+[metadata]
+acceptance = [
+  "GmailApiDriver and MicrosoftGraphMailDriver opportunistically attach read-only EXAMINE INBOX + IMAP IDLE wake-up listeners, waking AccountCoordinator in <500ms on * EXISTS to pull via native REST delta APIs, and silently falling back to adaptive REST polling on any IMAP/token rejection with zero SyncState::Error or AuthRequired.",
+  "MicrosoftImapIdleTokenSource shares the rotated refresh_token mutex atomically with MicrosoftOAuthTokenSource and persists rotated refresh tokens without overwriting the cached Graph access token.",
+  "All three mail drivers enforce two-tier sync via AccountSettings.recent_full_body_count (default 100), downloading full raw MIME for the newest N messages and lightweight metadata/headers only for older messages, with instant on-demand hydration.",
+  "MailUiBackend exposes reset_all_local_data (strictly local, zero remote deletes), clear_local_sync_cache, rebuild_email_ast_cache, and developer_diagnostics implemented on SqliteMailUiBackend and InMemoryDemoBackend.",
+  "Full ./scripts/check.sh passes with 0 spec-graph issues, 11/11 doctor checks, and 6/6 public_repo_hygiene.",
+]
+instructions = [
+  "Add read-only EXAMINE + IDLE support and shared ImapIdleWatcher in crates/pim-connector/src/imap_smtp/, include https://mail.google.com/ in Google mail OAuth scopes, add MicrosoftImapIdleTokenSource with shared rotated refresh_token state, wire opportunistic IDLE into GmailApiDriver and MicrosoftGraphMailDriver, and track PushTransportMode on AccountCoordinator.",
+  "Add DEFAULT_RECENT_FULL_BODY_COUNT = 100 and AccountSettings.recent_full_body_count, implement two-tier sync (metadata/header-only beyond N) and on-demand hydration across IMAP, Gmail API v1, and Microsoft Graph v1.0.",
+  "Add PimStore local wipe/cache-clear/AST-rebuild/diagnostics methods and expose reset_all_local_data, clear_local_sync_cache, rebuild_email_ast_cache, and developer_diagnostics on MailUiBackend.",
+  "Write end-to-end integration tests for IDLE push/fallback, two-tier sync + hydration, and developer backend actions, then run ./scripts/check.sh and save redacted evidence.",
+]
+must_not = [
+  "Do not edit crates/noon/ or any GPUI view files in crates/pim-ui/src/.",
+  "Never fetch or parse message bodies over IMAP for GoogleApi or MicrosoftGraph accounts.",
+  "Never emit AuthRequired or SyncState::Error when opportunistic IMAP IDLE fails.",
+  "Never send remote delete or trash mutations during reset_all_local_data or clear_local_sync_cache.",
+  "Never embed local user paths or personal emails in code, tests, or evidence.",
+]
+order = 4.0
+qa = [
+  {command = "cargo test -p pim-connector --test idle_push_fallback_tests --test two_tier_sync_hydration_tests", evidence = ".spec-graph/evidence/TSK-037-connector-tests.txt", expected = "All IMAP IDLE push/fallback and two-tier sync + lazy attachment + hydration tests pass"},
+  {command = "cargo test -p pim-ui --test developer_backend_actions", evidence = ".spec-graph/evidence/TSK-037-developer-tests.txt", expected = "All Developer backend reset, cache clear, AST rebuild, diagnostics, and lazy attachment staging tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-037-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor, and 6/6 public_repo_hygiene"},
+]
+references = [
+  "crates/pim-core/src/model.rs",
+  "crates/pim-store/src/blobs.rs",
+  "crates/pim-store/src/writer.rs",
+  "crates/pim-connector/src/coordinator.rs",
+  "crates/pim-connector/src/driver.rs",
+  "crates/pim-connector/src/google_cal_oauth.rs",
+  "crates/pim-connector/src/google_api/gmail.rs",
+  "crates/pim-connector/src/imap_smtp/client.rs",
+  "crates/pim-connector/src/imap_smtp/protocol.rs",
+  "crates/pim-connector/src/imap_smtp/idle_watcher.rs",
+  "crates/pim-connector/src/microsoft_graph/oauth.rs",
+  "crates/pim-connector/src/microsoft_graph/mail.rs",
+  "crates/pim-connector/src/microsoft_graph/driver.rs",
+  "crates/pim-ui/src/bridge.rs",
+  "crates/pim-ui/src/lib.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-130"
+type = "covers"
+
+[[relations]]
+to = "ACT-130"
+type = "covers"
+
+[[relations]]
+to = "API-130"
+type = "covers"
+
+[[relations]]
+to = "TST-130"
+type = "covers"
+
+[[relations]]
+to = "REQ-131"
+type = "covers"
+
+[[relations]]
+to = "ACT-131"
+type = "covers"
+
+[[relations]]
+to = "API-131"
+type = "covers"
+
+[[relations]]
+to = "TST-131"
+type = "covers"
+
+[[relations]]
+to = "REQ-132"
+type = "covers"
+
+[[relations]]
+to = "ACT-132"
+type = "covers"
+
+[[relations]]
+to = "API-132"
+type = "covers"
+
+[[relations]]
+to = "TST-132"
+type = "covers"
+
+[[relations]]
+to = "REQ-133"
+type = "covers"
+
+[[relations]]
+to = "ACT-133"
+type = "covers"
+
+[[relations]]
+to = "API-133"
+type = "covers"
+
+[[relations]]
+to = "TST-133"
+type = "covers"
+
+[[relations]]
+to = "REQ-130"
+type = "delivers"
+
+[[relations]]
+to = "ACT-130"
+type = "delivers"
+
+[[relations]]
+to = "API-130"
+type = "delivers"
+
+[[relations]]
+to = "TST-130"
+type = "delivers"
+
+[[relations]]
+to = "REQ-131"
+type = "delivers"
+
+[[relations]]
+to = "ACT-131"
+type = "delivers"
+
+[[relations]]
+to = "API-131"
+type = "delivers"
+
+[[relations]]
+to = "TST-131"
+type = "delivers"
+
+[[relations]]
+to = "REQ-132"
+type = "delivers"
+
+[[relations]]
+to = "ACT-132"
+type = "delivers"
+
+[[relations]]
+to = "API-132"
+type = "delivers"
+
+[[relations]]
+to = "TST-132"
+type = "delivers"
+
+[[relations]]
+to = "REQ-133"
+type = "delivers"
+
+[[relations]]
+to = "ACT-133"
+type = "delivers"
+
+[[relations]]
+to = "API-133"
+type = "delivers"
+
+[[relations]]
+to = "TST-133"
+type = "delivers"

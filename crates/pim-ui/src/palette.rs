@@ -71,6 +71,13 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             SwitchToCalendar,
         ),
         C::new(
+            "Open in new window",
+            "viewer separate 새 창 열기",
+            IconName::External,
+            Some("⌘O"),
+            OpenInNewWindow,
+        ),
+        C::new(
             "Search mail",
             "find 검색 찾기",
             IconName::Search,

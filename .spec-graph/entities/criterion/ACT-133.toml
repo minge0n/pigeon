@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-133"
+type = "criterion"
+title = "Local-Only Factory Reset, Cache Rebuild, AST Rebuild & Transport Diagnostics"
+description = "reset_all_local_data stops coordinators, clears all Keychain credentials, wipes SQLite tables, blobs/, preferences.json, and signature_templates.json while issuing zero remote deletes; clear_local_sync_cache preserves accounts and credentials while wiping local mail/calendar cache and restarting sync; rebuild_email_ast_cache deletes .ast.json blobs and rebuilds/repairs from raw EML; developer_diagnostics accurately reports PushTransportMode, hydrated vs header-only counts, storage sizes, and zero secrets."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00

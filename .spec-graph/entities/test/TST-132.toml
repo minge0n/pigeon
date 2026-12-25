@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-132"
+type = "test"
+title = "Two-Tier Sync & On-Demand Hydration Tests for Gmail API & Microsoft Graph"
+description = "Behavioral tests verifying that GmailApiDriver and MicrosoftGraphMailDriver with recent_full_body_count = 2 and 5 remote messages fetch full MIME only for the 2 newest messages, store the 3 older messages as HeadersOnly with subject/sender/snippet, and hydrate an older message on demand with full EmailAst and attachments."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test two_tier_sync_hydration_tests"
+paths = [
+  "crates/pim-connector/tests/two_tier_sync_hydration_tests.rs",
+]
+
+[[relations]]
+to = "ACT-132"
+type = "verifies"
+
+[[relations]]
+to = "API-132"
+type = "verifies"

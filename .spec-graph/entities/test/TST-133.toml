@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-133"
+type = "test"
+title = "Developer Backend Factory Reset, Cache Clear, AST Rebuild & Diagnostics Tests"
+description = "Integration tests verifying reset_all_local_data wipes local DB, blobs, credentials, and preferences with zero remote delete calls; clear_local_sync_cache retains accounts/credentials and wipes synced cache; rebuild_email_ast_cache refreshes rendered AST blobs; and developer_diagnostics reports accurate PushTransportMode and hydrated vs header-only message counts."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test developer_backend_actions"
+paths = [
+  "crates/pim-ui/tests/developer_backend_actions.rs",
+]
+
+[[relations]]
+to = "ACT-133"
+type = "verifies"
+
+[[relations]]
+to = "API-133"
+type = "verifies"

@@ -1023,8 +1023,8 @@ async fn a_mailbox_larger_than_the_first_window_arrives_completely_across_a_rest
         };
         let client = Client::resume(store, account_id, imap_config(&server), no_backfill);
         client.sync_ok().await;
-        assert_eq!(client.message_count(), 200, "{sync:?}");
-        assert_eq!(client.min_synced_uid("INBOX"), Some(61));
+        assert_eq!(client.message_count(), 100, "{sync:?}");
+        assert_eq!(client.min_synced_uid("INBOX"), Some(161));
         let newest = client.inbox();
         assert!(newest.iter().any(|thread| thread.subject == "Message 0260"));
         client.quit().await;
@@ -1042,7 +1042,7 @@ async fn a_mailbox_larger_than_the_first_window_arrives_completely_across_a_rest
         .await;
         assert_eq!(client.message_count(), 260, "{sync:?}");
         assert_eq!(server.header_fetches(), 260, "{sync:?}: nothing twice");
-        assert_eq!(server.body_fetches(), 200, "{sync:?}: old bodies wait");
+        assert_eq!(server.body_fetches(), 100, "{sync:?}: old bodies wait");
 
         server.expunge("INBOX", 1);
         client.sync_ok().await;

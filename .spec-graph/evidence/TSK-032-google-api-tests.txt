@@ -1,0 +1,102 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running tests/model_tests.rs (target/debug/build/pim-core/f5916405b873dbd4/out/model_tests-f5916405b873dbd4)
+
+running 8 tests
+test inbox_filter_mode_cycles_active_done_inline_all ... ok
+test subject_and_message_id_normalization ... ok
+test thread_summary_active_state_excludes_snoozed_threads ... ok
+test nfc_filename_normalization_converts_macos_nfd_and_sanitizes_separators ... ok
+test sync_progress_fraction_uses_messages_then_folders_and_clamps ... ok
+test uuidv7_ids_parse_display_and_serialize_transparently ... ok
+test sql_and_ical_enum_string_round_trips ... ok
+test calendar_event_outbox_and_dirty_event_serialize_round_trip ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling pim-connector v0.0.1 (<repo>/crates/pim-connector)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.93s
+     Running tests/google_api_tests.rs (target/debug/build/pim-connector/1ab657b1cc6121a7/out/google_api_tests-1ab657b1cc6121a7)
+
+running 9 tests
+test verify_google_oauth_account_for_services_probes_rest_apis_for_all_three_modes ... ok
+test gmail_single_flight_401_refresh_and_429_retry_after_backoff ... ok
+test gmail_remote_search_fetches_and_ingests_missing_matches ... ok
+test coordinator_reconfigures_between_mail_only_calendar_only_and_both ... ok
+test gcal_native_crud_and_attendee_rsvp_patch ... ok
+test gmail_initial_sync_nested_labels_multi_membership_backfill_and_send_as_identity ... ok
+test gcal_calendar_list_readonly_enforcement_sync_token_delta_and_410_recovery ... ok
+test gmail_history_delta_sync_and_404_expired_history_recovery ... ok
+test gmail_outbox_mutations_send_with_thread_id_and_delete_403_fallback ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+     Running tests/google_cal_oauth_tests.rs (target/debug/build/pim-connector/7a00cd2222e24b2c/out/google_cal_oauth_tests-7a00cd2222e24b2c)
+
+running 14 tests
+test google_oauth_scopes_map_all_service_combinations ... ok
+test oauth_client_resolution_precedence_and_unconfigured_none ... ok
+test credential_vault_persists_redacts_and_cleans_up_caldav_oauth_credentials ... ok
+test loopback_flow_handles_cancellation_and_access_denied ... ok
+test mail_and_calendar_scope_and_userinfo_endpoint ... ok
+test google_oauth_rejects_partial_consent_when_required_scope_is_unchecked ... ok
+test loopback_pkce_s256_handshake_ignores_favicon_rejects_bad_state_and_exchanges_code ... ok
+test gmail_smtp_xoauth2_334_challenge_aborts_refreshes_and_retries_to_235 ... ok
+test google_caldav_v2_falls_back_to_events_collection_when_home_propfind_returns_404 ... ok
+test dynamic_bearer_auto_refreshes_single_flight_retries_401_and_maps_invalid_grant ... ok
+test unified_google_oauth_xoauth2_imap_smtp_caldav_refresh_and_app_password_fallback ... ok
+test caldav_protocol_auth_and_xml_errors_map_to_truthful_probe_failures ... ok
+test google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404 ... ok
+test google_caldav_v2_discover_succeeds_when_well_known_returns_401_and_verify_passes ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+
+     Running tests/verify_tests.rs (target/debug/build/pim-connector/a79e726a2c9a1939/out/verify_tests-a79e726a2c9a1939)
+
+running 10 tests
+test grouped_app_password_normalizes_only_for_gmail_and_yahoo_hosts ... ok
+test dropping_the_probe_closes_its_connection ... ok
+test wrong_password_stops_at_imap_and_repeats_the_servers_reason ... ok
+test an_overloaded_imap_server_is_not_a_wrong_password ... ok
+test a_password_that_only_smtp_rejects_names_the_smtp_server ... ok
+test smtp_submission_port_signs_in_over_starttls ... ok
+test connection_problems_name_the_server_and_the_cause ... ok
+test correct_servers_and_password_report_mailboxes_and_calendars ... ok
+test caldav_problems_say_that_mail_already_works ... ok
+test a_silent_server_times_out ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+
+   Compiling pim-ui v0.0.1 (<repo>/crates/pim-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.02s
+     Running unittests src/lib.rs (target/debug/build/pim-ui/e347a881e30824c2/out/pim_ui-e347a881e30824c2)
+
+running 7 tests
+test sqlite_backend::tests::google_account_matching_normalizes_gmail_dots_and_googlemail_but_not_workspace ... ok
+test sqlite_backend::tests::google_calendar_oauth_attach_startup_and_disconnect ... ok
+test sqlite_backend::tests::google_service_modes_upgrades_and_disconnects_preserve_tokens ... ok
+test sqlite_backend::tests::full_google_oauth_startup_reconstructs_shared_xoauth2_and_caldav_with_app_password_fallback ... ok
+test sqlite_backend::tests::start_google_calendar_oauth_starts_loopback_and_cancels_cleanly ... ok
+test sqlite_backend::tests::disconnect_google_mail_oauth_clears_badge_counts_and_purges_mail_keeping_calendar ... ok
+test sqlite_backend::tests::startup_auto_upgrades_legacy_google_oauth_account_with_zero_duplicates ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.08s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.19s
+     Running tests/google_sign_in.rs (target/debug/build/pim-ui/5a3c66c13fbce49f/out/google_sign_in-5a3c66c13fbce49f)
+
+running 12 tests
+test the_keyboard_reaches_both_ways_to_sign_in_and_goes_back ... ok
+test a_google_account_is_renamed_without_a_new_sign_in ... ok
+test a_new_address_starts_with_both_services_chosen ... ok
+test a_google_account_switches_to_an_app_password_and_keeps_its_calendar ... ok
+test a_build_without_a_google_client_takes_one_or_an_app_password ... ok
+test a_cancelled_or_refused_sign_in_leaves_the_app_password ... ok
+test signing_in_again_asks_only_for_the_connected_service ... ok
+test an_app_password_account_adds_google_calendar_later ... ok
+test an_expired_google_sign_in_is_renewed_for_the_same_account_only ... ok
+test one_click_connects_gmail_and_google_calendar ... ok
+test the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings ... ok
+test mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+

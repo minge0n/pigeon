@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-146"
+type = "criterion"
+title = "Standalone Event Editor and Event Viewer Windows"
+description = "New Event, a calendar slot and Edit open an editor window whose save reaches the calendar at once. An event opens in at most one viewer window, which answers invitations and hands edits to the editor window."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00

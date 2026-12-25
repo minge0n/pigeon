@@ -1,0 +1,24 @@
+schema = 1
+id = "API-144"
+type = "interface"
+title = "Pinned Calendar and Notification Defaults"
+description = "Calendar and notification preferences and their use in the calendar views, the event editor and notification clicks."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-ui/src/calendar_settings.rs",
+  "crates/pim-ui/src/work_schedule_settings.rs",
+  "crates/pim-ui/src/calendar.rs",
+  "crates/pim-ui/src/calendar_layout.rs",
+  "crates/pim-ui/src/calendar_month.rs",
+  "crates/pim-ui/src/mini_calendar.rs",
+  "crates/pim-ui/src/preferences.rs",
+  "crates/noon/src/domain/pickers.rs",
+]
+
+[[relations]]
+to = "REQ-144"
+type = "implements"

@@ -1,5 +1,5 @@
 use gpui::{App, BorrowAppContext, Rgba, Window, WindowAppearance};
-use noon::{NoonColors, NoonTheme, ThemePreference, ThemeScheme};
+use noon::{DarkStyle, NoonColors, NoonTheme, ThemePreference, ThemeScheme};
 
 use crate::preferences::Preferences;
 
@@ -8,6 +8,7 @@ pub enum ThemeMode {
     Light,
     #[default]
     Dark,
+    TrueBlack,
 }
 
 impl ThemeMode {
@@ -15,6 +16,7 @@ impl ThemeMode {
         match scheme {
             ThemeScheme::Light => Self::Light,
             ThemeScheme::Dark => Self::Dark,
+            ThemeScheme::TrueBlack => Self::TrueBlack,
         }
     }
 
@@ -22,10 +24,16 @@ impl ThemeMode {
         Self::from_scheme(noon::NoonAppExt::noon_scheme(cx))
     }
 
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Light => Self::Dark,
-            Self::Dark => Self::Light,
+    pub fn is_dark(self) -> bool {
+        self.scheme().is_dark()
+    }
+
+    /// The other side of a light and dark switch. `dark_style` is the dark theme the user reads in.
+    pub fn toggled(self, dark_style: DarkStyle) -> Self {
+        if self.is_dark() {
+            Self::Light
+        } else {
+            Self::from_scheme(dark_style.scheme())
         }
     }
 
@@ -33,14 +41,20 @@ impl ThemeMode {
         match self {
             Self::Light => ThemePreference::Light,
             Self::Dark => ThemePreference::Dark,
+            Self::TrueBlack => ThemePreference::TrueBlack,
+        }
+    }
+
+    fn scheme(self) -> ThemeScheme {
+        match self {
+            Self::Light => ThemeScheme::Light,
+            Self::Dark => ThemeScheme::Dark,
+            Self::TrueBlack => ThemeScheme::TrueBlack,
         }
     }
 
     pub fn colors(self) -> ThemeColors {
-        let noon = match self {
-            Self::Light => NoonColors::light(),
-            Self::Dark => NoonColors::dark(),
-        };
+        let noon = NoonColors::for_scheme(self.scheme());
         ThemeColors {
             card_bg: noon.bg.into(),
             text_primary: noon.text_1.into(),
@@ -61,14 +75,17 @@ pub struct ThemeColors {
 
 /// Also themes the native window frame. An explicit choice hides the real system appearance from
 /// AppKit, so the system one is only read after that choice is cleared.
-pub fn apply_theme_preference(preference: ThemePreference, cx: &mut App) {
+pub fn apply_theme_preference(preference: ThemePreference, dark_style: DarkStyle, cx: &mut App) {
     NoonTheme::init(cx);
     cx.set_window_appearance(match preference {
         ThemePreference::System => None,
         ThemePreference::Light => Some(WindowAppearance::Light),
-        ThemePreference::Dark => Some(WindowAppearance::Dark),
+        ThemePreference::Dark | ThemePreference::TrueBlack => Some(WindowAppearance::Dark),
     });
-    cx.update_global::<NoonTheme, _>(|theme, _| theme.set_preference(preference));
+    cx.update_global::<NoonTheme, _>(|theme, _| {
+        theme.set_dark_style(dark_style);
+        theme.set_preference(preference);
+    });
     sync_system_appearance(cx.window_appearance(), cx);
     cx.refresh_windows();
 }
@@ -94,6 +111,7 @@ pub fn follow_system_appearance(window: &Window, cx: &mut App) {
 
 /// Flips what is on screen now, so the first press always changes something.
 pub fn toggle_appearance(cx: &mut App) {
-    let next = ThemeMode::current(cx).toggled().preference();
-    Preferences::update(cx, |preferences| preferences.appearance = next);
+    let dark_style = Preferences::global(cx).dark_style;
+    let next = ThemeMode::current(cx).toggled(dark_style).preference();
+    Preferences::update(cx, |preferences| preferences.choose_appearance(next));
 }

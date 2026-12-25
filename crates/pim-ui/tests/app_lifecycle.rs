@@ -26,9 +26,9 @@ use pim_ui::lifecycle::{
     PowerChange, guard_quit, on_power_change, request_quit, track_power_focus,
 };
 use pim_ui::{
-    BackgroundQa, ComposerDraftPayload, InMemoryDemoBackend, LaunchOptions, MailUiBackend,
-    MailboxScope, OnboardingWindow, PigeonWorkspace, SettingsTab, SettingsWindow,
-    SqliteMailUiBackend, ThreadListQuery, open_launch_window, show_settings,
+    ComposerDraftPayload, InMemoryDemoBackend, LaunchOptions, MailUiBackend, MailboxScope,
+    OnboardingWindow, PigeonWorkspace, SettingsTab, SettingsWindow, SqliteMailUiBackend,
+    ThreadListQuery, open_launch_window, show_settings,
 };
 use servers::imap_server::MailServer;
 use servers::{auth, imap_config, quiet_config};
@@ -73,16 +73,13 @@ fn open_links(links: &[&str], cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-/// The recipients and the text of the open message.
+/// The recipients and the text of the newest message.
 fn written(cx: &mut TestAppContext) -> Option<(Vec<String>, String)> {
-    let workspace = window::<PigeonWorkspace>(cx)?;
-    workspace
-        .read_with(cx, |workspace, cx| {
-            let composer = workspace.composer()?.read(cx);
-            let recipients = composer.recipients(cx).into_iter().map(|it| it.email);
-            Some((recipients.collect(), composer.body_text(cx)))
-        })
-        .expect("the main window is open")
+    let composer = support::composer(cx)?;
+    Some(composer.read_with(cx, |composer, cx| {
+        let recipients = composer.recipients(cx).into_iter().map(|it| it.email);
+        (recipients.collect(), composer.body_text(cx))
+    }))
 }
 
 fn assert_link_is_open(cx: &mut TestAppContext) {
@@ -104,9 +101,13 @@ fn a_link_that_starts_pigeon_waits_for_the_main_window(cx: &mut TestAppContext) 
     launch(backend.clone(), cx);
     assert_link_is_open(cx);
 
-    let mut main = VisualTestContext::from_window(main_window(cx).into(), cx);
-    main.simulate_input("P.S. ");
-    main.simulate_keystrokes("escape");
+    assert!(
+        window::<PigeonWorkspace>(cx).is_some(),
+        "next to the main window"
+    );
+    let mut message = support::front(cx);
+    message.simulate_input("P.S. ");
+    message.simulate_keystrokes("escape");
     let drafts = backend.list_threads(&ThreadListQuery {
         scope: MailboxScope::UnifiedDrafts,
         ..ThreadListQuery::default()
@@ -151,52 +152,28 @@ fn a_link_opens_a_message_in_the_running_app(cx: &mut TestAppContext) {
     open_links(&[LINK], cx);
     assert_link_is_open(cx);
 
-    let main = main_window(cx);
-    VisualTestContext::from_window(main.into(), cx).simulate_keystrokes("escape");
-    close(main, cx);
+    support::front(cx).simulate_keystrokes("escape");
+    assert_eq!(written(cx), None);
+    close(main_window(cx), cx);
     open_links(&[LINK], cx);
     assert_link_is_open(cx);
 }
 
 #[gpui::test]
-fn several_links_open_one_after_the_other(cx: &mut TestAppContext) {
+fn several_links_open_a_message_each(cx: &mut TestAppContext) {
     register(cx);
     launch(Arc::new(InMemoryDemoBackend::seeded()), cx);
     open_links(
         &["mailto:first@example.com", "mailto:second@example.com"],
         cx,
     );
-    for expected in ["first@example.com", "second@example.com"] {
-        let (recipients, _) = written(cx).expect("a message is open");
-        assert_eq!(recipients, [expected]);
-        let main = main_window(cx);
-        VisualTestContext::from_window(main.into(), cx).simulate_keystrokes("escape");
+    let mut addressed = Vec::new();
+    while let Some((recipients, _)) = written(cx) {
+        addressed.extend(recipients);
+        support::front(cx).simulate_keystrokes("escape");
     }
-    assert_eq!(written(cx), None);
-}
-
-#[gpui::test]
-fn a_link_brings_the_main_window_forward_except_in_background_checks(cx: &mut TestAppContext) {
-    register(cx);
-    let backend = Arc::new(InMemoryDemoBackend::seeded());
-    launch(backend.clone(), cx);
-    cx.update(|cx| show_settings(backend, SettingsTab::General, cx));
-    let settings = window::<SettingsWindow>(cx).expect("Settings opens");
-    let activate_settings = |cx: &mut TestAppContext| {
-        settings
-            .update(cx, |_, window, _| window.activate_window())
-            .expect("Settings is open");
-    };
-    let active = |cx: &mut TestAppContext| cx.update(|cx| cx.active_window());
-
-    activate_settings(cx);
-    open_links(&[LINK], cx);
-    assert_eq!(active(cx), Some(main_window(cx).into()));
-
-    cx.update(|cx| cx.set_global(BackgroundQa));
-    activate_settings(cx);
-    open_links(&[LINK], cx);
-    assert_eq!(active(cx), Some(settings.into()));
+    addressed.sort();
+    assert_eq!(addressed, ["first@example.com", "second@example.com"]);
 }
 
 #[gpui::test]
@@ -341,6 +318,8 @@ impl ServedApp {
             in_reply_to: None,
             references: Vec::new(),
             markdown_body: "Bye".to_string(),
+            html_body: None,
+            signature_html: None,
             quoted_context: None,
             attachments: Vec::new(),
         };

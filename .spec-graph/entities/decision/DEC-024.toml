@@ -1,0 +1,8 @@
+schema = 1
+id = "DEC-024"
+type = "decision"
+title = "A Calendar Event Is Marked by an Inset Spine, Not by a Card Stripe"
+description = "The house rules forbid a colored border on the left edge of a card. A calendar has to show which calendar an event belongs to in one glance, also in a 20 px row, so Noon's EventSurface draws a 3 px rounded spine inside the card, clear of its corners, in the full calendar hue. It has the same job as the Dot it replaces there. The rule and its linter stay as they are, and only EventSurface may draw a spine."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00

@@ -1,0 +1,20 @@
+schema = 1
+id = "API-093"
+type = "interface"
+title = "Google Calendar REST API v3 Client & CalendarConnectorPort"
+description = "GoogleCalendarClient, GoogleCalendarConnector, and generalized CalendarConnectorPort in crates/pim-connector/src/google_api/ and crates/pim-connector/src/coordinator.rs."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-connector/src/coordinator.rs",
+  "crates/pim-connector/src/caldav/mod.rs",
+  "crates/pim-connector/src/cal_store_adapter.rs",
+  "crates/pim-connector/src/google_api/gcal.rs",
+]
+
+[[relations]]
+to = "REQ-093"
+type = "implements"

@@ -308,6 +308,9 @@ impl PigeonWorkspace {
         let place = if is_spam { "Spam" } else { "Inbox" };
         let label = format!("{} moved to {place}", conversations(moved.len()));
         self.finish_filing(results, label, window, cx);
+        if is_spam && !moved.is_empty() {
+            self.leave_viewer(window, cx);
+        }
     }
 
     pub(crate) fn open_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -482,6 +485,9 @@ impl PigeonWorkspace {
         self.reload_snapshot(cx);
         self.ensure_valid_focus(window, cx);
         cx.notify();
+        if !deleted.is_empty() {
+            self.leave_viewer(window, cx);
+        }
     }
 
     /// A change of a conversation that no longer exists cannot be taken back.

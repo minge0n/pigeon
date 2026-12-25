@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-094"
+type = "criterion"
+title = "HTTPS REST Verification & 3-Mode Coordinator/Backend Lifecycle with Reconfigure Pass"
+description = "verify_google_oauth_account_for_services verifies Gmail API v1 and Google Calendar API v3 over HTTPS, and AccountCoordinator + SqliteMailUiBackend pass end-to-end across Mail+Calendar, Mail-only, Calendar-only, and live reconfigure while ImapSmtpCalDav accounts remain unaffected."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00

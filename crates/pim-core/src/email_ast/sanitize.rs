@@ -53,7 +53,7 @@ fn run_lol_html_prepass(
             let tag = el.tag_name();
             if matches!(
                 tag.as_str(),
-                "head" | "title" | "meta" | "link" | "script" | "noscript"
+                "head" | "title" | "meta" | "link" | "script" | "noscript" | "xml"
             ) {
                 el.remove();
                 return Ok(());
@@ -101,6 +101,19 @@ fn run_lol_html_prepass(
             if is_tracking_pixel(&src, width.as_deref(), height.as_deref(), style.as_deref()) {
                 m_img.borrow_mut().stripped_tracker_count += 1;
                 el.remove();
+                return Ok(());
+            }
+            if let Some(style_val) = style.as_deref() {
+                if width.is_none()
+                    && let Some(w) = parse_style_px(style_val, "width")
+                {
+                    let _ = el.set_attribute("width", &w.to_string());
+                }
+                if height.is_none()
+                    && let Some(h) = parse_style_px(style_val, "height")
+                {
+                    let _ = el.set_attribute("height", &h.to_string());
+                }
             }
             Ok(())
         }))
@@ -120,7 +133,7 @@ fn run_lol_html_prepass(
             Ok(())
         }))
         .append_element_content_handler(element!(
-            ".gmail_signature, .signature, [data-smartmail='gmail_signature']",
+            ".gmail_signature, .signature, .pigeon-signature, [data-smartmail='gmail_signature']",
             |el| {
                 let _ = el.set_attribute("data-pim-role", "signature");
                 Ok(())
@@ -128,7 +141,7 @@ fn run_lol_html_prepass(
         ))
         .append_element_content_handler(element!("td[style], a[style]", |el| {
             if let Some(style) = el.get_attribute("style")
-                && is_cta_button_style(&style)
+                && is_cta_button_style(&style, el.tag_name() == "a")
             {
                 let _ = el.set_attribute("data-pim-cta", "1");
             }
@@ -187,7 +200,12 @@ fn run_ammonia_whitelist(html: &str) -> String {
     .collect();
 
     let mut tag_attributes: HashMap<&str, HashSet<&str>> = HashMap::new();
-    tag_attributes.insert("a", ["href", "title", "data-pim-cta"].into_iter().collect());
+    tag_attributes.insert(
+        "a",
+        ["href", "title", "aria-label", "data-pim-cta"]
+            .into_iter()
+            .collect(),
+    );
     tag_attributes.insert(
         "img",
         ["src", "alt", "title", "width", "height"]
@@ -211,30 +229,141 @@ fn run_ammonia_whitelist(html: &str) -> String {
         .url_schemes(url_schemes)
         .strip_comments(true)
         .clean_content_tags(
-            ["script", "style", "noscript", "iframe", "object", "svg"]
-                .into_iter()
-                .collect(),
+            [
+                "script", "style", "noscript", "iframe", "object", "svg", "xml", "head", "title",
+            ]
+            .into_iter()
+            .collect(),
         );
 
     builder.clean(html).to_string()
 }
 
 fn is_hidden_inline_style(style: &str) -> bool {
-    let normalized = compact_css(style);
-    normalized.contains("display:none")
-        || normalized.contains("visibility:hidden")
-        || normalized.contains("opacity:0;")
-        || normalized.ends_with("opacity:0")
-        || normalized.contains("mso-hide:all")
-        || (normalized.contains("max-height:0") && normalized.contains("overflow:hidden"))
-        || (normalized.contains("font-size:0") && normalized.contains("line-height:0"))
+    let mut overflow_hidden = false;
+    let mut max_height_zero = false;
+    let mut max_width_zero = false;
+    let mut height_zero = false;
+    let mut width_zero = false;
+    let mut color_transparent = false;
+    let mut tiny_font = false;
+
+    for decl in style.split(';') {
+        let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = compact_css(raw_prop);
+        let val = compact_css(raw_val);
+        let val = val.trim_end_matches("!important");
+        match prop.as_str() {
+            "display" if val == "none" => return true,
+            "visibility" if val == "hidden" => return true,
+            "mso-hide" if val == "all" => return true,
+            "opacity" if is_zero_css_number(val) => return true,
+            "font-size" if is_zero_css_length(val) => return true,
+            "font-size" if parse_px_dimension(val) == Some(1) => tiny_font = true,
+            "color" if val == "transparent" => color_transparent = true,
+            "overflow" if val == "hidden" => overflow_hidden = true,
+            "max-height" if is_zero_css_length(val) => max_height_zero = true,
+            "max-width" if is_zero_css_length(val) => max_width_zero = true,
+            "height" if is_zero_css_length(val) => height_zero = true,
+            "width" if is_zero_css_length(val) => width_zero = true,
+            _ => {}
+        }
+    }
+
+    (max_height_zero && overflow_hidden)
+        || (max_width_zero && overflow_hidden)
+        || (height_zero && overflow_hidden)
+        || (width_zero && overflow_hidden)
+        || (tiny_font && color_transparent)
 }
 
-fn is_cta_button_style(style: &str) -> bool {
-    let normalized = compact_css(style);
-    let has_bg = normalized.contains("background-color:") || normalized.contains("background:#");
-    let has_shape = normalized.contains("border-radius:") || normalized.contains("padding:");
-    has_bg && has_shape
+fn is_zero_css_number(val: &str) -> bool {
+    let stripped = val.trim_end_matches('%');
+    !stripped.is_empty() && stripped.parse::<f32>().ok().is_some_and(|n| n == 0.0)
+}
+
+fn is_zero_css_length(val: &str) -> bool {
+    let stripped = val
+        .trim_end_matches("px")
+        .trim_end_matches("pt")
+        .trim_end_matches("em")
+        .trim_end_matches("rem")
+        .trim_end_matches('%');
+    !stripped.is_empty() && stripped.parse::<f32>().ok().is_some_and(|n| n == 0.0)
+}
+
+fn is_cta_button_style(style: &str, is_anchor: bool) -> bool {
+    let mut has_bg = false;
+    let mut has_full_border = false;
+    let mut has_border_radius = false;
+    let mut has_padding = false;
+    let mut has_inline_block = false;
+
+    for decl in style.split(';') {
+        let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = compact_css(raw_prop);
+        let stripped_raw = strip_important(raw_val);
+        let val = compact_css(stripped_raw);
+        match prop.as_str() {
+            "background-color" if !val.is_empty() && val != "transparent" && val != "none" => {
+                has_bg = true;
+            }
+            "background" if val.starts_with('#') || val.starts_with("rgb") => has_bg = true,
+            "border" if is_visible_border(stripped_raw) => has_full_border = true,
+            "border-radius" if !is_zero_css_shorthand(stripped_raw) => has_border_radius = true,
+            "padding" | "padding-left" | "padding-right" | "padding-top" | "padding-bottom"
+                if !is_zero_css_shorthand(stripped_raw) =>
+            {
+                has_padding = true;
+            }
+            "display" if val == "inline-block" => has_inline_block = true,
+            _ => {}
+        }
+    }
+
+    let has_shape = has_border_radius || has_padding;
+    (has_bg && has_shape)
+        || (has_full_border && has_shape)
+        || (is_anchor && has_inline_block && has_padding)
+}
+
+fn strip_important(raw_val: &str) -> &str {
+    let trimmed = raw_val.trim();
+    if trimmed.len() >= 10 && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case("!important") {
+        trimmed[..trimmed.len() - 10].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn is_zero_css_shorthand(raw_val: &str) -> bool {
+    let mut saw_token = false;
+    for token in raw_val.split_whitespace() {
+        saw_token = true;
+        if !is_zero_css_length(&token.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    saw_token
+}
+
+fn is_visible_border(raw_val: &str) -> bool {
+    let tokens: Vec<String> = raw_val
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.iter().any(|t| t == "none" || t == "hidden") {
+        return false;
+    }
+    !tokens.iter().all(|t| is_zero_css_length(t))
+        && !tokens.first().is_some_and(|t| is_zero_css_length(t))
 }
 
 fn compact_css(style: &str) -> String {

@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-140"
+type = "test"
+title = "Two Dark Themes: Dark (#17171C) and True Black (#000000) — Tests"
+description = "Each concrete palette draws its own canvas offscreen, text and status colors pass WCAG AA on every surface they sit on, System maps to the chosen dark style, and Original HTML gets the background of the active dark style."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+command = "cargo test -p noon --test token_parity_and_contrast && cargo test -p pim-ui --test painted_colors --test dark_styles"
+paths = [
+  "crates/noon/tests/token_parity_and_contrast.rs",
+  "crates/pim-ui/tests/painted_colors.rs",
+  "crates/pim-ui/tests/dark_styles.rs",
+]
+
+[[relations]]
+to = "ACT-140"
+type = "verifies"
+
+[[relations]]
+to = "API-140"
+type = "verifies"

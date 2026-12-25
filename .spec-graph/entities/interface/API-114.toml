@@ -1,0 +1,19 @@
+schema = 1
+id = "API-114"
+type = "interface"
+title = "Sign in with Microsoft Onboarding & Settings Views"
+description = "GPUI Sign in with Microsoft controls in crates/pim-ui/src/{account_setup.rs, account_settings.rs, mail_provider.rs} wired to TSK-033 MailUiBackend Microsoft OAuth APIs."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-ui/src/account_setup.rs",
+  "crates/pim-ui/src/account_settings.rs",
+  "crates/pim-ui/src/mail_provider.rs",
+]
+
+[[relations]]
+to = "REQ-114"
+type = "implements"

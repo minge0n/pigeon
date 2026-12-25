@@ -87,9 +87,10 @@ impl OnboardingWindow {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
         let title = self.setup.read(cx).title(cx);
-        let theme_icon = match ThemeMode::current(cx) {
-            ThemeMode::Dark => IconName::Sun,
-            ThemeMode::Light => IconName::Moon,
+        let theme_icon = if ThemeMode::current(cx).is_dark() {
+            IconName::Sun
+        } else {
+            IconName::Moon
         };
         toolbar("onboarding-toolbar", colors)
             .border_color(if title.is_some() {

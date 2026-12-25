@@ -25,6 +25,10 @@ pub const GOOGLE_OAUTH_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oaut
 pub const GOOGLE_OAUTH_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_OAUTH_USERINFO_ENDPOINT: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 pub const GOOGLE_MAIL_OAUTH_SCOPE: &str = "https://mail.google.com/";
+pub const GOOGLE_GMAIL_MODIFY_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+pub const GOOGLE_GMAIL_SEND_SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
+pub const GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE: &str =
+    "https://www.googleapis.com/auth/gmail.settings.basic";
 pub const GOOGLE_CALENDAR_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/calendar";
 pub const GOOGLE_CLIENT_ID_ENV: &str = "PIGEON_GOOGLE_CLIENT_ID";
 pub const GOOGLE_CLIENT_SECRET_ENV: &str = "PIGEON_GOOGLE_CLIENT_SECRET";
@@ -65,9 +69,11 @@ impl GoogleOAuthScopes {
     pub fn as_scope_param(self) -> &'static str {
         match self {
             Self::MailAndCalendar => {
-                "https://mail.google.com/ https://www.googleapis.com/auth/calendar openid email profile"
+                "https://mail.google.com/ https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.settings.basic https://www.googleapis.com/auth/calendar openid email profile"
             }
-            Self::MailOnly => "https://mail.google.com/ openid email profile",
+            Self::MailOnly => {
+                "https://mail.google.com/ https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.send https://www.googleapis.com/auth/gmail.settings.basic openid email profile"
+            }
             Self::CalendarOnly => "https://www.googleapis.com/auth/calendar openid email profile",
         }
     }
@@ -318,6 +324,7 @@ impl PendingLoopbackFlow {
             &code,
             &self.redirect_uri,
             &self.code_verifier,
+            self.scopes,
         )
         .await
     }
@@ -613,6 +620,8 @@ struct TokenEndpointSuccess {
     expires_in: Option<i64>,
     #[serde(default)]
     refresh_token: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -638,6 +647,7 @@ async fn exchange_authorization_code(
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
+    requested_scopes: GoogleOAuthScopes,
 ) -> Result<GoogleCalendarOAuthTokens, ConnectorError> {
     let body = {
         let mut form = form_urlencoded::Serializer::new(String::new());
@@ -654,6 +664,7 @@ async fn exchange_authorization_code(
     };
 
     let payload = post_token_form(http, &config.token_endpoint, body).await?;
+    validate_granted_scopes(requested_scopes, payload.scope.as_deref())?;
     let refresh_token = payload
         .refresh_token
         .filter(|value| !value.trim().is_empty())
@@ -670,6 +681,39 @@ async fn exchange_authorization_code(
         access_token: Zeroizing::new(payload.access_token),
         expires_at,
     })
+}
+
+pub fn validate_granted_scopes(
+    requested: GoogleOAuthScopes,
+    granted_scope_header: Option<&str>,
+) -> Result<(), ConnectorError> {
+    let Some(granted_raw) = granted_scope_header else {
+        return Ok(());
+    };
+    let has_scope = |target: &str| {
+        let normalized_target = target.trim_end_matches('/');
+        granted_raw
+            .split_whitespace()
+            .any(|scope| scope.trim_end_matches('/') == normalized_target)
+    };
+    let has_mail_scope = has_scope(GOOGLE_GMAIL_MODIFY_SCOPE) || has_scope(GOOGLE_MAIL_OAUTH_SCOPE);
+    let missing_mail = requested.includes_mail() && !has_mail_scope;
+    let missing_calendar = requested.includes_calendar() && !has_scope(GOOGLE_CALENDAR_OAUTH_SCOPE);
+    match (missing_mail, missing_calendar) {
+        (false, false) => Ok(()),
+        (true, true) => Err(ConnectorError::AuthRevoked(
+            "Google sign-in did not grant Gmail or Google Calendar access. Check both permissions and try again."
+                .to_string(),
+        )),
+        (true, false) => Err(ConnectorError::AuthRevoked(
+            "Google sign-in did not grant Gmail access. Check the Gmail permission and try again."
+                .to_string(),
+        )),
+        (false, true) => Err(ConnectorError::AuthRevoked(
+            "Google sign-in did not grant Google Calendar access. Check the Google Calendar permission and try again."
+                .to_string(),
+        )),
+    }
 }
 
 async fn refresh_access_token(

@@ -9,6 +9,9 @@ pub const CTX_ACCOUNT_SETUP: &str = "AccountSetup";
 pub const CTX_SETTINGS: &str = "SettingsRoot";
 pub const CTX_ALERT: &str = "AlertRoot";
 pub const CTX_COMPOSER: &str = "Composer";
+pub const CTX_COMPOSER_WINDOW: &str = "ComposerWindow";
+pub const CTX_EDITOR_WINDOW: &str = "EventEditorWindow";
+pub const CTX_VIEWER: &str = "EventViewer";
 pub const CTX_POPOVER: &str = "Popover";
 pub const CTX_SNOOZE_SCHEDULE: &str = "SnoozeSchedule";
 pub const CTX_EVENT_EDITOR: &str = "EventEditor";
@@ -20,15 +23,23 @@ pub const CTX_RECIPIENT_FIELD: &str = "RecipientField";
 pub const SINGLE_KEY_CONTEXT: &str =
     "PigeonRoot && !TextInput && !CommandPalette && !Composer && !Popover";
 
-const ANY_WINDOW_CONTEXT: &str = "PigeonRoot || OnboardingRoot || SettingsRoot || AlertRoot";
+const ANY_WINDOW_CONTEXT: &str = "PigeonRoot || OnboardingRoot || SettingsRoot || AlertRoot || \
+                                  ComposerWindow || EventEditorWindow || EventViewer";
+/// The main window, and the windows for one message, event or conversation.
+const MAILBOX_WINDOW_CONTEXT: &str =
+    "PigeonRoot || ComposerWindow || EventEditorWindow || EventViewer";
+const SETTINGS_KEY_CONTEXT: &str =
+    "PigeonRoot || ComposerWindow || EventEditorWindow || EventViewer || SettingsRoot";
 const WORKSPACE_OR_SETTINGS_CONTEXT: &str = "PigeonRoot || SettingsRoot";
 const PROVIDER_LIST_CONTEXT: &str = "AccountSetup && !TextInput";
+const EVENT_EDITOR_CONTROL_CONTEXT: &str = "EventEditor && !TextInput";
 const SETTINGS_TABS_CONTEXT: &str = "SettingsRoot && !TextInput";
 
 actions!(
     pigeon,
     [
         ComposeNew,
+        OpenInNewWindow,
         ToggleCommandPalette,
         OpenSettings,
         AddAccount,
@@ -95,6 +106,7 @@ actions!(
         SelectPrevItem,
         SelectNextItem,
         ConfirmItem,
+        SaveEvent,
         SendMessage,
     ]
 );
@@ -177,10 +189,11 @@ actions!(
 pub fn bind_keys(cx: &mut App) {
     let root = Some(CTX_ROOT);
     cx.bind_keys([
-        KeyBinding::new("cmd-n", ComposeNew, root),
-        KeyBinding::new("cmd-shift-n", CreateEvent, root),
+        KeyBinding::new("cmd-n", ComposeNew, Some(MAILBOX_WINDOW_CONTEXT)),
+        KeyBinding::new("cmd-shift-n", CreateEvent, Some(MAILBOX_WINDOW_CONTEXT)),
+        KeyBinding::new("cmd-o", OpenInNewWindow, root),
         KeyBinding::new("cmd-k", ToggleCommandPalette, root),
-        KeyBinding::new("cmd-,", OpenSettings, Some(WORKSPACE_OR_SETTINGS_CONTEXT)),
+        KeyBinding::new("cmd-,", OpenSettings, Some(SETTINGS_KEY_CONTEXT)),
         KeyBinding::new("cmd-1", SwitchToMail, root),
         KeyBinding::new("cmd-2", SwitchToCalendar, root),
         KeyBinding::new("cmd-\\", ToggleSidebar, root),
@@ -277,12 +290,16 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", ConfirmItem, Some(CTX_POPOVER)),
         KeyBinding::new("enter", ConfirmItem, Some(CTX_ALERT)),
+        KeyBinding::new("enter", ConfirmItem, Some(CTX_VIEWER)),
+        KeyBinding::new("cmd-backspace", MoveToTrash, Some(CTX_VIEWER)),
         KeyBinding::new("left", SnoozePrevDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("right", SnoozeNextDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("tab", NextControl, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("shift-tab", PrevControl, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("cmd-enter", SendMessage, Some(CTX_COMPOSER)),
-        KeyBinding::new("cmd-enter", ConfirmItem, Some(CTX_EVENT_EDITOR)),
+        KeyBinding::new("cmd-enter", SaveEvent, Some(CTX_EVENT_EDITOR)),
+        KeyBinding::new("tab", NextControl, Some(EVENT_EDITOR_CONTROL_CONTEXT)),
+        KeyBinding::new("shift-tab", PrevControl, Some(EVENT_EDITOR_CONTROL_CONTEXT)),
     ]);
 
     let choice = Some(PROVIDER_LIST_CONTEXT);
@@ -431,6 +448,8 @@ pub fn app_menus() -> Vec<Menu> {
         Menu::new("File").items([
             MenuItem::action("New Message", ComposeNew),
             MenuItem::action("New Event", CreateEvent),
+            MenuItem::action("Open in New Window", OpenInNewWindow),
+            MenuItem::separator(),
             MenuItem::action("Add Account…", AddAccount),
             MenuItem::separator(),
             MenuItem::action("Sync All Accounts", SyncNow),

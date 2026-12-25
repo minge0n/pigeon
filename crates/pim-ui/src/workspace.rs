@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,46 +12,53 @@ use noon::{
 };
 use pim_core::markdown_mime::ComposeMode;
 use pim_core::model::{
-    Account, AccountId, Collection, DirtyEvent, InboxFilterMode, MessageId, SyncProgress,
-    SyncState, SystemRole, ThreadSummary,
+    Account, AccountId, Collection, DirtyEvent, InboxFilterMode, MessageId, ProviderKind,
+    SyncProgress, SyncState, SystemRole, ThreadId, ThreadSummary,
 };
 use pim_store::MailboxFolderCounts;
 
 use crate::LaunchOptions;
 use crate::account_settings::needs_google;
 use crate::actions::*;
-use crate::bridge::{ComposerDraftPayload, MailUiBackend, SendQueuedReceipt, UndoReceipt};
+use crate::bridge::{
+    ComposerDraftPayload, MailUiBackend, OAuthProviderKind, SendQueuedReceipt, UndoReceipt,
+};
 use crate::calendar::CalendarState;
-use crate::calendar_change::ScopePrompt;
-use crate::calendar_editor::EventEditor;
+use crate::calendar_change::ScopeQuestion;
+use crate::calendar_day_list::DayEvents;
 use crate::calendar_menu::EventMenu;
 use crate::calendar_series::{CalendarUndoReceipt, calendar_error_message};
-use crate::composer::{ComposeRequest, Composer, ComposerEvent};
+use crate::composer::{ComposeRequest, ComposerEvent};
+use crate::composer_window::open_composer_window;
+use crate::event_popover::EventPopover;
 use crate::folder_actions::ConfirmPrompt;
 use crate::folder_picker::FolderPicker;
 use crate::lifecycle::follow_activation;
+use crate::mail_settings::apply_recent_body_count;
 use crate::notifications::NotificationTarget;
 use crate::outbox_status::{OUTBOX_STRIP_HEIGHT, OutboxWatch};
 use crate::palette::{CommandPalette, PaletteEvent};
-use crate::preferences::{PreferenceStore, Preferences};
+use crate::preferences::{MessageView, PreferenceStore, Preferences};
 use crate::reader::ReaderState;
+use crate::secondary_windows::follow_mailbox;
 use crate::settings::SettingsTab;
+use crate::signatures;
 use crate::snooze_schedule::SnoozeSchedule;
 use crate::sync_problem::plain_problem;
 use crate::theme::toggle_appearance;
 use crate::thread_list::{MailFolder, MailState, ThreadListDensity};
 use crate::updater_ui::UpdaterController;
-use crate::webview::{MailtoTarget, WebViewBridgeEvent, WindowWebViewRegistry};
+use crate::webview::{WebViewBridgeEvent, WindowWebViewRegistry};
 use crate::windows::{
     AccountChange, SavedWindowBounds, is_background_qa, open_onboarding_replacing,
-    show_account_editor, show_add_account, show_google_reconnect, show_settings,
-    take_waiting_commands,
+    show_account_editor, show_add_account, show_google_reconnect, show_microsoft_reconnect,
+    show_settings, take_waiting_commands,
 };
 use crate::workspace_menu::WorkspaceMenu;
 
 pub const SIDEBAR_WIDTH: f32 = 240.0;
 pub const MY_DAY_WIDTH: f32 = 300.0;
-pub const TOAST_BOTTOM_OFFSET: f32 = 24.0;
+pub const TOAST_BOTTOM_OFFSET: f32 = 16.0;
 /// Lifts the toasts above the bulk action bar, which docks at the same edge.
 const SELECTION_BAR_CLEARANCE: f32 = 52.0;
 const TOAST_TTL: Duration = Duration::from_secs(6);
@@ -111,10 +118,11 @@ pub(crate) enum Overlay {
     Confirm(ConfirmPrompt),
     Snooze(crate::snooze::SnoozePickerState),
     SnoozeSchedule(Entity<SnoozeSchedule>),
-    EventEditor(Entity<EventEditor>),
     Menu(WorkspaceMenu),
-    RecurrenceScope(Box<ScopePrompt>),
+    RecurrenceScope(ScopeQuestion),
+    Event(EventPopover),
     EventMenu(EventMenu),
+    DayEvents(DayEvents),
 }
 
 pub enum UndoEntry {
@@ -132,13 +140,21 @@ pub enum UndoEntry {
     },
 }
 
+/// How the user signs in again to an account that a server no longer lets in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInRenewal {
+    Password,
+    Google,
+    Microsoft,
+}
+
 /// An account that a server no longer lets in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RefusedSignIn {
     account_id: AccountId,
     email: String,
     reason: String,
-    needs_google: bool,
+    renewal: SignInRenewal,
 }
 
 pub struct ToastEntry {
@@ -148,8 +164,11 @@ pub struct ToastEntry {
     pub undoable: bool,
 }
 
+/// The main window. With `viewed_thread` it is only the reader of that conversation, which
+/// [`crate::thread_viewer::ThreadViewerWindow`] puts in a window of its own.
 pub struct PigeonWorkspace {
     pub(crate) backend: Arc<dyn MailUiBackend>,
+    pub(crate) viewed_thread: Option<ThreadId>,
     pub(crate) root_focus: FocusHandle,
     pub(crate) mail_focus: FocusHandle,
     pub(crate) calendar_focus: FocusHandle,
@@ -161,6 +180,7 @@ pub struct PigeonWorkspace {
     pub(crate) my_day: PanelState,
     pub(crate) density: ThreadListDensity,
     preferred_inbox_filter: InboxFilterMode,
+    reading_choices: ReadingChoices,
     pub(crate) accounts: Vec<Account>,
     pub(crate) mail_accounts: Vec<Account>,
     pub(crate) collections: Vec<Collection>,
@@ -172,18 +192,33 @@ pub struct PigeonWorkspace {
     pub(crate) reader: ReaderState,
     pub(crate) calendar: CalendarState,
     pub(crate) overlay: Option<Overlay>,
-    pub(crate) composer: Option<Entity<Composer>>,
     pub(crate) toasts: Vec<ToastEntry>,
     pub(crate) undo_stack: Vec<UndoEntry>,
     next_toast_id: u64,
     is_leaving: bool,
-    /// Messages from `mailto:` links that wait for the composer.
-    pub(crate) pending_messages: VecDeque<MailtoTarget>,
     pub(crate) outbox: OutboxWatch,
     unsaved_bounds: Option<SavedWindowBounds>,
     bounds_save: Task<()>,
     pub(crate) subscriptions: Vec<Subscription>,
     _background_tasks: Vec<Task<()>>,
+}
+
+/// The choices in Settings that change how the open conversation looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadingChoices {
+    message_view: MessageView,
+    always_loads_images: bool,
+    strips_link_tracking: bool,
+}
+
+impl ReadingChoices {
+    fn of(preferences: &Preferences) -> Self {
+        Self {
+            message_view: preferences.message_view,
+            always_loads_images: preferences.always_load_remote_images,
+            strips_link_tracking: preferences.strip_link_tracking,
+        }
+    }
 }
 
 fn is_refusal(event: &DirtyEvent) -> bool {
@@ -208,36 +243,76 @@ impl PigeonWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let preferences = Preferences::get(cx);
-        let mail = MailState::new(preferences.inbox_filter, window, cx);
+        signatures::prepare(backend.as_ref(), cx);
+        apply_recent_body_count(backend.as_ref(), cx);
         let mode = if backend.mail_accounts().is_empty() {
             WorkspaceMode::Calendar
         } else {
             options.initial_mode
         };
-        let calendar = CalendarState::new(backend.as_ref());
-        let subscriptions = vec![
-            cx.observe_window_bounds(window, Self::on_window_bounds_change),
-            cx.subscribe_in(&mail.search_input, window, Self::on_search_input_event),
-            cx.observe_global_in::<PreferenceStore>(window, Self::on_preferences_change),
-            cx.on_app_quit(|this, cx| {
-                this.save_window_bounds(cx);
-                if let Some(composer) = &this.composer
-                    && let Err(err) = composer.read(cx).save_draft(cx)
-                {
-                    tracing::warn!(error = %err, "failed saving the open draft on quit");
-                }
-                std::future::ready(())
-            }),
-        ];
         window.on_window_should_close(cx, |_, cx| {
             cx.hide();
             false
         });
-        follow_activation(window, cx);
+        let mut workspace = Self::with_state(backend, mode, None, window, cx);
+        workspace.my_day.open |= options.open_my_day;
+        workspace.subscriptions.extend([
+            cx.observe_window_bounds(window, Self::on_window_bounds_change),
+            cx.on_app_quit(|this, cx| {
+                this.save_window_bounds(cx);
+                std::future::ready(())
+            }),
+        ]);
+        workspace.reload_snapshot(cx);
+        workspace.spawn_background_tasks(window, cx);
+        cx.defer_in(window, move |this, window, cx| {
+            this.apply_launch_options(&options, window, cx)
+        });
+        workspace
+    }
 
-        let mut workspace = Self {
+    /// The reader of one conversation, for a window of its own.
+    pub(crate) fn new_viewer(
+        backend: Arc<dyn MailUiBackend>,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mode = WorkspaceMode::Mail;
+        let mut viewer = Self::with_state(backend, mode, Some(thread_id), window, cx);
+        viewer.reload_snapshot(cx);
+        viewer.note_reading(cx);
+        let mailbox = follow_mailbox(
+            viewer.backend.subscribe_dirty(),
+            window,
+            cx,
+            |this, _, cx| {
+                this.reload_snapshot(cx);
+                cx.notify();
+            },
+        );
+        viewer._background_tasks.push(mailbox);
+        viewer
+    }
+
+    fn with_state(
+        backend: Arc<dyn MailUiBackend>,
+        mode: WorkspaceMode,
+        viewed_thread: Option<ThreadId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let preferences = Preferences::get(cx);
+        let mail = MailState::new(preferences.inbox_filter, window, cx);
+        let calendar = CalendarState::new(backend.as_ref(), &preferences);
+        let subscriptions = vec![
+            cx.subscribe_in(&mail.search_input, window, Self::on_search_input_event),
+            cx.observe_global_in::<PreferenceStore>(window, Self::on_preferences_change),
+        ];
+        follow_activation(window, cx);
+        Self {
             backend,
+            viewed_thread,
             root_focus: cx.focus_handle(),
             mail_focus: cx.focus_handle(),
             calendar_focus: cx.focus_handle(),
@@ -246,9 +321,10 @@ impl PigeonWorkspace {
             mode,
             mode_generation: 0,
             sidebar: PanelState::new(preferences.sidebar_open),
-            my_day: PanelState::new(preferences.my_day_open || options.open_my_day),
+            my_day: PanelState::new(preferences.my_day_open),
             density: preferences.density,
             preferred_inbox_filter: preferences.inbox_filter,
+            reading_choices: ReadingChoices::of(&preferences),
             accounts: Vec::new(),
             mail_accounts: Vec::new(),
             collections: Vec::new(),
@@ -260,24 +336,16 @@ impl PigeonWorkspace {
             reader: ReaderState::default(),
             calendar,
             overlay: None,
-            composer: None,
             toasts: Vec::new(),
             undo_stack: Vec::new(),
             next_toast_id: 0,
             is_leaving: false,
-            pending_messages: VecDeque::new(),
             outbox: OutboxWatch::default(),
             unsaved_bounds: None,
             bounds_save: Task::ready(()),
             subscriptions,
             _background_tasks: Vec::new(),
-        };
-        workspace.reload_snapshot(cx);
-        workspace.spawn_background_tasks(window, cx);
-        cx.defer_in(window, move |this, window, cx| {
-            this.apply_launch_options(&options, window, cx)
-        });
-        workspace
+        }
     }
 
     fn apply_launch_options(
@@ -297,7 +365,7 @@ impl PigeonWorkspace {
             self.push_toast("Marked done", ToastTone::Default, true, cx);
         }
         if options.open_composer {
-            self.open_composer(ComposeRequest::New, window, cx);
+            self.open_composer(ComposeRequest::New, cx);
         }
         if options.open_palette {
             self.open_palette(window, cx);
@@ -373,13 +441,13 @@ impl PigeonWorkspace {
         });
 
         if let Some(events) = WindowWebViewRegistry::bridge_receiver(cx) {
-            let web_view_task = cx.spawn_in(window, async move |this, cx| {
+            let web_view_task = cx.spawn(async move |this, cx| {
                 while let Ok(event) = events.recv().await {
                     let WebViewBridgeEvent::OpenMailto(target) = event else {
                         continue;
                     };
-                    let opened = this.update_in(cx, |this, window, cx| {
-                        this.open_composer(ComposeRequest::Mailto(target), window, cx)
+                    let opened = this.update(cx, |this, cx| {
+                        this.open_composer(ComposeRequest::Mailto(target), cx)
                     });
                     if opened.is_err() {
                         break;
@@ -395,7 +463,7 @@ impl PigeonWorkspace {
         self._background_tasks.push(flush_task);
     }
 
-    fn return_to_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn return_to_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_leaving {
             return;
         }
@@ -444,6 +512,29 @@ impl PigeonWorkspace {
             self.preferred_inbox_filter = preferences.inbox_filter;
             self.set_inbox_filter(preferences.inbox_filter, window, cx);
         }
+        let calendar = &self.calendar;
+        if preferences.work_schedule != calendar.work_schedule
+            || preferences.week_start != calendar.week_start
+        {
+            self.refresh_calendar(cx);
+            cx.notify();
+        }
+        self.follow_reading_choices(&preferences, cx);
+    }
+
+    /// Shows the open conversation the way it was just chosen in Settings.
+    fn follow_reading_choices(&mut self, preferences: &Preferences, cx: &mut Context<Self>) {
+        let choices = ReadingChoices::of(preferences);
+        let previous = std::mem::replace(&mut self.reading_choices, choices);
+        if choices == previous {
+            return;
+        }
+        if choices.message_view != previous.message_view {
+            self.reader.html_view = choices.message_view == MessageView::OriginalHtml;
+            self.load_original(cx);
+        }
+        self.load_reader_images(cx);
+        cx.notify();
     }
 
     pub(crate) fn on_account_change(
@@ -457,6 +548,7 @@ impl PigeonWorkspace {
             AccountChange::Updated(account) => format!("Updated {}", account.primary_email),
             AccountChange::Removed(account) => format!("Removed {}", account.primary_email),
         };
+        apply_recent_body_count(self.backend.as_ref(), cx);
         self.reload_snapshot(cx);
         if self.has_accounts() {
             self.push_toast(message, ToastTone::Success, false, cx);
@@ -480,10 +572,17 @@ impl PigeonWorkspace {
             self.mail.account_filter = None;
         }
         self.collections = self.backend.collections(None);
+        if self.viewed_thread.is_some() {
+            self.reload_threads(cx);
+            return;
+        }
         self.folder_counts = self.backend.folder_counts();
         self.refresh_sync_state();
         self.reload_threads(cx);
         self.refresh_calendar(cx);
+        if let Some(Overlay::Event(popover)) = &self.overlay {
+            popover.refresh(cx);
+        }
     }
 
     fn refresh_sync_state(&mut self) {
@@ -507,11 +606,21 @@ impl PigeonWorkspace {
         {
             return Some(known);
         }
+        let is_microsoft = account.provider == ProviderKind::MicrosoftGraph
+            || self.backend.account_oauth_provider(account.id)
+                == Some(OAuthProviderKind::Microsoft);
+        let renewal = if is_microsoft {
+            SignInRenewal::Microsoft
+        } else if needs_google(self.backend.account_services(account.id), reason) {
+            SignInRenewal::Google
+        } else {
+            SignInRenewal::Password
+        };
         Some(RefusedSignIn {
             account_id: account.id,
             email: account.primary_email.clone(),
             reason: reason.clone(),
-            needs_google: needs_google(self.backend.account_services(account.id), reason),
+            renewal,
         })
     }
 
@@ -547,10 +656,6 @@ impl PigeonWorkspace {
         &self.reader
     }
 
-    pub fn composer(&self) -> Option<&Entity<Composer>> {
-        self.composer.as_ref()
-    }
-
     pub fn palette(&self) -> Option<&Entity<CommandPalette>> {
         match &self.overlay {
             Some(Overlay::Palette(palette)) => Some(palette),
@@ -571,21 +676,17 @@ impl PigeonWorkspace {
         match &self.overlay {
             Some(Overlay::Palette(palette)) => return palette.focus_handle(cx),
             Some(Overlay::FolderPicker(picker)) => return picker.focus_handle(cx),
-            Some(Overlay::EventEditor(editor)) => return editor.focus_handle(cx),
+            Some(Overlay::RecurrenceScope(question)) => return question.picker.focus_handle(cx),
             Some(Overlay::SnoozeSchedule(schedule)) => return schedule.focus_handle(cx),
             Some(
                 Overlay::Snooze(_)
                 | Overlay::Menu(_)
-                | Overlay::RecurrenceScope(_)
+                | Overlay::Event(_)
                 | Overlay::Confirm(_)
-                | Overlay::EventMenu(_),
+                | Overlay::EventMenu(_)
+                | Overlay::DayEvents(_),
             ) => return self.popover_focus.clone(),
             None => {}
-        }
-        if let Some(composer) = &self.composer
-            && (self.mode == WorkspaceMode::Mail || composer.read(cx).is_modal())
-        {
-            return composer.focus_handle(cx);
         }
         if !self.has_accounts() {
             return self.root_focus.clone();
@@ -613,16 +714,7 @@ impl PigeonWorkspace {
     }
 
     fn focus_is_behind_overlay(&self, window: &Window, cx: &App) -> bool {
-        match self.overlay {
-            Some(_) => !self.overlay_focus.contains_focused(window, cx),
-            None => {
-                let shows_modal_composer = self
-                    .composer
-                    .as_ref()
-                    .is_some_and(|composer| composer.read(cx).is_modal());
-                shows_modal_composer && !self.overlay_focus.contains_focused(window, cx)
-            }
-        }
+        self.overlay.is_some() && !self.overlay_focus.contains_focused(window, cx)
     }
 
     pub(crate) fn set_mode(
@@ -638,9 +730,7 @@ impl PigeonWorkspace {
                 self.refresh_calendar(cx);
             }
         }
-        self.close_overlay_silently();
-        self.focus_primary(window, cx);
-        cx.notify();
+        self.close_overlay(window, cx);
     }
 
     /// Opens what a notification was about. When that is gone, the app only comes forward.
@@ -684,13 +774,9 @@ impl PigeonWorkspace {
         self.reveal_thread(thread.id, cx);
     }
 
-    fn close_overlay_silently(&mut self) {
-        self.overlay = None;
-        self.calendar.pending_preview = None;
-    }
-
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_overlay_silently();
+        self.calendar.pending_preview = None;
+        self.overlay = None;
         self.focus_primary(window, cx);
         cx.notify();
     }
@@ -721,12 +807,7 @@ impl PigeonWorkspace {
         }
     }
 
-    pub(crate) fn open_composer(
-        &mut self,
-        request: ComposeRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_composer(&mut self, request: ComposeRequest, cx: &mut Context<Self>) {
         if self.mail_accounts.is_empty() {
             self.push_toast(
                 "Connect a mail account in Settings to send email",
@@ -736,83 +817,38 @@ impl PigeonWorkspace {
             );
             return;
         }
-        if !self.close_open_composer(window, cx) {
-            return;
-        }
-        let backend = self.backend.clone();
-        let accounts = self.mail_accounts.clone();
-        let Some(composer) = Composer::open(backend, accounts, request, window, cx) else {
-            return;
-        };
-        let subscription = cx.subscribe_in(&composer, window, Self::on_composer_event);
-        self.subscriptions.push(subscription);
-        self.overlay = None;
-        self.composer = Some(composer);
-        self.focus_primary(window, cx);
-        cx.notify();
+        open_composer_window(self.backend.clone(), request, cx);
     }
 
-    fn close_open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(composer) = self.composer.clone() else {
-            return true;
-        };
-        let closed = composer.update(cx, |composer, cx| composer.close(window, cx));
-        if closed {
-            self.composer = None;
-        }
-        closed
-    }
-
-    fn on_composer_event(
-        &mut self,
-        composer: &Entity<Composer>,
-        event: &ComposerEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.composer.as_ref() == Some(composer) {
-            self.composer = None;
-        }
-        match event {
+    /// Reports what became of a message, once its composer has closed.
+    pub(crate) fn on_message_finished(&mut self, outcome: ComposerEvent, cx: &mut Context<Self>) {
+        match outcome {
             ComposerEvent::Closed { draft_saved } => {
-                self.focus_primary(window, cx);
-                if *draft_saved {
+                if draft_saved {
                     self.push_toast("Draft saved", ToastTone::Default, false, cx);
-                    self.reload_snapshot(cx);
                 }
             }
             ComposerEvent::Discarded(draft) => {
-                self.focus_primary(window, cx);
                 if let Some(draft) = draft {
-                    self.undo_stack
-                        .push(UndoEntry::DiscardedDraft(draft.clone()));
+                    self.undo_stack.push(UndoEntry::DiscardedDraft(draft));
                     self.push_toast("Draft discarded", ToastTone::Default, true, cx);
                 }
-                self.reload_snapshot(cx);
             }
-            ComposerEvent::Sent(receipt) => {
-                self.focus_primary(window, cx);
-                match receipt.hold_duration_secs {
-                    0 => self.push_toast("Sending message", ToastTone::Default, false, cx),
-                    seconds => {
-                        self.undo_stack
-                            .push(UndoEntry::Send(receipt.as_ref().clone()));
-                        let message = format!("Sending in {seconds}s");
-                        self.push_toast_for(
-                            Duration::from_secs(u64::from(seconds)),
-                            message,
-                            ToastTone::Default,
-                            true,
-                            cx,
-                        );
-                    }
+            ComposerEvent::Sent(receipt) => match receipt.hold_duration_secs {
+                0 => self.push_toast("Sending message", ToastTone::Default, false, cx),
+                seconds => {
+                    self.undo_stack.push(UndoEntry::Send(*receipt));
+                    self.push_toast_for(
+                        Duration::from_secs(u64::from(seconds)),
+                        format!("Sending in {seconds}s"),
+                        ToastTone::Default,
+                        true,
+                        cx,
+                    );
                 }
-                self.reload_snapshot(cx);
-            }
+            },
         }
-        if self.composer.is_none() {
-            self.compose_next_external(window, cx);
-        }
+        self.reload_snapshot(cx);
         cx.notify();
     }
 
@@ -861,12 +897,12 @@ impl PigeonWorkspace {
         self.push_toast(label, ToastTone::Default, true, cx);
     }
 
-    fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn undo_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.undo_stack.pop() else {
             self.push_toast("Nothing to undo", ToastTone::Default, false, cx);
             return;
         };
-        self.mail.completing.clear();
+        self.mail.exits.clear();
         let outcome = match entry {
             UndoEntry::Mutation(receipt) => self
                 .backend
@@ -886,12 +922,13 @@ impl PigeonWorkspace {
                     .map_err(|err| err.to_string())
             }
             UndoEntry::DiscardedDraft(draft) => {
-                self.restore_draft(draft, window, cx);
+                self.open_composer(ComposeRequest::Restore(draft), cx);
                 Ok("Draft restored".to_string())
             }
             UndoEntry::Send(receipt) => match self.backend.cancel_undo_send(receipt.mutation_id) {
                 Ok(true) => {
-                    self.restore_draft(Box::new(receipt.draft), window, cx);
+                    let draft = Box::new(receipt.draft);
+                    self.open_composer(ComposeRequest::Restore(draft), cx);
                     Ok("Send cancelled".to_string())
                 }
                 Ok(false) => Ok("Too late to cancel, message already sent".to_string()),
@@ -911,19 +948,6 @@ impl PigeonWorkspace {
         }
         self.reload_snapshot(cx);
         self.ensure_valid_focus(window, cx);
-    }
-
-    /// Replies are written below their conversation, which only the Mail view shows.
-    fn restore_draft(
-        &mut self,
-        draft: Box<ComposerDraftPayload>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if draft.mode != ComposeMode::New {
-            self.set_mode(WorkspaceMode::Mail, window, cx);
-        }
-        self.open_composer(ComposeRequest::Restore(draft), window, cx);
     }
 
     fn on_check_for_updates(
@@ -955,27 +979,8 @@ impl PigeonWorkspace {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.overlay {
-            Some(Overlay::EventEditor(editor)) => {
-                let editor = editor.clone();
-                if !editor.update(cx, |editor, cx| editor.close_popover(cx)) {
-                    self.close_overlay(window, cx);
-                }
-                return;
-            }
-            Some(Overlay::RecurrenceScope(_)) => {
-                self.cancel_scope_prompt(window, cx);
-                return;
-            }
-            Some(_) => {
-                self.close_overlay(window, cx);
-                return;
-            }
-            None => {}
-        }
-        if self.composer.is_some() {
-            self.close_open_composer(window, cx);
-            self.focus_primary(window, cx);
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
             return;
         }
         if self.calendar.cancel_drag() || self.calendar.clear_selected() {
@@ -1002,9 +1007,14 @@ impl PigeonWorkspace {
         root: gpui::Stateful<gpui::Div>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        root.on_action(cx.listener(|this, _: &ComposeNew, window, cx| {
-            this.open_composer(ComposeRequest::New, window, cx)
-        }))
+        root.on_action(
+            cx.listener(|this, _: &ComposeNew, _, cx| this.open_composer(ComposeRequest::New, cx)),
+        )
+        .on_action(
+            cx.listener(|this, _: &OpenInNewWindow, window, cx| {
+                this.open_in_new_window(window, cx)
+            }),
+        )
         .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
             if this.is_palette_open() {
                 this.close_overlay(window, cx);
@@ -1063,20 +1073,16 @@ impl PigeonWorkspace {
     }
 
     /// Message commands only exist while a thread can receive them. macOS then dims the Message
-    /// menu, and its key equivalents cannot reach a thread behind a composer or a modal.
-    fn register_message_actions(
+    /// menu, and its key equivalents cannot reach a thread behind a modal.
+    pub(crate) fn register_message_actions(
         &self,
         root: gpui::Stateful<gpui::Div>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let is_writing = self
-            .composer
-            .as_ref()
-            .is_some_and(|composer| composer.read(cx).contains_focus(window, cx))
-            || self.mail.search_input.focus_handle(cx).is_focused(window);
+        let is_searching = self.mail.search_input.focus_handle(cx).is_focused(window);
         let is_covered = !matches!(self.overlay, None | Some(Overlay::Palette(_)));
-        if self.mode != WorkspaceMode::Mail || is_writing || is_covered {
+        if self.mode != WorkspaceMode::Mail || is_searching || is_covered {
             return root;
         }
 
@@ -1113,37 +1119,25 @@ impl PigeonWorkspace {
         let root = message_action!(root, ExportMessage, Self::export_focused_message);
         let root = message_action!(root, QuickLookAttachment, Self::quick_look);
         let root = message_action!(root, ToggleOriginalHtml, Self::toggle_html_view);
-        let root = message_action!(root, ReplyThread, |this, window, cx| this.open_reply(
-            ComposeMode::Reply,
-            window,
-            cx
-        ));
-        let root = message_action!(root, ReplyAllThread, |this, window, cx| this.open_reply(
-            ComposeMode::ReplyAll,
-            window,
-            cx
-        ));
-        message_action!(root, ForwardThread, |this, window, cx| this.open_reply(
-            ComposeMode::Forward,
-            window,
-            cx
-        ))
+        let root = message_action!(root, ReplyThread, |this, _, cx| {
+            this.open_reply(ComposeMode::Reply, cx)
+        });
+        let root = message_action!(root, ReplyAllThread, |this, _, cx| {
+            this.open_reply(ComposeMode::ReplyAll, cx)
+        });
+        message_action!(root, ForwardThread, |this, _, cx| {
+            this.open_reply(ComposeMode::Forward, cx)
+        })
     }
 
-    pub(crate) fn open_reply(
-        &mut self,
-        mode: ComposeMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_reply_to(None, mode, window, cx);
+    pub(crate) fn open_reply(&mut self, mode: ComposeMode, cx: &mut Context<Self>) {
+        self.open_reply_to(None, mode, cx);
     }
 
     pub(crate) fn open_reply_to(
         &mut self,
         message_id: Option<MessageId>,
         mode: ComposeMode,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.mode != WorkspaceMode::Mail {
@@ -1158,27 +1152,49 @@ impl PigeonWorkspace {
                 thread: Box::new(detail),
                 message_id,
             },
-            window,
             cx,
         );
+    }
+
+    /// Opens what the user is looking at in a window of its own: the event whose details are
+    /// open, the selected event, or the open conversation.
+    fn open_in_new_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Event(_))) {
+            self.view_popover_event(window, cx);
+            return;
+        }
+        match self.mode {
+            WorkspaceMode::Mail => {
+                if let Some(thread_id) = self.mail.selected {
+                    self.view_thread(thread_id, cx);
+                }
+            }
+            WorkspaceMode::Calendar => {
+                if let Some(event) = self.calendar.selected_event().cloned() {
+                    self.view_event(event, cx);
+                }
+            }
+        }
     }
 
     fn render_sign_in_alert(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let refused = self.refused_sign_in.as_ref()?;
         let account_id = refused.account_id;
-        let button = if refused.needs_google {
-            Button::primary("reconnect-google", "Reconnect Google…").on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    show_google_reconnect(this.backend.clone(), account_id, cx)
-                },
-            ))
-        } else {
-            Button::primary("update-password", "Update Password…").on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    show_account_editor(this.backend.clone(), account_id, cx)
-                },
-            ))
+        let (id, label) = match refused.renewal {
+            SignInRenewal::Password => ("update-password", "Update Password…"),
+            SignInRenewal::Google => ("reconnect-google", "Reconnect Google…"),
+            SignInRenewal::Microsoft => ("reconnect-microsoft", "Reconnect Microsoft…"),
         };
+        let renewal = refused.renewal;
+        let button =
+            Button::primary(id, label).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let backend = this.backend.clone();
+                match renewal {
+                    SignInRenewal::Password => show_account_editor(backend, account_id, cx),
+                    SignInRenewal::Google => show_google_reconnect(backend, account_id, cx),
+                    SignInRenewal::Microsoft => show_microsoft_reconnect(backend, account_id, cx),
+                }
+            }));
         let alert = Alert::new(AlertTone::Warn)
             .title(format!("Sign in to {} again", refused.email))
             .description(format!(
@@ -1202,7 +1218,7 @@ impl PigeonWorkspace {
         )
     }
 
-    fn render_toasts(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_toasts(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut alert_height = 0.0;
         if self.refused_sign_in.is_some() {
             alert_height += SIGN_IN_ALERT_HEIGHT;
@@ -1332,16 +1348,11 @@ impl PigeonWorkspace {
     fn render_modal(
         &self,
         id: &'static str,
-        dismissible: bool,
         content: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         noon::ModalOverlay::new(id)
-            .when(dismissible, |overlay| {
-                overlay.on_dismiss(cx.listener(|this, click, window, cx| {
-                    this.dismiss_from_outside(click, window, cx)
-                }))
-            })
+            .on_dismiss(cx.listener(|this, _: &ClickEvent, window, cx| this.dismiss(window, cx)))
             .child(
                 div()
                     .track_focus(&self.overlay_focus)
@@ -1352,56 +1363,34 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    fn dismiss_from_outside(
-        &mut self,
-        click: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(Overlay::EventEditor(editor)) = &self.overlay
-            && editor.read(cx).click_closed_popover(click)
-        {
-            return;
-        }
-        self.dismiss(window, cx);
-    }
-
-    fn render_overlay(
+    pub(crate) fn render_overlay(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         match &self.overlay {
             Some(Overlay::Palette(palette)) => {
-                Some(self.render_modal("palette-overlay", true, palette.clone(), cx))
+                Some(self.render_modal("palette-overlay", palette.clone(), cx))
             }
             Some(Overlay::FolderPicker(picker)) => {
-                Some(self.render_modal("folder-picker-overlay", true, picker.clone(), cx))
+                Some(self.render_modal("folder-picker-overlay", picker.clone(), cx))
             }
             Some(Overlay::Confirm(prompt)) => {
                 let prompt = self.render_confirmation(prompt, cx);
-                Some(self.render_modal("confirm-overlay", true, prompt, cx))
+                Some(self.render_modal("confirm-overlay", prompt, cx))
             }
-            Some(Overlay::EventEditor(editor)) => {
-                Some(self.render_modal("event-editor-overlay", true, editor.clone(), cx))
+            Some(Overlay::RecurrenceScope(question)) => {
+                Some(self.render_modal("recurrence-scope-overlay", question.picker.clone(), cx))
             }
-            Some(Overlay::RecurrenceScope(prompt)) => {
-                let prompt = self.render_scope_prompt(prompt, cx);
-                Some(self.render_modal("recurrence-scope-overlay", true, prompt, cx))
-            }
+            Some(Overlay::Event(popover)) => Some(self.render_event_popover(popover, cx)),
             Some(Overlay::EventMenu(menu)) => Some(self.render_event_menu(menu, cx)),
+            Some(Overlay::DayEvents(list)) => Some(self.render_day_events(list, cx)),
             Some(Overlay::Snooze(_)) => Some(self.render_snooze_picker(window, cx)),
             Some(Overlay::SnoozeSchedule(schedule)) => {
-                Some(self.render_modal("snooze-schedule-overlay", true, schedule.clone(), cx))
+                Some(self.render_modal("snooze-schedule-overlay", schedule.clone(), cx))
             }
             Some(Overlay::Menu(_)) => self.render_menu_overlay(cx),
-            None => {
-                let composer = self
-                    .composer
-                    .clone()
-                    .filter(|composer| composer.read(cx).is_modal())?;
-                Some(self.render_modal("composer-overlay", false, composer, cx))
-            }
+            None => None,
         }
     }
 }
@@ -1414,11 +1403,13 @@ impl Focusable for PigeonWorkspace {
 
 impl Render for PigeonWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.viewed_thread.is_some() {
+            return self.render_viewer(window, cx).into_any_element();
+        }
         let colors = cx.noon().colors;
         let body = self.has_accounts().then(|| self.render_main(window, cx));
         let overlay = self.render_overlay(window, cx);
         let toasts = self.render_toasts(cx);
-
         if !self.root_focus.contains_focused(window, cx) {
             cx.defer_in(window, |this, window, cx| {
                 this.ensure_valid_focus(window, cx)
@@ -1438,5 +1429,6 @@ impl Render for PigeonWorkspace {
             .child(toasts);
         let root = self.register_actions(root, cx);
         self.register_message_actions(root, window, cx)
+            .into_any_element()
     }
 }

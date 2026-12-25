@@ -1,0 +1,39 @@
+
+running 4 tests
+test gmail_api_live_imap_idle_push_wakeup_triggers_rest_history_without_polling ... ok
+test microsoft_graph_live_imap_idle_push_wakeup_and_shared_rotated_refresh_token ... ok
+test gmail_api_imap_idle_rejection_and_tcp_refusal_silently_fall_back_to_rest_polling ... ok
+test microsoft_graph_imap_token_rejection_silently_falls_back_to_graph_polling ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+
+
+running 3 tests
+test imap_selective_bodystructure_sync_defers_5mb_attachment_until_download ... ok
+test gmail_two_tier_sync_lazy_attachments_and_on_demand_hydration ... ok
+test microsoft_graph_two_tier_sync_lazy_attachments_and_on_demand_hydration ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+   Compiling aws-lc-sys v0.48.0
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling libsqlite3-sys v0.41.0
+   Compiling ring v0.17.14
+   Compiling rcgen v0.14.12
+   Compiling zstd-safe v8.4.0
+   Compiling zstd v0.14.5
+   Compiling rusqlite v0.44.0
+   Compiling pim-store v0.0.1 (<HOME>/.t3/worktrees/gpui-mail/phs10-11-tsk-037-imap-i-c3b22bb7bef001dc/crates/pim-store)
+   Compiling aws-lc-rs v1.20.0
+   Compiling rustls v0.23.49
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling hyper-rustls v0.27.11
+   Compiling imap-next v0.3.4
+   Compiling lettre v0.11.26
+   Compiling reqwest v0.13.5
+   Compiling pim-connector v0.0.1 (<HOME>/.t3/worktrees/gpui-mail/phs10-11-tsk-037-imap-i-c3b22bb7bef001dc/crates/pim-connector)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.55s
+     Running tests/idle_push_fallback_tests.rs (target/debug/build/pim-connector/93ba60d1da2f46a8/out/idle_push_fallback_tests-93ba60d1da2f46a8)
+     Running tests/two_tier_sync_hydration_tests.rs (target/debug/build/pim-connector/5a209afb42e76662/out/two_tier_sync_hydration_tests-5a209afb42e76662)

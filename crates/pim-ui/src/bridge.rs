@@ -1,15 +1,18 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use futures::future::BoxFuture;
 use gpui::{App, Global, SharedString, Task};
 use pim_connector::coordinator::PowerFocusState;
 use pim_connector::google_cal_oauth::{GoogleOAuthClientConfig, GoogleOAuthScopes};
 use pim_connector::image_proxy::RemoteImageProxy;
+use pim_connector::microsoft_graph::{
+    MicrosoftOAuthClientConfig, MicrosoftOAuthCredentials, MicrosoftOAuthScopes,
+};
 use pim_connector::{
     ConnectionProbeError, ConnectionProbeReport, DetectedProvider, ProbeFailure, ProbeService,
 };
@@ -26,8 +29,8 @@ use pim_core::model::{
     CalendarSeriesMember, Collection, CollectionId, CollectionKind, ContactFrecency, DirtyEvent,
     EmailAddress, EventAttendee, EventId, EventStatus, FolderPath, GoogleSignInServices,
     InboxFilterMode, ItipMethod, Message, MessageId, MutationId, OutboxOp, ProviderCapabilities,
-    ProviderKind, RecurrenceScope, RsvpStatus, SenderPreference, SyncCursor, SyncState, SystemRole,
-    ThreadId, ThreadSummary, normalize_filename_nfc, normalize_subject,
+    ProviderKind, RecurrenceScope, RsvpStatus, SenderPreference, SignatureTemplate, SyncCursor,
+    SyncState, SystemRole, ThreadId, ThreadSummary, normalize_filename_nfc, normalize_subject,
 };
 use pim_core::recurrence::{EventSeries, NewEventIds, SeriesError};
 use pim_store::{
@@ -44,6 +47,9 @@ use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
     CalendarEventRef, CalendarUndoReceipt, delete_in_scope, edit_in_scope, event_draft,
     occurrence_card,
+};
+use crate::calendar_split::{
+    SplitSeries, end_series_before, occurrence_in, recurrence_id_in, split_series, starts_with,
 };
 use crate::folder_tree::folder_name;
 use crate::reminders::OccurrenceAlarms;
@@ -436,6 +442,8 @@ pub struct ComposerDraftPayload {
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
     pub markdown_body: String,
+    pub html_body: Option<String>,
+    pub signature_html: Option<String>,
     pub quoted_context: Option<QuotedReplyContext>,
     pub attachments: Vec<OutgoingAttachment>,
 }
@@ -450,10 +458,7 @@ impl ComposerDraftPayload {
         MarkdownComposeRequest {
             mode: self.mode,
             message_id: None,
-            from: EmailAddress::new(
-                Some(account.display_name.clone()),
-                account.primary_email.clone(),
-            ),
+            from: account.outbound_email_address(),
             to: self.to.clone(),
             cc: self.cc.clone(),
             bcc: self.bcc.clone(),
@@ -463,6 +468,8 @@ impl ComposerDraftPayload {
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             markdown_body: self.markdown_body.clone(),
+            html_body: self.html_body.clone(),
+            signature_html: self.signature_html.clone(),
             quoted_context: self.quoted_context.clone(),
             inline_resources: Vec::new(),
             attachments: self.attachments.clone(),
@@ -571,6 +578,7 @@ pub type ConnectionVerifier =
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImapCalDavAccountRequest {
     pub display_name: String,
+    pub send_as_name: Option<String>,
     pub email: String,
     /// The sign-in name, when it is not the email address.
     pub username: Option<String>,
@@ -583,6 +591,23 @@ pub struct ImapCalDavAccountRequest {
 }
 
 impl ImapCalDavAccountRequest {
+    pub fn outbound_sender_name(&self) -> Option<&str> {
+        match self.send_as_name.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            None => {
+                let trimmed = self.display_name.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(self.email.trim()) {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+        }
+    }
+
     pub fn servers(&self) -> AccountServers {
         let filled = |value: &Option<String>| {
             value
@@ -606,6 +631,7 @@ impl fmt::Debug for ImapCalDavAccountRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImapCalDavAccountRequest")
             .field("display_name", &self.display_name)
+            .field("send_as_name", &self.send_as_name)
             .field("email", &self.email)
             .field("username", &self.username)
             .field("imap_host", &self.imap_host)
@@ -640,6 +666,12 @@ impl fmt::Debug for GoogleCalendarOAuthRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthProviderKind {
+    Google,
+    Microsoft,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AccountServiceStatus {
     pub mail_enabled: bool,
@@ -659,6 +691,54 @@ impl AccountServiceStatus {
             calendar: self.calendar_uses_google_oauth,
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub struct MicrosoftOAuthRequest {
+    pub account_id: Option<AccountId>,
+    pub email: String,
+    pub custom_client: Option<MicrosoftOAuthClientConfig>,
+    pub scopes: MicrosoftOAuthScopes,
+}
+
+impl fmt::Debug for MicrosoftOAuthRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MicrosoftOAuthRequest")
+            .field("account_id", &self.account_id)
+            .field("email", &self.email)
+            .field("custom_client", &self.custom_client)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct MicrosoftOAuthOutcome {
+    pub email: String,
+    pub display_name: Option<String>,
+    pub services: GoogleSignInServices,
+    pub mailbox_count: Option<usize>,
+    pub calendar_count: usize,
+    pub credentials: MicrosoftOAuthCredentials,
+}
+
+impl fmt::Debug for MicrosoftOAuthOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MicrosoftOAuthOutcome")
+            .field("email", &self.email)
+            .field("display_name", &self.display_name)
+            .field("services", &self.services)
+            .field("mailbox_count", &self.mailbox_count)
+            .field("calendar_count", &self.calendar_count)
+            .field("credentials", &self.credentials)
+            .finish()
+    }
+}
+
+pub struct MicrosoftOAuthSession {
+    pub authorize_url: String,
+    pub cancel: CancellationToken,
+    pub completion: BoxFuture<'static, Result<MicrosoftOAuthOutcome, BackendError>>,
 }
 
 #[derive(Clone)]
@@ -692,6 +772,34 @@ pub struct GoogleCalendarOAuthSession {
     pub completion: BoxFuture<'static, Result<GoogleCalendarOAuthOutcome, BackendError>>,
 }
 
+pub use pim_core::model::PushTransportMode;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountTransportDiagnostic {
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub push_mode: PushTransportMode,
+    pub sync_state: SyncState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeveloperDiagnostics {
+    pub is_alpha_build: bool,
+    pub app_version: String,
+    pub data_dir: Option<PathBuf>,
+    pub sqlite_bytes: u64,
+    pub blobs_bytes: u64,
+    pub total_messages: usize,
+    pub hydrated_messages: usize,
+    pub header_only_messages: usize,
+    pub pending_outbox_mutations: usize,
+    pub accounts: Vec<AccountTransportDiagnostic>,
+}
+
+pub fn default_is_alpha_build() -> bool {
+    env!("CARGO_PKG_VERSION").contains("-alpha") || cfg!(debug_assertions)
+}
+
 pub trait MailUiBackend: Send + Sync + 'static {
     fn accounts(&self) -> Vec<Account>;
     fn mail_accounts(&self) -> Vec<Account> {
@@ -708,13 +816,37 @@ pub trait MailUiBackend: Send + Sync + 'static {
             .is_some_and(|account| account.settings.mail_enabled);
         let calendar_enabled = self
             .account_servers(account_id)
-            .is_some_and(|servers| servers.caldav_url.is_some());
+            .is_some_and(|servers| servers.caldav_url.is_some())
+            || self.has_microsoft_calendar_oauth(account_id);
         AccountServiceStatus {
             mail_enabled,
             calendar_enabled,
             mail_uses_google_oauth: self.has_google_mail_oauth(account_id),
             calendar_uses_google_oauth: self.has_google_calendar_oauth(account_id),
         }
+    }
+    fn account_oauth_provider(&self, account_id: AccountId) -> Option<OAuthProviderKind> {
+        if self.has_microsoft_mail_oauth(account_id)
+            || self.has_microsoft_calendar_oauth(account_id)
+        {
+            Some(OAuthProviderKind::Microsoft)
+        } else if self.has_google_mail_oauth(account_id)
+            || self.has_google_calendar_oauth(account_id)
+        {
+            Some(OAuthProviderKind::Google)
+        } else {
+            None
+        }
+    }
+    fn microsoft_account_services(&self, account_id: AccountId) -> GoogleSignInServices {
+        GoogleSignInServices {
+            mail: self.has_microsoft_mail_oauth(account_id),
+            calendar: self.has_microsoft_calendar_oauth(account_id),
+        }
+    }
+    fn microsoft_reconnect_scopes(&self, account_id: AccountId) -> MicrosoftOAuthScopes {
+        MicrosoftOAuthScopes::from_services(self.microsoft_account_services(account_id))
+            .unwrap_or(MicrosoftOAuthScopes::MailAndCalendar)
     }
     fn google_reconnect_scopes(&self, account_id: AccountId) -> GoogleOAuthScopes {
         let status = self.account_services(account_id);
@@ -785,6 +917,47 @@ pub trait MailUiBackend: Send + Sync + 'static {
     ) -> Vec<CalendarEventCardVm> {
         Vec::new()
     }
+    /// Up to 3 distinct visible calendar accent colors (`0xRRGGBB`) for each local date in
+    /// `start_date..=end_date` that has at least one occurrence (including recurring and multi-day
+    /// events).
+    fn calendar_day_indicators(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> BTreeMap<NaiveDate, Vec<u32>> {
+        if end_date < start_date {
+            return BTreeMap::new();
+        }
+        let tz = self.display_timezone();
+        let (window_start, _) = local_day_bounds(start_date, tz);
+        let (_, window_end) = local_day_bounds(end_date, tz);
+        let events = self.list_calendar_occurrences(window_start, window_end, true);
+        let mut indicators: BTreeMap<NaiveDate, Vec<u32>> = BTreeMap::new();
+        for event in events {
+            let last_instant = (event.end_utc - Duration::seconds(1)).max(event.start_utc);
+            let first = event
+                .start_utc
+                .with_timezone(&tz)
+                .date_naive()
+                .max(start_date);
+            let last = last_instant.with_timezone(&tz).date_naive().min(end_date);
+            if last < first {
+                continue;
+            }
+            let mut day = first;
+            while day <= last {
+                let colors = indicators.entry(day).or_default();
+                if colors.len() < 3 && !colors.contains(&event.calendar_color_hex) {
+                    colors.push(event.calendar_color_hex);
+                }
+                match day.succ_opt() {
+                    Some(next) => day = next,
+                    None => break,
+                }
+            }
+        }
+        indicators
+    }
     /// The occurrences on visible calendars between two times, with the alarms their events bring.
     fn list_occurrence_alarms(
         &self,
@@ -819,6 +992,25 @@ pub trait MailUiBackend: Send + Sync + 'static {
         &self,
         _event: &CalendarEventRef,
         _scope: RecurrenceScope,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        Err(BackendError::Failed(
+            "calendar event deletion not configured".to_string(),
+        ))
+    }
+    /// Applies an edit to an occurrence of a series and to all that follow. The occurrences before
+    /// it stay as they are, in a series that now ends there.
+    fn change_following_events(
+        &self,
+        _req: CalendarEventUpsertRequest,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        Err(BackendError::Failed(
+            "calendar event editing not configured".to_string(),
+        ))
+    }
+    /// Removes an occurrence of a series and all that follow.
+    fn delete_following_events(
+        &self,
+        _event: &CalendarEventRef,
     ) -> Result<CalendarUndoReceipt, BackendError> {
         Err(BackendError::Failed(
             "calendar event deletion not configured".to_string(),
@@ -968,6 +1160,10 @@ pub trait MailUiBackend: Send + Sync + 'static {
     fn flush_all_holds_on_quit(&self) -> Result<usize, BackendError>;
     fn sender_preference(&self, sender_email_or_domain: &str) -> SenderPreference;
     fn set_sender_preference(&self, pref: SenderPreference) -> Result<(), BackendError>;
+    /// The senders and domains whose remote images always load, in alphabetical order.
+    fn trusted_image_senders(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn trigger_sync(&self, account_id: Option<AccountId>) -> Result<(), BackendError>;
     /// Forgets the account on this Mac: its local mail, calendars, and saved passwords.
     fn remove_account(&self, _account_id: AccountId) -> Result<(), BackendError> {
@@ -1003,6 +1199,54 @@ pub trait MailUiBackend: Send + Sync + 'static {
     ) -> Result<Account, BackendError> {
         Err(BackendError::Failed(
             "Editing accounts is not supported here".to_string(),
+        ))
+    }
+    /// Updates an account's in-app label (`display_name`) and outbound `send_as_name` independently.
+    fn update_account_identity(
+        &self,
+        _account_id: AccountId,
+        _display_name: String,
+        _send_as_name: Option<String>,
+    ) -> Result<Account, BackendError> {
+        Err(BackendError::Failed(
+            "Updating account identity is not supported here".to_string(),
+        ))
+    }
+    fn signature_templates(&self) -> Vec<SignatureTemplate> {
+        Vec::new()
+    }
+    fn upsert_signature_template(
+        &self,
+        _template: SignatureTemplate,
+    ) -> Result<SignatureTemplate, BackendError> {
+        Err(BackendError::Failed(
+            "Signature templates are not supported here".to_string(),
+        ))
+    }
+    fn delete_signature_template(&self, _template_id: &str) -> Result<bool, BackendError> {
+        Err(BackendError::Failed(
+            "Signature templates are not supported here".to_string(),
+        ))
+    }
+    fn set_account_default_signatures(
+        &self,
+        _account_id: AccountId,
+        _default_new_signature_id: Option<String>,
+        _default_reply_signature_id: Option<String>,
+    ) -> Result<Account, BackendError> {
+        Err(BackendError::Failed(
+            "Account signature defaults are not supported here".to_string(),
+        ))
+    }
+    /// Replaces the settings of a connected account. Its sync picks up a new number of messages to
+    /// download ahead.
+    fn save_account_settings(
+        &self,
+        _account_id: AccountId,
+        _settings: AccountSettings,
+    ) -> Result<Account, BackendError> {
+        Err(BackendError::Failed(
+            "Account settings are not supported here".to_string(),
         ))
     }
     fn account_servers(&self, _account_id: AccountId) -> Option<AccountServers> {
@@ -1110,6 +1354,87 @@ pub trait MailUiBackend: Send + Sync + 'static {
             "Google sign-in is not supported here".to_string(),
         ))
     }
+    fn microsoft_sign_in_configured(&self) -> bool {
+        false
+    }
+    fn has_microsoft_mail_oauth(&self, _account_id: AccountId) -> bool {
+        false
+    }
+    fn has_microsoft_calendar_oauth(&self, _account_id: AccountId) -> bool {
+        false
+    }
+    fn start_microsoft_oauth(
+        &self,
+        _request: MicrosoftOAuthRequest,
+    ) -> BoxFuture<'static, Result<MicrosoftOAuthSession, BackendError>> {
+        Box::pin(std::future::ready(Err(BackendError::Failed(
+            "Microsoft sign-in is not supported here".to_string(),
+        ))))
+    }
+    fn begin_microsoft_sign_in(
+        &self,
+        login_hint: Option<String>,
+        services: GoogleSignInServices,
+    ) -> BoxFuture<'static, Result<MicrosoftOAuthSession, BackendError>> {
+        let Some(scopes) = MicrosoftOAuthScopes::from_services(services) else {
+            return Box::pin(std::future::ready(Err(BackendError::Failed(
+                "Choose at least Mail or Calendar to connect.".to_string(),
+            ))));
+        };
+        self.start_microsoft_oauth(MicrosoftOAuthRequest {
+            account_id: None,
+            email: login_hint.unwrap_or_default(),
+            custom_client: None,
+            scopes,
+        })
+    }
+    fn add_microsoft_oauth_account(
+        &self,
+        display_name: String,
+        email: String,
+        credentials: MicrosoftOAuthCredentials,
+    ) -> Result<Account, BackendError> {
+        self.add_microsoft_oauth_account_with_services(
+            display_name,
+            email,
+            credentials,
+            GoogleSignInServices::ALL,
+        )
+    }
+    fn add_microsoft_oauth_account_with_services(
+        &self,
+        _display_name: String,
+        _email: String,
+        _credentials: MicrosoftOAuthCredentials,
+        _services: GoogleSignInServices,
+    ) -> Result<Account, BackendError> {
+        Err(BackendError::Failed(
+            "Microsoft sign-in is not supported here".to_string(),
+        ))
+    }
+    fn attach_microsoft_oauth_services(
+        &self,
+        _account_id: AccountId,
+        _credentials: MicrosoftOAuthCredentials,
+        _services: GoogleSignInServices,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Failed(
+            "Microsoft sign-in is not supported here".to_string(),
+        ))
+    }
+    fn disconnect_microsoft_calendar_oauth(
+        &self,
+        _account_id: AccountId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Failed(
+            "Microsoft Calendar sign-in is not supported here".to_string(),
+        ))
+    }
+    fn disconnect_microsoft_mail_oauth(&self, _account_id: AccountId) -> Result<(), BackendError> {
+        Err(BackendError::Failed(
+            "Microsoft sign-in is not supported here".to_string(),
+        ))
+    }
     fn account_sync_details(&self) -> HashMap<AccountId, AccountSyncDetails> {
         HashMap::new()
     }
@@ -1181,6 +1506,52 @@ pub trait MailUiBackend: Send + Sync + 'static {
         Some(combined)
     }
     fn subscribe_dirty(&self) -> async_channel::Receiver<DirtyEvent>;
+    /// Strictly local factory reset: stops sync, wipes local DB, blobs, Keychain entries, and
+    /// preferences without ever sending remote deletions to any server.
+    fn reset_all_local_data(&self) -> BoxFuture<'static, Result<(), BackendError>> {
+        Box::pin(std::future::ready(Err(BackendError::Failed(
+            "Local factory reset is not supported here".to_string(),
+        ))))
+    }
+    /// Clears synced local mail and calendar cache while preserving accounts, credentials, and
+    /// preferences, then restarts initial sync.
+    fn clear_local_sync_cache(&self) -> BoxFuture<'static, Result<(), BackendError>> {
+        Box::pin(std::future::ready(Err(BackendError::Failed(
+            "Clearing local sync cache is not supported here".to_string(),
+        ))))
+    }
+    /// Deletes cached rendered `.ast.json` files and rebuilds/repairs them from archived raw EML.
+    fn rebuild_email_ast_cache(&self) -> Result<usize, BackendError> {
+        Ok(0)
+    }
+    fn developer_diagnostics(&self) -> DeveloperDiagnostics {
+        let sync_states = self.sync_states();
+        let accounts = self
+            .accounts()
+            .into_iter()
+            .map(|account| AccountTransportDiagnostic {
+                sync_state: sync_states
+                    .get(&account.id)
+                    .cloned()
+                    .unwrap_or(SyncState::Idle),
+                account_id: account.id,
+                provider: account.provider,
+                push_mode: PushTransportMode::PollingFallback,
+            })
+            .collect();
+        DeveloperDiagnostics {
+            is_alpha_build: default_is_alpha_build(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            data_dir: None,
+            sqlite_bytes: 0,
+            blobs_bytes: 0,
+            total_messages: 0,
+            hydrated_messages: 0,
+            header_only_messages: 0,
+            pending_outbox_mutations: 0,
+            accounts,
+        }
+    }
 }
 
 pub(crate) fn reject_duplicate_account(
@@ -1225,6 +1596,7 @@ struct DemoState {
     pending_sends: HashMap<MutationId, DemoPendingSend>,
     sent_messages: Vec<CompiledMimeEmail>,
     sender_preferences: HashMap<String, SenderPreference>,
+    signature_templates: Vec<SignatureTemplate>,
     attachment_payloads: HashMap<AttachmentId, Vec<u8>>,
     sync_states: HashMap<AccountId, SyncState>,
     last_synced_at: HashMap<AccountId, DateTime<Utc>>,
@@ -1477,7 +1849,7 @@ impl DemoState {
             thread_id,
             account.id,
             &format!("draft-{message_id}"),
-            EmailAddress::new(Some(account.display_name), account.primary_email),
+            account.outbound_email_address(),
             draft.to.clone(),
             &draft.subject,
             &ast,
@@ -1593,6 +1965,7 @@ impl DemoState {
 pub struct InMemoryDemoBackend {
     state: Arc<RwLock<DemoState>>,
     connection_verifier: ConnectionVerifier,
+    diagnostics: Option<Arc<DeveloperDiagnostics>>,
 }
 
 /// Demo mode never opens a connection. It accepts any sign-in except a Gmail app password of the
@@ -2710,16 +3083,24 @@ impl InMemoryDemoBackend {
                 pending_sends: HashMap::new(),
                 sent_messages: Vec::new(),
                 sender_preferences: HashMap::new(),
+                signature_templates: Vec::new(),
                 attachment_payloads: HashMap::new(),
                 sync_states,
                 last_synced_at,
                 servers,
                 subscribers: Vec::new(),
             })),
+            diagnostics: None,
             connection_verifier: Arc::new(|req| {
                 Box::pin(std::future::ready(simulate_sign_in(&req)))
             }),
         }
+    }
+
+    /// Shows these numbers in the Developer tab, because a demo has no servers and no files.
+    pub fn with_diagnostics(mut self, diagnostics: DeveloperDiagnostics) -> Self {
+        self.diagnostics = Some(Arc::new(diagnostics));
+        self
     }
 
     pub fn with_connection_verifier(mut self, verifier: ConnectionVerifier) -> Self {
@@ -3138,7 +3519,7 @@ impl MailUiBackend for InMemoryDemoBackend {
             .iter()
             .find(|account| account.id == req.account_id)
             .ok_or_else(|| BackendError::NotFound(req.account_id.to_string()))?;
-        let self_address = EmailAddress::new(Some(&account.display_name), &account.primary_email);
+        let self_address = account.outbound_email_address();
         let draft = event_draft(&req, tz, self_address);
 
         let Some(existing) = &req.existing else {
@@ -3188,6 +3569,61 @@ impl MailUiBackend for InMemoryDemoBackend {
             .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
         let change = state.change_series(event.series_key(), |series| {
             delete_in_scope(series, event.recurrence_id_utc, scope, Utc::now())
+        })?;
+        Ok(CalendarUndoReceipt {
+            changes: vec![change],
+        })
+    }
+
+    fn change_following_events(
+        &self,
+        req: CalendarEventUpsertRequest,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        let tz = self.display_timezone();
+        let now = Utc::now();
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        let (existing, recurrence_id) = occurrence_in(&req)?;
+        let old_key = existing.series_key();
+        let series = state.series(&old_key);
+        if starts_with(&series, recurrence_id) {
+            drop(state);
+            return self.upsert_calendar_event(CalendarEventUpsertRequest {
+                scope: RecurrenceScope::EntireSeries,
+                ..req
+            });
+        }
+        let account = state
+            .accounts
+            .iter()
+            .find(|account| account.id == req.account_id)
+            .ok_or_else(|| BackendError::NotFound(req.account_id.to_string()))?;
+        let draft = event_draft(&req, tz, account.outbound_email_address());
+        let target = (req.account_id, req.calendar_id);
+        let SplitSeries { earlier, later } =
+            split_series(series, recurrence_id, target, &draft, now).map_err(rejected)?;
+        let new_key = series_key(&later).ok_or_else(|| rejected(SeriesError::EventNotFound))?;
+        Ok(CalendarUndoReceipt {
+            changes: vec![
+                state.change_series(new_key, |_| Ok(later))?,
+                state.change_series(old_key, |_| Ok(earlier))?,
+            ],
+        })
+    }
+
+    fn delete_following_events(
+        &self,
+        event: &CalendarEventRef,
+    ) -> Result<CalendarUndoReceipt, BackendError> {
+        let recurrence_id = recurrence_id_in(event)?;
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        let change = state.change_series(event.series_key(), |series| {
+            end_series_before(series, recurrence_id)
         })?;
         Ok(CalendarUndoReceipt {
             changes: vec![change],
@@ -3832,6 +4268,20 @@ impl MailUiBackend for InMemoryDemoBackend {
         }
     }
 
+    fn trusted_image_senders(&self) -> Vec<String> {
+        let Ok(state) = self.state.read() else {
+            return Vec::new();
+        };
+        let mut senders: Vec<String> = state
+            .sender_preferences
+            .values()
+            .filter(|preference| preference.allow_remote_images)
+            .map(|preference| preference.sender_email_or_domain.clone())
+            .collect();
+        senders.sort();
+        senders
+    }
+
     fn set_sender_preference(&self, mut pref: SenderPreference) -> Result<(), BackendError> {
         pref.sender_email_or_domain = pref.sender_email_or_domain.trim().to_ascii_lowercase();
         let mut state = self
@@ -3888,7 +4338,10 @@ impl MailUiBackend for InMemoryDemoBackend {
             mail_sync_cursor: SyncCursor::None,
             mail_capabilities: ProviderCapabilities::imap_smtp_default(),
             cal_capabilities: CalendarCapabilities::caldav_default(),
-            settings: AccountSettings::default(),
+            settings: AccountSettings {
+                send_as_name: req.send_as_name.as_deref().map(|s| s.trim().to_string()),
+                ..AccountSettings::default()
+            },
             created_at: Utc::now(),
         };
         state.sync_states.insert(account.id, SyncState::Idle);
@@ -3949,6 +4402,9 @@ impl MailUiBackend for InMemoryDemoBackend {
             .find(|account| account.id == account_id)
             .ok_or_else(|| BackendError::NotFound(account_id.to_string()))?;
         account.display_name = req.display_name.trim().to_string();
+        if let Some(send_as_name) = req.send_as_name.as_deref() {
+            account.settings.send_as_name = Some(send_as_name.trim().to_string());
+        }
         let account = account.clone();
         state.servers.insert(account_id, req.servers());
         state.sync_states.insert(account_id, SyncState::Idle);
@@ -3957,6 +4413,145 @@ impl MailUiBackend for InMemoryDemoBackend {
             account_id,
             state: SyncState::Idle,
         });
+        Ok(account)
+    }
+
+    fn update_account_identity(
+        &self,
+        account_id: AccountId,
+        display_name: String,
+        send_as_name: Option<String>,
+    ) -> Result<Account, BackendError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        let account = state
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+            .ok_or_else(|| BackendError::NotFound(account_id.to_string()))?;
+        let trimmed_display = display_name.trim();
+        account.display_name = if trimmed_display.is_empty() {
+            account.primary_email.clone()
+        } else {
+            trimmed_display.to_string()
+        };
+        account.settings.send_as_name = send_as_name.map(|name| name.trim().to_string());
+        let account = account.clone();
+        state.broadcast(DirtyEvent::CollectionsChanged { account_id });
+        Ok(account)
+    }
+
+    fn signature_templates(&self) -> Vec<SignatureTemplate> {
+        self.state
+            .read()
+            .map(|state| state.signature_templates.clone())
+            .unwrap_or_default()
+    }
+
+    fn upsert_signature_template(
+        &self,
+        template: SignatureTemplate,
+    ) -> Result<SignatureTemplate, BackendError> {
+        let normalized = template.normalized();
+        if normalized.name.is_empty() {
+            return Err(BackendError::Failed(
+                "Enter a name for this signature template.".to_string(),
+            ));
+        }
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        if let Some(existing) = state
+            .signature_templates
+            .iter_mut()
+            .find(|item| item.id == normalized.id)
+        {
+            *existing = normalized.clone();
+        } else {
+            state.signature_templates.push(normalized.clone());
+        }
+        Ok(normalized)
+    }
+
+    fn delete_signature_template(&self, template_id: &str) -> Result<bool, BackendError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        let before = state.signature_templates.len();
+        state
+            .signature_templates
+            .retain(|item| item.id != template_id);
+        let removed = state.signature_templates.len() != before;
+        if removed {
+            let mut affected = Vec::new();
+            for account in &mut state.accounts {
+                let mut changed = false;
+                if account.settings.default_new_signature_id.as_deref() == Some(template_id) {
+                    account.settings.default_new_signature_id = None;
+                    changed = true;
+                }
+                if account.settings.default_reply_signature_id.as_deref() == Some(template_id) {
+                    account.settings.default_reply_signature_id = None;
+                    changed = true;
+                }
+                if changed {
+                    affected.push(account.id);
+                }
+            }
+            for account_id in affected {
+                state.broadcast(DirtyEvent::CollectionsChanged { account_id });
+            }
+        }
+        Ok(removed)
+    }
+
+    fn set_account_default_signatures(
+        &self,
+        account_id: AccountId,
+        default_new_signature_id: Option<String>,
+        default_reply_signature_id: Option<String>,
+    ) -> Result<Account, BackendError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        let clean = |id: Option<String>| {
+            id.map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let account = state
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+            .ok_or_else(|| BackendError::NotFound(account_id.to_string()))?;
+        account.settings.default_new_signature_id = clean(default_new_signature_id);
+        account.settings.default_reply_signature_id = clean(default_reply_signature_id);
+        let account = account.clone();
+        state.broadcast(DirtyEvent::CollectionsChanged { account_id });
+        Ok(account)
+    }
+
+    fn save_account_settings(
+        &self,
+        account_id: AccountId,
+        settings: AccountSettings,
+    ) -> Result<Account, BackendError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        let account = state
+            .accounts
+            .iter_mut()
+            .find(|account| account.id == account_id)
+            .ok_or_else(|| BackendError::NotFound(account_id.to_string()))?;
+        account.settings = settings;
+        let account = account.clone();
+        state.broadcast(DirtyEvent::CollectionsChanged { account_id });
         Ok(account)
     }
 
@@ -4022,6 +4617,15 @@ impl MailUiBackend for InMemoryDemoBackend {
         let local_path = stage_dir.join(&nfc_filename);
         std::fs::write(&local_path, payload)
             .map_err(|err| BackendError::Failed(format!("write preview attachment: {err}")))?;
+        if let Ok(mut state) = self.state.write() {
+            let mut attachments = state
+                .threads
+                .iter_mut()
+                .flat_map(|thread| thread.attachments.iter_mut());
+            if let Some(attachment) = attachments.find(|it| it.id == attachment_id) {
+                attachment.local_cache_relpath = Some(format!("{attachment_id}/{nfc_filename}"));
+            }
+        }
 
         Ok(StagedAttachmentPreview {
             attachment_id,
@@ -4044,6 +4648,125 @@ impl MailUiBackend for InMemoryDemoBackend {
             state.subscribers.push(tx);
         }
         rx
+    }
+
+    fn reset_all_local_data(&self) -> BoxFuture<'static, Result<(), BackendError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let mut guard = state
+                .write()
+                .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+            let account_ids: Vec<AccountId> = guard.accounts.iter().map(|a| a.id).collect();
+            guard.accounts.clear();
+            guard.collections.clear();
+            guard.threads.clear();
+            guard.calendars.clear();
+            guard.calendar_events.clear();
+            guard.calendar_outbox.clear();
+            guard.raw_drafts.clear();
+            guard.sent_messages.clear();
+            guard.sync_states.clear();
+            guard.last_synced_at.clear();
+            guard.pending_sends.clear();
+            guard.sender_preferences.clear();
+            guard.contacts.clear();
+            guard.attachment_payloads.clear();
+            guard.signature_templates.clear();
+            guard.servers.clear();
+            for account_id in account_ids {
+                guard.broadcast(DirtyEvent::CollectionsChanged { account_id });
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_local_sync_cache(&self) -> BoxFuture<'static, Result<(), BackendError>> {
+        let state = Arc::clone(&self.state);
+        Box::pin(async move {
+            let mut guard = state
+                .write()
+                .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+            let account_ids: Vec<AccountId> = guard.accounts.iter().map(|a| a.id).collect();
+            guard.collections.clear();
+            guard.threads.clear();
+            guard.calendars.clear();
+            guard.calendar_events.clear();
+            guard.calendar_outbox.clear();
+            guard.pending_sends.clear();
+            guard.attachment_payloads.clear();
+            guard.last_synced_at.clear();
+            for account_id in account_ids {
+                guard.sync_states.insert(account_id, SyncState::Idle);
+                guard.broadcast(DirtyEvent::CollectionsChanged { account_id });
+            }
+            Ok(())
+        })
+    }
+
+    fn rebuild_email_ast_cache(&self) -> Result<usize, BackendError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+        let count = guard.threads.iter().map(|t| t.messages.len()).sum();
+        Ok(count)
+    }
+
+    fn developer_diagnostics(&self) -> DeveloperDiagnostics {
+        if let Some(diagnostics) = &self.diagnostics {
+            return diagnostics.as_ref().clone();
+        }
+        let Ok(guard) = self.state.read() else {
+            return DeveloperDiagnostics {
+                is_alpha_build: default_is_alpha_build(),
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                data_dir: None,
+                sqlite_bytes: 0,
+                blobs_bytes: 0,
+                total_messages: 0,
+                hydrated_messages: 0,
+                header_only_messages: 0,
+                pending_outbox_mutations: 0,
+                accounts: Vec::new(),
+            };
+        };
+        let mut total_messages = 0usize;
+        let mut hydrated_messages = 0usize;
+        for thread in &guard.threads {
+            for detail in &thread.messages {
+                total_messages += 1;
+                if detail.message.body_cache_state == BodyCacheState::BodyCached {
+                    hydrated_messages += 1;
+                }
+            }
+        }
+        let header_only_messages = total_messages.saturating_sub(hydrated_messages);
+        let accounts = guard
+            .accounts
+            .iter()
+            .map(|account| AccountTransportDiagnostic {
+                account_id: account.id,
+                provider: account.provider,
+                push_mode: PushTransportMode::PollingFallback,
+                sync_state: guard
+                    .sync_states
+                    .get(&account.id)
+                    .cloned()
+                    .unwrap_or(SyncState::Idle),
+            })
+            .collect();
+        DeveloperDiagnostics {
+            is_alpha_build: default_is_alpha_build(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            data_dir: None,
+            sqlite_bytes: 0,
+            blobs_bytes: 0,
+            total_messages,
+            hydrated_messages,
+            header_only_messages,
+            pending_outbox_mutations: guard.pending_sends.len(),
+            accounts,
+        }
     }
 }
 

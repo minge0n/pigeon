@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-079"
+type = "criterion"
+title = "Calendar, Reader, Signature & Identity UI Pass GPUI Tests & Noon House Rules"
+description = "A multi-day event keeps one lane across every column it covers and opens at the week edge when it continues; an overnight event is flush at midnight on both days. Event text reaches WCAG AA on every hue in both themes. Work Week shows exactly the configured work days, and the last work day cannot be turned off. A mini-calendar date with events shows one dot for each of up to three calendars. Paging across months of any name length leaves the paging buttons in place. Account label and Send-as name are saved apart, and Composer names both when they differ. An HTML signature never enters the message text and reaches the sent message. A Google Calendar invitation opens in the native reader, never in the web view on its own: its details are a label and value list without empty columns, its answers share one row, and a raw address does not stretch the text. Original HTML stays legible in the dark theme."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00

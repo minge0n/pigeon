@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-112"
+type = "test"
+title = "Microsoft Graph Calendar v1.0 Sync, Read-Only Guard, CRUD & Native RSVP Tests"
+description = "Integration tests driving AccountCoordinator + PimStore against a mock Microsoft Graph Calendar v1.0 server covering calendar discovery, canEdit=false read-only enforcement, timed/all-day/recurring RRULE/Teams/removed event sync, event CRUD, and native /accept, /tentativelyAccept, /decline RSVP."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test microsoft_graph_tests calendar"
+paths = [
+  "crates/pim-connector/tests/microsoft_graph_tests.rs",
+]
+
+[[relations]]
+to = "ACT-112"
+type = "verifies"
+
+[[relations]]
+to = "API-112"
+type = "verifies"

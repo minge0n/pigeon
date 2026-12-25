@@ -1,3 +1,6 @@
+use std::rc::Rc;
+
+use chrono::{Datelike, NaiveDate};
 use gpui::{AnyElement, ClickEvent, Context, SharedString, div, prelude::*, px, relative};
 use noon::{
     Badge, BadgeTone, Button, ButtonSize, FontWeight, Icon, IconName, NoonAppExt, Radius,
@@ -7,6 +10,7 @@ use pim_core::model::{RecurrenceScope, RsvpStatus};
 
 use crate::bridge::{BackendError, CalendarRsvpAction, CorrelatedInviteVm, InviteRsvpAction};
 use crate::calendar_layout::{format_event_span, format_time_range};
+use crate::rsvp::{RsvpControl, answer_sentence, rsvp_badge};
 use crate::workspace::PigeonWorkspace;
 
 /// An answer that could not be queued. It stays on the card until the next try.
@@ -147,6 +151,50 @@ impl PigeonWorkspace {
         )
     }
 
+    /// The day of an invitation, as the leaf of a tear-off calendar.
+    fn render_date_leaf(&self, date: NaiveDate, cx: &Context<Self>) -> gpui::Div {
+        let colors = cx.noon().colors;
+        div()
+            .flex_shrink_0()
+            .w(px(52.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .overflow_hidden()
+            .rounded(px(Radius::MD))
+            .border_1()
+            .border_color(colors.border_strong)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .py(px(2.0))
+                    .rounded_t(px(Radius::MD - 1.0))
+                    .bg(colors.surface_2)
+                    .text_size(px(TypeScale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.text_2)
+                    .child(date.format("%b").to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(TypeScale::XL2))
+                    .line_height(px(26.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_features(tabular_nums())
+                    .child(date.day().to_string()),
+            )
+            .child(
+                div()
+                    .pb(px(4.0))
+                    .text_size(px(TypeScale::XS2))
+                    .line_height(px(13.0))
+                    .text_color(colors.text_2)
+                    .child(date.format("%a").to_string()),
+            )
+    }
+
     pub(crate) fn render_invite_card(
         &self,
         invite: &CorrelatedInviteVm,
@@ -157,45 +205,28 @@ impl PigeonWorkspace {
         let status = invite.self_rsvp.unwrap_or(RsvpStatus::NeedsAction);
         let is_cancelled = invite.is_cancelled;
 
-        let choices = [
-            ("invite-accept", "Accept", RsvpStatus::Accepted),
-            ("invite-tentative", "Tentative", RsvpStatus::Tentative),
-            ("invite-decline", "Decline", RsvpStatus::Declined),
-        ]
-        .map(|(id, label, response)| {
-            let invite = invite.clone();
-            let is_current = status == response;
-            let button = if is_current {
-                Button::primary(id, label).leading_icon(IconName::Check)
-            } else {
-                Button::outline(id, label)
-            };
-            div().debug_selector(move || id.to_string()).child(
-                button
-                    .size(ButtonSize::Xs)
-                    .disabled(is_cancelled)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.respond_to_invite(&invite, response, cx)
-                    })),
-            )
-        });
+        let (workspace, answered) = (cx.entity(), invite.clone());
+        let control = RsvpControl {
+            ids: ["invite-accept", "invite-tentative", "invite-decline"],
+            status,
+            is_disabled: is_cancelled,
+            on_answer: Rc::new(move |response, _, cx| {
+                workspace.update(cx, |this, cx| {
+                    this.respond_to_invite(&answered, response, cx)
+                })
+            }),
+        };
 
         let is_waiting = invite.is_reply_waiting && !is_cancelled;
-        let choices = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .children(choices)
-            .when(is_waiting, |el| {
-                el.child(
-                    div()
-                        .debug_selector(|| "invite-reply-waiting".to_string())
-                        .text_size(px(TypeScale::XS))
-                        .text_color(colors.text_3)
-                        .child("Sending your reply…"),
-                )
-            });
+        let choices = control.render(&colors).when(is_waiting, |el| {
+            el.child(
+                div()
+                    .debug_selector(|| "invite-reply-waiting".to_string())
+                    .text_size(px(TypeScale::XS))
+                    .text_color(colors.text_3)
+                    .child("Sending your reply…"),
+            )
+        });
         let failed_reply = self.render_failed_reply(invite, cx);
 
         let mut when = format_event_span(invite.start_utc, invite.end_utc, false, tz);
@@ -289,43 +320,82 @@ impl PigeonWorkspace {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .items_start()
+                    .gap(px(14.0))
                     .min_w_0()
                     .child(
-                        div()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(colors.text_3)
-                            .child(meta),
+                        self.render_date_leaf(invite.start_utc.with_timezone(&tz).date_naive(), cx),
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(TypeScale::MD))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .line_height(relative(1.35))
+                            .flex_col()
+                            .gap(px(4.0))
                             .child(
                                 div()
-                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(TypeScale::MD))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(relative(1.35))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .when(is_cancelled, |el| {
+                                                el.line_through().text_color(colors.text_3)
+                                            })
+                                            .child(invite.summary.clone()),
+                                    )
                                     .when(is_cancelled, |el| {
-                                        el.line_through().text_color(colors.text_3)
-                                    })
-                                    .child(invite.summary.clone()),
+                                        el.child(
+                                            div()
+                                                .debug_selector(|| "invite-cancelled".to_string())
+                                                .child(
+                                                    Badge::new("Cancelled").tone(BadgeTone::Danger),
+                                                ),
+                                        )
+                                    }),
                             )
-                            .when(is_cancelled, |el| {
-                                el.child(
-                                    div()
-                                        .debug_selector(|| "invite-cancelled".to_string())
-                                        .child(Badge::new("Cancelled").tone(BadgeTone::Danger)),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .text_size(px(TypeScale::XS))
+                                    .text_color(colors.text_2)
+                                    .child(meta),
+                            )
+                            .child(details.pt(px(4.0))),
                     ),
             )
-            .child(details)
-            .child(choices)
+            .child(
+                div()
+                    .debug_selector(|| "invite-rsvp".to_string())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .pt(px(12.0))
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(TypeScale::SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(rsvp_badge())
+                            .child(if is_cancelled {
+                                "This event was cancelled"
+                            } else {
+                                answer_sentence(status)
+                            }),
+                    )
+                    .child(choices),
+            )
             .children(failed_reply)
             .into_any_element()
     }

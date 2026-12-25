@@ -1,0 +1,163 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+     Running tests/account_and_work_schedule_tests.rs (target/debug/build/pim-core/754919d186dd0d8c/out/account_and_work_schedule_tests-754919d186dd0d8c)
+
+running 2 tests
+test work_schedule_defaults_invariants_and_weekday_queries ... ok
+test account_send_as_name_three_state_resolution_and_legacy_json ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/email_ast_tests.rs (target/debug/build/pim-core/fe35194b5491e539/out/email_ast_tests-fe35194b5491e539)
+
+running 9 tests
+test google_calendar_rsvp_email_strips_preheader_preserves_links_and_triggers_webview_fallback ... ok
+test hostile_xss_mso_and_trackers_are_stripped ... ok
+test personal_gmail_reply_splits_quote_and_signature ... ok
+test malformed_html_and_plain_text_fallback_never_panic ... ok
+test complex_multi_column_marketing_email_triggers_webview_fallback ... ok
+test simple_single_column_newsletter_renders_natively ... ok
+test cid_and_remote_images_and_calendar_banner_are_tracked ... ok
+test outlook_nested_reply_chain_collapses_history ... ok
+test dev_transactional_github_alert_unwraps_wrapper_table_and_preserves_code_and_cta ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/markdown_mime_tests.rs (target/debug/build/pim-core/b2bb818a1f34e5ac/out/markdown_mime_tests-b2bb818a1f34e5ac)
+
+running 5 tests
+test strips_unsafe_javascript_links_from_compiled_markdown_html ... ok
+test compiles_reply_with_references_chain_and_collapsed_quote_context ... ok
+test compiles_cid_related_and_mixed_multipart_with_nfc_normalized_attachment_filenames ... ok
+test compiles_html_signature_as_multipart_alternative_with_stripped_plain_text_and_xss_removal ... ok
+test compiles_korean_and_english_markdown_into_multipart_alternative_with_inline_styles ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/mail_and_cal_queries.rs (target/debug/build/pim-store/40862dbffaee2f45/out/mail_and_cal_queries-40862dbffaee2f45)
+
+running 8 tests
+test unread_count_covers_the_active_inbox_only ... ok
+test calendar_bounded_short_span_union_long_span_uses_indexes_and_finds_conflicts ... ok
+test sender_preferences_and_contacts_frecency_rank_accurately ... ok
+test delete_account_and_delete_account_mail_remove_account_blobs_on_disk ... ok
+test structured_search_parser_and_fts5_executor_handle_chips_and_hangul ... ok
+test all_six_active_done_inline_queries_hit_partial_indexes_without_temp_btree ... ok
+test inbox_filter_all_includes_non_trash_non_spam_non_draft_and_paginates ... ok
+test mail_disabled_account_is_excluded_from_counts_lists_and_search ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+   Compiling pim-connector v0.0.1 (<repo>/crates/pim-connector)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.56s
+     Running tests/caldav_imip_tests.rs (target/debug/build/pim-connector/c446a6bec33a83f9/out/caldav_imip_tests-c446a6bec33a83f9)
+
+running 1 test
+test imip_reply_and_organizer_request_use_send_as_name_not_account_label ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.25s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+     Running tests/google_cal_oauth_tests.rs (target/debug/build/pim-connector/7a00cd2222e24b2c/out/google_cal_oauth_tests-7a00cd2222e24b2c)
+
+running 14 tests
+test google_oauth_scopes_map_all_service_combinations ... ok
+test credential_vault_persists_redacts_and_cleans_up_caldav_oauth_credentials ... ok
+test oauth_client_resolution_precedence_and_unconfigured_none ... ok
+test loopback_flow_handles_cancellation_and_access_denied ... ok
+test loopback_pkce_s256_handshake_ignores_favicon_rejects_bad_state_and_exchanges_code ... ok
+test mail_and_calendar_scope_and_userinfo_endpoint ... ok
+test google_oauth_rejects_partial_consent_when_required_scope_is_unchecked ... ok
+test gmail_smtp_xoauth2_334_challenge_aborts_refreshes_and_retries_to_235 ... ok
+test google_caldav_v2_falls_back_to_events_collection_when_home_propfind_returns_404 ... ok
+test dynamic_bearer_auto_refreshes_single_flight_retries_401_and_maps_invalid_grant ... ok
+test unified_google_oauth_xoauth2_imap_smtp_caldav_refresh_and_app_password_fallback ... ok
+test caldav_protocol_auth_and_xml_errors_map_to_truthful_probe_failures ... ok
+test google_caldav_v2_survives_404_propstats_unencoded_hrefs_and_options_404 ... ok
+test google_caldav_v2_discover_succeeds_when_well_known_returns_401_and_verify_passes ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+     Running tests/verify_tests.rs (target/debug/build/pim-connector/a79e726a2c9a1939/out/verify_tests-a79e726a2c9a1939)
+
+running 10 tests
+test grouped_app_password_normalizes_only_for_gmail_and_yahoo_hosts ... ok
+test dropping_the_probe_closes_its_connection ... ok
+test wrong_password_stops_at_imap_and_repeats_the_servers_reason ... ok
+test an_overloaded_imap_server_is_not_a_wrong_password ... ok
+test a_password_that_only_smtp_rejects_names_the_smtp_server ... ok
+test smtp_submission_port_signs_in_over_starttls ... ok
+test connection_problems_name_the_server_and_the_cause ... ok
+test correct_servers_and_password_report_mailboxes_and_calendars ... ok
+test caldav_problems_say_that_mail_already_works ... ok
+test a_silent_server_times_out ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+   Compiling pim-connector v0.0.1 (<repo>/crates/pim-connector)
+   Compiling pim-ui v0.0.1 (<repo>/crates/pim-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.04s
+     Running tests/backend_bridges.rs (target/debug/build/pim-ui/d8c34639763ddc67/out/backend_bridges-d8c34639763ddc67)
+
+running 9 tests
+test notification_coordinator_enforces_bootstrap_dedup_mute_done_and_meeting_reminders ... ok
+test checking_an_account_reaches_the_real_server_and_saves_nothing ... ok
+test imap_caldav_validation_and_sqlite_vault_storage ... ok
+test an_address_connects_only_once ... ok
+test clearing_the_calendar_address_removes_calendars_and_their_unsent_changes ... ok
+test update_account_identity_persists_across_sqlite_reopen_and_emits_dirty_event ... ok
+test signature_templates_crud_persists_across_reopen_and_clears_dangling_account_defaults ... ok
+test editing_an_account_moves_its_running_sync_to_the_new_server ... ok
+test google_oauth_populates_send_as_name_and_preserves_it_on_label_rename ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/calendar_backends.rs (target/debug/build/pim-ui/aa49d02465335682/out/calendar_backends-aa49d02465335682)
+
+running 8 tests
+test a_calendar_that_becomes_read_only_takes_no_more_changes ... ok
+test calendar_day_indicators_cover_recurring_multiday_and_cap_three_visible_colors ... ok
+test each_occurrence_brings_the_alarms_of_its_calendar_file ... ok
+test an_event_that_ends_before_it_starts_is_refused ... ok
+test the_series_moves_from_a_later_occurrence_and_keeps_its_first_day ... ok
+test repeating_events_show_up_years_ahead_and_far_back ... ok
+test an_event_moves_to_another_calendar_and_back ... ok
+test one_occurrence_changes_alone_and_undo_restores_it ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/preferences.rs (target/debug/build/pim-ui/35c91d44ca22475e/out/preferences-35c91d44ca22475e)
+
+running 17 tests
+test the_old_notification_switch_carries_over_to_both_new_ones ... ok
+test an_unreadable_file_is_kept_next_to_the_defaults ... ok
+test a_launch_flag_never_reaches_the_file ... ok
+test work_schedule_persists_upgrades_legacy_json_and_normalizes_invalid_values ... ok
+test every_choice_survives_a_restart_in_a_private_file ... ok
+test signature_template_resolution_uses_account_defaults_and_falls_back_to_legacy_signature ... ok
+test the_dock_badge_counts_unread_threads_until_it_is_turned_off ... ok
+test upcoming_events_notify_once_and_only_while_enabled ... ok
+test the_default_reminder_only_speaks_for_events_without_an_alarm ... ok
+test a_restart_does_not_repeat_reminders ... ok
+test the_sound_switch_covers_every_notification ... ok
+test clicking_a_mail_notification_opens_its_thread ... ok
+test the_new_settings_work_from_the_keyboard ... ok
+test a_signature_typed_in_settings_reaches_new_messages ... ok
+test the_workspace_reopens_with_its_size_and_panels ... ok
+test mail_and_calendar_notifications_are_independent ... ok
+test a_window_from_a_missing_display_opens_centered ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/sqlite_drafts.rs (target/debug/build/pim-ui/39b6d47ed7df32b7/out/sqlite_drafts-39b6d47ed7df32b7)
+
+running 6 tests
+test a_reply_draft_leaves_the_conversation_preview_alone ... ok
+test a_sent_message_lists_its_attachments_before_the_server_has_it ... ok
+test html_signature_message_persists_multipart_alternative_and_renders_in_reader ... ok
+test outbound_mail_and_calendar_invites_use_send_as_name_and_never_leak_account_label ... ok
+test mark_all_read_covers_the_folder_and_nothing_else ... ok
+test autosaving_keeps_one_current_copy_that_reopens_complete ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+

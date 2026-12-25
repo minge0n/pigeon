@@ -3,13 +3,18 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc, Weekday};
 use gpui::{App, BorrowAppContext, Global};
-use noon::ThemePreference;
-use pim_core::model::{AccountId, InboxFilterMode};
+use noon::{DarkStyle, ThemePreference};
+use pim_core::markdown_mime::ComposeMode;
+use pim_core::model::{
+    Account, AccountId, CalendarId, DEFAULT_RECENT_FULL_BODY_COUNT, InboxFilterMode,
+    SignatureTemplate, WorkSchedule,
+};
 use pim_updater::UpdateChannel;
 use serde::{Deserialize, Serialize};
 
+use crate::event_reminders::EventReminders;
 use crate::theme::apply_theme_preference;
 use crate::thread_list::ThreadListDensity;
 use crate::windows::SavedWindowBounds;
@@ -28,14 +33,99 @@ pub const DEFAULT_REMINDER_CHOICES_MINS: [Option<u16>; 7] = [
     Some(30),
     Some(60),
 ];
+/// How many of the newest messages each account can download ahead.
+pub const RECENT_BODY_COUNTS: [u32; 5] = [50, 100, 250, 500, 1000];
+pub const EVENT_DURATIONS_MINS: [u16; 4] = [15, 30, 45, 60];
 /// The one notification switch of versions before the mail and calendar switches.
 const LEGACY_NOTIFICATIONS_KEY: &str = "enable_notifications";
+
+/// How a message opens when it brings its own design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageView {
+    #[default]
+    Clean,
+    OriginalHtml,
+}
+
+/// When an open conversation counts as read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkAsRead {
+    #[default]
+    WhenOpened,
+    AfterTwoSeconds,
+    Manually,
+}
+
+/// What opens after the open conversation left the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterFiling {
+    #[default]
+    NextConversation,
+    PreviousConversation,
+    ReturnToList,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationClick {
+    #[default]
+    ViewerWindow,
+    MainWindow,
+}
+
+/// Where notifications appear. macOS keeps its own banners in the top right corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationStyle {
+    /// A toast of Pigeon in the bottom right corner of the screen.
+    #[default]
+    Toast,
+    NotificationCenter,
+    Both,
+}
+
+impl NotificationStyle {
+    pub(crate) fn shows_toast(self) -> bool {
+        self != Self::NotificationCenter
+    }
+
+    pub(crate) fn uses_notification_center(self) -> bool {
+        self != Self::Toast
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeekStart {
+    Sunday,
+    #[default]
+    Monday,
+}
+
+impl WeekStart {
+    pub fn weekday(self) -> Weekday {
+        match self {
+            Self::Sunday => Weekday::Sun,
+            Self::Monday => Weekday::Mon,
+        }
+    }
+
+    /// The first day of the week that holds `date`.
+    pub fn first_day(self, date: NaiveDate) -> NaiveDate {
+        date.week(self.weekday()).first_day()
+    }
+}
 
 /// What the app remembers between launches when it has a data directory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub appearance: ThemePreference,
+    /// The dark theme for a dark macOS, and the one that the appearance switch goes back to.
+    pub dark_style: DarkStyle,
     pub density: ThreadListDensity,
     pub inbox_filter: InboxFilterMode,
     pub sidebar_open: bool,
@@ -46,6 +136,7 @@ pub struct Preferences {
     /// Every calendar reminder, also the alarms that events bring themselves.
     pub enable_calendar_notifications: bool,
     pub default_reminder_mins: Option<u16>,
+    pub event_reminders: EventReminders,
     pub play_notification_sound: bool,
     /// The last calendar reminder that was shown, so that a restart does not repeat it.
     pub last_reminder_at: Option<DateTime<Utc>>,
@@ -56,12 +147,31 @@ pub struct Preferences {
     pub closed_folders: BTreeSet<String>,
     pub main_window: Option<SavedWindowBounds>,
     pub account_signatures: HashMap<AccountId, String>,
+    pub signature_templates: Vec<SignatureTemplate>,
+    pub work_schedule: WorkSchedule,
+    pub week_start: WeekStart,
+    pub always_load_remote_images: bool,
+    pub strip_link_tracking: bool,
+    pub message_view: MessageView,
+    pub recent_full_body_count: u32,
+    pub mark_as_read: MarkAsRead,
+    pub after_filing: AfterFiling,
+    /// Whether a reply comes from the account that got the message, whatever the default sender is.
+    pub reply_from_receiving_account: bool,
+    /// `None` writes from the first account.
+    pub default_sender: Option<AccountId>,
+    /// `None` takes the primary calendar.
+    pub default_calendar: Option<CalendarId>,
+    pub default_event_mins: u16,
+    pub notification_click: NotificationClick,
+    pub notification_style: NotificationStyle,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             appearance: ThemePreference::default(),
+            dark_style: DarkStyle::default(),
             density: ThreadListDensity::default(),
             inbox_filter: InboxFilterMode::default(),
             sidebar_open: true,
@@ -70,6 +180,7 @@ impl Default for Preferences {
             enable_mail_notifications: true,
             enable_calendar_notifications: true,
             default_reminder_mins: Some(10),
+            event_reminders: EventReminders::default(),
             play_notification_sound: true,
             last_reminder_at: None,
             undo_send_delay_secs: 10,
@@ -77,6 +188,21 @@ impl Default for Preferences {
             closed_folders: BTreeSet::new(),
             main_window: None,
             account_signatures: HashMap::new(),
+            signature_templates: Vec::new(),
+            work_schedule: WorkSchedule::default(),
+            week_start: WeekStart::default(),
+            always_load_remote_images: false,
+            strip_link_tracking: true,
+            message_view: MessageView::default(),
+            recent_full_body_count: DEFAULT_RECENT_FULL_BODY_COUNT,
+            mark_as_read: MarkAsRead::default(),
+            after_filing: AfterFiling::default(),
+            reply_from_receiving_account: true,
+            default_sender: None,
+            default_calendar: None,
+            default_event_mins: 60,
+            notification_click: NotificationClick::default(),
+            notification_style: NotificationStyle::default(),
         }
     }
 }
@@ -117,6 +243,7 @@ fn parse_preferences(json: &[u8]) -> serde_json::Result<Preferences> {
             preferences.enable_calendar_notifications = enabled;
         }
     }
+    preferences.work_schedule.normalize();
     Ok(preferences)
 }
 
@@ -158,13 +285,42 @@ impl Preferences {
             }
             Self::default()
         });
-        let appearance = saved.appearance;
+        let (appearance, dark_style) = (saved.appearance, saved.dark_style);
         cx.set_global(PreferenceStore {
             current: saved.clone(),
             saved,
             file: Some(file),
         });
-        apply_theme_preference(appearance, cx);
+        apply_theme_preference(appearance, dark_style, cx);
+    }
+
+    /// Goes back to the defaults and deletes the saved file.
+    pub fn reset(cx: &mut App) {
+        cx.update_global::<PreferenceStore, _>(|store, _| {
+            store.current = Self::default();
+            store.saved = Self::default();
+            if let Some(file) = &store.file
+                && let Err(err) = std::fs::remove_file(file)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                tracing::error!(error = %err, "could not delete the saved preferences");
+            }
+        });
+        Self::apply_appearance(cx);
+    }
+
+    fn apply_appearance(cx: &mut App) {
+        let current = Self::global(cx);
+        let (appearance, dark_style) = (current.appearance, current.dark_style);
+        apply_theme_preference(appearance, dark_style, cx);
+    }
+
+    /// A dark theme that is picked by name is also the one to use for a dark macOS.
+    pub fn choose_appearance(&mut self, appearance: ThemePreference) {
+        self.appearance = appearance;
+        if let Some(dark_style) = appearance.dark_style() {
+            self.dark_style = dark_style;
+        }
     }
 
     pub fn global(cx: &App) -> &Self {
@@ -183,10 +339,64 @@ impl Preferences {
             .filter(|signature| !signature.is_empty())
     }
 
+    /// Resolves the effective signature template for `account` and `mode`, falling back to any
+    /// legacy plain-text signature saved in `account_signatures`.
+    pub fn resolve_signature_for(
+        &self,
+        account: &Account,
+        mode: ComposeMode,
+    ) -> Option<SignatureTemplate> {
+        let preferred_id = match mode {
+            ComposeMode::New => account.settings.default_new_signature_id.as_deref(),
+            ComposeMode::Reply | ComposeMode::ReplyAll | ComposeMode::Forward => {
+                account.settings.default_reply_signature_id.as_deref()
+            }
+        };
+        if let Some(id) = preferred_id.map(str::trim).filter(|id| !id.is_empty())
+            && let Some(template) = self
+                .signature_templates
+                .iter()
+                .find(|template| template.id == id && !template.is_empty())
+        {
+            return Some(template.clone());
+        }
+        self.signature_for(account.id)
+            .map(|legacy| SignatureTemplate {
+                id: format!("legacy-{}", account.id),
+                name: "Default".to_string(),
+                body: legacy.to_string(),
+                is_html: false,
+            })
+    }
+
+    pub fn upsert_signature_template(&mut self, template: SignatureTemplate) -> SignatureTemplate {
+        let normalized = template.normalized();
+        if let Some(existing) = self
+            .signature_templates
+            .iter_mut()
+            .find(|item| item.id == normalized.id)
+        {
+            *existing = normalized.clone();
+        } else {
+            self.signature_templates.push(normalized.clone());
+        }
+        normalized
+    }
+
+    pub fn delete_signature_template(&mut self, template_id: &str) -> bool {
+        let before = self.signature_templates.len();
+        self.signature_templates
+            .retain(|template| template.id != template_id);
+        self.signature_templates.len() != before
+    }
+
     /// Changes preferences for this run only, as launch flags do.
     pub fn override_for_session(cx: &mut App, change: impl FnOnce(&mut Self)) {
-        cx.update_global::<PreferenceStore, _>(|store, _| change(&mut store.current));
-        apply_theme_preference(Self::global(cx).appearance, cx);
+        cx.update_global::<PreferenceStore, _>(|store, _| {
+            change(&mut store.current);
+            store.current.work_schedule.normalize();
+        });
+        Self::apply_appearance(cx);
     }
 
     /// Runs `change` on the current and the saved preferences, so an override from a launch flag
@@ -195,8 +405,11 @@ impl Preferences {
         let store = cx.global::<PreferenceStore>();
         let (mut current, mut saved) = (store.current.clone(), store.saved.clone());
         change(&mut current);
+        current.work_schedule.normalize();
         change(&mut saved);
-        let is_new_appearance = current.appearance != store.current.appearance;
+        saved.work_schedule.normalize();
+        let is_new_appearance = current.appearance != store.current.appearance
+            || current.dark_style != store.current.dark_style;
         let needs_write = saved != store.saved;
         if current == store.current && !needs_write {
             return;
@@ -213,7 +426,7 @@ impl Preferences {
             }
         });
         if is_new_appearance {
-            apply_theme_preference(Self::global(cx).appearance, cx);
+            Self::apply_appearance(cx);
         }
     }
 }

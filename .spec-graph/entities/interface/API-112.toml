@@ -1,0 +1,18 @@
+schema = 1
+id = "API-112"
+type = "interface"
+title = "Microsoft Graph Calendar v1.0 Connector & Coordinator Calendar Trait"
+description = "crates/pim-connector/src/microsoft_graph/calendar.rs implementing CalendarSyncDriver and CalendarConnectorPort for AccountCoordinator."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-connector/src/microsoft_graph/calendar.rs",
+  "crates/pim-connector/src/coordinator.rs",
+]
+
+[[relations]]
+to = "REQ-112"
+type = "implements"

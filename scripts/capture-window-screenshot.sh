@@ -56,8 +56,9 @@ EOF
 
 swiftc "$WORK_DIR/find_wid.swift" -o "$WORK_DIR/find_wid"
 
-# The app must not take the focus from whoever is using this Mac.
-PIGEON_QA_BACKGROUND=1 "$@" > "$WORK_DIR/app.log" 2>&1 &
+# The app must not take the focus from whoever is using this Mac. It shows its windows only on a
+# secondary display.
+PIGEON_QA_BACKGROUND=1 PIGEON_QA_SCREENSHOT=1 "$@" > "$WORK_DIR/app.log" 2>&1 &
 APP_PID=$!
 
 WID=""

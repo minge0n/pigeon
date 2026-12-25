@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-082"
+type = "criterion"
+title = "The Popup Never Loses Typed Text and Answers Cover the Chosen Part of a Series"
+description = "Escape, the close button and a click outside keep a changed form open and ask; a second click of a double-click never closes it. This and following ends the old series before the chosen date and starts a new one there, keeps the earlier occurrences, exceptions and the remaining count, and one undo restores both. A reminder chosen for an event replaces the default for that event only. The chosen answer carries a check mark and its own color in every RSVP control: green for Accept, amber for Maybe and red for Decline. The others stay neutral until the pointer is on them."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00

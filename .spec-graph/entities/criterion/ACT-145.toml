@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-145"
+type = "criterion"
+title = "Standalone Composer Windows"
+description = "Composing opens a separate window for each message, closing keeps a draft that has text and drops an empty one, and sending reports to the main window with Undo Send."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00

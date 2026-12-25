@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-093"
+type = "requirement"
+title = "Native Google Calendar REST API v3 Client, syncToken Delta, CRUD & RSVP"
+description = "Implement an async HTTPS JSON Google Calendar API v3 client and calendar connector supporting calendarList with accessRole read-only enforcement, initial and syncToken delta event sync with 410 Gone recovery, lossless mapping of RRULE/overrides/EXDATE/VALARM/conferenceData/hangoutLink/attendees/cancelled tombstones into PimStore, native event CRUD and recurring scopes, and native attendee RSVP PATCH with sendUpdates=all."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+source = "PHS-010 / TSK-032: First-Tier Native Google REST API"
+
+[[relations]]
+to = "ACT-093"
+type = "has_criterion"

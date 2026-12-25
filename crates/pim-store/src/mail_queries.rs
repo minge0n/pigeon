@@ -506,6 +506,18 @@ impl PimStore {
         Ok(None)
     }
 
+    /// The senders and domains whose remote images always load, in alphabetical order.
+    pub fn list_trusted_image_senders(&self) -> StoreResult<Vec<String>> {
+        self.read_pool().with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT sender_email_or_domain FROM sender_preferences
+                 WHERE allow_remote_images = 1 ORDER BY sender_email_or_domain",
+            )?;
+            let senders = statement.query_map([], |row| row.get(0))?;
+            Ok(senders.collect::<Result<_, _>>()?)
+        })
+    }
+
     pub fn count_mailbox_folders(&self) -> StoreResult<MailboxFolderCounts> {
         self.read_pool().with_conn(|conn| {
             let active_inbox: i64 = conn.query_row(

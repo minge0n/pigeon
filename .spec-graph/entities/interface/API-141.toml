@@ -1,0 +1,20 @@
+schema = 1
+id = "API-141"
+type = "interface"
+title = "Alpha-Only Settings Developer Tab"
+description = "Developer tab and its panel state in SettingsWindow, on top of the developer methods of MailUiBackend."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-ui/src/developer_settings.rs",
+  "crates/pim-ui/src/settings.rs",
+  "crates/pim-ui/src/preferences.rs",
+  "crates/pim-ui/src/windows.rs",
+]
+
+[[relations]]
+to = "REQ-141"
+type = "implements"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-143"
+type = "criterion"
+title = "Pinned Mail and Composing Defaults"
+description = "The body count reaches the settings of every account, mail is marked read at once, after two seconds or never, the list moves to the next or previous conversation or rests, and new mail uses the default sender."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00

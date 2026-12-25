@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-081"
+type = "criterion"
+title = "Google Calendar RSVP HTML, Mini-Calendar Day Indicators & Round-4 Fable Fixes Pass Verification"
+description = "Google Calendar RSVP HTML fixtures strip hidden preheaders/CSS/xml/zero-width noise, preserve table layout in OriginalHtml and clickable links in native AST, flag requires_webview_fallback, and correlate with text/calendar invites; calendar_day_indicators returns up to 3 distinct visible calendar color_hex values per day across recurring and multi-day events; delete_account and delete_account_mail clean blobs on disk; CalDavError::Protocol maps auth/XML errors accurately; Google OAuth rejects unchecked Mail/Calendar consent scopes; and test fixtures contain zero personal emails."
+status = "active"
+created_at = 2026-12-25T02:20:00+09:00
+updated_at = 2026-12-25T02:20:00+09:00

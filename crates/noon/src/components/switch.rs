@@ -3,7 +3,7 @@ use gpui::{
     RenderOnce, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use crate::theme::{NoonAppExt, ThemeScheme};
+use crate::theme::NoonAppExt;
 use crate::tokens::Radius;
 use crate::utils::motion::MotionExt;
 
@@ -65,7 +65,7 @@ impl RenderOnce for Switch {
         };
         let thumb_bg = if self.checked {
             colors.accent_fg
-        } else if tokens.scheme == ThemeScheme::Dark {
+        } else if tokens.scheme.is_dark() {
             colors.text_1
         } else {
             colors.bg

@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use pim_core::model::{
-    AccountId, BodyCacheState, CollectionId, MessageId, OutboxOp, RemoteMessageRef, SyncCursor,
-    SystemRole, ThreadId, imap_copy_id,
+    AccountId, BodyCacheState, CollectionId, MessageId, MutationId, OutboxOp, RemoteMessageRef,
+    SyncCursor, SystemRole, ThreadId, imap_copy_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::codec::{dt_to_ms, parse_id, parse_opt_id};
+use crate::codec::{dt_to_ms, parse_id, parse_json, parse_opt_id};
 use crate::error::StoreResult;
 use crate::outbox::apply_pending_thread_overlays_tx;
 use crate::writer::{PimStore, recompute_thread_aggregates_tx};
@@ -680,12 +680,21 @@ impl PimStore {
         let cursor = self
             .get_account(account_id)?
             .map(|account| account.mail_sync_cursor);
-        if let Some(SyncCursor::Imap { folders }) = cursor
-            && folders
-                .values()
-                .any(|folder| folder.min_synced_uid.is_none_or(|uid| uid > 1))
-        {
-            return Ok(true);
+        match cursor {
+            Some(SyncCursor::Imap { folders })
+                if folders
+                    .values()
+                    .any(|folder| folder.min_synced_uid.is_none_or(|uid| uid > 1)) =>
+            {
+                return Ok(true);
+            }
+            Some(SyncCursor::Gmail {
+                backfill_page_token: Some(_),
+                ..
+            }) => {
+                return Ok(true);
+            }
+            _ => {}
         }
         self.read_pool().with_conn(|conn| {
             Ok(conn.query_row(
@@ -739,6 +748,56 @@ impl PimStore {
         })
     }
 
+    /// The server-assigned remote IDs of every message in `thread_ids`.
+    pub fn resolve_thread_message_remote_ids(
+        &self,
+        thread_ids: &[ThreadId],
+    ) -> StoreResult<Vec<String>> {
+        self.read_pool().with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT remote_id FROM messages WHERE thread_id = ?1")?;
+            let mut remote_ids = Vec::new();
+            for thread_id in thread_ids {
+                let rows = stmt.query_map([thread_id.to_string()], |r| r.get::<_, String>(0))?;
+                for remote_id in rows {
+                    let remote_id = remote_id?;
+                    if is_server_assigned(&remote_id) && !remote_ids.contains(&remote_id) {
+                        remote_ids.push(remote_id);
+                    }
+                }
+            }
+            Ok(remote_ids)
+        })
+    }
+
+    /// The server-assigned remote IDs of messages in `collection_id` for `thread_ids`.
+    pub fn resolve_collection_message_remote_ids(
+        &self,
+        collection_id: CollectionId,
+        thread_ids: &[ThreadId],
+    ) -> StoreResult<Vec<String>> {
+        self.read_pool().with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.remote_id FROM message_collections mc
+                 JOIN messages m ON m.id = mc.message_id
+                 WHERE mc.collection_id = ?1 AND m.thread_id = ?2",
+            )?;
+            let mut remote_ids = Vec::new();
+            for thread_id in thread_ids {
+                let rows = stmt
+                    .query_map([collection_id.to_string(), thread_id.to_string()], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for remote_id in rows {
+                    let remote_id = remote_id?;
+                    if is_server_assigned(&remote_id) && !remote_ids.contains(&remote_id) {
+                        remote_ids.push(remote_id);
+                    }
+                }
+            }
+            Ok(remote_ids)
+        })
+    }
+
     /// The UIDs, in one folder, of the messages of `thread_ids`.
     pub fn copies_in_collection(
         &self,
@@ -788,6 +847,88 @@ impl PimStore {
                 return Ok(None);
             }
             server_message_ref(conn, message_id, remote_id, remote_thread_id)
+        })
+    }
+
+    pub fn message_remote_ids_for_mutation(
+        &self,
+        mutation_id: MutationId,
+    ) -> StoreResult<Vec<String>> {
+        self.read_pool().with_conn(|conn| {
+            let op_json: Option<String> = conn
+                .query_row(
+                    "SELECT op_json FROM outbox_mutations WHERE id = ?1",
+                    [mutation_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(op_json) = op_json else {
+                return Ok(Vec::new());
+            };
+            let op: OutboxOp = parse_json(&op_json)?;
+            let thread_ids = match &op {
+                OutboxOp::SetThreadsDone { thread_ids, .. }
+                | OutboxOp::MoveThreads { thread_ids, .. }
+                | OutboxOp::TrashThreads { thread_ids }
+                | OutboxOp::UntrashThreads { thread_ids, .. }
+                | OutboxOp::SetThreadsSpam { thread_ids, .. }
+                | OutboxOp::DeleteThreadsForever { thread_ids }
+                | OutboxOp::EmptyCollection { thread_ids, .. } => thread_ids.as_slice(),
+                OutboxOp::SetReadState { message_ids, .. }
+                | OutboxOp::SetStarredState { message_ids, .. } => {
+                    return remote_ids_of_messages(conn, message_ids);
+                }
+                OutboxOp::UpsertDraft { .. }
+                | OutboxOp::DeleteDraft { .. }
+                | OutboxOp::SendMessage { .. } => return Ok(Vec::new()),
+            };
+
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            for thread_id in thread_ids {
+                let rows: Vec<(String, bool, bool)> = conn
+                    .prepare(
+                        "SELECT m.remote_id, m.is_draft,
+                                (EXISTS (
+                                    SELECT 1 FROM message_collections mc
+                                    JOIN collections c ON c.id = mc.collection_id
+                                    WHERE mc.message_id = m.id AND c.system_role = 'sent'
+                                ) AND NOT EXISTS (
+                                    SELECT 1 FROM message_collections mc
+                                    JOIN collections c ON c.id = mc.collection_id
+                                    WHERE mc.message_id = m.id AND COALESCE(c.system_role, '') != 'sent'
+                                )) AS sent_only
+                         FROM messages m
+                         WHERE m.thread_id = ?1
+                         ORDER BY m.received_at_ms ASC",
+                    )?
+                    .query_map([thread_id.to_string()], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let primary: Vec<&str> = rows
+                    .iter()
+                    .filter(|(rid, is_draft, sent_only)| {
+                        is_server_assigned(rid) && !is_draft && !sent_only
+                    })
+                    .map(|(rid, _, _)| rid.as_str())
+                    .collect();
+                let chosen: Vec<&str> = if !primary.is_empty() {
+                    primary
+                } else {
+                    rows.iter()
+                        .filter(|(rid, _, _)| is_server_assigned(rid))
+                        .map(|(rid, _, _)| rid.as_str())
+                        .collect()
+                };
+                for rid in chosen {
+                    if seen.insert(rid.to_string()) {
+                        out.push(rid.to_string());
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 

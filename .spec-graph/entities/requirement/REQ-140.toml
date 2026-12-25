@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-140"
+type = "requirement"
+title = "Two Dark Themes: Dark (#17171C) and True Black (#000000)"
+description = "The appearance is System, Light, Dark or True Black. Dark is a cool obsidian ramp on #17171C and True Black keeps a pure black canvas. System follows macOS and uses the chosen dark style while macOS is dark. A change reaches every open window and the page behind Original HTML."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-036)"
+
+[[relations]]
+to = "ACT-140"
+type = "has_criterion"

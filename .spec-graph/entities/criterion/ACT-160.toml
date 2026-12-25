@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-160"
+type = "criterion"
+title = "Headless HFS+ UDRW->UDZO Pipeline, Retina White Background, Sorted .DS_Store & Signature Verification"
+description = "scripts/package-macos-dmg.sh (called by scripts/package-update-release.sh) and scripts/generate-dmg-layout.swift produce a UDZO DMG using only built-in macOS tools with -nobrowse -noautoopen and zero osascript/Finder/NSApplication calls. Mounting the resulting DMG headlessly verifies: Pigeon.app passes codesign --verify --deep --strict; Applications links to /Applications; .background has UF_HIDDEN; .background/background.tiff contains both 660x400 @1x and 1320x800 @2x pages with #FFFFFF edges and centered non-white arrow and bottom caption; and .DS_Store parses as a valid strictly sorted Bud1 B-tree with bwsp (660x428, chrome hidden), icvp (backgroundType=2, RGB=1.0, valid alis v2 matching mounted CNID), pBBk resolving via URL(resolvingBookmarkData:) to <mount>/.background/background.tiff, vstl=icnv, and Iloc placing Pigeon.app at (180, 188) and Applications at (480, 188)."
+status = "active"
+created_at = 2026-12-25T22:12:00+09:00
+updated_at = 2026-12-25T22:12:00+09:00

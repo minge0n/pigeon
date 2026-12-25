@@ -26,6 +26,8 @@
 #   PIGEON_GOOGLE_CLIENT_SECRET           Optional Google Desktop OAuth client secret (compiled in only; never written to Info.plist).
 #   PIGEON_GOOGLE_CALENDAR_CLIENT_ID      Optional fallback Google Desktop OAuth client ID (compiled in only; never written to Info.plist).
 #   PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET  Optional fallback Google Desktop OAuth client secret (compiled in only; never written to Info.plist).
+#   PIGEON_MICROSOFT_CLIENT_ID            Optional Microsoft Entra ID Desktop public client ID (compiled in only; never written to Info.plist).
+#   PIGEON_MICROSOFT_CLIENT_SECRET        Optional Microsoft OAuth client secret when explicitly configured (compiled in only; never written to Info.plist).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +49,8 @@ GOOGLE_CLIENT_ID="${PIGEON_GOOGLE_CLIENT_ID:-}"
 GOOGLE_CLIENT_SECRET="${PIGEON_GOOGLE_CLIENT_SECRET:-}"
 GOOGLE_CALENDAR_CLIENT_ID="${PIGEON_GOOGLE_CALENDAR_CLIENT_ID:-}"
 GOOGLE_CALENDAR_CLIENT_SECRET="${PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET:-}"
+MICROSOFT_CLIENT_ID="${PIGEON_MICROSOFT_CLIENT_ID:-}"
+MICROSOFT_CLIENT_SECRET="${PIGEON_MICROSOFT_CLIENT_SECRET:-}"
 BUNDLE_DIR="$ROOT_DIR/target/release/bundle/${APP_NAME}.app"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -125,6 +129,12 @@ else
     fi
     if [[ -n "$GOOGLE_CALENDAR_CLIENT_SECRET" ]]; then
         BUILD_ENV+=("PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET=$GOOGLE_CALENDAR_CLIENT_SECRET")
+    fi
+    if [[ -n "$MICROSOFT_CLIENT_ID" ]]; then
+        BUILD_ENV+=("PIGEON_MICROSOFT_CLIENT_ID=$MICROSOFT_CLIENT_ID")
+    fi
+    if [[ -n "$MICROSOFT_CLIENT_SECRET" ]]; then
+        BUILD_ENV+=("PIGEON_MICROSOFT_CLIENT_SECRET=$MICROSOFT_CLIENT_SECRET")
     fi
     env "${BUILD_ENV[@]}" cargo build --release --locked --bin "$BIN_NAME"
 fi

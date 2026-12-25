@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-133"
+type = "requirement"
+title = "Alpha-Only Developer Backend Actions (Local Factory Reset, Sync Cache Clear, AST Rebuild & Diagnostics)"
+description = "Expose developer maintenance and diagnostics actions on MailUiBackend (SqliteMailUiBackend and InMemoryDemoBackend) for an alpha-only Settings -> Developer tab: reset_all_local_data (strictly local factory reset with zero remote mutations), clear_local_sync_cache (wipe synced cache while keeping accounts and Keychain credentials and restarting fresh sync), rebuild_email_ast_cache (purge .ast.json caches and re-run raw-EML repair), and developer_diagnostics (build channel, data sizes, hydrated vs header-only message counts, outbox queue count, and per-account PushTransportMode and SyncState without exposing secrets)."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-037): Alpha-only Settings -> Developer backend actions and diagnostics"
+
+[[relations]]
+to = "ACT-133"
+type = "has_criterion"

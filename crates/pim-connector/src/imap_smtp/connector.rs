@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
 use imap_codec::imap_types::flag::Flag;
 use pim_core::mime::parse_mime_message;
 use pim_core::model::{
     AccountIdentity, AppendedCopy, AutoSaveSentBehavior, BackfillOutcome, BackfillRequest,
-    FolderMove, FolderPath, FolderUids, HydratedPayload, HydrationMode, ImapFolderCursor, MovedUid,
-    MutationId, MutationReceipt, ProviderCapabilities, RemoteCollection, RemoteMessageRef,
-    SyncCursor, SyncDeltaItem, SyncProgress, SystemRole, imap_copy_id, parse_imap_copy_id,
+    DeferredAttachmentMeta, FolderMove, FolderPath, FolderUids, HydratedPayload, HydrationMode,
+    ImapFolderCursor, MovedUid, MutationId, MutationReceipt, ProviderCapabilities,
+    PushTransportMode, RemoteCollection, RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress,
+    SystemRole, imap_copy_id, parse_imap_copy_id,
 };
 use pim_store::{CopyFlags, FolderCopies, MessageIdentity};
 use tokio::time::Instant;
@@ -17,11 +20,12 @@ use tracing::warn;
 use crate::driver::{
     AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
     RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
+    decode_transfer_encoding, synthesize_body_only_rfc5322,
 };
 use crate::imap_smtp::client::{FolderChanges, ImapSession};
 use crate::imap_smtp::config::{ImapAuth, ImapSmtpConfig};
 use crate::imap_smtp::folders::{PersonalNamespace, archive_folder, folder_with_role};
-use crate::imap_smtp::protocol::{FetchedMessageItem, FolderStatus};
+use crate::imap_smtp::protocol::{FetchedMessageItem, FolderStatus, ImapBodyPartPlan};
 use crate::imap_smtp::sent_dedup::SentDedupTracker;
 use crate::imap_smtp::smtp::send_raw_smtp;
 
@@ -45,6 +49,7 @@ pub struct ImapSmtpConnector {
     /// Each folder as it was when it was last read.
     folder_statuses: HashMap<String, FolderStatus>,
     sleep_wake_rx: Option<async_channel::Receiver<()>>,
+    push_mode_sink: Option<Arc<AtomicU8>>,
 }
 
 /// How many of the messages to add come with their body, and whether adding them may stop early.
@@ -102,6 +107,7 @@ impl ImapSmtpConnector {
             namespace: PersonalNamespace::default(),
             folder_statuses: HashMap::new(),
             sleep_wake_rx: None,
+            push_mode_sink: None,
         }
     }
 
@@ -199,7 +205,9 @@ impl ImapSmtpConnector {
         }
         let mut cursors = match context.cursor {
             SyncCursor::Imap { folders } => folders.clone(),
-            SyncCursor::None => BTreeMap::new(),
+            SyncCursor::None | SyncCursor::Gmail { .. } | SyncCursor::MicrosoftGraph { .. } => {
+                BTreeMap::new()
+            }
         };
         cursors.retain(|name, _| self.folders.iter().any(|folder| folder.remote_id == *name));
 
@@ -451,7 +459,17 @@ impl ImapSmtpConnector {
             if !headers_only.is_empty() {
                 context.sink.push_batch(headers_only).await?;
             }
-            for uids in body_batches(&full) {
+            let (selective, whole_body): (Vec<_>, Vec<_>) = full.into_iter().partition(|item| {
+                item.body_plan
+                    .as_ref()
+                    .is_some_and(|plan| !plan.attachment_sections.is_empty())
+            });
+            for item in selective {
+                if let Some(delta) = fetch_selective_body_item(session, folder, &item).await? {
+                    context.sink.push_batch(vec![delta]).await?;
+                }
+            }
+            for uids in body_batches(&whole_body) {
                 let bodies = session.fetch_bodies_by_uids(name, &uids).await?;
                 let items = bodies
                     .into_iter()
@@ -746,7 +764,9 @@ impl ImapSmtpConnector {
                 };
                 self.move_to_role(session, copies, role).await
             }
-            RemoteMutation::SetThreadsSpam { copies, is_spam } => {
+            RemoteMutation::SetThreadsSpam {
+                copies, is_spam, ..
+            } => {
                 let role = if *is_spam {
                     SystemRole::Spam
                 } else {
@@ -767,7 +787,7 @@ impl ImapSmtpConnector {
                     ..MutationReceipt::default()
                 })
             }
-            RemoteMutation::DeleteForever { copies } => {
+            RemoteMutation::DeleteForever { copies, .. } => {
                 let mut expunged = Vec::with_capacity(copies.len());
                 for folder in copies {
                     let uids: Vec<u32> = folder.copies.iter().map(|copy| copy.uid).collect();
@@ -785,6 +805,7 @@ impl ImapSmtpConnector {
                 collection_remote_id,
                 uids,
                 below_uid,
+                ..
             } => {
                 session.select_folder(collection_remote_id, None).await?;
                 let mut doomed: BTreeSet<u32> = uids.iter().copied().collect();
@@ -1109,7 +1130,147 @@ fn message_item(folder: &RemoteCollection, item: FetchedMessageItem) -> Option<S
         raw_headers: item.header_bytes,
         snippet: None,
         internal_date: item.internal_date,
+        deferred_attachments: Vec::new(),
     }))
+}
+
+async fn fetch_selective_body_item(
+    session: &mut ImapSession,
+    folder: &RemoteCollection,
+    header_item: &FetchedMessageItem,
+) -> Result<Option<SyncDeltaItem>, ConnectorError> {
+    let Some(uid) = header_item.uid else {
+        return Ok(None);
+    };
+    let Some(plan) = header_item.body_plan.as_ref() else {
+        return Ok(None);
+    };
+    let payload = fetch_selective_body_payload(
+        session,
+        &folder.remote_id,
+        folder.system_role == Some(SystemRole::Drafts),
+        uid,
+        header_item,
+        plan,
+    )
+    .await?;
+    Ok(Some(SyncDeltaItem::MessageUpserted(payload)))
+}
+
+async fn fetch_selective_body_payload(
+    session: &mut ImapSession,
+    folder_remote_id: &str,
+    is_drafts_folder: bool,
+    uid: u32,
+    header_item: &FetchedMessageItem,
+    plan: &ImapBodyPartPlan,
+) -> Result<HydratedPayload, ConnectorError> {
+    let section_refs: Vec<&str> = plan
+        .body_sections
+        .iter()
+        .map(|s| s.section.as_str())
+        .collect();
+    let fetched = if section_refs.is_empty() {
+        None
+    } else {
+        session
+            .fetch_body_sections(folder_remote_id, uid, &section_refs, false)
+            .await?
+    };
+
+    let mut text_plain: Option<String> = None;
+    let mut text_html: Option<String> = None;
+    let mut calendar_ics: Vec<String> = Vec::new();
+
+    if let Some(fetched) = &fetched {
+        for part in &plan.body_sections {
+            let Some(raw) = fetched.fetched_sections.get(&part.section) else {
+                continue;
+            };
+            let decoded = decode_transfer_encoding(raw, &part.encoding);
+            let text = String::from_utf8_lossy(&decoded).into_owned();
+            if part.mime_type == "text/calendar" || part.mime_type == "application/ics" {
+                calendar_ics.push(text);
+            } else if part.mime_type == "text/html" && text_html.is_none() {
+                text_html = Some(text);
+            } else if part.mime_type == "text/plain" && text_plain.is_none() {
+                text_plain = Some(text);
+            }
+        }
+    }
+
+    let headers = extract_raw_header_pairs(header_item.header_bytes.as_deref().unwrap_or(&[]));
+    let body_only_eml = synthesize_body_only_rfc5322(
+        &headers,
+        text_plain.as_deref(),
+        text_html.as_deref(),
+        &calendar_ics,
+    );
+    let deferred_attachments = plan
+        .attachment_sections
+        .iter()
+        .map(|att| DeferredAttachmentMeta {
+            remote_part_id: format!(
+                "imap:{folder_remote_id}:{uid}:{}:{}",
+                att.section, att.encoding
+            ),
+            filename: att.filename.clone(),
+            mime_type: att.mime_type.clone(),
+            byte_size: att.byte_size,
+            content_id: att.content_id.clone(),
+            is_inline: att.is_inline,
+            is_calendar_invite: att.is_calendar_invite,
+        })
+        .collect();
+
+    Ok(HydratedPayload {
+        remote_id: imap_copy_id(folder_remote_id, uid),
+        remote_thread_id: None,
+        collection_remote_ids: vec![folder_remote_id.to_string()],
+        is_unread: !header_item.is_seen,
+        is_starred: header_item.is_flagged,
+        is_draft: header_item.is_draft || is_drafts_folder,
+        raw_rfc5322: Some(body_only_eml),
+        raw_headers: None,
+        snippet: None,
+        internal_date: header_item.internal_date,
+        deferred_attachments,
+    })
+}
+
+fn extract_raw_header_pairs(raw: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, val)) = pairs.last_mut() {
+                val.push(' ');
+                val.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            pairs.push((name.trim().to_string(), val.trim().to_string()));
+        }
+    }
+    pairs
+}
+
+fn parse_imap_attachment_locator(part_id: &str) -> Option<(String, u32, String, String)> {
+    let rest = part_id.strip_prefix("imap:")?;
+    let mut parts = rest.rsplitn(4, ':');
+    let encoding = parts.next()?.to_string();
+    let section = parts.next()?.to_string();
+    let uid: u32 = parts.next()?.parse().ok()?;
+    let folder = parts.next()?.to_string();
+    if folder.is_empty() || section.is_empty() {
+        return None;
+    }
+    Some((folder, uid, section, encoding))
 }
 
 /// Groups messages so that one answer stays small, whatever size single messages have.
@@ -1233,32 +1394,74 @@ impl AccountSyncDriver for ImapSmtpConnector {
         mode: HydrationMode,
     ) -> Result<HydratedPayload, ConnectorError> {
         let (folder, uid) = copy_location(target)?;
-        let item = match mode {
-            HydrationMode::FullRawMime => self.fetch_body(target).await?,
+        let is_drafts = self
+            .system_folder(SystemRole::Drafts)
+            .is_some_and(|drafts| drafts.remote_id == folder);
+        match mode {
+            HydrationMode::FullRawMime => {
+                let mut session = self.take_session().await?;
+                let header_fetched = session.fetch_headers_by_uids(&folder, &[uid]).await;
+                let header_item = match header_fetched {
+                    Ok(items) => items.into_iter().next(),
+                    Err(err) => {
+                        self.keep_session(session);
+                        return Err(err);
+                    }
+                };
+                if let Some(ref item) = header_item
+                    && let Some(ref plan) = item.body_plan
+                    && !plan.attachment_sections.is_empty()
+                {
+                    let payload = fetch_selective_body_payload(
+                        &mut session,
+                        &folder,
+                        is_drafts,
+                        uid,
+                        item,
+                        plan,
+                    )
+                    .await;
+                    self.keep_session(session);
+                    return payload;
+                }
+                self.keep_session(session);
+                let item = self.fetch_body(target).await?;
+                Ok(HydratedPayload {
+                    remote_id: target.remote_id.clone(),
+                    remote_thread_id: None,
+                    collection_remote_ids: vec![folder],
+                    is_unread: !item.is_seen,
+                    is_starred: item.is_flagged,
+                    is_draft: item.is_draft || is_drafts,
+                    raw_rfc5322: item.raw_rfc5322,
+                    raw_headers: item.header_bytes,
+                    snippet: None,
+                    internal_date: item.internal_date,
+                    deferred_attachments: Vec::new(),
+                })
+            }
             HydrationMode::MetadataOnly => {
                 let mut session = self.take_session().await?;
                 let fetched = session.fetch_headers_by_uids(&folder, &[uid]).await;
                 self.keep_session(session);
-                fetched?.into_iter().next().ok_or_else(|| {
+                let item = fetched?.into_iter().next().ok_or_else(|| {
                     ConnectorError::Refused("this message is no longer on the server".to_string())
-                })?
+                })?;
+                Ok(HydratedPayload {
+                    remote_id: target.remote_id.clone(),
+                    remote_thread_id: None,
+                    collection_remote_ids: vec![folder],
+                    is_unread: !item.is_seen,
+                    is_starred: item.is_flagged,
+                    is_draft: item.is_draft || is_drafts,
+                    raw_rfc5322: item.raw_rfc5322,
+                    raw_headers: item.header_bytes,
+                    snippet: None,
+                    internal_date: item.internal_date,
+                    deferred_attachments: Vec::new(),
+                })
             }
-        };
-        let is_drafts = self
-            .system_folder(SystemRole::Drafts)
-            .is_some_and(|drafts| drafts.remote_id == folder);
-        Ok(HydratedPayload {
-            remote_id: target.remote_id.clone(),
-            remote_thread_id: None,
-            collection_remote_ids: vec![folder],
-            is_unread: !item.is_seen,
-            is_starred: item.is_flagged,
-            is_draft: item.is_draft || is_drafts,
-            raw_rfc5322: item.raw_rfc5322,
-            raw_headers: item.header_bytes,
-            snippet: None,
-            internal_date: item.internal_date,
-        })
+        }
     }
 
     async fn fetch_attachment(
@@ -1266,6 +1469,20 @@ impl AccountSyncDriver for ImapSmtpConnector {
         target: &RemoteMessageRef,
         attachment: &RemoteAttachmentRef,
     ) -> Result<RemoteAttachmentPayload, ConnectorError> {
+        if let Some((folder, uid, section, encoding)) =
+            parse_imap_attachment_locator(&attachment.part_id)
+        {
+            let mut session = self.take_session().await?;
+            let raw = session.fetch_single_section(&folder, uid, &section).await;
+            self.keep_session(session);
+            let bytes = decode_transfer_encoding(&raw?, &encoding);
+            return Ok(RemoteAttachmentPayload {
+                remote_message_id: target.remote_id.clone(),
+                remote_attachment_id: attachment.part_id.clone(),
+                bytes,
+            });
+        }
+
         let raw = self
             .fetch_body(target)
             .await?
@@ -1323,19 +1540,36 @@ impl AccountSyncDriver for ImapSmtpConnector {
         &mut self,
         cancel: CancellationToken,
     ) -> Result<RealtimeWakeReason, ConnectorError> {
+        if let Some(sink) = &self.push_mode_sink {
+            sink.store(
+                PushTransportMode::ImapIdleConnecting.as_u8(),
+                Ordering::Relaxed,
+            );
+        }
         let mut session = self.take_session().await?;
         let sleep_rx = self.sleep_wake_rx.clone();
         let last_seen = self.folder_statuses.get(INBOX).copied();
+        let sink = self.push_mode_sink.clone();
         let reason = session
-            .run_idle_once(
+            .run_idle_once_with_callback(
                 INBOX,
                 last_seen,
                 self.config.idle_refresh_interval,
                 cancel,
                 sleep_rx.as_ref(),
+                false,
+                move || {
+                    if let Some(sink) = sink {
+                        sink.store(PushTransportMode::ImapIdleActive.as_u8(), Ordering::Relaxed);
+                    }
+                },
             )
             .await;
         self.keep_session(session);
         reason
+    }
+
+    fn attach_push_mode_sink(&mut self, sink: Arc<AtomicU8>) {
+        self.push_mode_sink = Some(sink);
     }
 }

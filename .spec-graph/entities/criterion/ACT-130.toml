@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-130"
+type = "criterion"
+title = "Gmail IMAP IDLE Sub-500ms Wake-Up, Read-Only EXAMINE & Silent Polling Fallback"
+description = "GmailApiDriver opens a read-only EXAMINE INBOX + IDLE session over TLS XOAUTH2 using the shared BearerTokenProvider; server EXISTS/EXPUNGE/FETCH wakes AccountCoordinator in <500ms to invoke Gmail REST users.history.list without polling; any TCP refusal, TLS failure, XOAUTH2 rejection, or IDLE refusal emits zero SyncState::Error/AuthRequired events and seamlessly falls back to adaptive REST history.list polling."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00

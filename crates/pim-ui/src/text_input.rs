@@ -7,7 +7,7 @@ use gpui::{
     Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, div, fill, point,
     prelude::*, px, relative, size,
 };
-use noon::{ControlHeight, NoonAppExt, Radius, TypeScale};
+use noon::{ControlHeight, FontWeight, NoonAppExt, Radius, TypeScale};
 use pim_core::text_buffer::{TextMotion, utf8_to_utf16_offset, utf16_len, utf16_range_to_utf8};
 
 use crate::actions::{
@@ -41,6 +41,7 @@ pub struct TextInput {
     placeholder: SharedString,
     masked: bool,
     borderless: bool,
+    is_title: bool,
     view: Option<LineView>,
     scroll_x: Pixels,
 }
@@ -75,6 +76,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             masked,
             borderless: false,
+            is_title: false,
             view: None,
             scroll_x: px(0.0),
         }
@@ -82,6 +84,13 @@ impl TextInput {
 
     pub fn with_borderless(mut self, borderless: bool) -> Self {
         self.borderless = borderless;
+        self
+    }
+
+    /// Large text without a frame, for the name of what a form is about.
+    pub fn with_title_look(mut self) -> Self {
+        self.borderless = true;
+        self.is_title = true;
         self
     }
 
@@ -620,6 +629,12 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .text_size(px(TypeScale::SM))
             .line_height(px(18.0));
+        if self.is_title {
+            container = container
+                .text_size(px(TypeScale::XL2))
+                .line_height(px(28.0))
+                .font_weight(FontWeight::SEMIBOLD);
+        }
 
         if self.borderless {
             container = container.bg(noon.input_bg).py(px(2.0));
@@ -627,15 +642,13 @@ impl Render for TextInput {
             let border_color = if focused { noon.ring_color } else { noon.input };
             container = container
                 .min_h(px(ControlHeight::SM))
-                .bg(noon.input_bg)
+                .bg(noon.field)
                 .border_1()
                 .border_color(border_color)
                 .rounded(px(Radius::MD))
                 .px(px(10.0))
                 .py(px(5.0))
-                .when(focused, |el| {
-                    el.bg(noon.surface).shadow(tokens.shadows.ring)
-                });
+                .when(focused, |el| el.shadow(tokens.shadows.ring));
         }
 
         with_field_actions(container, cx)

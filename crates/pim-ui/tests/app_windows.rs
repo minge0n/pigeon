@@ -631,6 +631,7 @@ async fn a_rejected_password_is_replaced_in_place(cx: &mut TestAppContext) {
     let account = backend
         .add_imap_caldav_account(ImapCalDavAccountRequest {
             display_name: "Work".to_string(),
+            send_as_name: None,
             email: "min@acme.test".to_string(),
             username: None,
             imap_host: "imap.acme.test".to_string(),
@@ -759,7 +760,7 @@ async fn settings_is_one_window_that_drives_the_workspace(cx: &mut TestAppContex
         .expect("Settings is open");
     assert!(adds_account, "Add Account goes straight to the form");
     keys(cx, settings, "escape right");
-    assert_eq!(tab(cx), SettingsTab::Shortcuts);
+    assert_eq!(tab(cx), SettingsTab::Signatures);
 
     cx.update(|cx| {
         Preferences::update(cx, |preferences| {

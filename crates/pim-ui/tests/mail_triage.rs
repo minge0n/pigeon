@@ -9,7 +9,9 @@ use gpui::{
     VisualTestContext, point, px,
 };
 use pim_core::mime::parse_mime_message;
-use pim_core::model::{AccountSettings, DirtyEvent, SystemRole, ThreadId, ThreadSummary};
+use pim_core::model::{
+    AccountSettings, DirtyEvent, EmailAddress, SystemRole, ThreadId, ThreadSummary,
+};
 use pim_ui::webview::{MailtoTarget, WebViewBridgeEvent, WindowWebViewRegistry};
 use pim_ui::{
     InMemoryDemoBackend, LaunchOptions, MailFolder, MailUiBackend, MailboxScope, PigeonWorkspace,
@@ -44,6 +46,13 @@ impl Harness<'_> {
     fn threads(&mut self) -> Vec<ThreadSummary> {
         self.workspace
             .read_with(self.cx, |ws, _| ws.threads().to_vec())
+    }
+
+    /// Who the message in the composer window goes to.
+    fn recipients(&mut self) -> Vec<EmailAddress> {
+        support::composer(self.cx)
+            .expect("a composer is open")
+            .read_with(self.cx, |composer, cx| composer.recipients(cx))
     }
 
     fn picked(&mut self) -> Vec<ThreadId> {
@@ -214,6 +223,7 @@ async fn the_row_menu_acts_on_the_clicked_conversation(cx: &mut TestAppContext) 
             "Reply",
             "Reply All",
             "Forward",
+            "Open in New Window",
             "Snooze…",
             "Mark Read",
             "Pin",
@@ -243,11 +253,10 @@ async fn the_row_menu_acts_on_the_clicked_conversation(cx: &mut TestAppContext) 
 
     app.right_click(row);
     app.choose("Reply");
-    app.workspace.read_with(app.cx, |ws, cx| {
+    app.workspace.read_with(app.cx, |ws, _| {
         assert_eq!(ws.selected_thread_id(), Some(threads[1].id));
-        let composer = ws.composer().expect("reply open").read(cx);
-        assert_eq!(composer.recipients(cx).len(), 1);
     });
+    assert_eq!(app.recipients().len(), 1);
 }
 
 #[gpui::test]
@@ -335,12 +344,10 @@ async fn sender_and_message_menus_copy_and_compose(cx: &mut TestAppContext) {
 
     app.right_click_on("message-sender");
     app.choose("Compose to 김지수…");
-    app.workspace.read_with(app.cx, |ws, cx| {
-        let recipients = ws.composer().expect("new message").read(cx).recipients(cx);
-        assert_eq!(recipients[0].email, "jisu@acme.dev");
-        assert_eq!(recipients[0].name.as_deref(), Some("김지수"));
-    });
-    app.cx.simulate_keystrokes("escape");
+    let recipients = app.recipients();
+    assert_eq!(recipients[0].email, "jisu@acme.dev");
+    assert_eq!(recipients[0].name.as_deref(), Some("김지수"));
+    support::front(app.cx).simulate_keystrokes("escape");
 
     app.cx.update(|_, cx| {
         let target = MailtoTarget {
@@ -353,10 +360,7 @@ async fn sender_and_message_menus_copy_and_compose(cx: &mut TestAppContext) {
         WindowWebViewRegistry::emit_bridge_event(WebViewBridgeEvent::OpenMailto(target), cx);
     });
     app.cx.run_until_parked();
-    app.workspace.read_with(app.cx, |ws, cx| {
-        let composer = ws.composer().expect("mailto opens Pigeon").read(cx);
-        assert_eq!(composer.recipients(cx)[0].email, "support@example.com");
-    });
+    assert_eq!(app.recipients()[0].email, "support@example.com");
 }
 
 #[gpui::test]
@@ -365,10 +369,7 @@ async fn a_message_menu_answers_that_message_and_not_the_newest(cx: &mut TestApp
     let newest = app.cx.debug_bounds("message-header").expect("open message");
     app.right_click(newest.origin + point(px(100.0), px(-12.0)));
     app.choose("Reply");
-    app.workspace.read_with(app.cx, |ws, cx| {
-        let recipients = ws.composer().expect("reply").read(cx).recipients(cx);
-        assert_eq!(recipients[0].email, "alice@acme.dev");
-    });
+    assert_eq!(app.recipients()[0].email, "alice@acme.dev");
 }
 
 #[gpui::test]
@@ -871,13 +872,11 @@ fn an_account_without_mail_has_no_messages_folders_or_sender(cx: &mut TestAppCon
     assert!(cx.debug_bounds(kept).is_some());
 
     cx.simulate_keystrokes("c");
-    cx.run_until_parked();
-    let sender = workspace.read_with(cx, |ws, cx| {
-        ws.composer().map(|composer| composer.read(cx).account_id())
-    });
-    assert_eq!(sender, Some(other));
+    let composer = support::composer(cx).expect("a new message");
+    let sender = composer.read_with(cx, |composer, _| composer.account_id());
+    assert_eq!(sender, other);
     assert!(
-        cx.debug_bounds("composer-from").is_none(),
+        support::front(cx).debug_bounds("composer-from").is_none(),
         "there is no other sender to choose"
     );
 }

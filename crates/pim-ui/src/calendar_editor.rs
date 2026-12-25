@@ -3,14 +3,14 @@ use std::rc::Rc;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc, Weekday};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription, Window,
-    anchored, deferred, div, point, prelude::*, px,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Subscription,
+    Window, anchored, deferred, div, point, prelude::*, px,
 };
 use noon::utils::dates::{format_duration_en, format_iso_date, parse_iso_date};
 use noon::{
     Button, ButtonSize, ControlHeight, DatePickerPanel, Dot, FontWeight, Icon, IconButton,
-    IconName, MenuItem, ModalSurface, NoonAppExt, PopoverSurface, ProjectHue, Radius, Switch,
-    TypeScale, shift_year_month, tabular_nums,
+    IconName, MotionDuration, MotionExt, NoonAppExt, PopoverSurface, ProjectHue, Radius,
+    SETTLE_RISE_PX, Switch, TypeScale, shift_year_month, tabular_nums,
 };
 use pim_core::ical::{Tz, extract_conference_url, local_date_time_to_utc};
 use pim_core::model::{
@@ -19,47 +19,64 @@ use pim_core::model::{
 use pim_core::recurrence::guests_of;
 
 use crate::actions::{
-    CTX_EVENT_EDITOR, CTX_POPOVER, ConfirmItem, InputBackTab, InputTab, SelectNextItem,
-    SelectPrevItem,
+    CTX_EVENT_EDITOR, CTX_POPOVER, ConfirmItem, InputBackTab, InputTab, NextControl, PrevControl,
+    SaveEvent, SelectNextItem, SelectPrevItem,
 };
 use crate::bridge::{CalendarEventCardVm, CalendarEventUpsertRequest};
-use crate::calendar_layout::format_event_span;
 use crate::calendar_menu::invited_status;
-use crate::calendar_recurrence::{RepeatPreset, repeat_label, summarize_rrule};
+use crate::calendar_recurrence::{RepeatPreset, repeat_label};
+use crate::chrome::window_titlebar;
+use crate::event_details::{note_own_answer, render_guest_rows};
+use crate::event_reminders::ReminderChoice;
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
+use crate::preferences::WeekStart;
 use crate::recipient_field::{RecipientField, RecipientFieldEvent, is_deliverable};
+use crate::rsvp::{RsvpControl, answer_sentence, rsvp_badge};
+use crate::select::{Select, SelectEvent, SelectOption};
 use crate::text_input::{TextInput, TextInputEvent};
 
+const SIDE_PADDING: f32 = 20.0;
 const LABEL_WIDTH: f32 = 72.0;
 const LABEL_GAP: f32 = 12.0;
-const RECIPIENT_LABEL_WIDTH: f32 = 56.0;
-const EDITOR_CHROME_HEIGHT: f32 = 230.0;
-const MIN_BODY_HEIGHT: f32 = 240.0;
+const DATE_FIELD_WIDTH: f32 = 132.0;
+const TIME_FIELD_WIDTH: f32 = 92.0;
 const TIME_CHOICE_MINUTES: i64 = 15;
 const TIME_CHOICES: i64 = 24 * 60 / TIME_CHOICE_MINUTES;
 const TIME_CHOICE_HEIGHT: f32 = 30.0;
 
 pub enum EventEditorTarget {
+    /// All-day events run from one local midnight to another.
     Create {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
+        is_all_day: bool,
     },
     Edit(Box<CalendarEventCardVm>),
 }
 
 pub enum EventEditorEvent {
     Dismissed,
-    Save(Box<CalendarEventUpsertRequest>),
+    Save {
+        /// `None` when only the reminder changed.
+        request: Option<Box<CalendarEventUpsertRequest>>,
+        reminder: ReminderChoice,
+    },
     Delete,
     Respond(RsvpStatus),
 }
 
-/// What the editor needs to know about the workspace.
+/// What the editor needs to know about the mailbox and the settings.
 pub struct EventEditorContext {
     pub tz: Tz,
     pub accounts: Vec<Account>,
     pub calendars: Vec<Calendar>,
+    /// Where new events go. `None` takes the primary calendar.
+    pub default_calendar: Option<CalendarId>,
     pub contacts: Rc<[ContactFrecency]>,
+    pub reminder: ReminderChoice,
+    /// What happens without a choice, such as "10 minutes before".
+    pub default_reminder: String,
+    pub week_start: WeekStart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +85,6 @@ enum EditorPopover {
     EndDate,
     StartTime,
     EndTime,
-    Repeat,
 }
 
 struct OpenPopover {
@@ -91,8 +107,21 @@ enum EditorField {
 
 type Problem = (EditorField, &'static str);
 
+/// Everything the user can change, to tell whether closing would lose something.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FormContent {
+    texts: [String; 7],
+    guests: Vec<EmailAddress>,
+    is_all_day: bool,
+    rrule: Option<String>,
+    calendar_id: Option<CalendarId>,
+    reminder: ReminderChoice,
+}
+
 pub struct EventEditor {
-    details_focus: FocusHandle,
+    root_focus: FocusHandle,
+    all_day_focus: FocusHandle,
+    question_focus: FocusHandle,
     context: EventEditorContext,
     existing: Option<CalendarEventCardVm>,
     calendar_id: Option<CalendarId>,
@@ -106,6 +135,12 @@ pub struct EventEditor {
     location: Entity<TextInput>,
     guests: Entity<RecipientField>,
     notes: Entity<MultilineTextInput>,
+    calendar: Entity<Select>,
+    repeat: Entity<Select>,
+    reminder: Entity<Select>,
+    opened_with: Option<FormContent>,
+    /// The field to go back to while the editor asks whether to discard the changes.
+    asked_from: Option<FocusHandle>,
     /// The start the end was last lined up with. Moving the start moves the end along.
     last_start: Option<NaiveDateTime>,
     popover: Option<OpenPopover>,
@@ -126,14 +161,17 @@ impl EventEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let tz = context.tz;
-        let (existing, start, end) = match target {
-            EventEditorTarget::Create { start, end } => (None, start, end),
+        let (existing, start, end, all_day) = match target {
+            EventEditorTarget::Create {
+                start,
+                end,
+                is_all_day,
+            } => (None, start, end, is_all_day),
             EventEditorTarget::Edit(card) => {
-                let (start, end) = (card.start_utc, card.end_utc);
-                (Some(*card), start, end)
+                let (start, end, is_all_day) = (card.start_utc, card.end_utc, card.is_all_day);
+                (Some(*card), start, end, is_all_day)
             }
         };
-        let all_day = existing.as_ref().is_some_and(|card| card.is_all_day);
         let local_start = start.with_timezone(&tz).naive_local();
         let local_end = end.with_timezone(&tz).naive_local();
         let last_day = if all_day {
@@ -150,6 +188,14 @@ impl EventEditor {
             )
         };
 
+        let text_of = |read: fn(&CalendarEventCardVm) -> String| {
+            existing.as_ref().map(read).unwrap_or_default()
+        };
+        let title = cx.new(|cx| {
+            let mut input = TextInput::new("Add a title", window, cx).with_title_look();
+            input.set_text(text_of(|card| single_line(&card.summary)), window, cx);
+            input
+        });
         let mut input = |placeholder: &str, text: String, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
             cx.new(|cx| {
@@ -158,14 +204,6 @@ impl EventEditor {
                 input
             })
         };
-        let text_of = |read: fn(&CalendarEventCardVm) -> String| {
-            existing.as_ref().map(read).unwrap_or_default()
-        };
-        let title = input(
-            "Event title",
-            text_of(|card| single_line(&card.summary)),
-            cx,
-        );
         let start_date = input("YYYY-MM-DD", format_iso_date(local_start.date()), cx);
         let start_time = input("09:00", start_clock, cx);
         let end_date = input("YYYY-MM-DD", format_iso_date(last_day), cx);
@@ -177,7 +215,7 @@ impl EventEditor {
         );
         let description = text_of(|card| card.description.clone());
         let notes = cx.new(|cx| {
-            let mut input = MultilineTextInput::new("Add notes", px(44.0), px(110.0), window, cx);
+            let mut input = MultilineTextInput::new("Add notes", px(66.0), px(154.0), window, cx);
             input.set_text(&description, window, cx);
             input
         });
@@ -185,8 +223,15 @@ impl EventEditor {
             .as_ref()
             .map(|card| guests_of(&card.attendees))
             .unwrap_or_default();
+        let replies = existing
+            .iter()
+            .flat_map(|card| &card.attendees)
+            .map(|attendee| (attendee.email.trim().to_lowercase(), attendee.partstat))
+            .collect();
         let contacts = context.contacts.clone();
-        let guests = cx.new(|cx| RecipientField::new("", contacts, guest_list, window, cx));
+        let guests = cx.new(|cx| {
+            RecipientField::new("", contacts, guest_list, window, cx).with_replies(replies)
+        });
 
         let mut subscriptions: Vec<Subscription> = [
             &title,
@@ -203,17 +248,58 @@ impl EventEditor {
         subscriptions.push(cx.subscribe_in(&notes, window, Self::on_notes_event));
 
         let calendar_id = existing.as_ref().map(|card| card.calendar_id).or_else(|| {
-            context
-                .calendars
-                .iter()
-                .find(|calendar| calendar.is_primary)
-                .or(context.calendars.first())
-                .map(|calendar| calendar.id)
+            let calendars = &context.calendars;
+            new_event_calendar(calendars, context.default_calendar).map(|calendar| calendar.id)
         });
         let rrule = existing.as_ref().and_then(|card| card.rrule_text.clone());
 
+        let calendar_options = context
+            .calendars
+            .iter()
+            .map(|calendar| {
+                SelectOption::new(calendar.display_name.clone())
+                    .hue(ProjectHue::from_hex(calendar.color_hex))
+            })
+            .collect();
+        let calendar_index = context
+            .calendars
+            .iter()
+            .position(|calendar| Some(calendar.id) == calendar_id)
+            .unwrap_or(0);
+        let calendar = cx.new(|cx| {
+            Select::new(
+                "event-calendar",
+                "Calendar",
+                calendar_options,
+                calendar_index,
+                cx,
+            )
+        });
+        let repeat = cx.new(|cx| Select::new("event-repeat", "Repeat", Vec::new(), 0, cx));
+        let reminder_options = ReminderChoice::ALL
+            .map(|choice| SelectOption::new(choice.label(&context.default_reminder)))
+            .to_vec();
+        let reminder_index = ReminderChoice::ALL
+            .iter()
+            .position(|choice| *choice == context.reminder)
+            .unwrap_or(0);
+        let reminder = cx.new(|cx| {
+            Select::new(
+                "event-reminder",
+                "Reminder",
+                reminder_options,
+                reminder_index,
+                cx,
+            )
+        });
+        subscriptions.push(cx.subscribe_in(&calendar, window, Self::on_calendar_picked));
+        subscriptions.push(cx.subscribe_in(&repeat, window, Self::on_repeat_picked));
+        subscriptions.push(cx.subscribe_in(&reminder, window, |_, _, _, _, cx| cx.notify()));
+
         let mut editor = Self {
-            details_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
+            all_day_focus: cx.focus_handle(),
+            question_focus: cx.focus_handle(),
             context,
             existing,
             calendar_id,
@@ -227,6 +313,11 @@ impl EventEditor {
             location,
             guests,
             notes,
+            calendar,
+            repeat,
+            reminder,
+            opened_with: None,
+            asked_from: None,
             last_start: None,
             popover: None,
             closed_by_press: None,
@@ -235,6 +326,8 @@ impl EventEditor {
             _subscriptions: subscriptions,
         };
         editor.last_start = editor.typed_start(cx);
+        editor.refresh_repeat_options(cx);
+        editor.opened_with = Some(editor.content(cx));
         editor
     }
 
@@ -242,8 +335,72 @@ impl EventEditor {
         self.existing.as_ref()
     }
 
-    fn is_read_only(&self) -> bool {
-        self.existing.as_ref().is_some_and(|card| !card.is_writable)
+    fn content(&self, cx: &App) -> FormContent {
+        let text = |input: &Entity<TextInput>| input.read(cx).text().to_string();
+        FormContent {
+            texts: [
+                text(&self.title),
+                text(&self.start_date),
+                text(&self.start_time),
+                text(&self.end_date),
+                text(&self.end_time),
+                text(&self.location),
+                self.notes.read(cx).text().to_string(),
+            ],
+            guests: self.guests.read(cx).recipients(cx),
+            is_all_day: self.all_day,
+            rrule: self.rrule.clone(),
+            calendar_id: self.calendar_id,
+            reminder: self.reminder_choice(cx),
+        }
+    }
+
+    fn reminder_choice(&self, cx: &App) -> ReminderChoice {
+        ReminderChoice::ALL[self.reminder.read(cx).selected()]
+    }
+
+    pub fn has_changes(&self, cx: &App) -> bool {
+        self.opened_with.as_ref() != Some(&self.content(cx))
+    }
+
+    pub fn is_asking_to_discard(&self) -> bool {
+        self.asked_from.is_some()
+    }
+
+    /// Escape, Cancel and the close button of the window all end up here. An open list closes
+    /// first, and typed changes are not dropped without a question.
+    pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_popover(cx) {
+            return;
+        }
+        if self.is_asking_to_discard() {
+            self.keep_editing(window, cx);
+        } else if self.has_changes(cx) {
+            self.asked_from = Some(
+                window
+                    .focused(cx)
+                    .unwrap_or_else(|| self.title.focus_handle(cx)),
+            );
+            self.question_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            cx.emit(EventEditorEvent::Dismissed);
+        }
+    }
+
+    fn keep_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.asked_from.take() {
+            field.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows the answer the user just gave, in the invitation that is open.
+    pub fn show_answer(&mut self, answer: RsvpStatus, cx: &mut Context<Self>) {
+        if let Some(card) = &mut self.existing {
+            note_own_answer(card, answer);
+            cx.notify();
+        }
     }
 
     fn account(&self) -> Option<&Account> {
@@ -289,16 +446,33 @@ impl EventEditor {
         if !self.all_day {
             stops.push(self.end_time.focus_handle(cx));
         }
-        stops.push(self.location.focus_handle(cx));
+        stops.extend([
+            self.all_day_focus.clone(),
+            self.repeat.focus_handle(cx),
+            self.reminder.focus_handle(cx),
+        ]);
+        if !self.has_fixed_calendar() {
+            stops.push(self.calendar.focus_handle(cx));
+        }
         if self.foreign_organizer().is_none() {
             stops.push(self.guests.focus_handle(cx));
         }
-        stops.push(self.notes.focus_handle(cx));
+        stops.extend([self.location.focus_handle(cx), self.notes.focus_handle(cx)]);
         stops
     }
 
+    /// Moving an event with guests to another calendar would cancel it for them.
+    fn has_fixed_calendar(&self) -> bool {
+        self.existing
+            .as_ref()
+            .is_some_and(|card| !card.attendees.is_empty())
+    }
+
     fn focus_neighbor(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        self.popover = None;
+        if self.is_asking_to_discard() {
+            return;
+        }
+        self.close_popover(cx);
         let stops = self.tab_stops(cx);
         let next = match stops.iter().position(|stop| stop.is_focused(window)) {
             Some(index) => (index as isize + step).rem_euclid(stops.len() as isize) as usize,
@@ -316,7 +490,7 @@ impl EventEditor {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TextInputEvent::Cancelled => self.cancel(cx),
+            TextInputEvent::Cancelled => self.request_close(window, cx),
             TextInputEvent::Submitted(_) => self.confirm(window, cx),
             TextInputEvent::TabPressed => self.focus_neighbor(1, window, cx),
             TextInputEvent::BackTabPressed => self.focus_neighbor(-1, window, cx),
@@ -324,6 +498,7 @@ impl EventEditor {
                 self.error = None;
                 if *input == self.start_date || *input == self.start_time {
                     self.carry_end_along(window, cx);
+                    self.refresh_repeat_options(cx);
                 }
                 cx.notify();
             }
@@ -345,7 +520,7 @@ impl EventEditor {
             }
             RecipientFieldEvent::Advance => self.focus_neighbor(1, window, cx),
             RecipientFieldEvent::Retreat => self.focus_neighbor(-1, window, cx),
-            RecipientFieldEvent::Cancelled => self.cancel(cx),
+            RecipientFieldEvent::Cancelled => self.request_close(window, cx),
         }
     }
 
@@ -358,33 +533,33 @@ impl EventEditor {
     ) {
         match event {
             MultilineInputEvent::Changed => cx.notify(),
-            MultilineInputEvent::Cancelled => self.cancel(cx),
+            MultilineInputEvent::Cancelled => self.request_close(window, cx),
             MultilineInputEvent::TabPressed => self.focus_neighbor(1, window, cx),
             MultilineInputEvent::BackTabPressed => self.focus_neighbor(-1, window, cx),
             MultilineInputEvent::PastedFiles(_) => {}
         }
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.close_popover(cx) {
-            cx.emit(EventEditorEvent::Dismissed);
-        }
+    fn selects(&self) -> [&Entity<Select>; 3] {
+        [&self.calendar, &self.repeat, &self.reminder]
     }
 
-    /// Escape closes an open picker first, and the editor only after that.
+    /// Returns whether a list or a picker was open.
     pub fn close_popover(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut was_open = self.popover.take().is_some();
+        for select in self.selects().map(Entity::clone) {
+            was_open |= select.update(cx, |select, cx| select.close(cx));
+        }
         cx.notify();
-        self.popover.take().is_some()
+        was_open
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_asking_to_discard() {
+            cx.emit(EventEditorEvent::Dismissed);
+            return;
+        }
         match &self.popover {
-            Some(popover) if popover.kind == EditorPopover::Repeat => {
-                let choice = self.repeat_choices(cx).into_iter().nth(popover.highlighted);
-                if let Some(rrule) = choice {
-                    self.choose_repeat(rrule, window, cx);
-                }
-            }
             Some(popover)
                 if matches!(
                     popover.kind,
@@ -595,9 +770,8 @@ impl EventEditor {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_read_only() {
-            return;
-        }
+        self.keep_editing(window, cx);
+        self.close_popover(cx);
         self.has_tried_to_save = true;
         cx.notify();
         if let Some((field, _)) = self.problems(cx).first() {
@@ -620,21 +794,20 @@ impl EventEditor {
             .existing
             .as_ref()
             .is_some_and(|card| card.upsert_request(self.context.tz) == request);
-        cx.emit(if is_unchanged {
+        let reminder = self.reminder_choice(cx);
+        cx.emit(if is_unchanged && reminder == self.context.reminder {
             EventEditorEvent::Dismissed
         } else {
-            EventEditorEvent::Save(Box::new(request))
+            EventEditorEvent::Save {
+                request: (!is_unchanged).then(|| Box::new(request)),
+                reminder,
+            }
         });
     }
 
     pub fn show_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.error = Some(message.into());
         cx.notify();
-    }
-
-    /// Whether the press behind `click` already closed a popover.
-    pub fn click_closed_popover(&self, click: &ClickEvent) -> bool {
-        self.popover_closed_by(click).is_some()
     }
 
     fn popover_closed_by(&self, click: &ClickEvent) -> Option<EditorPopover> {
@@ -661,11 +834,6 @@ impl EventEditor {
         let highlighted = match kind {
             EditorPopover::StartTime => self.time_index(&self.start_time, cx),
             EditorPopover::EndTime => self.time_index(&self.end_time, cx),
-            EditorPopover::Repeat => self
-                .repeat_choices(cx)
-                .iter()
-                .position(|choice| *choice == self.rrule)
-                .unwrap_or(0),
             EditorPopover::StartDate | EditorPopover::EndDate => 0,
         };
         let scroll = ScrollHandle::new();
@@ -684,12 +852,10 @@ impl EventEditor {
     }
 
     fn move_highlight(&mut self, step: isize, cx: &mut Context<Self>) {
-        let repeat_count = self.repeat_choices(cx).len();
         let Some(popover) = &mut self.popover else {
             return;
         };
         let count = match popover.kind {
-            EditorPopover::Repeat => repeat_count,
             EditorPopover::StartTime | EditorPopover::EndTime => TIME_CHOICES as usize,
             EditorPopover::StartDate | EditorPopover::EndDate => return,
         };
@@ -787,17 +953,38 @@ impl EventEditor {
             .unwrap_or_else(|| self.today())
     }
 
-    fn choose_repeat(
+    fn refresh_repeat_options(&mut self, cx: &mut Context<Self>) {
+        let start = self.repeat_start(cx);
+        let choices = self.repeat_choices(cx);
+        let selected = choices
+            .iter()
+            .position(|choice| *choice == self.rrule)
+            .unwrap_or(0);
+        let options = choices
+            .iter()
+            .map(|choice| {
+                SelectOption::new(repeat_label(choice.as_deref(), start, self.context.tz))
+            })
+            .collect();
+        self.repeat
+            .update(cx, |repeat, cx| repeat.set_options(options, selected, cx));
+    }
+
+    fn on_repeat_picked(
         &mut self,
-        rrule: Option<String>,
+        _: &Entity<Select>,
+        event: &SelectEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let SelectEvent::Picked(index) = event;
+        let Some(rrule) = self.repeat_choices(cx).into_iter().nth(*index) else {
+            return;
+        };
         let start = self.repeat_start(cx);
         let starts_too_late =
             rrule.as_deref() == RepeatPreset::Weekdays.rrule() && is_weekend(start);
         self.rrule = rrule;
-        self.popover = None;
         self.error = None;
         if starts_too_late {
             let days_to_monday = 7 - i64::from(start.weekday().num_days_from_monday());
@@ -805,6 +992,23 @@ impl EventEditor {
             self.start_date
                 .update(cx, |input, cx| input.set_text(monday, window, cx));
         }
+        cx.notify();
+    }
+
+    fn on_calendar_picked(
+        &mut self,
+        _: &Entity<Select>,
+        event: &SelectEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SelectEvent::Picked(index) = event;
+        self.calendar_id = self
+            .context
+            .calendars
+            .get(*index)
+            .map(|calendar| calendar.id);
+        self.error = None;
         cx.notify();
     }
 
@@ -816,31 +1020,44 @@ impl EventEditor {
         cx.notify();
     }
 
-    fn render_label(&self, label: &'static str, cx: &App) -> gpui::Div {
+    fn render_problem(label: &'static str, problem: &'static str, cx: &App) -> gpui::Div {
+        let color = cx.noon().colors.danger.text;
         div()
-            .w(px(LABEL_WIDTH))
-            .h(px(ControlHeight::SM))
-            .flex_shrink_0()
+            .debug_selector(move || format!("event-problem-{label}"))
             .flex()
             .items_center()
+            .gap(px(5.0))
             .text_size(px(TypeScale::XS))
-            .text_color(cx.noon().colors.text_3)
-            .child(label)
+            .text_color(color)
+            .child(Icon::new(IconName::AlertCircle).size(12.0).color(color))
+            .child(problem)
     }
 
     fn render_row(
         &self,
         label: &'static str,
         control: impl IntoElement,
-        problem: Option<&'static str>,
+        problems: impl IntoIterator<Item = (&'static str, Option<&'static str>)>,
         cx: &App,
     ) -> gpui::Div {
-        let colors = cx.noon().colors;
+        let problems = problems
+            .into_iter()
+            .filter_map(|(field, problem)| Some(Self::render_problem(field, problem?, cx)));
         div()
             .flex()
             .items_start()
             .gap(px(LABEL_GAP))
-            .child(self.render_label(label, cx))
+            .child(
+                div()
+                    .w(px(LABEL_WIDTH))
+                    .h(px(ControlHeight::SM))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TypeScale::SM))
+                    .text_color(cx.noon().colors.text_2)
+                    .child(label),
+            )
             .child(
                 div()
                     .flex_1()
@@ -849,23 +1066,9 @@ impl EventEditor {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .child(control)
-                    .children(problem.map(|problem| {
-                        div()
-                            .debug_selector(move || format!("event-problem-{label}"))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(TypeScale::XS))
-                            .text_color(colors.danger.text)
-                            .child(
-                                Icon::new(IconName::AlertCircle)
-                                    .size(12.0)
-                                    .color(colors.danger.text),
-                            )
-                            .child(problem)
-                    })),
+                    .children(problems),
             )
     }
 
@@ -965,6 +1168,7 @@ impl EventEditor {
             .value(value)
             .range(start, end)
             .min_date(earliest)
+            .first_weekday(self.context.week_start.weekday().num_days_from_sunday())
             .visible_month(open.month.0, open.month.1)
             .show_quick_picks(kind == EditorPopover::StartDate)
             .clearable(false)
@@ -1035,154 +1239,96 @@ impl EventEditor {
         self.render_popover(kind, 200.0, list, cx)
     }
 
+    fn render_all_day_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = cx.noon();
+        let focus_bg = tokens.colors.surface;
+        let focus_ring = tokens.shadows.focus_ring;
+        div()
+            .id("event-all-day-toggle")
+            .debug_selector(|| "event-all-day-switch".to_string())
+            .track_focus(&self.all_day_focus)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(Radius::FULL))
+            .text_size(px(TypeScale::SM))
+            .text_color(tokens.colors.text_1)
+            .cursor_pointer()
+            .focus_visible(move |style| style.bg(focus_bg).shadow(focus_ring))
+            // A click leaves the caret in the field the user is typing in.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_all_day(cx)))
+            .child("All day")
+            .child(Switch::new("event-all-day").checked(self.all_day))
+    }
+
+    /// The days and the length in words, which the typed dates do not show.
+    fn describe_span(&self, cx: &App) -> Option<String> {
+        let (start, end) = (self.typed_start(cx)?, self.typed_end(cx)?);
+        let (from, until) = self.typed_span(cx).filter(|(from, until)| until > from)?;
+        let length = until - from;
+        let length = match (self.all_day, length.num_days()) {
+            (true, 1) => "1 day".to_string(),
+            (true, days) => format!("{days} days"),
+            (false, _) => format_duration_en(length.num_minutes()),
+        };
+        let day = |date: NaiveDate| date.format("%A").to_string();
+        Some(if start.date() == end.date() {
+            format!("{}, {length}", day(start.date()))
+        } else {
+            format!("{} to {}, {length}", day(start.date()), day(end.date()))
+        })
+    }
+
     fn render_starts(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let start_date =
-            self.render_picker_field(EditorPopover::StartDate, &self.start_date, 136.0, cx);
-        let start_time = (!self.all_day).then(|| {
-            self.render_picker_field(EditorPopover::StartTime, &self.start_time, 96.0, cx)
+        let date = self.render_picker_field(
+            EditorPopover::StartDate,
+            &self.start_date,
+            DATE_FIELD_WIDTH,
+            cx,
+        );
+        let time = (!self.all_day).then(|| {
+            self.render_picker_field(
+                EditorPopover::StartTime,
+                &self.start_time,
+                TIME_FIELD_WIDTH,
+                cx,
+            )
         });
         div()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .child(start_date)
-            .children(start_time)
-            .child(self.render_weekday(&self.start_date, cx))
+            .gap(px(6.0))
+            .child(date)
+            .children(time)
             .child(div().flex_1())
-            .child(
-                div()
-                    .debug_selector(|| "event-all-day-switch".to_string())
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(TypeScale::XS))
-                    .text_color(colors.text_2)
-                    .child("All day")
-                    .child(Switch::new("event-all-day").checked(self.all_day).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_all_day(cx)),
-                    )),
-            )
+            .child(self.render_all_day_switch(cx))
     }
 
     fn render_ends(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let end_date = self.render_picker_field(EditorPopover::EndDate, &self.end_date, 136.0, cx);
-        let end_time = (!self.all_day)
-            .then(|| self.render_picker_field(EditorPopover::EndTime, &self.end_time, 96.0, cx));
-        let length = self
-            .typed_span(cx)
-            .filter(|(start, end)| end > start)
-            .map(|(start, end)| {
-                let duration = end - start;
-                match (self.all_day, duration.num_days()) {
-                    (true, 1) => "1 day".to_string(),
-                    (true, days) => format!("{days} days"),
-                    (false, _) => format_duration_en(duration.num_minutes()),
-                }
-            });
+        let date =
+            self.render_picker_field(EditorPopover::EndDate, &self.end_date, DATE_FIELD_WIDTH, cx);
+        let time = (!self.all_day).then(|| {
+            self.render_picker_field(EditorPopover::EndTime, &self.end_time, TIME_FIELD_WIDTH, cx)
+        });
         div()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .child(end_date)
-            .children(end_time)
-            .child(self.render_weekday(&self.end_date, cx))
-            .children(length.map(|length| {
-                div()
-                    .text_size(px(TypeScale::XS))
-                    .text_color(colors.text_3)
-                    .font_features(tabular_nums())
-                    .child(length)
-            }))
-    }
-
-    fn render_weekday(&self, input: &Entity<TextInput>, cx: &App) -> gpui::Div {
-        let weekday = self
-            .date_in(input, cx)
-            .map(|date| date.format("%a").to_string());
-        div()
-            .w(px(28.0))
-            .text_size(px(TypeScale::XS))
-            .text_color(cx.noon().colors.text_3)
-            .children(weekday)
-    }
-
-    fn render_repeat(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let start = self.repeat_start(cx);
-        let tz = self.context.tz;
-        let menu = self
-            .popover
-            .as_ref()
-            .filter(|open| open.kind == EditorPopover::Repeat)
-            .map(|open| {
-                let rows: Vec<MenuItem> = self
-                    .repeat_choices(cx)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, choice)| {
-                        let is_chosen = choice == self.rrule;
-                        let label = repeat_label(choice.as_deref(), start, tz);
-                        let row = MenuItem::new(("event-repeat-choice", index), label)
-                            .active(index == open.highlighted)
-                            .selected(is_chosen)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.choose_repeat(choice.clone(), window, cx)
-                            }));
-                        if is_chosen {
-                            row.trailing(Icon::new(IconName::Check).size(14.0).color(colors.text_1))
-                        } else {
-                            row
-                        }
-                    })
-                    .collect();
-                self.render_popover(
-                    EditorPopover::Repeat,
-                    260.0,
-                    div().flex().flex_col().children(rows),
-                    cx,
-                )
-            });
-        div()
+            .gap(px(6.0))
+            .child(date)
+            .children(time)
             .child(
                 div()
-                    .id("event-repeat")
-                    .debug_selector(|| "event-repeat".to_string())
-                    .h(px(ControlHeight::SM))
-                    .w(px(240.0))
-                    .pl(px(10.0))
-                    .pr(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .rounded(px(Radius::MD))
-                    .border_1()
-                    .border_color(if menu.is_some() {
-                        colors.ring_color
-                    } else {
-                        colors.input
-                    })
-                    .bg(colors.input_bg)
-                    .text_size(px(TypeScale::SM))
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(colors.border_strong))
-                    .on_click(cx.listener(|this, click, _, cx| {
-                        this.toggle_popover(EditorPopover::Repeat, click, cx)
-                    }))
-                    .child(div().min_w_0().truncate().child(repeat_label(
-                        self.rrule.as_deref(),
-                        start,
-                        tz,
-                    )))
-                    .child(
-                        Icon::new(IconName::ChevronsUpDown)
-                            .size(13.0)
-                            .color(colors.text_3),
-                    ),
+                    .debug_selector(|| "event-length".to_string())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .pl(px(6.0))
+                    .text_size(px(TypeScale::XS))
+                    .text_color(cx.noon().colors.text_2)
+                    .font_features(tabular_nums())
+                    .children(self.describe_span(cx)),
             )
-            .children(menu)
     }
 
     fn render_boxed(&self, is_focused: bool, content: impl IntoElement, cx: &App) -> gpui::Div {
@@ -1195,7 +1341,7 @@ impl EventEditor {
             } else {
                 colors.input
             })
-            .bg(colors.input_bg)
+            .bg(colors.field)
             .px(px(10.0))
             .py(px(5.0))
             .child(content)
@@ -1204,28 +1350,24 @@ impl EventEditor {
     fn render_guests(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let colors = cx.noon().colors;
         if self.foreign_organizer().is_some() {
-            return self.render_guest_list(cx);
+            let attendees = self.existing.iter().flat_map(|card| &card.attendees);
+            return render_guest_rows(&attendees.cloned().collect::<Vec<_>>(), cx);
         }
         let is_focused = self.guests.focus_handle(cx).is_focused(window);
         let sends_invitations = self
             .account()
             .is_some_and(|account| account.cal_capabilities.supports_caldav_auto_schedule);
-        let has_guests = !self.guests.read(cx).recipients(cx).is_empty();
+        let guests = self.guests.read(cx).recipients(cx);
         let hint = if sends_invitations {
             "Your calendar server emails the guests."
         } else {
             "Pigeon emails the guests when you save."
         };
-        // The field reserves room for a label of its own, which this form draws itself.
-        let shows_placeholder = !has_guests && !is_focused;
+        let replies = self.describe_replies(&guests);
+        let shows_placeholder = guests.is_empty() && !is_focused;
         let field = div()
             .relative()
-            .overflow_hidden()
-            .child(
-                div()
-                    .ml(px(-RECIPIENT_LABEL_WIDTH))
-                    .child(self.guests.clone()),
-            )
+            .child(self.guests.clone())
             .when(shows_placeholder, |el| {
                 el.child(
                     div()
@@ -1241,59 +1383,46 @@ impl EventEditor {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(self.render_boxed(is_focused, field, cx).py(px(2.0)))
-            .when(has_guests, |el| {
+            .when(!guests.is_empty(), |el| {
                 el.child(
                     div()
                         .text_size(px(TypeScale::XS))
                         .text_color(colors.text_3)
-                        .child(hint),
+                        .child(match replies {
+                            Some(replies) => format!("You organize this event. {replies}. {hint}"),
+                            None => hint.to_string(),
+                        }),
                 )
             })
     }
 
-    fn render_guest_list(&self, cx: &App) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let attendees = self
-            .existing
-            .as_ref()
-            .map(|card| card.attendees.as_slice())
-            .unwrap_or_default();
-        let rows = attendees.iter().map(|attendee| {
-            let name = attendee
-                .display_name
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| attendee.email.clone());
-            let status = match (attendee.is_organizer, attendee.partstat) {
-                (true, _) => "Organizer",
-                (false, RsvpStatus::Accepted) => "Going",
-                (false, RsvpStatus::Tentative) => "Maybe",
-                (false, RsvpStatus::Declined) => "Not going",
-                (false, RsvpStatus::NeedsAction) => "No reply yet",
-            };
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .text_size(px(TypeScale::SM))
-                .child(div().min_w_0().truncate().child(name))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(TypeScale::XS))
-                        .text_color(colors.text_3)
-                        .child(status),
-                )
-        });
-        div()
-            .py(px(5.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .children(rows)
+    /// "2 accepted, 1 maybe" for the guests that are still on the list.
+    fn describe_replies(&self, guests: &[EmailAddress]) -> Option<String> {
+        let card = self.existing.as_ref()?;
+        let count = |status: RsvpStatus| {
+            let attendees = card.attendees.iter();
+            attendees
+                .filter(|attendee| attendee.partstat == status && !attendee.is_organizer)
+                .filter(|attendee| {
+                    let mut guests = guests.iter();
+                    guests.any(|guest| guest.email.eq_ignore_ascii_case(attendee.email.trim()))
+                })
+                .count()
+        };
+        let counts: Vec<String> = [
+            (RsvpStatus::Accepted, "accepted"),
+            (RsvpStatus::Tentative, "maybe"),
+            (RsvpStatus::Declined, "declined"),
+            (RsvpStatus::NeedsAction, "without a reply"),
+        ]
+        .into_iter()
+        .map(|(status, label)| (count(status), label))
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
+        (!counts.is_empty()).then(|| counts.join(", "))
     }
 
     fn render_meeting_link(&self, url: String, cx: &App) -> gpui::Div {
@@ -1324,87 +1453,33 @@ impl EventEditor {
             )
     }
 
-    fn render_calendar_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.noon().colors;
-        let chip = |name: SharedString, color_hex: u32, is_selected: bool| {
-            div()
-                .h(px(26.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(Radius::FULL))
-                .border_1()
-                .border_color(if is_selected {
-                    colors.border_strong
-                } else {
-                    colors.border
-                })
-                .when(is_selected, |el| el.bg(colors.surface_2))
-                .text_size(px(TypeScale::XS))
-                .text_color(if is_selected {
-                    colors.text_1
-                } else {
-                    colors.text_2
-                })
-                .child(Dot::project(ProjectHue::from_hex(color_hex)).size(8.0))
-                .child(name)
+    fn render_calendar(&self) -> AnyElement {
+        let fixed = self.existing.as_ref().filter(|_| self.has_fixed_calendar());
+        let Some(card) = fixed else {
+            return self.calendar.clone().into_any_element();
         };
-        // Moving an event with guests to another calendar would cancel it for them.
-        if let Some(card) = self.existing.as_ref()
-            && !card.attendees.is_empty()
-        {
-            return div()
-                .flex()
-                .child(chip(
-                    card.calendar_name.clone().into(),
-                    card.calendar_color_hex,
-                    true,
-                ))
-                .into_any_element();
-        }
-        let chips = self.context.calendars.iter().map(|calendar| {
-            let id = calendar.id;
-            chip(
-                calendar.display_name.clone().into(),
-                calendar.color_hex,
-                Some(id) == self.calendar_id,
-            )
-            .id(SharedString::from(format!("event-calendar-{id}")))
-            .debug_selector(move || format!("event-calendar-{id}"))
-            .cursor_pointer()
-            .hover(|style| style.border_color(colors.border_strong))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.calendar_id = Some(id);
-                cx.notify();
-            }))
-        });
         div()
+            .h(px(ControlHeight::SM))
             .flex()
-            .flex_wrap()
-            .gap(px(6.0))
-            .children(chips)
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(TypeScale::SM))
+            .child(Dot::project(ProjectHue::from_hex(card.calendar_color_hex)).size(8.0))
+            .child(div().min_w_0().truncate().child(card.calendar_name.clone()))
             .into_any_element()
     }
 
     fn render_form(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let problems = self.problems(cx);
         let problem = |field| self.visible_problem(field, &problems, window, cx);
-        let (title_problem, start_problem, end_problem) = (
-            problem(EditorField::Title),
-            problem(EditorField::Start),
-            problem(EditorField::End),
-        );
-        let (repeat_problem, guests_problem, calendar_problem) = (
-            problem(EditorField::Repeat),
-            problem(EditorField::Guests),
-            problem(EditorField::Calendar),
-        );
+        let start_problem = ("Starts", problem(EditorField::Start));
+        let end_problem = ("Ends", problem(EditorField::End));
+        let repeat_problem = ("Repeat", problem(EditorField::Repeat));
+        let calendar_problem = ("Calendar", problem(EditorField::Calendar));
+        let guests_problem = ("Guests", problem(EditorField::Guests));
         let starts = self.render_starts(cx);
         let ends = self.render_ends(cx);
-        let repeat = self.render_repeat(cx);
         let guests = self.render_guests(window, cx);
-        let calendar = self.render_calendar_picker(cx);
         let meeting = self
             .conference_url(cx)
             .map(|url| self.render_meeting_link(url, cx));
@@ -1415,105 +1490,73 @@ impl EventEditor {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(self.render_row("Title", self.title.clone(), title_problem, cx))
-            .child(self.render_row("Starts", starts, start_problem, cx))
-            .child(self.render_row("Ends", ends, end_problem, cx))
-            .child(self.render_row("Repeat", repeat, repeat_problem, cx))
-            .child(self.render_row("Location", self.location.clone(), None, cx))
-            .children(meeting.map(|meeting| self.render_row("Meeting", meeting, None, cx)))
-            .child(self.render_row("Guests", guests, guests_problem, cx))
-            .child(self.render_row("Calendar", calendar, calendar_problem, cx))
-            .child(self.render_row("Notes", notes, None, cx))
+            .child(self.render_row("Starts", starts, [start_problem], cx))
+            .child(self.render_row("Ends", ends, [end_problem], cx))
+            .child(self.render_row("Repeat", self.repeat.clone(), [repeat_problem], cx))
+            .child(self.render_row("Reminder", self.reminder.clone(), [], cx))
+            .child(self.render_row("Calendar", self.render_calendar(), [calendar_problem], cx))
+            .child(self.render_row("Guests", guests, [guests_problem], cx))
+            .child(self.render_row("Location", self.location.clone(), [], cx))
+            .children(meeting.map(|meeting| self.render_row("Meeting", meeting, [], cx)))
+            .child(self.render_row("Notes", notes, [], cx))
     }
 
-    fn render_details(&self, card: &CalendarEventCardVm, cx: &mut Context<Self>) -> gpui::Div {
-        let tz = self.context.tz;
-        let when = format_event_span(card.start_utc, card.end_utc, card.is_all_day, tz);
-        let rows = [
-            ("When", Some(when)),
-            (
-                "Repeats",
-                card.rrule_text
-                    .as_deref()
-                    .map(|rule| summarize_rrule(rule, tz)),
-            ),
-            ("Location", card.location.clone()),
-            ("Calendar", Some(card.calendar_name.clone())),
-            (
-                "Notes",
-                Some(card.description.clone()).filter(|notes| !notes.trim().is_empty()),
-            ),
-        ];
-        let meeting = card
-            .conference_url
-            .clone()
-            .map(|url| self.render_meeting_link(url, cx));
-        let guests = (!card.attendees.is_empty()).then(|| self.render_guest_list(cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .text_size(px(TypeScale::SM))
-            .font_features(tabular_nums())
-            .child(
-                div()
-                    .pb(px(6.0))
-                    .text_size(px(TypeScale::LG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(card.summary.clone()),
-            )
-            .children(rows.into_iter().filter_map(|(label, value)| {
-                value.map(|value| self.render_row(label, value, None, cx))
-            }))
-            .children(meeting.map(|meeting| self.render_row("Meeting", meeting, None, cx)))
-            .children(guests.map(|guests| self.render_row("Guests", guests, None, cx)))
-    }
-
-    fn render_rsvp(&self, status: RsvpStatus, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_rsvp(&self, status: RsvpStatus, cx: &mut Context<Self>) -> gpui::Div {
         let colors = cx.noon().colors;
         let organizer = self
             .foreign_organizer()
-            .map(|organizer| organizer.display_label().to_string());
-        let choice =
-            |id: &'static str, label: &'static str, response: RsvpStatus| {
-                let button = if status == response {
-                    Button::primary(id, label)
-                } else {
-                    Button::outline(id, label)
-                };
-                button.size(ButtonSize::Sm).on_click(cx.listener(
-                    move |_, _: &ClickEvent, _, cx| cx.emit(EventEditorEvent::Respond(response)),
-                ))
-            };
-
+            .map(|organizer| format!("Invitation from {}", organizer.display_label()));
+        let editor = cx.entity();
+        let control = RsvpControl {
+            ids: ["rsvp-accept", "rsvp-maybe", "rsvp-decline"],
+            status,
+            is_disabled: false,
+            on_answer: Rc::new(move |response, _, cx| {
+                editor.update(cx, |_, cx| cx.emit(EventEditorEvent::Respond(response)))
+            }),
+        };
         div()
+            .debug_selector(|| "event-rsvp".to_string())
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(6.0))
-            .child(choice("rsvp-accept", "Accept", RsvpStatus::Accepted))
-            .child(choice("rsvp-maybe", "Maybe", RsvpStatus::Tentative))
-            .child(choice("rsvp-decline", "Decline", RsvpStatus::Declined))
-            .when_some(organizer, |el, organizer| {
-                el.child(
-                    div()
-                        .ml(px(6.0))
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(TypeScale::XS))
-                        .text_color(colors.text_3)
-                        .child(format!("from {organizer}")),
-                )
-            })
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(Radius::MD))
+            .bg(colors.surface_2)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .child(rsvp_badge())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(TypeScale::SM))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(answer_sentence(status)),
+                            )
+                            .children(organizer.map(|organizer| {
+                                div()
+                                    .truncate()
+                                    .text_size(px(TypeScale::XS))
+                                    .text_color(colors.text_2)
+                                    .child(organizer)
+                            })),
+                    ),
+            )
+            .child(control.render(&colors))
     }
 
     fn render_footer_note(&self, cx: &App) -> Option<gpui::Div> {
         let colors = cx.noon().colors;
-        let (icon, note) = if self.is_read_only() {
-            (IconName::Lock, "Read-only calendar")
-        } else {
-            self.foreign_organizer()?;
-            (IconName::Info, "Edits change only your copy")
-        };
+        self.foreign_organizer()?;
         Some(
             div()
                 .min_w_0()
@@ -1522,16 +1565,144 @@ impl EventEditor {
                 .gap(px(6.0))
                 .text_size(px(TypeScale::XS))
                 .text_color(colors.text_3)
-                .child(Icon::new(icon).size(12.0).color(colors.text_3))
-                .child(div().min_w_0().truncate().child(note)),
+                .child(Icon::new(IconName::Info).size(12.0).color(colors.text_3))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child("Edits change only your copy"),
+                ),
         )
+    }
+
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        let heading = if self.existing.is_some() {
+            "Edit Event"
+        } else {
+            "New Event"
+        };
+        let problems = self.problems(cx);
+        let title_problem = self.visible_problem(EditorField::Title, &problems, window, cx);
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(window_titlebar(
+                "event-editor-titlebar",
+                heading,
+                window,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(SIDE_PADDING))
+                    .pt(px(14.0))
+                    .child(self.title.clone())
+                    .children(
+                        title_problem.map(|problem| Self::render_problem("Title", problem, cx)),
+                    ),
+            )
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let bar = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(SIDE_PADDING))
+            .py(px(12.0))
+            .border_t_1()
+            .border_color(colors.border);
+        if self.is_asking_to_discard() {
+            let question = if self.existing.is_some() {
+                "Discard your changes?"
+            } else {
+                "Discard this event?"
+            };
+            return bar
+                .debug_selector(|| "event-discard-question".to_string())
+                .track_focus(&self.question_focus)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(TypeScale::SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(question),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "event-keep-editing".to_string())
+                        .child(
+                            Button::outline("event-keep-editing", "Keep Editing")
+                                .size(ButtonSize::Sm)
+                                .kbd("esc")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.keep_editing(window, cx)
+                                })),
+                        ),
+                )
+                .child(
+                    div().debug_selector(|| "event-discard".to_string()).child(
+                        Button::danger("event-discard", "Discard")
+                            .size(ButtonSize::Sm)
+                            .kbd("↵")
+                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(EventEditorEvent::Dismissed)
+                            })),
+                    ),
+                )
+                .rise_in(
+                    "event-discard-question",
+                    SETTLE_RISE_PX,
+                    MotionDuration::SETTLE,
+                )
+                .into_any_element();
+        }
+        bar.when(self.existing.is_some(), |el| {
+            el.child(
+                Button::danger_ghost("event-delete", "Delete")
+                    .size(ButtonSize::Sm)
+                    .leading_icon(IconName::Trash)
+                    .on_click(
+                        cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(EventEditorEvent::Delete)),
+                    ),
+            )
+        })
+        .children(self.render_footer_note(cx))
+        .child(div().flex_1())
+        .child(
+            div().debug_selector(|| "event-cancel".to_string()).child(
+                Button::outline("event-cancel", "Cancel")
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.request_close(window, cx)
+                    })),
+            ),
+        )
+        .child(
+            div().debug_selector(|| "event-save".to_string()).child(
+                Button::primary("event-save", "Save")
+                    .size(ButtonSize::Sm)
+                    .kbd("⌘↵")
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
+                    ),
+            ),
+        )
+        .into_any_element()
     }
 }
 
 impl Focusable for EventEditor {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.is_read_only() {
-            self.details_focus.clone()
+        if self.is_asking_to_discard() {
+            self.question_focus.clone()
         } else {
             self.title.focus_handle(cx)
         }
@@ -1541,86 +1712,31 @@ impl Focusable for EventEditor {
 impl Render for EventEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.noon().colors;
-        let read_only = self.is_read_only();
-        let heading = match (&self.existing, read_only) {
-            (None, _) => "New event",
-            (Some(_), true) => "Event details",
-            (Some(_), false) => "Edit event",
-        };
-        let can_delete = self.existing.is_some() && !read_only;
-        let body_height =
-            (window.viewport_size().height - px(EDITOR_CHROME_HEIGHT)).max(px(MIN_BODY_HEIGHT));
-
-        let fields = match (&self.existing, read_only) {
-            (Some(card), true) => self.render_details(card, cx),
-            _ => self.render_form(window, cx),
-        };
+        let fields = self.render_form(window, cx);
         let rsvp = self
             .existing
             .as_ref()
             .and_then(invited_status)
-            .map(|status| self.render_rsvp(status, cx).into_any_element());
-        let body = fields
-            .children(rsvp.map(|rsvp| self.render_row("Going?", rsvp, None, cx)))
-            .when_some(self.error.clone(), |el, error| {
-                el.child(
-                    div()
-                        .debug_selector(|| "event-error".to_string())
-                        .pl(px(LABEL_WIDTH + LABEL_GAP))
-                        .text_size(px(TypeScale::XS))
-                        .text_color(colors.danger.text)
-                        .child(error),
-                )
-            });
-
-        let footer =
+            .map(|status| self.render_rsvp(status, cx));
+        let error = self.error.clone().map(|error| {
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(20.0))
-                .py(px(12.0))
-                .border_t_1()
-                .border_color(colors.border)
-                .when(can_delete, |el| {
-                    el.child(
-                        Button::danger_ghost("event-delete", "Delete")
-                            .size(ButtonSize::Sm)
-                            .leading_icon(IconName::Trash)
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(EventEditorEvent::Delete)
-                            })),
-                    )
-                })
-                .children(self.render_footer_note(cx))
-                .child(div().flex_1())
-                .child(
-                    Button::ghost("event-cancel", if read_only { "Close" } else { "Cancel" })
-                        .size(ButtonSize::Sm)
-                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                            cx.emit(EventEditorEvent::Dismissed)
-                        })),
-                )
-                .when(!read_only, |el| {
-                    el.child(
-                        Button::primary("event-save", "Save")
-                            .size(ButtonSize::Sm)
-                            .kbd("↵")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.save(window, cx)
-                            })),
-                    )
-                });
+                .debug_selector(|| "event-error".to_string())
+                .text_size(px(TypeScale::XS))
+                .text_color(colors.danger.text)
+                .child(error)
+        });
 
         div()
             .key_context(format!("{CTX_POPOVER} {CTX_EVENT_EDITOR}").as_str())
-            .track_focus(&self.details_focus)
-            .w_full()
+            .track_focus(&self.root_focus)
+            .debug_selector(|| "event-editor".to_string())
+            .size_full()
             .flex()
-            .justify_center()
+            .flex_col()
             .on_action(cx.listener(|this, _: &SelectPrevItem, _, cx| this.move_highlight(-1, cx)))
             .on_action(cx.listener(|this, _: &SelectNextItem, _, cx| this.move_highlight(1, cx)))
             .on_action(cx.listener(|this, _: &ConfirmItem, window, cx| this.confirm(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveEvent, window, cx| this.save(window, cx)))
             .on_action(
                 cx.listener(|this, _: &InputTab, window, cx| this.focus_neighbor(1, window, cx)),
             )
@@ -1629,47 +1745,45 @@ impl Render for EventEditor {
                     this.focus_neighbor(-1, window, cx)
                 }),
             )
-            .child(
-                ModalSurface::new()
-                    .max_width(580.0)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(20.0))
-                            .pt(px(16.0))
-                            .pb(px(12.0))
-                            .child(
-                                div()
-                                    .text_size(px(TypeScale::BASE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(heading),
-                            )
-                            .child(
-                                IconButton::new("event-close", IconName::X)
-                                    .size(28.0)
-                                    .icon_size(14.0)
-                                    .tooltip("Close")
-                                    .shortcut("esc")
-                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                        cx.emit(EventEditorEvent::Dismissed)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("event-editor-body")
-                            .max_h(body_height)
-                            .overflow_y_scroll()
-                            .px(px(20.0))
-                            .pt(px(2.0))
-                            .pb(px(16.0))
-                            .child(body),
-                    )
-                    .child(footer),
+            .on_action(
+                cx.listener(|this, _: &NextControl, window, cx| this.focus_neighbor(1, window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &PrevControl, window, cx| {
+                    this.focus_neighbor(-1, window, cx)
+                }),
+            )
+            .child(self.render_header(window, cx))
+            .child(
+                div()
+                    .id("event-editor-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(SIDE_PADDING))
+                    .pt(px(14.0))
+                    .pb(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .children(rsvp)
+                    .child(fields)
+                    .children(error),
+            )
+            .child(self.render_footer(cx))
     }
+}
+
+/// The calendar a new event goes to: the one the user chose, else the primary one.
+pub(crate) fn new_event_calendar(
+    calendars: &[Calendar],
+    chosen: Option<CalendarId>,
+) -> Option<&Calendar> {
+    let writable = || calendars.iter().filter(|calendar| calendar.is_writable);
+    writable()
+        .find(|calendar| Some(calendar.id) == chosen)
+        .or_else(|| writable().find(|calendar| calendar.is_primary))
+        .or_else(|| writable().next())
 }
 
 /// Providers put line breaks into addresses. A single-line field cannot show them.

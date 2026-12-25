@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-093"
+type = "criterion"
+title = "Google Calendar API v3 Sync, 410 Recovery, Read-Only Enforcement, CRUD & RSVP Pass"
+description = "Mock-server integration tests verify calendarList sync with reader/freeBusyReader read-only enforcement, initial and syncToken delta sync including RRULE recurring events, hangoutLink/conferenceData, VALARM reminders, cancelled tombstones, 410 Gone syncToken recovery, event CRUD, recurring edits, and native attendee RSVP PATCH with sendUpdates=all."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00

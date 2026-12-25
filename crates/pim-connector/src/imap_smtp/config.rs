@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pim_core::model::AutoSaveSentBehavior;
+use pim_core::model::{AutoSaveSentBehavior, DEFAULT_RECENT_FULL_BODY_COUNT};
 use rustls::pki_types::CertificateDer;
 use rustls_platform_verifier::Verifier;
 use zeroize::Zeroizing;
@@ -197,7 +197,7 @@ impl ImapSmtpConfig {
             sent_self_heal_window: DEFAULT_SENT_SELF_HEAL_WINDOW,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
-            eager_body_messages: 200,
+            eager_body_messages: DEFAULT_RECENT_FULL_BODY_COUNT as usize,
             auto_save_sent_override: None,
         }
     }

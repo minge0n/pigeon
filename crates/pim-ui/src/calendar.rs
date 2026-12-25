@@ -1,50 +1,44 @@
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, CursorStyle, Entity, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Task, Window, div,
-    point, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClickEvent, Context, ModifiersChangedEvent, Pixels, Point,
+    ScrollHandle, SharedString, Task, Window, div, point, prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, Dot, FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt,
-    NoonAppExt, ProjectHue, Radius, SETTLE_RISE_PX, Segment, SegmentedControl, SegmentedSize,
-    ToastTone, TypeScale, tabular_nums,
+    Button, ButtonSize, Dot, FontWeight, Icon, IconName, MotionDuration, MotionExt, NoonAppExt,
+    ProjectHue, Radius, SETTLE_RISE_PX, Segment, SegmentedControl, SegmentedSize, ToastTone,
+    TypeScale, tabular_nums,
 };
-use pim_core::ical::{Tz, local_day_bounds};
-use pim_core::model::{Calendar, CalendarId, EventId, RsvpStatus};
+use pim_core::ical::Tz;
+use pim_core::model::{Calendar, CalendarId, EventId, WorkSchedule};
 
 use crate::actions::*;
 use crate::bridge::{CalendarEventCardVm, MailUiBackend};
-use crate::calendar_change::CalendarChange;
-use crate::calendar_drag::{CalendarDrag, EventDragKind, EventPreview};
-use crate::calendar_editor::{
-    EventEditor, EventEditorContext, EventEditorEvent, EventEditorTarget,
-};
+use crate::calendar_drag::{CalendarDrag, EventPreview};
+use crate::calendar_editor::{EventEditorTarget, new_event_calendar};
 use crate::calendar_layout::{
-    CLICK_SLOT_MINUTES, DAY_MINUTES, EventSpan, TimedPlacement, dates_bounds_utc, day_minute,
-    day_segment, event_dates, fills_whole_days, format_time_range, instant_at, month_grid_start,
-    occurs_on, opening_minute, place_timed_events, range_label, shift_anchor, visible_dates,
+    DAY_MINUTES, dates_bounds_utc, day_minute, event_dates, fills_whole_days, instant_at,
+    opening_minute, range_label, shift_anchor, visible_dates,
 };
-use crate::calendar_menu::join_button;
+use crate::calendar_week::DAY_HEADER_HEIGHT;
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
-use crate::workspace::{Overlay, PigeonWorkspace, WorkspaceMode};
+use crate::event_editor_window::{next_slot, open_event_editor};
+use crate::event_viewer::open_event_viewer;
+use crate::preferences::{Preferences, WeekStart};
+use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
 pub(crate) const HOUR_HEIGHT: f32 = 52.0;
-const GUTTER_WIDTH: f32 = 56.0;
-const DAY_HEADER_HEIGHT: f32 = 48.0;
-const MONTH_EVENT_HEIGHT: f32 = 20.0;
-const MONTH_CHROME_HEIGHT: f32 = 74.0;
 const COLLAPSED_CONTROLS_WIDTH: f32 = 320.0;
 const TIGHT_TOOLBAR_WIDTH: f32 = 720.0;
 const PALETTE_PILL_ROOM: f32 = 200.0;
-const MONTH_CELL_HEADER_HEIGHT: f32 = 30.0;
+/// Each fits the longest label of its view, such as "Wednesday, September 23, 2026".
+const DAY_LABEL_WIDTH: f32 = 236.0;
+const WEEK_LABEL_WIDTH: f32 = 188.0;
+const MONTH_LABEL_WIDTH: f32 = 126.0;
 const HOUR_LABEL_CLEARANCE: f32 = 12.0;
-const RESIZE_HANDLE_HEIGHT: f32 = 8.0;
-const DRAGGED_SOURCE_OPACITY: f32 = 0.35;
-const STACKED_PREVIEW_MINUTES: i64 = 45;
-const CONTACT_POOL_LIMIT: usize = 200;
 /// How far from its old time an event that was moved is looked for.
 const MOVED_EVENT_SEARCH: Duration = Duration::days(14);
 /// What stays visible above an event that is scrolled to.
@@ -74,7 +68,7 @@ impl CalendarViewMode {
     fn label(self) -> &'static str {
         match self {
             Self::Day => "Day",
-            Self::WorkWeek => "Work week",
+            Self::WorkWeek => "Work Week",
             Self::Week => "Week",
             Self::Month => "Month",
         }
@@ -86,7 +80,11 @@ pub struct CalendarState {
     pub anchor: NaiveDate,
     /// Reading the zone hits the database, so rendering uses this copy.
     pub(crate) tz: Tz,
-    mini_month: NaiveDate,
+    pub(crate) work_schedule: WorkSchedule,
+    pub(crate) week_start: WeekStart,
+    pub(crate) mini_month: NaiveDate,
+    /// The colors of the calendars that have something on each day of the mini calendar.
+    pub(crate) day_colors: BTreeMap<NaiveDate, Vec<u32>>,
     calendars: Vec<Calendar>,
     events: Vec<CalendarEventCardVm>,
     pub(crate) today_events: Vec<CalendarEventCardVm>,
@@ -94,8 +92,8 @@ pub struct CalendarState {
     pub(crate) scroll: ScrollHandle,
     has_opened_time_grid: bool,
     pub(crate) drag: Option<CalendarDrag>,
-    /// The occurrence that a notification led to, until the user moves on.
-    selected: Option<(EventId, DateTime<Utc>)>,
+    /// The occurrence that was clicked or that a notification led to, until the user moves on.
+    pub(crate) selected: Option<(EventId, DateTime<Utc>)>,
     /// The dropped event, shown at its new place while the user picks a recurrence scope.
     pub(crate) pending_preview: Option<EventPreview>,
     /// Set once a press moved or was cancelled, so its release does not also count as a click.
@@ -105,33 +103,34 @@ pub struct CalendarState {
     pub(crate) autoscroll: Option<Task<()>>,
 }
 
-fn today_in(tz: Tz) -> NaiveDate {
+pub(crate) fn today_in(tz: Tz) -> NaiveDate {
     Utc::now().with_timezone(&tz).date_naive()
 }
 
-fn minute_now(tz: Tz) -> i64 {
+pub(crate) fn minute_now(tz: Tz) -> i64 {
     day_minute(Utc::now(), today_in(tz), tz)
 }
 
-fn minutes_to_px(minutes: i64) -> Pixels {
+/// How long a new event takes until the user changes that.
+pub(crate) fn default_event_minutes(cx: &App) -> i64 {
+    i64::from(Preferences::global(cx).default_event_mins)
+}
+
+pub(crate) fn minutes_to_px(minutes: i64) -> Pixels {
     px(minutes as f32 / 60.0 * HOUR_HEIGHT)
 }
 
-fn spans(events: &[&CalendarEventCardVm]) -> Vec<EventSpan> {
-    events
-        .iter()
-        .map(|event| (event.start_utc, event.end_utc))
-        .collect()
-}
-
 impl CalendarState {
-    pub fn new(backend: &dyn MailUiBackend) -> Self {
+    pub fn new(backend: &dyn MailUiBackend, preferences: &Preferences) -> Self {
         let tz = backend.display_timezone();
         let today = today_in(tz);
         Self {
             view: CalendarViewMode::Week,
             anchor: today,
             tz,
+            work_schedule: preferences.work_schedule,
+            week_start: preferences.week_start,
+            day_colors: BTreeMap::new(),
             mini_month: today.with_day(1).unwrap_or(today),
             calendars: Vec::new(),
             events: Vec::new(),
@@ -157,7 +156,26 @@ impl CalendarState {
         self.events.iter().find(|event| self.is_selected(event))
     }
 
-    fn is_selected(&self, event: &CalendarEventCardVm) -> bool {
+    /// The days on screen, in order. A work week leaves out the days off.
+    pub fn dates(&self) -> Vec<NaiveDate> {
+        visible_dates(self.view, self.anchor, &self.work_schedule, self.week_start)
+    }
+
+    /// The colors of up to three calendars with something on `date`, in the mini calendar.
+    pub fn day_colors(&self, date: NaiveDate) -> &[u32] {
+        self.day_colors
+            .get(&date)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Whether a new event is being drawn across `date`.
+    pub(crate) fn is_day_picked(&self, date: NaiveDate) -> bool {
+        matches!(&self.drag, Some(CalendarDrag::Days { anchor, to, has_moved: true })
+            if (*anchor.min(to)..=*anchor.max(to)).contains(&date))
+    }
+
+    pub(crate) fn is_selected(&self, event: &CalendarEventCardVm) -> bool {
         self.selected == Some((event.event_id, event.start_utc))
     }
 
@@ -174,14 +192,14 @@ impl CalendarState {
     }
 
     /// The event that is drawn away from its saved place, by a drag or by a pending question.
-    fn preview(&self) -> Option<&EventPreview> {
+    pub(crate) fn preview(&self) -> Option<&EventPreview> {
         match &self.drag {
             Some(CalendarDrag::Event(drag)) if drag.has_moved => Some(&drag.preview),
             _ => self.pending_preview.as_ref(),
         }
     }
 
-    fn is_drawn_elsewhere(&self, event: &CalendarEventCardVm) -> bool {
+    pub(crate) fn is_drawn_elsewhere(&self, event: &CalendarEventCardVm) -> bool {
         self.preview().is_some_and(|preview| {
             preview.event.event_id == event.event_id && preview.event.start_utc == event.start_utc
         })
@@ -190,12 +208,6 @@ impl CalendarState {
     fn set_anchor(&mut self, anchor: NaiveDate) {
         self.anchor = anchor;
         self.mini_month = anchor.with_day(1).unwrap_or(anchor);
-    }
-
-    fn events_on(&self, date: NaiveDate, tz: Tz) -> impl Iterator<Item = &CalendarEventCardVm> {
-        self.events
-            .iter()
-            .filter(move |event| occurs_on(event, date, tz))
     }
 }
 
@@ -226,20 +238,20 @@ impl PigeonWorkspace {
         &self.calendar
     }
 
-    pub fn is_event_editor_open(&self) -> bool {
-        matches!(self.overlay, Some(Overlay::EventEditor(_)))
-    }
-
-    pub(crate) fn refresh_calendar(&mut self, _cx: &mut Context<Self>) {
+    pub(crate) fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
         let tz = self.backend.display_timezone();
         self.calendar.tz = tz;
-        let dates = visible_dates(self.calendar.view, self.calendar.anchor);
+        let preferences = Preferences::global(cx);
+        self.calendar.work_schedule = preferences.work_schedule;
+        self.calendar.week_start = preferences.week_start;
+        let dates = self.calendar.dates();
         self.calendar.calendars = self.backend.calendars();
         self.calendar.events = load_events(self.backend.as_ref(), &dates, tz);
         self.calendar.today_events = load_events(self.backend.as_ref(), &[today_in(tz)], tz);
+        self.refresh_day_colors();
     }
 
-    fn show_calendar_range(
+    pub(crate) fn show_calendar_range(
         &mut self,
         view: CalendarViewMode,
         anchor: NaiveDate,
@@ -308,91 +320,38 @@ impl PigeonWorkspace {
         self.ensure_valid_focus(window, cx);
     }
 
-    pub(crate) fn open_selected_event(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_selected_event(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(event) = self.calendar.selected_event().cloned() {
-            self.open_event(event, window, cx);
+            self.edit_event(event, cx);
         }
     }
 
-    pub(crate) fn open_event(
-        &mut self,
-        event: CalendarEventCardVm,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.calendar.clear_selected();
-        self.open_event_editor(EventEditorTarget::Edit(Box::new(event)), window, cx);
+    /// Opens an event in its editor window, or in a viewer window when it cannot be changed.
+    pub(crate) fn edit_event(&mut self, event: CalendarEventCardVm, cx: &mut Context<Self>) {
+        let target = EventEditorTarget::Edit(Box::new(event));
+        open_event_editor(self.backend.clone(), target, cx);
     }
 
-    fn open_event_editor(
+    pub(crate) fn view_event(&mut self, event: CalendarEventCardVm, cx: &mut Context<Self>) {
+        open_event_viewer(self.backend.clone(), event, cx);
+    }
+
+    /// One click shows what an event is about. Two open it in a window of its own.
+    pub(crate) fn open_clicked_event(
         &mut self,
-        target: EventEditorTarget,
+        event: &CalendarEventCardVm,
+        click: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let calendars: Vec<Calendar> = self
-            .calendar
-            .calendars
-            .iter()
-            .filter(|calendar| calendar.is_writable)
-            .cloned()
-            .collect();
-        if calendars.is_empty() && matches!(target, EventEditorTarget::Create { .. }) {
-            self.push_toast(
-                "Connect a calendar you can edit first",
-                ToastTone::Default,
-                false,
-                cx,
-            );
+        if self.calendar.press_became_drag {
             return;
         }
-        let context = EventEditorContext {
-            tz: self.calendar.tz,
-            accounts: self.accounts.clone(),
-            calendars,
-            contacts: self.backend.search_contacts("", CONTACT_POOL_LIMIT).into(),
-        };
-        let editor = cx.new(|cx| EventEditor::new(context, target, window, cx));
-        self.subscriptions
-            .push(cx.subscribe_in(&editor, window, Self::on_event_editor_event));
-        self.overlay = Some(Overlay::EventEditor(editor));
-        self.focus_primary(window, cx);
-        cx.notify();
-    }
-
-    fn on_event_editor_event(
-        &mut self,
-        editor: &Entity<EventEditor>,
-        event: &EventEditorEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let existing = editor.read(cx).existing().cloned();
-        match (event, existing) {
-            (EventEditorEvent::Dismissed, _) => self.close_overlay(window, cx),
-            (EventEditorEvent::Save(request), existing) => {
-                let label = if existing.is_some() {
-                    "Event updated"
-                } else {
-                    "Event created"
-                };
-                let change = CalendarChange::Save {
-                    event: existing.map(Box::new),
-                    request: request.clone(),
-                    label: label.into(),
-                };
-                self.request_calendar_change(change, Some(editor.clone()), window, cx);
-            }
-            (EventEditorEvent::Delete, Some(event)) => {
-                let change = CalendarChange::Delete {
-                    event: Box::new(event),
-                };
-                self.request_calendar_change(change, Some(editor.clone()), window, cx);
-            }
-            (EventEditorEvent::Respond(response), Some(event)) => {
-                self.respond_to_event(&event, *response, window, cx);
-            }
-            (EventEditorEvent::Delete | EventEditorEvent::Respond(_), None) => {}
+        if click.click_count() >= 2 {
+            self.close_overlay(window, cx);
+            self.view_event(event.clone(), cx);
+        } else {
+            self.show_event_popover(event.clone(), click.position(), window, cx);
         }
     }
 
@@ -400,37 +359,55 @@ impl PigeonWorkspace {
         &mut self,
         date: NaiveDate,
         (start_min, end_min): (i64, i64),
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tz = self.calendar.tz;
-        self.open_event_editor(
-            EventEditorTarget::Create {
-                start: instant_at(date, start_min, tz),
-                end: instant_at(date, end_min, tz),
-            },
-            window,
-            cx,
-        );
+        let target = EventEditorTarget::Create {
+            start: instant_at(date, start_min, tz),
+            end: instant_at(date, end_min, tz),
+            is_all_day: false,
+        };
+        open_event_editor(self.backend.clone(), target, cx);
+    }
+
+    /// Starts an event that takes every day from the first to the last.
+    pub(crate) fn create_all_day_event(
+        &mut self,
+        (first, last): (NaiveDate, NaiveDate),
+        cx: &mut Context<Self>,
+    ) {
+        let tz = self.calendar.tz;
+        let target = EventEditorTarget::Create {
+            start: instant_at(first, 0, tz),
+            end: instant_at(last, DAY_MINUTES, tz),
+            is_all_day: true,
+        };
+        open_event_editor(self.backend.clone(), target, cx);
+    }
+
+    /// The color of the calendar that new events go to.
+    pub(crate) fn new_event_hue(&self, cx: &App) -> ProjectHue {
+        let chosen = Preferences::global(cx).default_calendar;
+        new_event_calendar(&self.calendar.calendars, chosen).map_or(ProjectHue::Slate, |calendar| {
+            ProjectHue::from_hex(calendar.color_hex)
+        })
     }
 
     pub(crate) fn on_create_event(
         &mut self,
         _: &CreateEvent,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tz = self.calendar.tz;
         let today = today_in(tz);
-        let shows_today = visible_dates(self.calendar.view, self.calendar.anchor).contains(&today);
+        let shows_today = self.calendar.dates().contains(&today);
         let date = if self.mode == WorkspaceMode::Mail || shows_today {
             today
         } else {
             self.calendar.anchor
         };
-        let next_slot = (minute_now(tz) / CLICK_SLOT_MINUTES + 1) * CLICK_SLOT_MINUTES;
-        let start = next_slot.min(DAY_MINUTES - 2 * CLICK_SLOT_MINUTES);
-        self.create_event_at(date, (start, start + 2 * CLICK_SLOT_MINUTES), window, cx);
+        self.create_event_at(date, next_slot(tz, cx), cx);
     }
 
     fn toggle_calendar_visibility(
@@ -453,7 +430,7 @@ impl PigeonWorkspace {
             return;
         }
         let tz = self.calendar.tz;
-        let dates = visible_dates(self.calendar.view, self.calendar.anchor);
+        let dates = self.calendar.dates();
         let now = dates.contains(&today_in(tz)).then(|| minute_now(tz));
         let first_event = self
             .calendar
@@ -468,7 +445,8 @@ impl PigeonWorkspace {
         let grid_height =
             window.viewport_size().height - px(TOOLBAR_HEIGHT) - px(DAY_HEADER_HEIGHT);
         let visible_minutes = (grid_height / px(HOUR_HEIGHT) * 60.0) as i64;
-        let minute = opening_minute(now, first_event, visible_minutes);
+        let schedule = self.calendar.work_schedule;
+        let minute = opening_minute(&schedule, now, first_event, visible_minutes);
         let top = (minutes_to_px(minute) - px(HOUR_LABEL_CLEARANCE)).max(px(0.0));
         self.calendar.scroll.set_offset(point(px(0.0), -top));
     }
@@ -524,6 +502,85 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
+    /// Previous and Next come first and the label keeps its width, so nothing moves under the
+    /// pointer while the user pages.
+    fn render_calendar_navigation(&self, is_tight: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let view = self.calendar.view;
+        let (tooltip_prev, tooltip_next) = match view {
+            CalendarViewMode::Day => ("Previous day", "Next day"),
+            CalendarViewMode::WorkWeek | CalendarViewMode::Week => ("Previous week", "Next week"),
+            CalendarViewMode::Month => ("Previous month", "Next month"),
+        };
+        let page = |id: &'static str, icon, tooltip: &'static str, keys: &'static str, steps| {
+            div().debug_selector(move || id.to_string()).child(
+                toolbar_button(id, icon)
+                    .tooltip(tooltip)
+                    .shortcut(keys)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.page_calendar(steps, cx)
+                    })),
+            )
+        };
+        let arrows = toolbar_group()
+            .child(page(
+                "calendar-prev",
+                IconName::ChevronLeft,
+                tooltip_prev,
+                "[",
+                -1,
+            ))
+            .child(page(
+                "calendar-next",
+                IconName::ChevronRight,
+                tooltip_next,
+                "]",
+                1,
+            ));
+        let today = toolbar_group().child(
+            div().debug_selector(|| "calendar-today".to_string()).child(
+                Button::outline("calendar-today", "Today")
+                    .size(ButtonSize::Xs)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_to_today(cx))),
+            ),
+        );
+        let (label, width) = match view {
+            CalendarViewMode::Day if is_tight => {
+                let date = self.calendar.anchor.format("%a, %b %-d, %Y");
+                (date.to_string(), WEEK_LABEL_WIDTH)
+            }
+            _ => {
+                let schedule = self.calendar.work_schedule;
+                let width = match view {
+                    CalendarViewMode::Day => DAY_LABEL_WIDTH,
+                    CalendarViewMode::Month => MONTH_LABEL_WIDTH,
+                    CalendarViewMode::WorkWeek | CalendarViewMode::Week => WEEK_LABEL_WIDTH,
+                };
+                let week_start = self.calendar.week_start;
+                let label = range_label(view, self.calendar.anchor, &schedule, week_start);
+                (label, width)
+            }
+        };
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(arrows)
+            .child(
+                div()
+                    .debug_selector(|| "calendar-range".to_string())
+                    .w(px(width))
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(TypeScale::MD))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_features(tabular_nums())
+                    .child(label),
+            )
+            .child(today)
+    }
+
     fn render_calendar_toolbar(
         &self,
         window: &Window,
@@ -565,41 +622,8 @@ impl PigeonWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .pl(px(16.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(TypeScale::MD))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(range_label(current, self.calendar.anchor)),
-                    )
-                    .child(
-                        toolbar_group()
-                            .child(
-                                toolbar_button("calendar-prev", IconName::ChevronLeft)
-                                    .tooltip("Previous")
-                                    .shortcut("[")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.page_calendar(-1, cx)
-                                    })),
-                            )
-                            .child(
-                                toolbar_button("calendar-next", IconName::ChevronRight)
-                                    .tooltip("Next")
-                                    .shortcut("]")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.page_calendar(1, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::outline("calendar-today", "Today")
-                                    .size(ButtonSize::Xs)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.go_to_today(cx)
-                                    })),
-                            ),
-                    )
+                    .pl(px(10.0))
+                    .child(self.render_calendar_navigation(is_tight, cx))
                     .child(div().flex_1())
                     .child(
                         toolbar_group()
@@ -620,958 +644,6 @@ impl PigeonWorkspace {
                     )
                     .child(self.render_trailing_toolbar(room - PALETTE_PILL_ROOM, cx)),
             )
-    }
-
-    fn render_day_heading(
-        &self,
-        date: NaiveDate,
-        today: NaiveDate,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let colors = cx.noon().colors;
-        let is_today = date == today;
-        div()
-            .id(SharedString::from(format!("day-heading-{date}")))
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
-            .border_l_1()
-            .border_color(colors.border)
-            .text_size(px(TypeScale::XS))
-            .text_color(colors.text_3)
-            .cursor_pointer()
-            .hover(|style| style.bg(colors.surface))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.show_calendar_range(CalendarViewMode::Day, date, cx)
-            }))
-            .child(date.format("%a").to_string())
-            .child(
-                div()
-                    .min_w(px(24.0))
-                    .h(px(24.0))
-                    .px(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .text_size(px(TypeScale::BASE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .font_features(tabular_nums())
-                    .text_color(if is_today {
-                        colors.accent_fg
-                    } else {
-                        colors.text_1
-                    })
-                    .when(is_today, |el| el.bg(colors.accent))
-                    .child(date.day().to_string()),
-            )
-    }
-
-    fn render_all_day_lane(
-        &self,
-        dates: &[NaiveDate],
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let colors = cx.noon().colors;
-        let tz = self.calendar.tz;
-        let columns: Vec<Vec<CalendarEventCardVm>> = dates
-            .iter()
-            .map(|date| {
-                self.calendar
-                    .events_on(*date, tz)
-                    .filter(|event| fills_whole_days(event))
-                    .cloned()
-                    .collect()
-            })
-            .collect();
-        if columns.iter().all(Vec::is_empty) {
-            return None;
-        }
-        let columns: Vec<AnyElement> = columns
-            .into_iter()
-            .zip(dates)
-            .map(|(events, date)| {
-                let lines: Vec<AnyElement> = events
-                    .into_iter()
-                    .map(|event| self.render_event_line("all-day", *date, event, cx))
-                    .collect();
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .p(px(3.0))
-                    .border_l_1()
-                    .border_color(colors.border)
-                    .children(lines)
-                    .children(self.render_line_preview(*date, true, cx))
-                    .into_any_element()
-            })
-            .collect();
-        Some(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .min_h(px(28.0))
-                .border_b_1()
-                .border_color(colors.border)
-                .child(
-                    div()
-                        .w(px(GUTTER_WIDTH))
-                        .flex_shrink_0()
-                        .pt(px(6.0))
-                        .pr(px(8.0))
-                        .flex()
-                        .justify_end()
-                        .text_size(px(TypeScale::XS2))
-                        .text_color(colors.text_3)
-                        .child("All day"),
-                )
-                .children(columns),
-        )
-    }
-
-    /// One-line event used by the all-day lane and month cells.
-    fn render_event_line(
-        &self,
-        surface: &str,
-        date: NaiveDate,
-        event: CalendarEventCardVm,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.noon().colors;
-        let whole_day = fills_whole_days(&event);
-        let declined = event.self_rsvp == Some(RsvpStatus::Declined);
-        let is_source = self.calendar.is_drawn_elsewhere(&event);
-        let event_id = event.event_id;
-        let (pressed, opened, asked) = (event.clone(), event.clone(), event.clone());
-        self.render_line_content(&event, cx)
-            .debug_selector(move || format!("event-line-{event_id}"))
-            .id(SharedString::from(format!(
-                "{surface}-{date}-{}-{}",
-                event.event_id,
-                event.start_utc.timestamp()
-            )))
-            .when(whole_day, |el| {
-                el.border_1().border_color(colors.border).bg(colors.surface)
-            })
-            .when(declined, |el| el.opacity(0.5).line_through())
-            .when(is_source, |el| el.opacity(DRAGGED_SOURCE_OPACITY))
-            .when(self.calendar.is_selected(&event), |el| {
-                el.border_1()
-                    .border_color(colors.info.base)
-                    .bg(colors.info.soft)
-            })
-            .cursor_pointer()
-            .hover(|style| style.bg(colors.surface_2))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, mouse: &MouseDownEvent, _, cx| {
-                    this.press_event(&pressed, EventDragKind::MoveDay, mouse, cx)
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, mouse: &MouseDownEvent, window, cx| {
-                    this.open_event_menu(&asked, mouse, window, cx)
-                }),
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.open_clicked_event(&opened, window, cx)
-            }))
-            .into_any_element()
-    }
-
-    fn open_clicked_event(
-        &mut self,
-        event: &CalendarEventCardVm,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.calendar.press_became_drag {
-            self.open_event(event.clone(), window, cx);
-        }
-    }
-
-    fn render_line_content(&self, event: &CalendarEventCardVm, cx: &Context<Self>) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let time = (!fills_whole_days(event)).then(|| {
-            event
-                .start_utc
-                .with_timezone(&self.calendar.tz)
-                .format("%H:%M")
-                .to_string()
-        });
-        div()
-            .h(px(MONTH_EVENT_HEIGHT))
-            .px(px(5.0))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(5.0))
-            .min_w_0()
-            .rounded(px(5.0))
-            .text_size(px(TypeScale::XS2))
-            .child(Dot::project(ProjectHue::from_hex(event.calendar_color_hex)).size(6.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(colors.text_1)
-                    .child(event.summary.clone()),
-            )
-            .when_some(time, |el, time| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(colors.text_3)
-                        .font_features(tabular_nums())
-                        .child(time),
-                )
-            })
-    }
-
-    /// The dragged event on a day it would land on, for surfaces that show one line per event.
-    fn render_line_preview(
-        &self,
-        date: NaiveDate,
-        whole_day_only: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let preview = self.calendar.preview()?;
-        let moved = CalendarEventCardVm {
-            start_utc: preview.span.0,
-            end_utc: preview.span.1,
-            ..preview.event.clone()
-        };
-        let is_shown = occurs_on(&moved, date, self.calendar.tz)
-            && (fills_whole_days(&moved) || !whole_day_only);
-        is_shown.then(|| {
-            let tokens = cx.noon();
-            let (colors, shadow) = (tokens.colors, tokens.shadows.segment);
-            self.render_line_content(&moved, cx)
-                .debug_selector(move || format!("event-preview-{date}"))
-                .border_1()
-                .border_color(colors.text_1)
-                .bg(colors.surface)
-                .shadow(shadow)
-                .into_any_element()
-        })
-    }
-
-    fn render_time_grid(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.noon().colors;
-        let tz = self.calendar.tz;
-        let now = Utc::now();
-        let today = today_in(tz);
-        let dates = visible_dates(self.calendar.view, self.calendar.anchor);
-        let shows_today = dates.contains(&today);
-        let now_top = minutes_to_px(minute_now(tz));
-
-        let headings: Vec<_> = dates
-            .iter()
-            .map(|date| self.render_day_heading(*date, today, cx).into_any_element())
-            .collect();
-        let columns: Vec<_> = dates
-            .iter()
-            .map(|date| self.render_day_column(*date, *date == today, cx))
-            .collect();
-        let hour_labels = (1..24).map(|hour| {
-            let top = minutes_to_px(hour * 60) - px(8.0);
-            div()
-                .absolute()
-                .right(px(8.0))
-                .top(top)
-                .h(px(16.0))
-                .flex()
-                .items_center()
-                .text_size(px(TypeScale::XS2))
-                .text_color(colors.text_3)
-                .font_features(tabular_nums())
-                .when(
-                    shows_today && (top + px(8.0) - now_top).abs() < px(12.0),
-                    |el| el.opacity(0.0),
-                )
-                .child(format!("{hour:02}:00"))
-        });
-        let now_label = shows_today.then(|| {
-            div()
-                .absolute()
-                .right(px(8.0))
-                .top(now_top - px(8.0))
-                .h(px(16.0))
-                .flex()
-                .items_center()
-                .text_size(px(TypeScale::XS2))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.danger.text)
-                .font_features(tabular_nums())
-                .child(now.with_timezone(&tz).format("%H:%M").to_string())
-        });
-        let grid_height = minutes_to_px(DAY_MINUTES);
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .h(px(DAY_HEADER_HEIGHT))
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(div().w(px(GUTTER_WIDTH)).flex_shrink_0())
-                    .children(headings),
-            )
-            .children(self.render_all_day_lane(&dates, cx))
-            .child(
-                div()
-                    .id("calendar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.calendar.scroll)
-                    .child(
-                        div()
-                            .flex()
-                            .h(grid_height)
-                            .child(
-                                div()
-                                    .relative()
-                                    .w(px(GUTTER_WIDTH))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .children(hour_labels)
-                                    .children(now_label),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .child(self.render_day_area_probe())
-                                    .children(columns),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_day_column(
-        &self,
-        date: NaiveDate,
-        is_today: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.noon().colors;
-        let tz = self.calendar.tz;
-        let timed: Vec<&CalendarEventCardVm> = self
-            .calendar
-            .events_on(date, tz)
-            .filter(|event| !fills_whole_days(event))
-            .collect();
-        let cards: Vec<_> = place_timed_events(&spans(&timed), date, tz)
-            .into_iter()
-            .map(|placement| self.render_event_card(timed[placement.index], date, placement, cx))
-            .collect();
-        let hour_lines = (1..24).map(|hour| {
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(minutes_to_px(hour * 60))
-                .h(px(1.0))
-                .bg(colors.border)
-        });
-        let now_line = is_today.then(|| {
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(minutes_to_px(minute_now(tz)))
-                .h(px(1.0))
-                .bg(colors.danger.base)
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(-3.0))
-                        .top(px(-3.0))
-                        .size(px(7.0))
-                        .rounded_full()
-                        .bg(colors.danger.base),
-                )
-        });
-
-        div()
-            .id(SharedString::from(format!("day-column-{date}")))
-            .debug_selector(move || format!("day-column-{date}"))
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .border_l_1()
-            .border_color(colors.border)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.press_empty_slot(date, event, cx)
-                }),
-            )
-            .children(hour_lines)
-            .children(cards)
-            .children(now_line)
-            .children(self.render_slot_preview(date, cx))
-            .children(self.render_timed_preview(date, cx))
-            .into_any_element()
-    }
-
-    fn render_floating_card(
-        &self,
-        date: NaiveDate,
-        (start_min, end_min): (i64, i64),
-        cx: &Context<Self>,
-    ) -> gpui::Div {
-        let tokens = cx.noon();
-        let colors = tokens.colors;
-        let is_stacked = end_min - start_min >= STACKED_PREVIEW_MINUTES;
-        div()
-            .debug_selector(move || format!("event-preview-{date}"))
-            .absolute()
-            .left(px(2.0))
-            .right(px(4.0))
-            .top(minutes_to_px(start_min) + px(1.0))
-            .h((minutes_to_px(end_min - start_min) - px(2.0)).max(px(12.0)))
-            .overflow_hidden()
-            .rounded(px(Radius::XS))
-            .border_1()
-            .border_color(colors.text_1)
-            .bg(colors.surface)
-            .shadow(tokens.shadows.segment)
-            .px(px(6.0))
-            .flex()
-            .when(is_stacked, |el| el.flex_col().py(px(4.0)))
-            .when(!is_stacked, |el| el.items_center().gap(px(6.0)))
-            .text_size(px(TypeScale::XS2))
-            .line_height(px(15.0))
-            .font_features(tabular_nums())
-    }
-
-    /// The slot being drawn for a new event.
-    fn render_slot_preview(&self, date: NaiveDate, cx: &Context<Self>) -> Option<gpui::Div> {
-        let Some(CalendarDrag::Create {
-            date: pressed_date,
-            slot,
-            ..
-        }) = &self.calendar.drag
-        else {
-            return None;
-        };
-        (*pressed_date == date).then(|| {
-            let clock = |minute: i64| format!("{:02}:{:02}", minute / 60 % 24, minute % 60);
-            self.render_floating_card(date, *slot, cx)
-                .child(div().font_weight(FontWeight::MEDIUM).child("New event"))
-                .child(format!("{} – {}", clock(slot.0), clock(slot.1)))
-        })
-    }
-
-    /// The part of the dragged event that falls on `date`.
-    fn render_timed_preview(&self, date: NaiveDate, cx: &Context<Self>) -> Option<gpui::Div> {
-        let colors = cx.noon().colors;
-        let tz = self.calendar.tz;
-        let EventPreview { event, span } = self.calendar.preview()?;
-        if fills_whole_days(event) {
-            return None;
-        }
-        let segment = day_segment(*span, date, tz)?;
-        let is_stacked = segment.1 - segment.0 >= STACKED_PREVIEW_MINUTES;
-        let hue = ProjectHue::from_hex(event.calendar_color_hex);
-        Some(
-            self.render_floating_card(date, segment, cx)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .min_w_0()
-                        .child(Dot::project(hue).size(6.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(TypeScale::XS))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(event.summary.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .when(is_stacked, |el| el.pl(px(12.0)))
-                        .text_color(colors.text_2)
-                        .child(format_time_range(span.0, span.1, tz)),
-                ),
-        )
-    }
-
-    fn render_event_card(
-        &self,
-        event: &CalendarEventCardVm,
-        date: NaiveDate,
-        placement: TimedPlacement,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.noon().colors;
-        let tz = self.calendar.tz;
-        let event_id = event.event_id;
-        let minutes = placement.end_min - placement.start_min;
-        let height = minutes_to_px(minutes) - px(2.0);
-        let is_one_line_tight = minutes < 25;
-        let shows_time = minutes >= 55;
-        let shows_location = minutes >= 75;
-        let lane_width = 1.0 / placement.lane_count.max(1) as f32;
-        let status = event.self_rsvp;
-        let is_tentative = matches!(
-            status,
-            Some(RsvpStatus::NeedsAction | RsvpStatus::Tentative)
-        );
-        let declined = status == Some(RsvpStatus::Declined);
-        let is_source = self.calendar.is_drawn_elsewhere(event);
-        let hue = ProjectHue::from_hex(event.calendar_color_hex);
-        let (pressed, opened, asked) = (event.clone(), event.clone(), event.clone());
-        let join = (self.calendar.view == CalendarViewMode::Day && minutes >= 30)
-            .then(|| join_button(event, "day", cx))
-            .flatten();
-
-        let card = div()
-            .id(SharedString::from(format!(
-                "event-{}-{}",
-                event.event_id,
-                event.start_utc.timestamp()
-            )))
-            .debug_selector(move || format!("event-card-{event_id}-{date}"))
-            .size_full()
-            .overflow_hidden()
-            .rounded(px(Radius::XS))
-            .border_1()
-            .border_color(colors.border_strong)
-            .when(is_tentative, |el| el.border_dashed())
-            .when(self.calendar.is_selected(event), |el| {
-                el.border_color(colors.info.base).bg(colors.info.soft)
-            })
-            .when(declined, |el| el.opacity(0.5))
-            .px(px(6.0))
-            .py(px(match (is_one_line_tight, shows_time) {
-                (true, _) => 0.0,
-                (false, true) => 5.0,
-                (false, false) => 2.0,
-            }))
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .text_size(px(if is_one_line_tight {
-                TypeScale::XS2
-            } else {
-                TypeScale::XS
-            }))
-            .line_height(px(if is_one_line_tight { 13.0 } else { 16.0 }))
-            .cursor_pointer()
-            .hover(|style| style.bg(colors.surface_2))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, mouse: &MouseDownEvent, _, cx| {
-                    this.press_event(&pressed, EventDragKind::MoveTime, mouse, cx)
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, mouse: &MouseDownEvent, window, cx| {
-                    this.open_event_menu(&asked, mouse, window, cx)
-                }),
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_clicked_event(&opened, window, cx)
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .min_w_0()
-                    .child(Dot::project(hue).size(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(declined, |el| el.line_through())
-                            .child(event.summary.clone()),
-                    )
-                    .children(join),
-            )
-            .when(shows_time, |el| {
-                el.child(
-                    div()
-                        .pl(px(12.0))
-                        .truncate()
-                        .text_size(px(TypeScale::XS2))
-                        .text_color(colors.text_3)
-                        .font_features(tabular_nums())
-                        .child(format_time_range(event.start_utc, event.end_utc, tz)),
-                )
-            })
-            .when_some(
-                event.location.clone().filter(|_| shows_location),
-                |el, location| {
-                    el.child(
-                        div()
-                            .pl(px(12.0))
-                            .truncate()
-                            .text_size(px(TypeScale::XS2))
-                            .text_color(colors.text_3)
-                            .child(location),
-                    )
-                },
-            );
-
-        div()
-            .group("event-card")
-            .absolute()
-            .top(minutes_to_px(placement.start_min) + px(1.0))
-            .h(height)
-            .left(relative(placement.lane as f32 * lane_width))
-            .w(relative(lane_width))
-            .pl(px(2.0))
-            .pr(px(4.0))
-            .when(is_source, |el| el.opacity(DRAGGED_SOURCE_OPACITY))
-            .child(
-                // Hover tints are translucent, so the hour lines need something solid above them.
-                div()
-                    .size_full()
-                    .rounded(px(Radius::XS))
-                    .bg(colors.surface)
-                    .child(card),
-            )
-            .children(self.render_resize_handle(event, date, height, cx))
-            .into_any_element()
-    }
-
-    /// The bottom edge of a card. Only the day an event ends on has one.
-    fn render_resize_handle(
-        &self,
-        event: &CalendarEventCardVm,
-        date: NaiveDate,
-        card_height: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let ends_here = event.end_utc <= local_day_bounds(date, self.calendar.tz).1;
-        if !event.is_writable || !ends_here {
-            return None;
-        }
-        let colors = cx.noon().colors;
-        let event_id = event.event_id;
-        let pressed = event.clone();
-        Some(
-            div()
-                .debug_selector(move || format!("event-resize-{event_id}-{date}"))
-                .absolute()
-                .bottom_0()
-                .left(px(2.0))
-                .right(px(4.0))
-                .h(px(RESIZE_HANDLE_HEIGHT).min(card_height / 3.0))
-                .flex()
-                .items_end()
-                .justify_center()
-                .pb(px(2.0))
-                .occlude()
-                .cursor(CursorStyle::ResizeUpDown)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, mouse: &MouseDownEvent, _, cx| {
-                        this.press_event(&pressed, EventDragKind::ResizeEnd, mouse, cx)
-                    }),
-                )
-                .child(
-                    div()
-                        .w(px(20.0))
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(colors.text_3)
-                        .opacity(0.0)
-                        .group_hover("event-card", |style| style.opacity(1.0)),
-                ),
-        )
-    }
-
-    fn render_month(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.noon().colors;
-        let today = today_in(self.calendar.tz);
-        let dates = visible_dates(CalendarViewMode::Month, self.calendar.anchor);
-        let cell_height = (window.viewport_size().height / px(1.0) - MONTH_CHROME_HEIGHT) / 6.0;
-        let slots = ((cell_height - MONTH_CELL_HEADER_HEIGHT) / (MONTH_EVENT_HEIGHT + 1.0))
-            .floor()
-            .max(1.0) as usize;
-
-        let weekday_row = div()
-            .flex_shrink_0()
-            .flex()
-            .h(px(28.0))
-            .border_b_1()
-            .border_color(colors.border)
-            .children(dates.iter().take(7).map(|date| {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .px(px(8.0))
-                    .text_size(px(TypeScale::XS2))
-                    .text_color(colors.text_3)
-                    .child(date.format("%a").to_string())
-            }));
-        let weeks: Vec<_> = dates
-            .chunks(7)
-            .enumerate()
-            .map(|(row, week)| {
-                let cells: Vec<_> = week
-                    .iter()
-                    .enumerate()
-                    .map(|(column, date)| {
-                        self.render_month_cell(*date, today, slots, cx)
-                            .when(column > 0, |el| el.border_l_1().border_color(colors.border))
-                    })
-                    .collect();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .when(row > 0, |el| el.border_t_1().border_color(colors.border))
-                    .children(cells)
-            })
-            .collect();
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(weekday_row)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.render_day_area_probe())
-                    .children(weeks),
-            )
-            .into_any_element()
-    }
-
-    fn render_month_cell(
-        &self,
-        date: NaiveDate,
-        today: NaiveDate,
-        slots: usize,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let colors = cx.noon().colors;
-        let tz = self.calendar.tz;
-        let in_month = date.month() == self.calendar.anchor.month();
-        let is_today = date == today;
-        let mut events: Vec<CalendarEventCardVm> =
-            self.calendar.events_on(date, tz).cloned().collect();
-        events.sort_by_key(|event| (!fills_whole_days(event), event.start_utc));
-        let preview = self.render_line_preview(date, false, cx);
-        let slots = slots.saturating_sub(usize::from(preview.is_some()));
-        let visible = if events.len() > slots {
-            slots.saturating_sub(1)
-        } else {
-            events.len()
-        };
-        let hidden = events.len() - visible;
-        let lines: Vec<_> = events
-            .into_iter()
-            .take(visible)
-            .map(|event| self.render_event_line("month", date, event, cx))
-            .collect();
-
-        div()
-            .id(SharedString::from(format!("month-cell-{date}")))
-            .debug_selector(move || format!("month-cell-{date}"))
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .p(px(3.0))
-            .flex()
-            .flex_col()
-            .gap(px(1.0))
-            .when(preview.is_some(), |el| el.bg(colors.tint))
-            .hover(|style| style.bg(colors.tint))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                if !this.calendar.press_became_drag {
-                    this.create_event_at(date, (9 * 60, 10 * 60), window, cx)
-                }
-            }))
-            .child(
-                div().flex().flex_shrink_0().child(
-                    div()
-                        .id(SharedString::from(format!("month-date-{date}")))
-                        .min_w(px(22.0))
-                        .h(px(22.0))
-                        .px(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .text_size(px(TypeScale::XS))
-                        .font_features(tabular_nums())
-                        .text_color(match (is_today, in_month) {
-                            (true, _) => colors.accent_fg,
-                            (false, true) => colors.text_1,
-                            (false, false) => colors.text_4,
-                        })
-                        .when(is_today, |el| {
-                            el.bg(colors.accent).font_weight(FontWeight::MEDIUM)
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.show_calendar_range(CalendarViewMode::Day, date, cx)
-                        }))
-                        .child(date.day().to_string()),
-                ),
-            )
-            .children(preview)
-            .children(lines)
-            .when(hidden > 0, |el| {
-                el.child(
-                    div()
-                        .id(SharedString::from(format!("month-more-{date}")))
-                        .h(px(MONTH_EVENT_HEIGHT))
-                        .px(px(5.0))
-                        .flex()
-                        .items_center()
-                        .text_size(px(TypeScale::XS2))
-                        .text_color(colors.text_3)
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(colors.text_1))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.show_calendar_range(CalendarViewMode::Day, date, cx)
-                        }))
-                        .child(format!("{hidden} more")),
-                )
-            })
-    }
-
-    fn render_mini_month(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.noon().colors;
-        let today = today_in(self.calendar.tz);
-        let month = self.calendar.mini_month;
-        let selected = visible_dates(self.calendar.view, self.calendar.anchor);
-        let highlights_range = self.calendar.view != CalendarViewMode::Month;
-        let dates: Vec<NaiveDate> = month_grid_start(month).iter_days().take(42).collect();
-
-        let weeks = dates.chunks(7).map(|week| {
-            div().flex().children(week.iter().map(|date| {
-                let date = *date;
-                let is_today = date == today;
-                let in_range = highlights_range && selected.contains(&date);
-                div()
-                    .id(SharedString::from(format!("mini-{date}")))
-                    .flex_1()
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.show_calendar_range(this.calendar.view, date, cx);
-                        this.focus_primary(window, cx);
-                    }))
-                    .child(
-                        div()
-                            .size(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .text_size(px(TypeScale::XS2))
-                            .font_features(tabular_nums())
-                            .text_color(match (is_today, date.month() == month.month()) {
-                                (true, _) => colors.accent_fg,
-                                (false, true) => colors.text_1,
-                                (false, false) => colors.text_4,
-                            })
-                            .when(in_range && !is_today, |el| el.bg(colors.surface_2))
-                            .when(is_today, |el| el.bg(colors.accent))
-                            .when(!is_today, |el| el.hover(|style| style.bg(colors.surface_3)))
-                            .child(date.day().to_string()),
-                    )
-            }))
-        });
-        let weekday_labels = dates.iter().take(7).map(|date| {
-            div()
-                .flex_1()
-                .flex()
-                .justify_center()
-                .text_size(px(TypeScale::XS2))
-                .text_color(colors.text_3)
-                .child(date.format("%a").to_string()[..1].to_string())
-        });
-        let page = |id: &'static str, icon: IconName, tip: &'static str, steps: i32| {
-            IconButton::new(id, icon)
-                .size(24.0)
-                .icon_size(14.0)
-                .tooltip(tip)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.calendar.mini_month =
-                        shift_anchor(CalendarViewMode::Month, this.calendar.mini_month, steps);
-                    cx.notify();
-                }))
-        };
-
-        div()
-            .px(px(12.0))
-            .pt(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .pl(px(6.0))
-                    .pb(px(4.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(TypeScale::SM))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(month.format("%B %Y").to_string()),
-                    )
-                    .child(page(
-                        "mini-prev",
-                        IconName::ChevronLeft,
-                        "Previous month",
-                        -1,
-                    ))
-                    .child(page("mini-next", IconName::ChevronRight, "Next month", 1)),
-            )
-            .child(div().flex().children(weekday_labels))
-            .children(weeks)
     }
 
     fn render_calendar_toggle(
@@ -1599,7 +671,7 @@ impl PigeonWorkspace {
                 colors.text_3
             })
             .cursor_pointer()
-            .hover(|style| style.bg(colors.surface))
+            .hover(|style| style.bg(colors.tint))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.toggle_calendar_visibility(calendar_id, !visible, cx)
             }))

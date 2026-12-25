@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-092"
+type = "criterion"
+title = "Gmail API v1 Full Sync, history.list Delta, 404/401 Recovery, Mutations & Search Pass"
+description = "Mock-server integration tests verify Gmail profile/sendAs discovery, nested labels and multi-label message membership, initial sync and backfill with SyncProgress, history.list delta (messagesAdded/messagesDeleted/labelsAdded/labelsRemoved), 404 expired historyId recovery, single-flight 401 token refresh, outbox mutations (Done/Reopen/Move/Read/Star/Trash/Untrash/Spam/DeleteForever 403 fallback/Drafts/Send with threadId), and remote search."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00

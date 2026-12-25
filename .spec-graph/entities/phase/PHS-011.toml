@@ -1,0 +1,16 @@
+schema = 1
+id = "PHS-011"
+type = "phase"
+title = "Phase 11 — First-Tier Native Microsoft Graph REST API v1.0 (Outlook.com + Microsoft 365 Mail & Calendar)"
+description = "Deliver commercial first-tier Microsoft Graph REST API v1.0 support for personal Outlook.com/Hotmail/Live and organizational Microsoft 365 accounts: dual-stack IPv6/IPv4 localhost PKCE OAuth 2.0 with rotated refresh token persistence, native Graph Mail v1.0 delta sync with raw RFC 5322 $value MIME ingestion and MIME sendMail, native Graph Calendar v1.0 sync with CRUD and native RSVP endpoints, live Mail+Calendar/Mail-only/Calendar-only service toggling, and frontend Sign in with Microsoft UI."
+status = "draft"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+goal = "Users can sign in with personal Outlook.com/Hotmail/Live or organizational Microsoft 365 accounts via desktop loopback PKCE OAuth 2.0 without a client secret, sync Mail and Calendar natively over Microsoft Graph REST API v1.0 with full MIME fidelity and native RSVP, and manage Mail/Calendar services independently."
+order = 11.0
+
+[[relations]]
+to = "PLN-002"
+type = "belongs_to"

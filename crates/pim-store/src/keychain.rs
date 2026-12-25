@@ -28,6 +28,10 @@ pub fn caldav_oauth_key(account_id: AccountId) -> String {
     format!("{account_id}:caldav-oauth")
 }
 
+pub fn microsoft_oauth_key(account_id: AccountId) -> String {
+    format!("{account_id}:microsoft-oauth")
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CalDavOAuthCredentials {
     pub client_id: String,
@@ -146,6 +150,7 @@ pub trait CredentialVault: Send + Sync + fmt::Debug {
         self.delete_secret(&imap_password_key(account_id))?;
         self.delete_secret(&smtp_password_key(account_id))?;
         self.delete_secret(&caldav_password_key(account_id))?;
+        self.delete_secret(&microsoft_oauth_key(account_id))?;
         self.delete_caldav_oauth(account_id)
     }
 }

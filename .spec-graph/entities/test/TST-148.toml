@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-148"
+type = "test"
+title = "On-Demand Attachment Downloads in the Reader — Tests"
+description = "Opening a missing attachment shows Downloading, ignores further clicks, ends with a local mark, and a failure leaves a message and the mark to try again."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test attachment_downloads"
+paths = [
+  "crates/pim-ui/tests/attachment_downloads.rs",
+]
+
+[[relations]]
+to = "ACT-148"
+type = "verifies"
+
+[[relations]]
+to = "API-148"
+type = "verifies"

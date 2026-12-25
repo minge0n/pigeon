@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-132"
+type = "criterion"
+title = "Two-Tier Recent-N Body Caching & On-Demand Hydration Across IMAP, Gmail & Graph"
+description = "With recent_full_body_count = N and >N remote messages, initial sync and backfill fetch bodies (without attachment bytes) only for the newest N messages while storing older messages as BodyCacheState::HeadersOnly with subject, sender, and snippet populated; hydrating an older message fetches body + attachment metadata once without transferring file attachment bytes; explicitly downloading/staging an attachment fetches the provider attachment endpoint once, caches it in blobs/, and serves the exact bytes."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00

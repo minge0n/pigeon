@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-078"
+type = "requirement"
+title = "Configurable Work Days & Working Hours Preferences (WorkSchedule)"
+description = "Persist user-configurable work days (default Monday through Friday, with at least one day always enabled) and working hours (work_day_start_hour in 0..=23 default 9, work_day_end_hour in 1..=24 default 18, strictly start < end) in Preferences with backward-compatible JSON serde and normalization invariants."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:10:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha feature wave (PHS-009): configurable work days and working hours"
+
+[[relations]]
+to = "ACT-078"
+type = "has_criterion"

@@ -1,0 +1,26 @@
+
+running 4 tests
+test clear_local_sync_cache_preserves_account_and_credentials_while_wiping_cache ... ok
+test reset_all_local_data_wipes_db_blobs_credentials_and_prefs_with_zero_remote_deletes ... ok
+test rebuild_email_ast_cache_and_developer_diagnostics_report_truthful_counts ... ok
+test stage_attachment_for_preview_downloads_lazy_attachment_once_and_caches_in_blobs ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+   Compiling aws-lc-rs v1.20.0
+   Compiling rusqlite v0.44.0
+   Compiling rcgen v0.14.12
+   Compiling pim-store v0.0.1 (<HOME>/.t3/worktrees/gpui-mail/phs10-11-tsk-037-imap-i-c3b22bb7bef001dc/crates/pim-store)
+   Compiling rustls-webpki v0.103.17
+   Compiling rustls v0.23.49
+   Compiling tokio-rustls v0.26.6
+   Compiling rustls-platform-verifier v0.7.1
+   Compiling hyper-rustls v0.27.11
+   Compiling lettre v0.11.26
+   Compiling imap-next v0.3.4
+   Compiling reqwest v0.13.5
+   Compiling pim-connector v0.0.1 (<HOME>/.t3/worktrees/gpui-mail/phs10-11-tsk-037-imap-i-c3b22bb7bef001dc/crates/pim-connector)
+   Compiling pim-updater v0.0.1 (<HOME>/.t3/worktrees/gpui-mail/phs10-11-tsk-037-imap-i-c3b22bb7bef001dc/crates/pim-updater)
+   Compiling pim-ui v0.0.1 (<HOME>/.t3/worktrees/gpui-mail/phs10-11-tsk-037-imap-i-c3b22bb7bef001dc/crates/pim-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.00s
+     Running tests/developer_backend_actions.rs (target/debug/build/pim-ui/206a8bc4c0be8cec/out/developer_backend_actions-206a8bc4c0be8cec)

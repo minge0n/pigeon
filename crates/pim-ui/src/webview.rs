@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::{
     AnyWindowHandle, App, Entity, FocusHandle, Focusable, Global, IntoElement, NativeView,
@@ -66,19 +66,48 @@ pub struct SandboxedMessageDocument {
     pub page: Arc<OriginalHtml>,
     pub cid_resources: Arc<HashMap<String, InlineCidResource>>,
     pub remote_images_allowed: bool,
+    pub strips_link_tracking: bool,
     pub theme: ThemeMode,
+    /// Whether the sender designed a dark version, which [`declares_dark_mode`] finds out.
+    pub is_dark_aware: bool,
+    /// The page the user picked for this message.
+    pub chosen_page: Option<ThemeMode>,
+}
+
+/// The page a message is drawn on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageCanvas {
+    pub page: ThemeMode,
+    /// Whether the light design of the message is turned into a dark one.
+    pub is_inverted: bool,
 }
 
 impl SandboxedMessageDocument {
-    /// The appearance the message is drawn in. Most mail that picks a color expects a white page,
-    /// so only mail without any colors of its own follows a dark theme.
-    pub fn canvas(&self) -> ThemeMode {
-        if self.page.styles_colors {
-            ThemeMode::Light
-        } else {
-            self.theme
+    /// Most mail that picks a color expects a white page, so only mail that has a dark version, or
+    /// no colors at all, follows a dark theme on its own.
+    pub fn canvas(&self) -> MessageCanvas {
+        let adapts = self.is_dark_aware || !self.page.styles_colors;
+        let default = if adapts { self.theme } else { ThemeMode::Light };
+        let page = self.chosen_page.unwrap_or(default);
+        MessageCanvas {
+            page,
+            is_inverted: page.is_dark() && !adapts,
         }
     }
+}
+
+/// Whether a message says that it can be shown on a dark page, in a `color-scheme` or with styles
+/// for `prefers-color-scheme: dark`.
+pub fn declares_dark_mode(raw_html: &str) -> bool {
+    static DARK_MODE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?is)prefers-color-scheme\s*:\s*dark|<meta[^>]*name\s*=\s*["']?(?:supported-)?color-schemes?["']?[^>]*content\s*=\s*["'][^"']*dark|<meta[^>]*content\s*=\s*["'][^"']*dark[^"']*["'][^>]*name\s*=\s*["']?(?:supported-)?color-schemes?|[\s;{]color-scheme\s*:[^;}]*dark"#,
+        )
+        .ok()
+    });
+    DARK_MODE
+        .as_ref()
+        .is_some_and(|pattern| pattern.is_match(raw_html))
 }
 
 #[derive(Clone)]
@@ -187,20 +216,32 @@ impl SchemeTaskRegistry {
 
 /// The colors sit on `html`, because a rule for `body` would win over the `bgcolor` and `text`
 /// attributes that mail still uses.
-pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: ThemeMode) -> String {
-    let colors = canvas.colors();
+pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: MessageCanvas) -> String {
+    let page_colors = canvas.page.colors();
+    // An inverted message starts from its light colors.
+    let colors = if canvas.is_inverted {
+        ThemeMode::Light.colors()
+    } else {
+        page_colors
+    };
     let title = page
         .title
         .as_deref()
         .map_or_else(|| "Message".to_string(), escape_html_text);
     let body = rewrite_remote_img_sources(&page.body);
-    let bg_css = rgba_to_css(colors.card_bg);
+    let bg_css = rgba_to_css(page_colors.card_bg);
     let fg_css = rgba_to_css(colors.text_primary);
     let link_css = rgba_to_css(colors.link);
     let border_css = rgba_to_css(colors.border);
-    let color_scheme = match canvas {
-        ThemeMode::Dark => "dark",
-        ThemeMode::Light => "light",
+    let color_scheme = if canvas.page.is_dark() && !canvas.is_inverted {
+        "dark"
+    } else {
+        "light"
+    };
+    let inversion = if canvas.is_inverted {
+        inverting_css(page_colors.card_bg)
+    } else {
+        String::new()
     };
     let OriginalHtml {
         css,
@@ -219,16 +260,28 @@ pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: ThemeMode) -> 
 <style>\
 :root {{ --gpui-bg: {bg_css}; --gpui-fg: {fg_css}; --gpui-link: {link_css}; --gpui-border: {border_css}; color-scheme: {color_scheme}; }}\
 html {{ background: var(--gpui-bg); color: var(--gpui-fg); font: 14px/1.6 -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Apple SD Gothic Neo\", sans-serif; overflow-wrap: anywhere; }}\
-body {{ margin: 0; padding: 16px; min-height: 100vh; box-sizing: border-box; }}\
+body {{ margin: 0; padding: 20px; min-height: 100vh; box-sizing: border-box; }}\
 a {{ color: var(--gpui-link); text-decoration: underline; text-underline-offset: 2px; }}\
 img {{ max-width: 100%; height: auto; }}\
 table {{ max-width: 100%; }}\
 blockquote {{ border-left: 1px solid var(--gpui-border); margin-left: 0; padding-left: 12px; }}\
 </style>\
 <style>{css}</style>\
+<style>{inversion}</style>\
 </head>\
 <body{body_attributes}>{body}</body>\
 </html>"
+    )
+}
+
+/// Turns white into the color of the dark page and black into a light gray, and keeps every hue.
+/// Pictures are turned back.
+fn inverting_css(page: Rgba) -> String {
+    let amount = 1.0 - page.r;
+    let flip = format!("invert({amount:.3}) hue-rotate(180deg)");
+    format!(
+        "body {{ filter: {flip}; }}\
+img, video, [background], [style*=\"background-image\"], [style*=\"url(\"] {{ filter: invert(1) hue-rotate(180deg); }}"
     )
 }
 
@@ -500,6 +553,8 @@ mod macos_webkit {
     use pim_core::model::MessageId;
     use url::Url;
 
+    use crate::link_tracking::without_tracking;
+
     use super::{
         BRIDGE_CONTENT_WORLD_NAME, BRIDGE_MESSAGE_HANDLER_NAME, InlineCidResource,
         SANDBOX_CSP_HEADER, SandboxedMessageDocument, SchemeHandlerStats, SchemeTaskRegistry,
@@ -580,6 +635,7 @@ mod macos_webkit {
         wrapped_html: String,
         cid_resources: Arc<HashMap<String, InlineCidResource>>,
         remote_images_allowed: bool,
+        strips_link_tracking: bool,
     }
 
     impl Default for ActiveDocumentState {
@@ -589,6 +645,7 @@ mod macos_webkit {
                 wrapped_html: "<!doctype html><html><body></body></html>".to_string(),
                 cid_resources: Arc::default(),
                 remote_images_allowed: false,
+                strips_link_tracking: true,
             }
         }
     }
@@ -608,6 +665,29 @@ mod macos_webkit {
     }
 
     impl SharedWebViewState {
+        /// Hands a clicked link to the browser, or to Pigeon when it is an address.
+        fn follow_link(&self, href: &str, is_link_activated: bool) {
+            let Some(mut event) = classify_navigation_url(href, is_link_activated) else {
+                return;
+            };
+            if let WebViewBridgeEvent::OpenExternalUrl(url) = &mut event {
+                let strips_tracking = self
+                    .document
+                    .lock()
+                    .map(|document| document.strips_link_tracking)
+                    .unwrap_or(true);
+                if strips_tracking {
+                    *url = without_tracking(url);
+                }
+                if self.open_external_links_with_workspace
+                    && let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url))
+                {
+                    NSWorkspace::sharedWorkspace().openURL(&ns_url);
+                }
+            }
+            self.push_event(event);
+        }
+
         fn push_event(&self, event: WebViewBridgeEvent) {
             if let Ok(mut guard) = self.events.lock() {
                 if guard.len() >= MAX_QUEUED_BRIDGE_EVENTS {
@@ -1003,17 +1083,8 @@ mod macos_webkit {
                         }
                     }
                     "link" => {
-                        if let Some(href) = val.get("href").and_then(|v| v.as_str())
-                            && let Some(ev) = classify_navigation_url(href, true)
-                        {
-                            if let WebViewBridgeEvent::OpenExternalUrl(ref url_str) = ev
-                                && shared.open_external_links_with_workspace
-                                && let Some(ns_url) =
-                                    NSURL::URLWithString(&NSString::from_str(url_str))
-                            {
-                                NSWorkspace::sharedWorkspace().openURL(&ns_url);
-                            }
-                            shared.push_event(ev);
+                        if let Some(href) = val.get("href").and_then(|v| v.as_str()) {
+                            shared.follow_link(href, true);
                         }
                     }
                     _ => {}
@@ -1082,16 +1153,8 @@ mod macos_webkit {
                     .call((WKNavigationActionPolicy::Cancel, NonNull::from(preferences)));
 
                 let is_link_click = nav_type == WKNavigationType::LinkActivated;
-                if let Some(event) = classify_navigation_url(&url_str, is_link_click)
-                    && let Some(shared) = self.ivars().shared.upgrade()
-                {
-                    if let WebViewBridgeEvent::OpenExternalUrl(ref ext) = event
-                        && shared.open_external_links_with_workspace
-                        && let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(ext))
-                    {
-                        NSWorkspace::sharedWorkspace().openURL(&ns_url);
-                    }
-                    shared.push_event(event);
+                if let Some(shared) = self.ivars().shared.upgrade() {
+                    shared.follow_link(&url_str, is_link_click);
                 }
             }
 
@@ -1292,7 +1355,7 @@ mod macos_webkit {
             let name = unsafe {
                 match canvas {
                     ThemeMode::Light => NSAppearanceNameAqua,
-                    ThemeMode::Dark => NSAppearanceNameDarkAqua,
+                    ThemeMode::Dark | ThemeMode::TrueBlack => NSAppearanceNameDarkAqua,
                 }
             };
             self.web_view
@@ -1303,12 +1366,13 @@ mod macos_webkit {
             let generation = self.shared.registry.advance_generation();
             let canvas = doc.canvas();
             let wrapped_html = build_sandboxed_html_document(&doc.page, canvas);
-            self.set_appearance(canvas);
+            self.set_appearance(canvas.page);
             if let Ok(mut guard) = self.shared.document.lock() {
                 guard.message_id = Some(doc.message_id);
                 guard.wrapped_html = wrapped_html;
                 guard.cid_resources = doc.cid_resources;
                 guard.remote_images_allowed = doc.remote_images_allowed;
+                guard.strips_link_tracking = doc.strips_link_tracking;
             }
             let url_str = format!("gpui-mail://message/{}?gen={generation}", doc.message_id);
             if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url_str)) {
@@ -1556,8 +1620,9 @@ struct LoadedDocumentFingerprint {
     message_id: MessageId,
     html_len: usize,
     remote_images_allowed: bool,
+    strips_link_tracking: bool,
     cid_count: usize,
-    canvas: ThemeMode,
+    canvas: MessageCanvas,
 }
 
 impl LoadedDocumentFingerprint {
@@ -1566,6 +1631,7 @@ impl LoadedDocumentFingerprint {
             message_id: doc.message_id,
             html_len: doc.page.body.len() + doc.page.css.len(),
             remote_images_allowed: doc.remote_images_allowed,
+            strips_link_tracking: doc.strips_link_tracking,
             cid_count: doc.cid_resources.len(),
             canvas: doc.canvas(),
         }
@@ -1651,7 +1717,7 @@ impl WebViewSlot {
         if self.loaded.as_ref() == Some(&fingerprint) {
             return;
         }
-        let page_color = doc.canvas().colors().card_bg;
+        let page_color = doc.canvas().page.colors().card_bg;
         self.native_view.set_background(page_color, cx);
         #[cfg(target_os = "macos")]
         if let Some(sandbox) = &mut self.sandbox {
@@ -1761,6 +1827,8 @@ impl WindowWebViewRegistry {
                 bridge_tx,
                 bridge_rx,
             });
+            cx.on_window_closed(|cx, _| Self::prune_closed_windows(cx))
+                .detach();
         }
     }
 
@@ -1783,7 +1851,7 @@ impl WindowWebViewRegistry {
         }
     }
 
-    pub fn prune_closed_windows(cx: &mut App) {
+    fn prune_closed_windows(cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
@@ -1798,7 +1866,6 @@ impl WindowWebViewRegistry {
         cx: &mut App,
     ) -> Option<Entity<WebViewSlot>> {
         Self::ensure_init(cx);
-        Self::prune_closed_windows(cx);
         let handle = Window::window_handle(window);
         if let Some(existing) = cx
             .try_global::<Self>()
@@ -1850,7 +1917,7 @@ impl WebViewSlotElement {
 
 impl RenderOnce for WebViewSlotElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let bg = self.document.canvas().colors().card_bg;
+        let bg = self.document.canvas().page.colors().card_bg;
         let Some(slot_entity) = WindowWebViewRegistry::get_or_create_for_window(window, cx) else {
             return div()
                 .id("sandboxed-webview-unavailable")

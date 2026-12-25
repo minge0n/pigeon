@@ -41,6 +41,7 @@ objc2-web-kit.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "test-support"] }
 proptest.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
@@ -53,4 +54,8 @@ base64.workspace = true
 
 [[test]]
 name = "webview_sandbox"
+harness = false
+
+[[test]]
+name = "painted_colors"
 harness = false

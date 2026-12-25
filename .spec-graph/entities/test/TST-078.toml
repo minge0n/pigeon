@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-078"
+type = "test"
+title = "Unit & Persistence Tests for WorkSchedule & Preferences"
+description = "Tests covering WorkSchedule defaults, normalization of invalid day masks and hour ranges, setter guards, ordered_weekdays/is_work_day/is_working_hour queries, legacy preferences.json upgrade, and Preferences persistence across reload."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:10:00+09:00
+
+[metadata]
+command = "cargo test -p pim-core --test account_and_work_schedule_tests && cargo test -p pim-ui --test preferences"
+paths = [
+  "crates/pim-core/tests/account_and_work_schedule_tests.rs",
+  "crates/pim-ui/tests/preferences.rs",
+]
+
+[[relations]]
+to = "ACT-078"
+type = "verifies"
+
+[[relations]]
+to = "API-078"
+type = "verifies"

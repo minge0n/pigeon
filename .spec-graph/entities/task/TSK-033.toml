@@ -1,0 +1,190 @@
+schema = 1
+id = "TSK-033"
+type = "task"
+title = "First-Tier Native Microsoft Graph REST API v1.0 Mail, Calendar, Dual-Stack PKCE OAuth & Backend APIs (Backend)"
+description = "Implement first-tier native Microsoft Graph REST API v1.0 support for personal Outlook.com/Hotmail/Live and organizational Microsoft 365 accounts: dual-stack IPv6/IPv4 localhost PKCE S256 OAuth 2.0 with rotated refresh_token persistence, native Graph Mail v1.0 delta sync with raw RFC 5322 $value MIME ingestion and MIME sendMail, native Graph Calendar v1.0 sync with CRUD and native RSVP endpoints, ProviderKind::MicrosoftGraph AccountCoordinator integration, MailUiBackend/SqliteMailUiBackend lifecycle APIs, and PIGEON_MICROSOFT_CLIENT_ID build/CI passthrough."
+status = "resolved"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T21:24:00+09:00
+
+[metadata]
+acceptance = [
+  "Microsoft Entra ID loopback PKCE OAuth binds dual-stack IPv6 [::1] and IPv4 127.0.0.1 on the same ephemeral port with redirect URI http://localhost:<port>, validates state before error params, omits client_secret by default, verifies granted scopes, resolves /v1.0/me identity, and persists rotated refresh_token values.",
+  "Microsoft Graph Mail v1.0 engine discovers well-known and nested folders, syncs initial and delta pages with @removed and flag updates, ingests raw RFC 5322 $value MIME, executes Done/Reopen/Read/Star/Trash/Spam/Move/DeleteForever/EmptyFolder/Draft mutations and base64 MIME POST /me/sendMail preserving send_as_name and HTML signatures, recovers from 410 delta expiry, and supports $search.",
+  "Microsoft Graph Calendar v1.0 engine syncs calendars (honoring canEdit=false as ReadOnlyCalendar), syncs timed/all-day/recurring RRULE/Teams/removed events via delta sync, executes event CRUD and recurring scopes, and sends native RSVP via /accept, /tentativelyAccept, /decline.",
+  "ProviderKind::MicrosoftGraph is wired into AccountCoordinator and MailUiBackend/SqliteMailUiBackend across Mail+Calendar, Mail-only, and Calendar-only modes with live attach/disconnect reconfigure and zero breaking changes to AccountServiceStatus or view files.",
+  "PIGEON_MICROSOFT_CLIENT_ID is wired through scripts/package-macos-app.sh and .github/workflows/release.yml (release environment only, never Info.plist) and documented in .env.example and README.md.",
+  "Full ./scripts/check.sh passes with 0 spec-graph issues, 11/11 doctor checks, and 6/6 public_repo_hygiene.",
+]
+instructions = [
+  "Add ProviderKind::MicrosoftGraph, ProviderCapabilities::microsoft_graph_default, and SyncCursor::MicrosoftGraph in pim-core, plus non-IMAP flag-change and mutation message-id seams in pim-store/store_adapter and unified CalendarConnectorPort trait in coordinator.rs.",
+  "Implement crates/pim-connector/src/microsoft_graph/{mod.rs, oauth.rs, mail.rs, calendar.rs, driver.rs} and verify_microsoft_graph_account_for_services.",
+  "Expose Microsoft OAuth lifecycle methods on MailUiBackend and implement them on SqliteMailUiBackend with rotated refresh_token persistence.",
+  "Update scripts/package-macos-app.sh, .github/workflows/release.yml, .env.example, and README.md for PIGEON_MICROSOFT_CLIENT_ID.",
+  "Write comprehensive behavioral integration tests in crates/pim-connector/tests/microsoft_graph_tests.rs and crates/pim-ui/tests/backend_bridges.rs, run ./scripts/check.sh, record redacted evidence, and resolve TSK-033.",
+]
+must_not = [
+  "Do not bump Cargo.toml version away from 0.0.1.",
+  "Do not edit crates/noon/ or any GPUI view file in crates/pim-ui/src/ (account_setup.rs, account_settings.rs, calendar*.rs, composer*.rs, reader*.rs, thread_list*.rs, sidebar.rs, workspace.rs).",
+  "Never steal macOS focus or leak local paths, secrets, or personal emails in code, tests, or evidence.",
+]
+order = 1.0
+qa = [
+  {command = "cargo test -p pim-connector --test microsoft_graph_tests && cargo test -p pim-ui --test backend_bridges microsoft", evidence = ".spec-graph/evidence/TSK-033-microsoft-graph-tests.txt", expected = "All Microsoft Graph OAuth, Mail, Calendar, and SqliteMailUiBackend tests pass"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-033-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor, and 6/6 public_repo_hygiene"},
+]
+references = [
+  "crates/pim-core/src/model.rs",
+  "crates/pim-store/src/keychain.rs",
+  "crates/pim-store/src/writer.rs",
+  "crates/pim-store/src/folder_copies.rs",
+  "crates/pim-connector/src/lib.rs",
+  "crates/pim-connector/src/driver.rs",
+  "crates/pim-connector/src/store_adapter.rs",
+  "crates/pim-connector/src/coordinator.rs",
+  "crates/pim-connector/src/verify.rs",
+  "crates/pim-connector/src/microsoft_graph/mod.rs",
+  "crates/pim-connector/src/microsoft_graph/oauth.rs",
+  "crates/pim-connector/src/microsoft_graph/mail.rs",
+  "crates/pim-connector/src/microsoft_graph/calendar.rs",
+  "crates/pim-connector/src/microsoft_graph/driver.rs",
+  "crates/pim-ui/src/bridge.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pim-ui/src/lib.rs",
+  "scripts/package-macos-app.sh",
+  ".github/workflows/release.yml",
+  ".env.example",
+  "README.md",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-110"
+type = "covers"
+
+[[relations]]
+to = "ACT-110"
+type = "covers"
+
+[[relations]]
+to = "API-110"
+type = "covers"
+
+[[relations]]
+to = "TST-110"
+type = "covers"
+
+[[relations]]
+to = "REQ-111"
+type = "covers"
+
+[[relations]]
+to = "ACT-111"
+type = "covers"
+
+[[relations]]
+to = "API-111"
+type = "covers"
+
+[[relations]]
+to = "TST-111"
+type = "covers"
+
+[[relations]]
+to = "REQ-112"
+type = "covers"
+
+[[relations]]
+to = "ACT-112"
+type = "covers"
+
+[[relations]]
+to = "API-112"
+type = "covers"
+
+[[relations]]
+to = "TST-112"
+type = "covers"
+
+[[relations]]
+to = "REQ-113"
+type = "covers"
+
+[[relations]]
+to = "ACT-113"
+type = "covers"
+
+[[relations]]
+to = "API-113"
+type = "covers"
+
+[[relations]]
+to = "TST-113"
+type = "covers"
+
+[[relations]]
+to = "REQ-110"
+type = "delivers"
+
+[[relations]]
+to = "ACT-110"
+type = "delivers"
+
+[[relations]]
+to = "API-110"
+type = "delivers"
+
+[[relations]]
+to = "TST-110"
+type = "delivers"
+
+[[relations]]
+to = "REQ-111"
+type = "delivers"
+
+[[relations]]
+to = "ACT-111"
+type = "delivers"
+
+[[relations]]
+to = "API-111"
+type = "delivers"
+
+[[relations]]
+to = "TST-111"
+type = "delivers"
+
+[[relations]]
+to = "REQ-112"
+type = "delivers"
+
+[[relations]]
+to = "ACT-112"
+type = "delivers"
+
+[[relations]]
+to = "API-112"
+type = "delivers"
+
+[[relations]]
+to = "TST-112"
+type = "delivers"
+
+[[relations]]
+to = "REQ-113"
+type = "delivers"
+
+[[relations]]
+to = "ACT-113"
+type = "delivers"
+
+[[relations]]
+to = "API-113"
+type = "delivers"
+
+[[relations]]
+to = "TST-113"
+type = "delivers"

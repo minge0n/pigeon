@@ -137,11 +137,7 @@ fi
     ${NOTES_OPTIONS[@]+"${NOTES_OPTIONS[@]}"}
 
 echo "==> Creating ${DMG}..."
-DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pigeon-dmg.XXXXXX")"
-ditto "$APP" "$DMG_STAGE/Pigeon.app"
-ln -s /Applications "$DMG_STAGE/Applications"
-hdiutil create -volname "Pigeon" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG"
-rm -rf "$DMG_STAGE"
+"$ROOT_DIR/scripts/package-macos-dmg.sh" "$APP" "$DMG" "Pigeon"
 
 APP_SIGNATURE="$(codesign -dv --verbose=4 "$APP" 2>&1 || true)"
 if grep -q '^Authority=Developer ID Application:' <<< "$APP_SIGNATURE"; then

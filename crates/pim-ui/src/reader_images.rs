@@ -8,6 +8,7 @@ use pim_core::email_ast::ImageSource;
 use pim_core::model::{EmailAddress, MessageId, SenderPreference};
 
 use crate::bridge::{MessageDetail, TokioBridge};
+use crate::preferences::Preferences;
 use crate::reader_body::BodyImage;
 use crate::workspace::PigeonWorkspace;
 
@@ -25,17 +26,20 @@ enum ImageState {
 }
 
 /// Images of the open conversation. Remote ones load only after the user allowed them, for one
-/// message or for its sender.
+/// message, for its sender, or for all mail.
 #[derive(Debug, Default)]
 pub struct ReaderImages {
     states: HashMap<ImageKey, ImageState>,
     allowed_once: HashSet<MessageId>,
     allowed_by_sender: HashSet<MessageId>,
+    allows_all: bool,
 }
 
 impl ReaderImages {
     pub(crate) fn allows_remote(&self, message_id: MessageId) -> bool {
-        self.allowed_once.contains(&message_id) || self.allowed_by_sender.contains(&message_id)
+        self.allows_all
+            || self.allowed_once.contains(&message_id)
+            || self.allowed_by_sender.contains(&message_id)
     }
 
     pub(crate) fn loaded_count(&self) -> usize {
@@ -96,6 +100,7 @@ impl PigeonWorkspace {
         let mut remote = Vec::new();
         let mut inline = Vec::new();
         self.reader.images.allowed_by_sender.clear();
+        self.reader.images.allows_all = Preferences::global(cx).always_load_remote_images;
         for message in &detail.messages {
             let id = message.message.id;
             if !message.ast.remote_image_urls.is_empty() {

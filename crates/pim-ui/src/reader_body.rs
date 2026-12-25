@@ -9,16 +9,28 @@ use gpui::{
 };
 use noon::{
     Button, ButtonSize, CodeBlock, FontTokens, FontWeight, Icon, IconName, MotionDuration,
-    MotionExt, NoonColors, Radius, SETTLE_RISE_PX, Separator, TypeScale,
+    MotionExt, NoonColors, Radius, SETTLE_RISE_PX, Separator, TypeScale, tabular_nums,
 };
 use pim_core::email_ast::{EmailBlock, ImageSource, InlineSpan, InlineStyle};
 use pim_core::model::MessageId;
 
-use crate::reader_selection::{Lead, ReaderTexts, TextPoint, highlight_selection, part_of};
+use crate::reader_selection::{
+    Lead, ReaderTexts, ShortenedAddress, TextPoint, highlight_selection, part_of,
+};
+use crate::reader_table::{TableColumn, TableLayout, lay_out_table, link_addresses};
 
 pub type QuoteKey = (MessageId, usize);
 
 const LINK_TOOLTIP_MAX_CHARS: usize = 90;
+/// A longer address that nobody gave a name is shown by its site.
+const MAX_RAW_ADDRESS_CHARS: usize = 64;
+const MAX_ADDRESS_CODE_CHARS: usize = 24;
+/// Smaller images decorate a message and say nothing.
+const DECORATIVE_IMAGE_MAX_PX: u32 = 48;
+const DETAIL_LABEL_WIDTH: f32 = 112.0;
+const CELL_PADDING_X: f32 = 12.0;
+/// The room a letter of [`TypeScale::SM`] takes, with some to spare for wide ones.
+const CELL_LETTER_WIDTH: f32 = 8.0;
 
 /// The view a message body is drawn in. It owns what clicks inside the body do.
 pub(crate) trait MessageBodyHost: Sized + 'static {
@@ -54,6 +66,69 @@ pub(crate) enum BodyImage {
 fn is_openable_link(href: &str) -> bool {
     let lower = href.trim_start().to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+/// `meet.google.com/abc-defg-hij` or `calendar.google.com/…` for an address that is too long to
+/// read. The code of a meeting stays, because people compare it.
+fn short_address(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.chars().count() <= MAX_RAW_ADDRESS_CHARS {
+        return None;
+    }
+    let url = url::Url::parse(text).ok()?;
+    let host = url.host_str()?.trim_start_matches("www.").to_string();
+    let path = url.path().trim_matches('/');
+    let last = path.rsplit('/').next().unwrap_or_default();
+    let is_code = last.contains('-') || last.chars().any(|letter| letter.is_ascii_digit());
+    Some(if is_code && path.len() <= MAX_ADDRESS_CODE_CHARS {
+        format!("{host}/{path}")
+    } else {
+        format!("{host}/…")
+    })
+}
+
+/// What an image says in words, unless that is a file name, an address, or nothing in particular.
+fn telling_alt(alt: Option<&str>) -> Option<&str> {
+    const GENERIC: [&str; 8] = [
+        "image", "icon", "logo", "spacer", "bullet", "arrow", "photo", "picture",
+    ];
+    let alt = alt?.trim();
+    let lower = alt.to_ascii_lowercase();
+    let is_file = lower.contains("://")
+        || [".png", ".gif", ".jpg", ".jpeg", ".svg", ".webp"]
+            .iter()
+            .any(|ending| lower.ends_with(ending));
+    let says_something = !alt.is_empty() && !is_file && !GENERIC.contains(&lower.as_str());
+    says_something.then_some(alt)
+}
+
+fn is_blank(block: &EmailBlock) -> bool {
+    match block {
+        EmailBlock::Paragraph { spans } => spans.iter().all(|span| match span {
+            InlineSpan::Text { text, .. }
+            | InlineSpan::Link { text, .. }
+            | InlineSpan::Code { text } => text.trim().is_empty(),
+        }),
+        _ => false,
+    }
+}
+
+/// How many blocks from the start of `blocks` are buttons with nothing but blank lines between
+/// them, and which of them are the buttons.
+fn button_row(blocks: &[EmailBlock]) -> (usize, Vec<(&str, &str)>) {
+    let mut length = 0;
+    let mut buttons = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        match block {
+            EmailBlock::ActionButton { label, href } => {
+                buttons.push((label.as_str(), href.as_str()));
+                length = index + 1;
+            }
+            block if is_blank(block) => {}
+            _ => break,
+        }
+    }
+    (length, buttons)
 }
 
 /// The keys of the quotes a reader sees first, not the ones nested inside them. The numbering
@@ -103,6 +178,7 @@ struct InlineText {
     mono_ranges: Vec<(Range<usize>, SharedString)>,
     link_ranges: Vec<Range<usize>>,
     link_targets: Vec<String>,
+    addresses: Vec<ShortenedAddress>,
 }
 
 impl InlineText {
@@ -113,10 +189,15 @@ impl InlineText {
             mono_ranges: Vec::new(),
             link_ranges: Vec::new(),
             link_targets: Vec::new(),
+            addresses: Vec::new(),
         };
+        let spans = spans.iter().flat_map(|span| match span {
+            InlineSpan::Text { text, style } => link_addresses(text, *style),
+            InlineSpan::Link { .. } | InlineSpan::Code { .. } => vec![span.clone()],
+        });
         for span in spans {
             let start = inline.text.len();
-            match span {
+            match &span {
                 InlineSpan::Text { text, style } => {
                     inline.text.push_str(text);
                     if *style != InlineStyle::default() {
@@ -126,9 +207,15 @@ impl InlineText {
                     }
                 }
                 InlineSpan::Link { text, href, style } => {
-                    inline.text.push_str(text);
+                    let short = short_address(text);
+                    inline.text.push_str(short.as_deref().unwrap_or(text));
                     let range = start..inline.text.len();
                     let mut highlight = emphasis(*style, colors);
+                    if short.is_some() {
+                        highlight.background_color = Some(colors.surface_2);
+                        let address = SharedString::from(text.trim().to_string());
+                        inline.addresses.push((range.clone(), address));
+                    }
                     highlight.color = Some(colors.info.text);
                     highlight.underline = Some(UnderlineStyle {
                         thickness: px(1.0),
@@ -241,6 +328,7 @@ impl<'a> BodyRenderer<'a> {
         &mut self,
         text: SharedString,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
+        addresses: Vec<ShortenedAddress>,
     ) -> StyledText {
         self.text_count += 1;
         let lead = self.next_lead.take().unwrap_or_else(Lead::paragraph);
@@ -249,9 +337,10 @@ impl<'a> BodyRenderer<'a> {
             return styled.with_highlights(highlights);
         };
         let length = text.len();
+        let layout = styled.layout().clone();
         let index = body
             .texts
-            .add(self.message_id, text, styled.layout().clone(), lead);
+            .add(self.message_id, text, addresses, layout, lead);
         let selected = body
             .selected
             .as_ref()
@@ -276,12 +365,261 @@ impl<'a> BodyRenderer<'a> {
         cx: &mut Context<H>,
     ) -> Vec<AnyElement> {
         let mut elements = Vec::with_capacity(blocks.len());
-        for block in blocks {
+        let mut rest = blocks;
+        while let Some(block) = rest.first() {
+            let (length, buttons) = button_row(rest);
+            if buttons.len() > 1 {
+                elements.push(self.buttons(&buttons, cx));
+                rest = &rest[length..];
+                continue;
+            }
             if let Some(element) = self.block(block, cx) {
                 elements.push(element);
             }
+            rest = &rest[1..];
         }
         elements
+    }
+
+    /// Choices that belong together, such as the answers to an invitation, in one row.
+    fn buttons<H: MessageBodyHost>(
+        &mut self,
+        buttons: &[(&str, &str)],
+        cx: &mut Context<H>,
+    ) -> AnyElement {
+        let buttons: Vec<AnyElement> = buttons
+            .iter()
+            .enumerate()
+            .map(|(index, (label, href))| {
+                div()
+                    .debug_selector(move || format!("body-button-{index}"))
+                    .child(self.button(label, href, cx))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .children(buttons)
+            .into_any_element()
+    }
+
+    fn button<H: MessageBodyHost>(
+        &mut self,
+        label: &str,
+        href: &str,
+        cx: &mut Context<H>,
+    ) -> gpui::Div {
+        let (href, menu_href) = (href.to_string(), href.to_string());
+        let openable = is_openable_link(&href);
+        div()
+            .flex()
+            .when(openable, |el| {
+                el.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |host, event: &MouseDownEvent, window, cx| {
+                        host.show_link_menu(&menu_href, event.position, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+            })
+            .child(
+                Button::outline(self.element_id("action"), label.to_string())
+                    .size(ButtonSize::Sm)
+                    .trailing_icon(IconName::ArrowUpRight)
+                    .disabled(!openable)
+                    .on_click(cx.listener(move |host, _: &ClickEvent, window, cx| {
+                        host.open_link(&href, window, cx)
+                    })),
+            )
+    }
+
+    fn table<H: MessageBodyHost>(
+        &mut self,
+        headers: &[String],
+        rows: &[Vec<String>],
+        cx: &mut Context<H>,
+    ) -> Option<AnyElement> {
+        let table = match lay_out_table(headers, rows)? {
+            TableLayout::Text(cells) => {
+                let lines: Vec<AnyElement> = cells
+                    .iter()
+                    .filter_map(|cell| self.plain(cell, cx))
+                    .collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .children(lines)
+                    .into_any_element()
+            }
+            TableLayout::Details(details) => self.details(&details, cx),
+            TableLayout::Data {
+                headers,
+                rows,
+                columns,
+            } => self.data_table(&headers, &rows, &columns, cx),
+        };
+        Some(table)
+    }
+
+    fn plain<H: MessageBodyHost>(&mut self, text: &str, cx: &mut Context<H>) -> Option<AnyElement> {
+        let span = InlineSpan::Text {
+            text: text.to_string(),
+            style: InlineStyle::default(),
+        };
+        self.inline(&[span], cx)
+    }
+
+    fn cell<H: MessageBodyHost>(
+        &mut self,
+        text: &str,
+        separator: &'static str,
+        cx: &mut Context<H>,
+    ) -> Option<AnyElement> {
+        self.next_lead = Some(Lead::separated_by(separator));
+        let content = self.plain(text, cx);
+        self.next_lead = None;
+        content
+    }
+
+    fn details<H: MessageBodyHost>(
+        &mut self,
+        details: &[(String, String)],
+        cx: &mut Context<H>,
+    ) -> AnyElement {
+        let colors = self.colors;
+        let rows: Vec<AnyElement> = details
+            .iter()
+            .enumerate()
+            .map(|(index, (label, value))| {
+                let row_break = if index == 0 { "\n\n" } else { "\n" };
+                let value_break = if label.is_empty() { row_break } else { "\t" };
+                let label = self.cell(label, row_break, cx);
+                let value = self.cell(value, value_break, cx);
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(16.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .debug_selector(move || format!("detail-label-{index}"))
+                            .w(px(DETAIL_LABEL_WIDTH))
+                            .flex_shrink_0()
+                            .text_color(colors.text_3)
+                            .children(label),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("detail-value-{index}"))
+                            .flex_1()
+                            .min_w_0()
+                            .children(value),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .debug_selector(|| "body-details".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .min_w_0()
+            .text_size(px(TypeScale::BASE))
+            .line_height(relative(1.5))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn data_row<H: MessageBodyHost>(
+        &mut self,
+        cells: &[String],
+        columns: &[TableColumn],
+        is_first: bool,
+        cx: &mut Context<H>,
+    ) -> gpui::Div {
+        let border = self.colors.border;
+        let cells: Vec<AnyElement> = cells
+            .iter()
+            .zip(columns)
+            .enumerate()
+            .map(|(index, (text, column))| {
+                let content = self.cell(
+                    text,
+                    match (index, is_first) {
+                        (0, true) => "\n\n",
+                        (0, false) => "\n",
+                        _ => "\t",
+                    },
+                    cx,
+                );
+                let word = column.word_chars as f32 * CELL_LETTER_WIDTH;
+                div()
+                    .debug_selector(move || format!("table-cell-{index}"))
+                    .flex_basis(px(word + CELL_PADDING_X * 2.0))
+                    .flex_grow(column.weight)
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .px(px(CELL_PADDING_X))
+                    .py(px(8.0))
+                    .when(index > 0, |el| el.border_l_1().border_color(border))
+                    .when(column.is_numeric, |el| {
+                        el.flex()
+                            .justify_end()
+                            .text_right()
+                            .font_features(tabular_nums())
+                    })
+                    .children(content)
+                    .into_any_element()
+            })
+            .collect();
+        div().flex().children(cells)
+    }
+
+    fn data_table<H: MessageBodyHost>(
+        &mut self,
+        headers: &[String],
+        rows: &[Vec<String>],
+        columns: &[TableColumn],
+        cx: &mut Context<H>,
+    ) -> AnyElement {
+        let colors = self.colors;
+        let has_headers = !headers.is_empty();
+        let header = has_headers.then(|| {
+            self.data_row(headers, columns, true, cx)
+                .bg(colors.tint)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.text_2)
+        });
+        let rows: Vec<AnyElement> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                self.data_row(row, columns, index == 0 && !has_headers, cx)
+                    .when(index > 0 || has_headers, |el| {
+                        el.border_t_1().border_color(colors.border)
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .debug_selector(|| "body-table".to_string())
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .rounded(px(Radius::SM))
+            .border_1()
+            .border_color(colors.border)
+            .overflow_hidden()
+            .text_size(px(TypeScale::SM))
+            .line_height(relative(1.45))
+            .children(header)
+            .children(rows)
+            .into_any_element()
     }
 
     fn stack<H: MessageBodyHost>(
@@ -361,7 +699,7 @@ impl<'a> BodyRenderer<'a> {
                 .into_any_element(),
             EmailBlock::CodeBlock { language, code } => {
                 let copy_value = code.clone();
-                let text = self.text(code.clone().into(), Vec::new());
+                let text = self.text(code.clone().into(), Vec::new(), Vec::new());
                 let block = CodeBlock::styled(self.element_id("code-copy"), text)
                     .when_some(language.clone(), |block, language| block.language(language))
                     .on_copy(move |_, _, cx| {
@@ -375,85 +713,10 @@ impl<'a> BodyRenderer<'a> {
                 alt,
                 width,
                 height,
-            } => self.image((self.image_for)(source), alt.as_deref(), *width, *height),
-            EmailBlock::SimpleTable { headers, rows } => {
-                let mut cells = |row: &[String], is_first_row: bool| -> Vec<AnyElement> {
-                    row.iter()
-                        .enumerate()
-                        .map(|(column, text)| {
-                            self.next_lead =
-                                Some(Lead::separated_by(match (column, is_first_row) {
-                                    (0, true) => "\n\n",
-                                    (0, false) => "\n",
-                                    _ => "\t",
-                                }));
-                            let text = self.text(text.clone().into(), Vec::new());
-                            self.text_box()
-                                .flex_1()
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .child(text)
-                                .into_any_element()
-                        })
-                        .collect()
-                };
-                let mut table = div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .rounded(px(Radius::SM))
-                    .border_1()
-                    .border_color(colors.border)
-                    .overflow_hidden()
-                    .text_size(px(TypeScale::SM))
-                    .line_height(relative(1.45));
-                if !headers.is_empty() {
-                    table = table.child(
-                        div()
-                            .flex()
-                            .bg(colors.tint)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.text_2)
-                            .children(cells(headers, true)),
-                    );
-                }
-                for (index, row) in rows.iter().enumerate() {
-                    table = table.child(
-                        div()
-                            .flex()
-                            .when(index > 0 || !headers.is_empty(), |el| {
-                                el.border_t_1().border_color(colors.border)
-                            })
-                            .children(cells(row, index == 0 && headers.is_empty())),
-                    );
-                }
-                table.into_any_element()
-            }
+            } => self.image((self.image_for)(source), alt.as_deref(), *width, *height)?,
+            EmailBlock::SimpleTable { headers, rows } => self.table(headers, rows, cx)?,
             EmailBlock::ActionButton { label, href } => {
-                let href = href.clone();
-                let menu_href = href.clone();
-                let openable = is_openable_link(&href);
-                div()
-                    .flex()
-                    .when(openable, |el| {
-                        el.on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |host, event: &MouseDownEvent, window, cx| {
-                                host.show_link_menu(&menu_href, event.position, window, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                    })
-                    .child(
-                        Button::outline(self.element_id("action"), label.clone())
-                            .size(ButtonSize::Sm)
-                            .trailing_icon(IconName::ArrowUpRight)
-                            .disabled(!openable)
-                            .on_click(cx.listener(move |host, _: &ClickEvent, window, cx| {
-                                host.open_link(&href, window, cx)
-                            })),
-                    )
-                    .into_any_element()
+                self.button(label, href, cx).into_any_element()
             }
             EmailBlock::Signature { blocks } => self
                 .stack(blocks, cx)
@@ -563,30 +826,48 @@ impl<'a> BodyRenderer<'a> {
         alt: Option<&str>,
         width: Option<u32>,
         height: Option<u32>,
-    ) -> AnyElement {
+    ) -> Option<AnyElement> {
         let colors = self.colors;
         let (icon, label) = match image {
             BodyImage::Ready(image) => {
-                return img(image)
+                let image = img(image)
                     .max_w_full()
                     .object_fit(ObjectFit::ScaleDown)
                     .rounded(px(Radius::XS))
                     .when_some(width, |el, width| el.w(px(width as f32)))
                     .when_some(height.filter(|_| width.is_none()), |el, height| {
                         el.h(px(height as f32))
-                    })
-                    .into_any_element();
+                    });
+                return Some(image.into_any_element());
             }
             BodyImage::Placeholder => (IconName::Image, "Image"),
             BodyImage::Blocked => (IconName::EyeOff, "Remote image blocked"),
             BodyImage::Loading => (IconName::Image, "Loading image"),
             BodyImage::Unavailable => (IconName::Image, "Image unavailable"),
         };
+        let is_small = |side: Option<u32>| side.is_some_and(|side| side <= DECORATIVE_IMAGE_MAX_PX);
+        if is_small(width) || is_small(height) {
+            // The banner above the message already says that images are blocked.
+            let words = telling_alt(alt)?.to_string();
+            return Some(
+                div()
+                    .debug_selector(|| "body-small-image".to_string())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(TypeScale::XS))
+                    .text_color(colors.text_3)
+                    .child(Icon::new(icon).size(12.0).color(colors.text_3))
+                    .child(div().min_w_0().truncate().child(words))
+                    .into_any_element(),
+            );
+        }
         let label = match alt.map(str::trim) {
             Some(alt) if !alt.is_empty() => format!("{label} · {alt}"),
             _ => label.to_string(),
         };
-        div()
+        let placeholder = div()
+            .debug_selector(|| "body-image-placeholder".to_string())
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -599,8 +880,8 @@ impl<'a> BodyRenderer<'a> {
             .text_size(px(TypeScale::XS))
             .text_color(colors.text_3)
             .child(Icon::new(icon).size(14.0).color(colors.text_3))
-            .child(div().min_w_0().truncate().child(label))
-            .into_any_element()
+            .child(div().min_w_0().truncate().child(label));
+        Some(placeholder.into_any_element())
     }
 
     fn inline<H: MessageBodyHost>(
@@ -613,7 +894,7 @@ impl<'a> BodyRenderer<'a> {
             return None;
         }
         let styled = self
-            .text(inline.text.into(), inline.highlights)
+            .text(inline.text.into(), inline.highlights, inline.addresses)
             .with_font_family_overrides(inline.mono_ranges);
         if inline.link_ranges.is_empty() {
             return Some(self.text_box().child(styled).into_any_element());
@@ -669,5 +950,42 @@ impl<'a> BodyRenderer<'a> {
                 .child(text)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_addresses_show_their_site_and_keep_meeting_codes() {
+        let padding = "x".repeat(60);
+        for (address, shown) in [
+            (
+                "https://calendar.google.com/calendar/event?eid=",
+                "calendar.google.com/…",
+            ),
+            (
+                "https://meet.google.com/abc-defg-hij?authuser=0&hs=",
+                "meet.google.com/abc-defg-hij",
+            ),
+            ("https://www.zoom.us/j/98412026?pwd=", "zoom.us/j/98412026"),
+        ] {
+            let address = format!("{address}{padding}");
+            assert_eq!(short_address(&address).as_deref(), Some(shown));
+        }
+        let short = "https://meet.google.com/abc-defg-hij";
+        assert_eq!(short_address(short), None);
+        let title = "Join the weekly review of everything that happened in the last seven days";
+        assert_eq!(short_address(title), None, "a named link");
+    }
+
+    #[test]
+    fn only_words_that_say_something_stand_in_for_a_small_image() {
+        assert_eq!(telling_alt(Some(" Organizer ")), Some("Organizer"));
+        for nothing in ["", "Icon", "cal_24.png", "https://x.test/a"] {
+            assert_eq!(telling_alt(Some(nothing)), None, "{nothing:?}");
+        }
+        assert_eq!(telling_alt(None), None);
     }
 }

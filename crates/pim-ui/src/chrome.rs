@@ -1,9 +1,9 @@
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, MouseButton, Pixels, Point, SharedString, Stateful,
+    AnyElement, App, ClickEvent, Context, Div, MouseButton, Pixels, Point, SharedString, Stateful,
     Window, div, point, prelude::*, px,
 };
 use noon::{
-    Icon, IconButton, IconName, Kbd, MotionDuration, MotionExt, NoonAppExt, NoonColors,
+    FontWeight, Icon, IconButton, IconName, Kbd, MotionDuration, MotionExt, NoonAppExt, NoonColors,
     ProgressBar, ProgressSize, Radius, Segment, SegmentedControl, SegmentedSize, Spinner,
     TypeScale, tabular_nums,
 };
@@ -56,6 +56,32 @@ pub fn toolbar(id: &'static str, colors: NoonColors) -> Stateful<Div> {
                 window.start_window_move();
             }
         })
+}
+
+/// The top of a composer, editor or viewer window: room for the window buttons, and its title in
+/// the middle.
+pub(crate) fn window_titlebar(
+    id: &'static str,
+    title: impl Into<SharedString>,
+    window: &Window,
+    cx: &App,
+) -> Stateful<Div> {
+    let safe_zone = if window.is_fullscreen() {
+        0.0
+    } else {
+        TRAFFIC_LIGHT_SAFE_ZONE
+    };
+    toolbar(id, cx.noon().colors)
+        .justify_center()
+        .px(px(safe_zone))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(TypeScale::SM))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
 }
 
 /// Holds toolbar controls so a press on them never starts a window drag.
@@ -197,8 +223,8 @@ impl PigeonWorkspace {
         toolbar_button("compose", IconName::SquarePen)
             .tooltip("New message")
             .shortcut("⌘N")
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.open_composer(ComposeRequest::New, window, cx)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.open_composer(ComposeRequest::New, cx)
             }))
     }
 
@@ -391,9 +417,10 @@ impl PigeonWorkspace {
 
     fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
-        let theme_icon = match ThemeMode::current(cx) {
-            ThemeMode::Dark => IconName::Sun,
-            ThemeMode::Light => IconName::Moon,
+        let theme_icon = if ThemeMode::current(cx).is_dark() {
+            IconName::Sun
+        } else {
+            IconName::Moon
         };
         div()
             .debug_selector(|| "sidebar-footer".to_string())

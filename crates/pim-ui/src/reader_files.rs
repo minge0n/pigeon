@@ -39,26 +39,17 @@ impl PigeonWorkspace {
     pub(crate) fn preview_attachment(
         &mut self,
         attachment_id: AttachmentId,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let staged = match self.backend.stage_attachment_for_preview(attachment_id) {
-            Ok(staged) => staged,
-            Err(err) => {
-                self.push_toast(
-                    format!("Couldn't open attachment: {}", describe(err)),
-                    ToastTone::Error,
-                    false,
-                    cx,
-                );
-                return;
+        self.fetch_attachment(attachment_id, window, cx, |this, staged, _, cx| {
+            if let Err(message) = QuickLookHost::present_files(&[staged], 0, cx) {
+                this.push_toast(message, ToastTone::Error, false, cx);
             }
-        };
-        if let Err(message) = QuickLookHost::present_files(&[staged], 0, cx) {
-            self.push_toast(message, ToastTone::Error, false, cx);
-        }
+        });
     }
 
-    pub(crate) fn quick_look(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn quick_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = self
             .mail
             .detail
@@ -66,7 +57,7 @@ impl PigeonWorkspace {
             .and_then(|detail| previewable_attachments(detail).next())
             .map(|attachment| attachment.id);
         match first {
-            Some(attachment_id) => self.preview_attachment(attachment_id, cx),
+            Some(attachment_id) => self.preview_attachment(attachment_id, window, cx),
             None => self.push_toast(
                 "No attachments in this conversation",
                 ToastTone::Default,
@@ -201,7 +192,11 @@ impl PigeonWorkspace {
                 .spawn(async move { write(&destination) })
                 .await
                 .map(|()| format!("Saved \"{name}\""));
-            this.update(cx, |this, cx| this.report_save(saved, cx)).ok();
+            this.update(cx, |this, cx| {
+                this.refresh_detail(cx);
+                this.report_save(saved, cx);
+            })
+            .ok();
         })
         .detach();
     }

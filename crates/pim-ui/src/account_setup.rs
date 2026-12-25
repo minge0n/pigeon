@@ -12,6 +12,9 @@ use noon::{
 use pim_connector::{ConnectionProbeError, ConnectionProbeReport, DetectedProvider, ProbeService};
 use pim_core::model::Account;
 
+use crate::account_identity::{
+    ACCOUNT_LABEL_HELP, ACCOUNT_LABEL_PLACEHOLDER, SEND_AS_HELP, SEND_AS_PLACEHOLDER,
+};
 use crate::actions::{
     CTX_ACCOUNT_SETUP, ConfirmItem, Dismiss, InputSelectAll, SelectNextItem, SelectPrevItem,
 };
@@ -25,6 +28,7 @@ use crate::google_sign_in::{
 use crate::mail_provider::{
     AddressDomain, DomainHost, MailProvider, email_domain, needs_oauth, proton_bridge_servers,
 };
+use crate::microsoft_sign_in::{MicrosoftGoal, MicrosoftMethod, MicrosoftSignIn};
 use crate::text_input::{TextInput, TextInputEvent};
 
 /// GPUI does not clip children to rounded corners, so the end rows round their own.
@@ -34,6 +38,7 @@ const DISABLED_OPACITY: f32 = 0.5;
 const USERNAME_PLACEHOLDER: &str = "Same as your email address";
 const EMAIL_HELP: &str = "Pigeon automatically tries to find the servers for your email.";
 const REQUIRED: &str = "Required";
+const MICROSOFT_SERVICES: &str = "Outlook Mail and Calendar";
 const PASSWORD_KEPT: &str = "Leave blank to keep the current one";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +53,7 @@ pub enum AccountField {
     Email,
     Password,
     DisplayName,
+    SendAsName,
     Username,
     ImapHost,
     ImapPort,
@@ -87,6 +93,7 @@ struct SetupForm {
     email: Entity<TextInput>,
     app_password: Entity<TextInput>,
     display_name: Entity<TextInput>,
+    send_as_name: Entity<TextInput>,
     username: Entity<TextInput>,
     imap_host: Entity<TextInput>,
     imap_port: Entity<TextInput>,
@@ -107,7 +114,8 @@ impl SetupForm {
             |placeholder: &'static str| cx.new(|cx| TextInput::new(placeholder, window, cx));
         Self {
             email: input("you@example.com"),
-            display_name: input("Shown to people you write to"),
+            display_name: input(ACCOUNT_LABEL_PLACEHOLDER),
+            send_as_name: input(SEND_AS_PLACEHOLDER),
             username: input(USERNAME_PLACEHOLDER),
             imap_host: input("imap.example.com"),
             imap_port: input("993"),
@@ -125,6 +133,7 @@ impl SetupForm {
             AccountField::Email => &self.email,
             AccountField::Password => &self.app_password,
             AccountField::DisplayName => &self.display_name,
+            AccountField::SendAsName => &self.send_as_name,
             AccountField::Username => &self.username,
             AccountField::ImapHost => &self.imap_host,
             AccountField::ImapPort => &self.imap_port,
@@ -137,11 +146,12 @@ impl SetupForm {
     }
 
     /// Every field but the username, which has its own subscription.
-    fn lasting_inputs(&self) -> [&Entity<TextInput>; 10] {
+    fn lasting_inputs(&self) -> [&Entity<TextInput>; 11] {
         [
             &self.email,
             &self.app_password,
             &self.display_name,
+            &self.send_as_name,
             &self.imap_host,
             &self.imap_port,
             &self.smtp_host,
@@ -182,6 +192,7 @@ impl SetupForm {
         };
         ImapCalDavAccountRequest {
             display_name: optional(&self.display_name).unwrap_or_else(|| email.clone()),
+            send_as_name: Some(text(&self.send_as_name)),
             email,
             username: optional(&self.username),
             imap_host: text(&self.imap_host),
@@ -231,6 +242,8 @@ pub struct AccountSetup {
     /// The servers in the form are the ones the domain names in DNS.
     has_found_servers: bool,
     pub(crate) google: GoogleSignIn,
+    /// `None` when this build or this account has no use for Microsoft sign-in.
+    pub(crate) microsoft: Option<MicrosoftSignIn>,
     username_events: Subscription,
     _subscriptions: Vec<Subscription>,
 }
@@ -257,7 +270,10 @@ impl AccountSetup {
     ) -> Self {
         let email = account.primary_email.clone();
         let saved = backend.account_servers(account.id);
+        let microsoft = MicrosoftSignIn::for_account(&account, backend.as_ref());
         let provider = match &saved {
+            // The address may be from anywhere, such as Gmail.
+            _ if microsoft.is_some() => MailProvider::Outlook,
             Some(servers) => MailProvider::for_imap_host(&servers.imap_host),
             None => MailProvider::detect(&email).unwrap_or(MailProvider::Manual),
         };
@@ -276,12 +292,20 @@ impl AccountSetup {
         for (input, value) in [
             (&setup.form.email, email),
             (&setup.form.display_name, account.display_name.clone()),
+            (
+                &setup.form.send_as_name,
+                account
+                    .outbound_sender_name()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
         ] {
             input.update(cx, |input, cx| input.set_text(value, window, cx));
         }
         setup.step = SetupStep::SignIn(provider);
         setup.shows_servers = !has_no_password;
         setup.google = GoogleSignIn::for_account(services);
+        setup.microsoft = microsoft;
         setup.editing = Some(account);
         setup
     }
@@ -317,6 +341,7 @@ impl AccountSetup {
             needs_proton_bridge: false,
             has_found_servers: false,
             google: GoogleSignIn::for_new_account(),
+            microsoft: None,
             username_events,
             _subscriptions: subscriptions,
         }
@@ -330,7 +355,7 @@ impl AccountSetup {
         self.editing.as_ref()
     }
 
-    /// Whether the servers, or Google in the browser, are being asked.
+    /// Whether the servers, or Google or Microsoft in the browser, are being asked.
     pub fn is_verifying(&self) -> bool {
         self.verification.is_some()
     }
@@ -362,6 +387,9 @@ impl AccountSetup {
     /// The heading for the window's toolbar. The first step has none.
     pub fn title(&self, cx: &App) -> Option<SharedString> {
         if self.editing.is_some() {
+            if let Some(MicrosoftGoal::Connect(service)) = self.microsoft_browser_goal() {
+                return Some(format!("Connect {}", service.product()).into());
+            }
             return Some(match self.google.goal {
                 GoogleGoal::Connect(service) if self.signs_in_with_browser() => match service {
                     GoogleService::Mail => "Connect Gmail".into(),
@@ -383,15 +411,29 @@ impl AccountSetup {
             SetupStep::SignIn(MailProvider::Manual) if self.has_found_servers => {
                 Some(configured_domain())
             }
-            SetupStep::SignIn(provider) => Some(provider.label(self.address_domain(cx)).into()),
+            SetupStep::SignIn(provider) => Some(self.provider_label(provider, cx).into()),
+        }
+    }
+
+    fn provider_label(&self, provider: MailProvider, cx: &App) -> &'static str {
+        match provider {
+            MailProvider::Outlook if needs_oauth(&self.form.email(cx)) => "Outlook",
+            _ => provider.label(self.address_domain(cx)),
         }
     }
 
     fn address_domain(&self, cx: &App) -> AddressDomain {
-        match MailProvider::detect(&self.form.email(cx)) {
-            Some(_) => AddressDomain::ProviderOwned,
-            None => AddressDomain::CustomerOwned,
+        let email = self.form.email(cx);
+        if needs_oauth(&email) || MailProvider::detect(&email).is_some() {
+            AddressDomain::ProviderOwned
+        } else {
+            AddressDomain::CustomerOwned
         }
+    }
+
+    /// Whether the form leaves the sign-in to a page in the browser.
+    fn opens_browser(&self) -> bool {
+        self.signs_in_with_browser() || self.microsoft_browser_goal().is_some()
     }
 
     /// The services to choose from, then manual entry.
@@ -423,9 +465,13 @@ impl AccountSetup {
             self.report_invalid(AccountField::Email, err.message().to_string(), window, cx);
             return;
         }
-        if needs_oauth(&email) {
+        if self.lacks_microsoft_client(cx) {
             // The notice below the field says why, and what else can be done.
             cx.notify();
+            return;
+        }
+        if needs_oauth(&email) {
+            self.choose_host(MailProvider::Outlook, window, cx);
             return;
         }
         match MailProvider::detect(&email) {
@@ -486,9 +532,12 @@ impl AccountSetup {
         cx.notify();
     }
 
-    /// Whether the address on the first step can only sign in with OAuth.
-    pub fn needs_oauth(&self, cx: &App) -> bool {
-        self.step == SetupStep::Email && needs_oauth(&self.form.email(cx))
+    /// Whether the address on the first step takes only Microsoft sign-in, which this build has no
+    /// client for.
+    fn lacks_microsoft_client(&self, cx: &App) -> bool {
+        self.step == SetupStep::Email
+            && needs_oauth(&self.form.email(cx))
+            && !self.backend.microsoft_sign_in_configured()
     }
 
     fn show_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -530,6 +579,7 @@ impl AccountSetup {
         self.shows_servers = provider == MailProvider::Manual;
         self.has_found_servers = false;
         self.google = GoogleSignIn::for_new_account();
+        self.microsoft = MicrosoftSignIn::for_new_account(self.backend.as_ref());
         self.problem = None;
         self.scroll = ScrollHandle::new();
         self.focus_handle(cx).focus(window, cx);
@@ -577,6 +627,10 @@ impl AccountSetup {
             self.choose_google_method(GoogleMethod::Browser, window, cx);
             return;
         }
+        if self.left_microsoft_sign_in() {
+            self.choose_microsoft_method(MicrosoftMethod::Browser, window, cx);
+            return;
+        }
         match self.step {
             SetupStep::Email => cx.emit(AccountSetupEvent::Cancelled),
             SetupStep::SignIn(_) if self.editing.is_some() => cx.emit(AccountSetupEvent::Cancelled),
@@ -601,11 +655,22 @@ impl AccountSetup {
         if self.signs_in_with_browser() {
             return self.browser_fields();
         }
+        match self.microsoft_browser_goal() {
+            Some(MicrosoftGoal::Reconnect) => {
+                return vec![AccountField::DisplayName, AccountField::SendAsName];
+            }
+            Some(MicrosoftGoal::NewAccount | MicrosoftGoal::Connect(_)) => return Vec::new(),
+            None => {}
+        }
         let asks_for_username = self.asks_for_username(cx);
         let credentials = asks_for_username
             .then_some(AccountField::Username)
             .into_iter()
-            .chain([AccountField::Password, AccountField::DisplayName]);
+            .chain([
+                AccountField::Password,
+                AccountField::DisplayName,
+                AccountField::SendAsName,
+            ]);
         let servers = AccountField::SERVERS.into_iter().filter(|field| {
             self.shows_servers
                 && !(asks_for_username && *field == AccountField::Username)
@@ -674,6 +739,13 @@ impl AccountSetup {
     }
 
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.microsoft_browser_goal() {
+            Some(MicrosoftGoal::NewAccount | MicrosoftGoal::Connect(_)) => {
+                return self.sign_in_with_microsoft(window, cx);
+            }
+            Some(MicrosoftGoal::Reconnect) => return self.save_names(window, cx),
+            None => {}
+        }
         match self.step {
             SetupStep::Email if self.needs_proton_bridge => self.enter_bridge_servers(window, cx),
             SetupStep::Email => self.confirm_email(window, cx),
@@ -741,7 +813,7 @@ impl AccountSetup {
         self.wait_for(status, task, window, cx);
     }
 
-    /// Holds the form while `task` asks the servers or Google.
+    /// Holds the form while `task` asks the servers, Google or Microsoft.
     pub(crate) fn wait_for(
         &mut self,
         status: &'static str,
@@ -765,7 +837,7 @@ impl AccountSetup {
     /// Dropping the task drops the check, which closes its connection.
     pub fn cancel_verification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_waiting();
-        if self.signs_in_with_browser() {
+        if self.opens_browser() {
             self.focus_handle(cx).focus(window, cx);
         } else {
             self.focus_field(AccountField::Password, window, cx);
@@ -934,14 +1006,19 @@ impl AccountSetup {
                 .into_any_element();
         }
         let email = self.form.email(cx);
-        if needs_oauth(&email) {
+        if self.lacks_microsoft_client(cx) {
             return self.render_oauth_notice();
         }
         if self.needs_proton_bridge {
             return self.render_proton_notice();
         }
-        match MailProvider::detect(&email) {
-            Some(provider) => div()
+        let recognized = if needs_oauth(&email) {
+            Some((MailProvider::Outlook, MICROSOFT_SERVICES.to_string()))
+        } else {
+            MailProvider::detect(&email).map(|provider| (provider, provider.detection_hint()))
+        };
+        match recognized {
+            Some((provider, hint)) => div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -952,7 +1029,7 @@ impl AccountSetup {
                         .size(13.0)
                         .color(colors.ok.text),
                 )
-                .child(provider.detection_hint())
+                .child(hint)
                 .fade_in(
                     SharedString::from(format!("detected-{provider:?}")),
                     MotionDuration::SETTLE,
@@ -970,10 +1047,10 @@ impl AccountSetup {
             .debug_selector(|| "oauth-only-notice".to_string())
             .child(
                 Alert::new(AlertTone::Warn)
-                    .title("Pigeon cannot connect to this address yet")
+                    .title("This build of Pigeon has no Microsoft client")
                     .description(
-                        "Outlook.com, Hotmail, Live, and MSN accept only Microsoft's own sign-in, \
-                         which Pigeon does not support yet.",
+                        "Outlook.com, Hotmail, Live, and MSN accept only Microsoft's own sign-in. \
+                         To use it, set PIGEON_MICROSOFT_CLIENT_ID and open Pigeon again.",
                     ),
             )
             .fade_in("oauth-only-notice", MotionDuration::SETTLE)
@@ -1004,7 +1081,7 @@ impl AccountSetup {
                     cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_search(window, cx)),
                 );
             ("cancel-search", cancel)
-        } else if self.needs_oauth(cx) {
+        } else if self.lacks_microsoft_client(cx) {
             let manual = Button::outline("oauth-manual-settings", "Enter Servers Manually")
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.choose_host(MailProvider::Manual, window, cx)
@@ -1063,6 +1140,13 @@ impl AccountSetup {
     ) -> AnyElement {
         let colors = cx.noon().colors;
         let highlighted = self.root_focus.is_focused(window) && index == self.highlighted;
+        let (name, services) = match provider {
+            MailProvider::Manual => ("Enter servers manually", provider.services()),
+            MailProvider::Outlook if self.backend.microsoft_sign_in_configured() => {
+                ("Outlook or Microsoft 365", MICROSOFT_SERVICES)
+            }
+            _ => (self.provider_label(provider, cx), provider.services()),
+        };
         div()
             .id(("mail-host", index))
             .debug_selector(move || format!("mail-host-{provider:?}"))
@@ -1098,17 +1182,14 @@ impl AccountSetup {
                             .text_size(px(TypeScale::SM))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.text_1)
-                            .child(match provider {
-                                MailProvider::Manual => "Enter servers manually",
-                                hosted => hosted.label(self.address_domain(cx)),
-                            }),
+                            .child(name),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_size(px(TypeScale::XS))
                             .text_color(colors.text_3)
-                            .child(provider.services()),
+                            .child(services),
                     ),
             )
             .child(
@@ -1179,8 +1260,8 @@ impl AccountSetup {
                     .child(self.form.email(cx)),
             )
             .when(provider != MailProvider::Manual, |el| {
-                let label = provider.label(self.address_domain(cx));
-                let badge = Badge::new(label).tone(BadgeTone::Secondary);
+                let badge =
+                    Badge::new(self.provider_label(provider, cx)).tone(BadgeTone::Secondary);
                 el.child(match provider {
                     MailProvider::Gmail => badge.icon(IconName::Google),
                     _ => badge,
@@ -1295,11 +1376,22 @@ impl AccountSetup {
                 ),
             )
             .children(self.render_browser_sign_in_link(cx))
-            .child(
-                Field::new()
-                    .label(Label::new("Display name (optional)"))
-                    .control(self.form.display_name.clone()),
-            )
+            .children(self.render_microsoft_sign_in_link(cx))
+            .children(self.render_name_fields())
+    }
+
+    /// What the account is called in Pigeon, and what recipients call its owner.
+    pub(crate) fn render_name_fields(&self) -> [Field; 2] {
+        [
+            Field::new()
+                .label(Label::new("Account label (optional)"))
+                .control(self.form.display_name.clone())
+                .help(HelpText::new(ACCOUNT_LABEL_HELP)),
+            Field::new()
+                .label(Label::new("Send-as name (optional)"))
+                .control(self.form.send_as_name.clone())
+                .help(HelpText::new(SEND_AS_HELP)),
+        ]
     }
 
     fn render_servers(&self, cx: &App) -> gpui::Div {
@@ -1384,9 +1476,12 @@ impl AccountSetup {
             Some(_) => "Save Changes",
             None => "Connect Account",
         };
-        // Google sign-in starts from its own button.
-        let has_submit = !self.signs_in_with_browser() || self.google.goal == GoogleGoal::Reconnect;
-        let secret = if self.signs_in_with_browser() {
+        // Sign-in in the browser starts from its own button.
+        let has_submit = match self.microsoft_browser_goal() {
+            Some(goal) => goal == MicrosoftGoal::Reconnect,
+            None => !self.signs_in_with_browser() || self.google.goal == GoogleGoal::Reconnect,
+        };
+        let secret = if self.opens_browser() {
             "Your sign-in stays in the macOS Keychain."
         } else {
             "Your password stays in the macOS Keychain."
@@ -1482,18 +1577,20 @@ impl AccountSetup {
         let is_verifying = self.is_verifying();
         let header = self.render_account_header(provider, cx);
         let sections = if self.signs_in_with_browser() {
-            [
+            vec![
                 header,
                 self.render_browser_sign_in(cx),
                 self.render_google_client(cx),
             ]
+        } else if self.microsoft_browser_goal().is_some() {
+            vec![header, self.render_microsoft_sign_in(cx)]
         } else {
             let credentials = self.render_credentials(provider, cx).into_any_element();
             let servers = self.render_servers_section(cx).into_any_element();
             if self.enters_servers_first() {
-                [header, servers, credentials]
+                vec![header, servers, credentials]
             } else {
-                [header, credentials, servers]
+                vec![header, credentials, servers]
             }
         };
         let fields = div()
@@ -1506,7 +1603,11 @@ impl AccountSetup {
             .track_scroll(&self.scroll)
             .px(px(self.gutter))
             .py(px(20.0))
-            .children(sections.map(|section| div().flex_shrink_0().child(section)))
+            .children(
+                sections
+                    .into_iter()
+                    .map(|section| div().flex_shrink_0().child(section)),
+            )
             .when(is_verifying, |el| el.opacity(DISABLED_OPACITY));
         div()
             .size_full()
@@ -1525,8 +1626,9 @@ impl AccountSetup {
             .child(self.render_footer(cx))
             .fade_in(
                 SharedString::from(format!(
-                    "setup-sign-in-{provider:?}-{:?}",
-                    self.google.method
+                    "setup-sign-in-{provider:?}-{:?}-{:?}",
+                    self.google.method,
+                    self.microsoft.as_ref().map(|microsoft| microsoft.method)
                 )),
                 MotionDuration::SETTLE,
             )
@@ -1556,14 +1658,14 @@ impl Render for AccountSetup {
             .w_full()
             .when(self.step != SetupStep::Email, |el| el.h_full())
             .on_action(cx.listener(|this, _: &SelectPrevItem, window, cx| {
-                if this.signs_in_with_browser() {
+                if this.opens_browser() {
                     window.focus_prev(cx);
                 } else {
                     this.move_highlight(-1, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNextItem, window, cx| {
-                if this.signs_in_with_browser() {
+                if this.opens_browser() {
                     window.focus_next(cx);
                 } else {
                     this.move_highlight(1, cx);
@@ -1573,7 +1675,7 @@ impl Render for AccountSetup {
                 if !this.root_focus.is_focused(window) {
                     // A button has the focus, and Enter presses it.
                     cx.propagate();
-                } else if this.step == SetupStep::ChooseHost || this.signs_in_with_browser() {
+                } else if this.step == SetupStep::ChooseHost || this.opens_browser() {
                     this.submit(window, cx);
                 }
             }))

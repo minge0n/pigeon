@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-083"
+type = "requirement"
+title = "Two-Stage Done & Reopen Row Exit That Never Holds Up the Keyboard"
+description = "A conversation that leaves the list slides out while it fades and its row closes, so the rows below glide up without a jump. The list and the selection are final the moment the key is pressed, so rapid triage never waits for an animation. Reduce Motion skips straight to the end."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha feature wave (PHS-009): all frontend UI deliverables for Claude Opus 5.6"
+
+[[relations]]
+to = "ACT-083"
+type = "has_criterion"

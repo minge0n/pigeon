@@ -6,6 +6,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::email_ast::{html_to_plain_text, sanitize_html_fragment};
 use crate::error::PimCoreError;
 use crate::mime::{
     OutgoingAttachment, OutgoingInlineResource, OutgoingMessageDraft, build_rfc5322_message,
@@ -47,6 +48,8 @@ pub struct MarkdownComposeRequest {
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
     pub markdown_body: String,
+    pub html_body: Option<String>,
+    pub signature_html: Option<String>,
     pub quoted_context: Option<QuotedReplyContext>,
     pub inline_resources: Vec<OutgoingInlineResource>,
     pub attachments: Vec<OutgoingAttachment>,
@@ -223,8 +226,20 @@ pub fn compile_markdown_to_mime(
         references.push(reply_id.clone());
     }
 
-    let text_plain = build_plain_body(req.mode, &req.markdown_body, req.quoted_context.as_ref());
-    let text_html = build_html_body(req.mode, &req.markdown_body, req.quoted_context.as_ref());
+    let text_plain = build_plain_body(
+        req.mode,
+        &req.markdown_body,
+        req.html_body.as_deref(),
+        req.signature_html.as_deref(),
+        req.quoted_context.as_ref(),
+    );
+    let text_html = build_html_body(
+        req.mode,
+        &req.markdown_body,
+        req.html_body.as_deref(),
+        req.signature_html.as_deref(),
+        req.quoted_context.as_ref(),
+    );
 
     let normalized_attachments: Vec<OutgoingAttachment> = req
         .attachments
@@ -277,7 +292,7 @@ pub fn strip_quoted_plain_body(
         include_in_send: true,
         ..quoted.clone()
     };
-    let quote = build_plain_body(mode, "", Some(&included));
+    let quote = build_plain_body(mode, "", None, None, Some(&included));
     let body = text_plain.replace("\r\n", "\n");
     body.trim_end()
         .strip_suffix(quote.trim_end())
@@ -287,9 +302,30 @@ pub fn strip_quoted_plain_body(
 fn build_plain_body(
     mode: ComposeMode,
     markdown_body: &str,
+    html_body: Option<&str>,
+    signature_html: Option<&str>,
     quoted: Option<&QuotedReplyContext>,
 ) -> String {
-    let mut out = markdown_body.trim_end().to_string();
+    let mut out = if markdown_body.trim().is_empty()
+        && let Some(raw_html) = html_body.filter(|h| !h.trim().is_empty())
+    {
+        html_to_plain_text(raw_html)
+    } else {
+        markdown_body.trim_end().to_string()
+    };
+
+    if let Some(sig_html) = signature_html.filter(|s| !s.trim().is_empty()) {
+        let plain_sig = html_to_plain_text(sig_html);
+        if !plain_sig.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            if !plain_sig.starts_with("--") {
+                out.push_str("-- \n");
+            }
+            out.push_str(&plain_sig);
+        }
+    }
 
     if let Some(ctx) = quoted
         && ctx.include_in_send
@@ -331,12 +367,27 @@ fn build_plain_body(
 fn build_html_body(
     mode: ComposeMode,
     markdown_body: &str,
+    html_body: Option<&str>,
+    signature_html: Option<&str>,
     quoted: Option<&QuotedReplyContext>,
 ) -> String {
     let mut out = String::from(
         "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;font-size:14px;line-height:1.55;color:#1f2937;\">",
     );
-    render_markdown_inline_html(markdown_body, &mut out);
+    if let Some(raw_html) = html_body.filter(|h| !h.trim().is_empty()) {
+        out.push_str(&sanitize_html_fragment(raw_html));
+    } else {
+        render_markdown_inline_html(markdown_body, &mut out);
+    }
+
+    if let Some(sig_html) = signature_html.filter(|s| !s.trim().is_empty()) {
+        let clean_sig = sanitize_html_fragment(sig_html);
+        if !clean_sig.is_empty() {
+            out.push_str("<div class=\"pigeon-signature\" style=\"margin-top:16px;\">");
+            out.push_str(&clean_sig);
+            out.push_str("</div>");
+        }
+    }
 
     if let Some(ctx) = quoted
         && ctx.include_in_send

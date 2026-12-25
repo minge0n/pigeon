@@ -199,7 +199,8 @@ These optional variables exist mostly for development:
 |---|---|
 | `PIGEON_DATA_DIR` | Folder for the database, blobs, `preferences.json`, and the second `.env` file. With `--demo`, only preferences are saved there |
 | `PIGEON_MEMORY_VAULT` | `1` keeps app passwords in memory, not in the Keychain. You sign in again after each launch |
-| `PIGEON_QA_BACKGROUND` | `1` (or the `--qa-background` flag) opens every window on a secondary display and never takes the focus. Use it for checks on a Mac that someone is using |
+| `PIGEON_QA_BACKGROUND` | `1` (or the `--qa-background` flag) keeps every window hidden and never takes the focus. Use it for checks on a Mac that someone is using |
+| `PIGEON_QA_SCREENSHOT` | `1` together with `PIGEON_QA_BACKGROUND` shows the windows on a secondary display, still without the focus. `scripts/capture-window-screenshot.sh` sets it. On a Mac with one display the windows stay hidden |
 | `RUST_LOG` | Log filter. The default is `info` |
 | `TZ` | Display time zone, such as `Asia/Seoul`. Read from the process environment only |
 | `PIGEON_UPDATE_FEED_URL` | Another `https` address for the Stable `latest.json`, to test a release before you publish it |
@@ -207,6 +208,7 @@ These optional variables exist mostly for development:
 | `PIGEON_CURRENT_VERSION` | The version that the updater takes for the running one, to test an update. Default: the version of `Pigeon.app` |
 | `PIGEON_GOOGLE_CLIENT_ID` | Optional compile-time Google Desktop OAuth client ID for source builds and forks. Embedded into the binary at build time only; never committed to git or written to `Info.plist` |
 | `PIGEON_GOOGLE_CLIENT_SECRET` | Optional compile-time Google Desktop OAuth client secret paired with `PIGEON_GOOGLE_CLIENT_ID`. Embedded into the binary at build time only; never committed to git or written to `Info.plist` |
+| `PIGEON_MICROSOFT_CLIENT_ID` | Optional Microsoft Entra ID Desktop public client ID (RFC 8252 loopback PKCE, no client secret required) for Outlook.com / Hotmail / Live and Microsoft 365 via Microsoft Graph v1.0. Compiled in or read from `.env`; never committed to git or written to `Info.plist` |
 
 Apps you open from Finder do not see the variables you export in your shell, so Pigeon also reads `.env` files. The first source that sets a key wins: the process environment, then `./.env`, then `$PIGEON_DATA_DIR/.env` (by default `~/Library/Application Support/me.mingeon.pigeon/.env`). [`.env.example`](.env.example) is a template.
 

@@ -384,7 +384,7 @@ impl Client {
             .expect("the account exists");
         match account.mail_sync_cursor {
             SyncCursor::Imap { folders } => folders.get(folder)?.min_synced_uid,
-            SyncCursor::None => None,
+            SyncCursor::None | SyncCursor::Gmail { .. } | SyncCursor::MicrosoftGraph { .. } => None,
         }
     }
 

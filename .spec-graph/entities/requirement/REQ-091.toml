@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-091"
+type = "requirement"
+title = "ProviderKind::GoogleApi Model, SyncCursor::Gmail & Zero-Duplicate Migration"
+description = "Represent native Google REST API accounts with ProviderKind::GoogleApi, CollectionKind::GmailLabel, SyncCursor::Gmail, and native multi-label/server-thread/sync-token capabilities, and auto-upgrade existing SQLite Google OAuth accounts on startup without creating duplicate messages, threads, calendars, or events."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+source = "PHS-010 / TSK-032: First-Tier Native Google REST API"
+
+[[relations]]
+to = "ACT-091"
+type = "has_criterion"

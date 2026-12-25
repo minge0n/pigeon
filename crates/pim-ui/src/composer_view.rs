@@ -3,32 +3,32 @@ use gpui::{
     Render, SharedString, Window, anchored, deferred, div, point, prelude::*, px, relative,
 };
 use noon::{
-    Button, ButtonSize, Chip, DropdownMenu, FontWeight, Icon, IconButton, IconName, MenuEntry,
-    MenuEntryItem, ModalOverlay, ModalSurface, NoonAppExt, Radius, Segment, SegmentedControl,
-    SegmentedSize, Spinner, TypeScale, tabular_nums,
+    Badge, Button, ButtonSize, Chip, DropdownMenu, FontWeight, Icon, IconButton, IconName,
+    MenuEntry, MenuEntryItem, NoonAppExt, Radius, Segment, SegmentedControl, SegmentedSize,
+    Spinner, TypeScale, tabular_nums,
 };
 use pim_core::markdown_mime::ComposeMode;
 
+use crate::account_identity::{distinct_label, mailbox_text};
 use crate::actions::{
     AttachFiles, CTX_COMPOSER, CTX_POPOVER, ConfirmItem, Dismiss, FormatBold, FormatBulletedList,
     FormatCode, FormatItalic, FormatNumberedList, FormatQuote, FormatStrikethrough, InsertLink,
     SelectNextItem, SelectPrevItem, SendMessage, TogglePreview,
 };
 use crate::attachment_files::{filename_label, human_size};
+use crate::chrome::{TRAFFIC_LIGHT_SAFE_ZONE, toolbar, toolbar_group};
 use crate::composer::{
-    Composer, ComposerPane, DraftStatus, MIN_BODY_HEIGHT, body_heights, invalid_recipient_message,
+    Composer, ComposerPane, DraftStatus, MIN_BODY_HEIGHT, invalid_recipient_message,
 };
 use crate::composer_format::MarkdownFormat;
 use crate::reader_body::{BodyImage, BodyRenderer};
+use crate::signatures::{render_signature, signature_card};
 
-const MODAL_WIDTH: f32 = 680.0;
-const MODAL_BOTTOM_INSET: f32 = 16.0;
-const DOCKED_READER_MIN_HEIGHT: f32 = 160.0;
 const SIDE_PADDING: f32 = 20.0;
 const BODY_PADDING_TOP: f32 = 8.0;
 const BODY_PADDING_BOTTOM: f32 = 14.0;
 const FIELD_LABEL_WIDTH: f32 = 56.0;
-const FROM_MENU_WIDTH: f32 = 320.0;
+const FROM_MENU_WIDTH: f32 = 420.0;
 const MENU_SCRIM_LAYER: usize = 65;
 
 struct FormatButton {
@@ -132,13 +132,13 @@ impl Composer {
             .child(content)
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
-        let (icon, title) = match self.draft.mode {
-            ComposeMode::New => (IconName::SquarePen, "New message"),
-            ComposeMode::Reply => (IconName::Reply, "Reply"),
-            ComposeMode::ReplyAll => (IconName::ReplyAll, "Reply all"),
-            ComposeMode::Forward => (IconName::Forward, "Forward"),
+        let icon = match self.draft.mode {
+            ComposeMode::New => IconName::SquarePen,
+            ComposeMode::Reply => IconName::Reply,
+            ComposeMode::ReplyAll => IconName::ReplyAll,
+            ComposeMode::Forward => IconName::Forward,
         };
         let context = (!self.shows_subject()).then(|| self.draft.subject.clone());
         let segment = |id: &'static str, label: &'static str, pane: ComposerPane| {
@@ -156,24 +156,22 @@ impl Composer {
                 "Preview",
                 ComposerPane::Preview,
             ));
+        let safe_zone = if window.is_fullscreen() {
+            SIDE_PADDING
+        } else {
+            TRAFFIC_LIGHT_SAFE_ZONE
+        };
 
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .h(px(if self.is_modal() { 48.0 } else { 44.0 }))
-            .pl(px(SIDE_PADDING))
+        toolbar("composer-titlebar", colors)
+            .pl(px(safe_zone))
             .pr(px(12.0))
-            .border_b_1()
-            .border_color(colors.border)
             .child(Icon::new(icon).size(14.0).color(colors.text_2))
             .child(
                 div()
                     .flex_shrink_0()
                     .text_size(px(TypeScale::SM))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .child(self.kind()),
             )
             .child(
                 div()
@@ -186,32 +184,20 @@ impl Composer {
                     .children(context),
             )
             .child(
-                div()
-                    .id("composer-panes-tip")
-                    .flex_shrink_0()
-                    .tooltip(|_, cx| {
-                        noon::tooltip_view("See what you send", Some("⇧⌘P".into()), cx)
-                    })
-                    .child(panes),
-            )
-            .child(
-                IconButton::new("composer-close", IconName::X)
-                    .size(28.0)
-                    .icon_size(14.0)
-                    .tooltip("Save draft and close")
-                    .shortcut("esc")
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close(window, cx);
-                    })),
+                toolbar_group().child(
+                    div()
+                        .id("composer-panes-tip")
+                        .flex_shrink_0()
+                        .tooltip(|_, cx| {
+                            noon::tooltip_view("See what you send", Some("⇧⌘P".into()), cx)
+                        })
+                        .child(panes),
+                ),
             )
     }
 
     fn render_from_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
-        let sender = self
-            .sending_account()
-            .map(|account| account.primary_email.clone())
-            .unwrap_or_default();
         let trigger = div()
             .id("composer-from")
             .debug_selector(|| "composer-from".to_string())
@@ -228,7 +214,7 @@ impl Composer {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.open_from_menu(window, cx);
             }))
-            .child(sender)
+            .children(self.render_sender())
             .child(
                 Icon::new(IconName::ChevronsUpDown)
                     .size(12.0)
@@ -239,11 +225,10 @@ impl Composer {
             .iter()
             .enumerate()
             .map(|(index, account)| {
-                let name = account.display_name.trim();
-                let label = if name.is_empty() {
-                    account.primary_email.clone()
-                } else {
-                    format!("{name} · {}", account.primary_email)
+                let sender = mailbox_text(&account.outbound_email_address());
+                let label = match distinct_label(account) {
+                    Some(label) => format!("{label} · {sender}"),
+                    None => sender,
                 };
                 MenuEntry::item(
                     MenuEntryItem::new(("composer-from-account", index), label)
@@ -313,11 +298,73 @@ impl Composer {
         self.render_envelope_row(content, cx)
     }
 
+    /// The sender as recipients see it, with the name of the account in Pigeon when that differs.
+    fn render_sender(&self) -> Option<gpui::Div> {
+        let account = self.sending_account()?;
+        let label = distinct_label(account).map(str::to_string);
+        Some(
+            div()
+                .debug_selector(|| "composer-sender".to_string())
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(TypeScale::SM))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(mailbox_text(&account.outbound_email_address())),
+                )
+                .children(label.map(|label| {
+                    div()
+                        .debug_selector(|| "composer-sender-label".to_string())
+                        .flex_shrink_0()
+                        .child(Badge::new(label))
+                })),
+        )
+    }
+
+    /// The only account has nothing to choose, so its row just says who the message comes from.
+    fn render_only_sender(&self, cx: &App) -> Option<gpui::Div> {
+        distinct_label(self.sending_account()?)?;
+        let label = div()
+            .w(px(FIELD_LABEL_WIDTH))
+            .flex_shrink_0()
+            .text_size(px(TypeScale::XS))
+            .text_color(cx.noon().colors.text_3)
+            .child("From");
+        Some(
+            self.render_envelope_row(label, cx)
+                .children(self.render_sender()),
+        )
+    }
+
+    /// An HTML signature under the message, as recipients get it. It is changed in Settings.
+    fn render_html_signature(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let signature = self
+            .signature
+            .clone()
+            .filter(|signature| signature.is_html)?;
+        let content = render_signature(&signature, self.preview_id, cx);
+        Some(
+            div()
+                .debug_selector(|| "composer-signature-preview".to_string())
+                .flex_shrink_0()
+                .px(px(SIDE_PADDING))
+                .pb(px(BODY_PADDING_BOTTOM))
+                .child(signature_card(content, cx))
+                .into_any_element(),
+        )
+    }
+
     fn render_envelope(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let colors = cx.noon().colors;
         let mut rows = Vec::new();
         if self.accounts.len() > 1 {
             rows.push(self.render_from_row(window, cx).into_any_element());
+        } else if let Some(sender) = self.render_only_sender(cx) {
+            rows.push(sender.into_any_element());
         }
         let copies_toggle = (!self.shows_copies).then(|| {
             div()
@@ -442,18 +489,15 @@ impl Composer {
             .as_ref()
             .map(|ast| renderer.blocks(&ast.blocks, cx))
             .unwrap_or_default();
-        let (preferred_height, max_height) = body_heights(self.draft.mode);
         div()
             .id("composer-preview-body")
             .debug_selector(|| "composer-preview-body".to_string())
             .track_focus(&self.preview_focus)
-            .flex_initial()
+            .flex_1()
             .min_h(px(MIN_BODY_HEIGHT))
-            .max_h(px(max_height))
             .overflow_y_scroll()
             .child(
                 div()
-                    .min_h(px(preferred_height))
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
@@ -576,20 +620,17 @@ impl Composer {
                 })
                 .child(text)
         });
-        let discard = if self.is_modal() {
-            Button::ghost("composer-discard", "Discard draft")
-                .size(ButtonSize::Sm)
-                .leading_icon(IconName::Trash)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.discard(window, cx)))
-                .into_any_element()
-        } else {
-            IconButton::new("composer-discard", IconName::Trash)
-                .size(28.0)
-                .icon_size(15.0)
-                .tooltip("Discard draft")
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.discard(window, cx)))
-                .into_any_element()
-        };
+        let discard = div()
+            .debug_selector(|| "composer-discard".to_string())
+            .child(
+                IconButton::new("composer-discard", IconName::Trash)
+                    .size(28.0)
+                    .icon_size(15.0)
+                    .tooltip("Discard draft")
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.discard(window, cx)),
+                    ),
+            );
         div()
             .flex_shrink_0()
             .flex()
@@ -618,6 +659,7 @@ impl Composer {
                         this.prompt_for_attachments(window, cx)
                     })),
             )
+            .child(self.signature_picker.clone())
             .children(self.render_quote_toggle(cx))
             .child(
                 div()
@@ -633,15 +675,19 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.noon().colors;
-        let header = self.render_header(cx);
+        let header = self.render_header(window, cx);
         let footer = self.render_footer(cx);
+        let html_signature = match self.pane {
+            ComposerPane::Write => self.render_html_signature(cx),
+            ComposerPane::Preview => None,
+        };
         let message = match self.pane {
             ComposerPane::Write => self.body.clone().into_any_element(),
             ComposerPane::Preview => self.render_preview(cx),
         };
         let content = div()
             .id("composer-content")
-            .flex_initial()
+            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .flex()
@@ -652,13 +698,14 @@ impl Render for Composer {
                 div()
                     .flex()
                     .flex_col()
-                    .flex_initial()
+                    .flex_1()
                     .min_h(px(MIN_BODY_HEIGHT + BODY_PADDING_TOP + BODY_PADDING_BOTTOM))
                     .px(px(SIDE_PADDING))
                     .pt(px(BODY_PADDING_TOP))
                     .pb(px(BODY_PADDING_BOTTOM))
                     .child(message),
             )
+            .children(html_signature)
             .children(self.render_attachments(cx));
 
         let root = div()
@@ -681,7 +728,10 @@ impl Render for Composer {
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
                 this.attach_paths(dropped.paths().to_vec(), window, cx)
             }))
-            .w_full();
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors.bg);
         macro_rules! bind_formats {
             ($root:expr, $($action:ty => $format:ident),+ $(,)?) => {
                 $root$(.on_action(cx.listener(|this, _: &$action, window, cx| {
@@ -700,36 +750,6 @@ impl Render for Composer {
             FormatQuote => Quote,
         );
 
-        let window_height = window.viewport_size().height / px(1.0);
-        if self.is_modal() {
-            let max_height = window_height - ModalOverlay::TOP_INSET_PX - MODAL_BOTTOM_INSET;
-            return root.flex().justify_center().child(
-                ModalSurface::new()
-                    .max_width(MODAL_WIDTH)
-                    .max_height(max_height)
-                    .child(header)
-                    .child(content)
-                    .child(footer),
-            );
-        }
-        root.flex()
-            .flex_col()
-            .flex_shrink_0()
-            .max_h(px(window_height - DOCKED_READER_MIN_HEIGHT))
-            .border_t_1()
-            .border_color(colors.border_strong)
-            .bg(colors.bg)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if !window.default_prevented() {
-                        this.refocus(window, cx);
-                        window.prevent_default();
-                    }
-                }),
-            )
-            .child(header)
-            .child(content)
-            .child(footer)
+        root.child(header).child(content).child(footer)
     }
 }

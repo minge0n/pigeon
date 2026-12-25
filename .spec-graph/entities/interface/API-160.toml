@@ -1,0 +1,19 @@
+schema = 1
+id = "API-160"
+type = "interface"
+title = "Headless Styled macOS DMG Packaging & Layout Generator Scripts"
+description = "scripts/package-macos-dmg.sh (two-stage headless HFS+ UDRW -> UDZO DMG packager with trap cleanup, ditto copy, UF_HIDDEN dotfiles, and tiffutil HiDPI assembly), scripts/generate-dmg-layout.swift (CoreGraphics/CoreText @1x/@2x white-canvas renderer without AppKit/NSApplication + strictly sorted Bud1 .DS_Store / Carbon alis v2 / Foundation pBBk writer), and scripts/package-update-release.sh integration preserving existing codesign and notarization flows."
+status = "active"
+created_at = 2026-12-25T22:12:00+09:00
+updated_at = 2026-12-25T22:12:00+09:00
+
+[metadata]
+paths = [
+  "scripts/package-macos-dmg.sh",
+  "scripts/generate-dmg-layout.swift",
+  "scripts/package-update-release.sh",
+]
+
+[[relations]]
+to = "REQ-160"
+type = "implements"

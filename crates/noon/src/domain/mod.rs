@@ -1,4 +1,5 @@
 pub mod code_block;
+pub mod event_surface;
 pub mod house_rules;
 pub mod impact_view;
 pub mod menus;
@@ -15,6 +16,7 @@ pub mod toast;
 pub mod workspace_mark;
 
 pub use code_block::{CodeBlock, CopyField};
+pub use event_surface::{EventAnswer, EventLook, EventSurface};
 pub use house_rules::{
     AuditOptions, HouseRuleKind, HouseRuleViolation, audit_source_str,
     audit_source_str_with_options,

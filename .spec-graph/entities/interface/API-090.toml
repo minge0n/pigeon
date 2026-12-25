@@ -1,0 +1,17 @@
+schema = 1
+id = "API-090"
+type = "interface"
+title = "Granular Google OAuth Scope Constants and Scope Validation"
+description = "GOOGLE_GMAIL_MODIFY_SCOPE, GOOGLE_GMAIL_SEND_SCOPE, GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE, GoogleOAuthScopes::as_scope_param, and backward-compatible scope validation accepting either gmail.modify or legacy https://mail.google.com/ in crates/pim-connector/src/google_cal_oauth.rs."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-connector/src/google_cal_oauth.rs",
+]
+
+[[relations]]
+to = "REQ-090"
+type = "implements"

@@ -98,7 +98,7 @@ impl OriginalHtml {
                     "script" | "noscript" | "iframe" | "frame" | "frameset" | "object"
                     | "embed" | "applet" | "svg" | "math" | "template" | "title" | "style"
                     | "meta" | "link" | "base" | "input" | "select" | "textarea" | "audio"
-                    | "video" => el.remove(),
+                    | "video" | "xml" => el.remove(),
                     "head" | "form" => el.remove_and_keep_content(),
                     "html" => {
                         framed.borrow_mut().html_attributes = page_attributes(el);
@@ -126,6 +126,33 @@ impl OriginalHtml {
         page.body = body;
         Ok(page)
     }
+}
+
+/// Sanitizes an HTML fragment (such as a reusable HTML signature) while preserving safe inline
+/// formatting, tables, links, colors, and images. Strips scripts, event handlers, active URIs,
+/// and outer document wrappers.
+pub fn sanitize_html_fragment(raw_html: &str) -> String {
+    let settings = RewriteStrSettings::new()
+        .append_document_content_handler(doc_comments!(|comment| {
+            comment.remove();
+            Ok(())
+        }))
+        .append_element_content_handler(element!("*", |el| {
+            match el.tag_name().as_str() {
+                "script" | "noscript" | "iframe" | "frame" | "frameset" | "object" | "embed"
+                | "applet" | "svg" | "math" | "template" | "title" | "style" | "meta" | "link"
+                | "base" | "input" | "select" | "textarea" | "audio" | "video" | "xml" => {
+                    el.remove()
+                }
+                "html" | "head" | "body" | "form" => el.remove_and_keep_content(),
+                _ => drop_active_attributes(el),
+            }
+            Ok(())
+        }));
+    rewrite_str(raw_html, settings)
+        .unwrap_or_else(|_| sanitize_email_html(raw_html).html)
+        .trim()
+        .to_string()
 }
 
 fn page_attributes(el: &Element<'_, '_>) -> String {
@@ -156,11 +183,12 @@ fn drop_active_attributes(el: &mut Element<'_, '_>) {
         .filter(|attribute| {
             let name = attribute.name();
             let runs_script = matches!(name.as_str(), "href" | "src" | "action" | "xlink:href")
-                && attribute
-                    .value()
-                    .trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("javascript:");
+                && {
+                    let lower = attribute.value().trim_start().to_ascii_lowercase();
+                    lower.starts_with("javascript:")
+                        || lower.starts_with("vbscript:")
+                        || lower.starts_with("data:text/html")
+                };
             name.starts_with("on")
                 || matches!(name.as_str(), "srcset" | "ping" | "autofocus")
                 || runs_script

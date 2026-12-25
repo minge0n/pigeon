@@ -29,13 +29,13 @@ use crate::imap_smtp::protocol::{
     AppendUidResponse, CopyUidResponse, FetchedMessageItem, FolderStatus, ImapServerCapabilities,
     SelectMetadata, SyncTier, build_append_command, build_authenticate_xoauth2_command,
     build_capability_command, build_condstore_fetch_command, build_create_command,
-    build_enable_qresync_command, build_idle_command, build_list_command, build_login_command,
-    build_namespace_command, build_select_command, build_status_command, build_uid_copy_command,
-    build_uid_expunge_command, build_uid_fetch_bodies_command, build_uid_fetch_headers_command,
-    build_uid_flags_command, build_uid_move_command, build_uid_search_command,
-    build_uid_search_header_message_id, build_uid_search_live_command,
-    build_uid_store_flags_command, build_xoauth2_sasl_bytes, extract_capabilities,
-    extract_fetched_item, extract_folder_status, extract_listed_mailbox,
+    build_enable_qresync_command, build_examine_command, build_idle_command, build_list_command,
+    build_login_command, build_namespace_command, build_select_command, build_status_command,
+    build_uid_copy_command, build_uid_expunge_command, build_uid_fetch_bodies_command,
+    build_uid_fetch_headers_command, build_uid_fetch_sections_command, build_uid_flags_command,
+    build_uid_move_command, build_uid_search_command, build_uid_search_header_message_id,
+    build_uid_search_live_command, build_uid_store_flags_command, build_xoauth2_sasl_bytes,
+    extract_capabilities, extract_fetched_item, extract_folder_status, extract_listed_mailbox,
     extract_personal_namespace, extract_search_uids, extract_select_data, extract_status_appenduid,
     extract_status_copyuid, status_code,
 };
@@ -394,6 +394,30 @@ impl ImapSession {
             .ok_or_else(|| ConnectorError::Refused("IMAP STATUS gave no answer".to_string()))
     }
 
+    async fn examine_mailbox(&mut self, mailbox: &str) -> Result<SelectMetadata, ConnectorError> {
+        self.selected_mailbox = None;
+        let cmd = build_examine_command(mailbox)?;
+        let (data_list, status, untagged_statuses) = self.execute_with_untagged(cmd).await?;
+        ensure_ok(&status, "EXAMINE")?;
+
+        let mut meta = SelectMetadata::default();
+        for data in &data_list {
+            extract_select_data(data, &mut meta);
+        }
+        for ust in &untagged_statuses {
+            if let Some(code) = status_code(ust) {
+                meta.apply_code(code);
+            }
+        }
+        if let Some(code) = status_code(&status) {
+            meta.apply_code(code);
+        }
+        self.selected_mailbox = Some(mailbox.to_string());
+        self.selected_uid_validity = meta.uid_validity;
+        self.has_unread_changes = false;
+        Ok(meta)
+    }
+
     async fn select_mailbox(
         &mut self,
         mailbox: &str,
@@ -590,6 +614,46 @@ impl ImapSession {
             .await
     }
 
+    pub async fn fetch_body_sections(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        sections: &[&str],
+        include_header: bool,
+    ) -> Result<Option<FetchedMessageItem>, ConnectorError> {
+        self.ensure_selected(mailbox).await?;
+        let items = self
+            .fetch(
+                build_uid_fetch_sections_command(uid, sections, include_header)?,
+                "UID FETCH BODY[SECTION]",
+            )
+            .await?;
+        Ok(items.into_iter().next())
+    }
+
+    pub async fn fetch_single_section(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+        section: &str,
+    ) -> Result<Vec<u8>, ConnectorError> {
+        let fetched = self
+            .fetch_body_sections(mailbox, uid, &[section], false)
+            .await?
+            .ok_or_else(|| {
+                ConnectorError::Refused("this message is no longer on the server".to_string())
+            })?;
+        fetched
+            .fetched_sections
+            .get(section)
+            .cloned()
+            .ok_or_else(|| {
+                ConnectorError::Refused(format!(
+                    "IMAP section {section} was not returned for UID {uid}"
+                ))
+            })
+    }
+
     pub async fn move_uids(
         &mut self,
         src_mailbox: &str,
@@ -700,10 +764,36 @@ impl ImapSession {
         cancel: CancellationToken,
         sleep_wake_rx: Option<&async_channel::Receiver<()>>,
     ) -> Result<RealtimeWakeReason, ConnectorError> {
+        self.run_idle_once_with_callback(
+            mailbox,
+            last_seen,
+            refresh_interval,
+            cancel,
+            sleep_wake_rx,
+            false,
+            || {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_idle_once_with_callback(
+        &mut self,
+        mailbox: &str,
+        last_seen: Option<FolderStatus>,
+        refresh_interval: Duration,
+        cancel: CancellationToken,
+        sleep_wake_rx: Option<&async_channel::Receiver<()>>,
+        read_only_examine: bool,
+        on_idle_accepted: impl FnOnce(),
+    ) -> Result<RealtimeWakeReason, ConnectorError> {
         if !self.is_selected(mailbox) {
-            let meta = self
-                .select_mailbox(mailbox, SyncTier::BasicUidWindow, None)
-                .await?;
+            let meta = if read_only_examine {
+                self.examine_mailbox(mailbox).await?
+            } else {
+                self.select_mailbox(mailbox, SyncTier::BasicUidWindow, None)
+                    .await?
+            };
             let is_as_seen = last_seen.is_none_or(|seen| {
                 meta.uid_next
                     .is_none_or(|uid_next| uid_next == seen.uid_next)
@@ -722,9 +812,15 @@ impl ImapSession {
             body: build_idle_command(),
         });
         let mut has_change = false;
+        let mut on_idle_accepted = Some(on_idle_accepted);
         loop {
             match self.next_event_within(self.command_timeout).await? {
-                ImapEvent::IdleAccepted { .. } => break,
+                ImapEvent::IdleAccepted { .. } => {
+                    if let Some(cb) = on_idle_accepted.take() {
+                        cb();
+                    }
+                    break;
+                }
                 ImapEvent::IdleRejected { status, .. } => {
                     return Err(ConnectorError::Permanent(format!(
                         "IMAP IDLE rejected: {}",

@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-111"
+type = "requirement"
+title = "Native Microsoft Graph Mail v1.0 Engine (Folders, Delta Sync, Raw MIME, Mutations, Send & Search)"
+description = "Implement a native Microsoft Graph REST API v1.0 mail engine supporting well-known and nested folder discovery, incremental per-folder delta sync with @odata.nextLink and @odata.deltaLink persistence, 410/syncStateNotFound recovery, bounded-concurrency raw RFC 5322 $value MIME ingestion, outbox mutations (Done/Archive, Reopen, Read/Unread, Star/Flag, Trash, Spam, Move, DeleteForever, EmptyFolder, Drafts), MIME POST /me/sendMail preserving send_as_name and HTML signatures, and $search remote search."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-033): Native Microsoft Graph Mail v1.0 engine"
+
+[[relations]]
+to = "ACT-111"
+type = "has_criterion"

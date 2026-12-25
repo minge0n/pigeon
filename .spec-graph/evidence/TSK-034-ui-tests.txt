@@ -1,0 +1,55 @@
+   Compiling pim-ui v0.0.1 (<repo>/crates/pim-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.46s
+     Running tests/app_windows.rs (target/debug/build/pim-ui/66443d7c4d7f1187/out/app_windows-66443d7c4d7f1187)
+
+running 14 tests
+test removing_the_last_account_returns_to_onboarding ... ok
+test settings_is_one_window_that_drives_the_workspace ... ok
+test a_known_address_skips_provider_and_server_questions ... ok
+test a_personal_microsoft_address_is_stopped_before_a_password_is_asked ... ok
+test servers_named_in_dns_are_filled_in_and_shown ... ok
+test proton_mail_is_sent_to_its_bridge ... ok
+test cancel_stops_a_slow_check_and_keeps_the_form ... ok
+test dns_leads_straight_to_the_host_of_a_custom_domain ... ok
+test a_lookup_ends_when_the_address_changes_or_it_is_cancelled ... ok
+test icloud_custom_domains_sign_in_with_the_icloud_address ... ok
+test mail_connects_alone_when_only_the_calendar_fails ... ok
+test onboarding_opens_the_workspace_only_after_the_servers_accept ... ok
+test a_domain_that_dns_does_not_explain_offers_presets_and_manual_servers ... ok
+test a_rejected_password_is_replaced_in_place ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running tests/google_sign_in.rs (target/debug/build/pim-ui/a1801b5868b34756/out/google_sign_in-a1801b5868b34756)
+
+running 12 tests
+test the_keyboard_reaches_both_ways_to_sign_in_and_goes_back ... ok
+test a_new_address_starts_with_both_services_chosen ... ok
+test a_google_account_is_renamed_without_a_new_sign_in ... ok
+test a_google_account_switches_to_an_app_password_and_keeps_its_calendar ... ok
+test a_cancelled_or_refused_sign_in_leaves_the_app_password ... ok
+test a_build_without_a_google_client_takes_one_or_an_app_password ... ok
+test an_app_password_account_adds_google_calendar_later ... ok
+test signing_in_again_asks_only_for_the_connected_service ... ok
+test one_click_connects_gmail_and_google_calendar ... ok
+test an_expired_google_sign_in_is_renewed_for_the_same_account_only ... ok
+test the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings ... ok
+test mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+
+     Running tests/microsoft_sign_in_ui.rs (target/debug/build/pim-ui/a38db30ccc929bb0/out/microsoft_sign_in_ui-a38db30ccc929bb0)
+
+running 9 tests
+test microsoft_can_be_chosen_for_an_address_that_dns_does_not_explain ... ok
+test a_build_without_a_microsoft_client_offers_only_what_can_work ... ok
+test a_microsoft_account_is_renamed_without_a_new_sign_in ... ok
+test a_personal_address_connects_mail_and_calendar_in_one_click ... ok
+test a_domain_on_exchange_online_signs_in_with_microsoft_or_a_password ... ok
+test an_expired_sign_in_is_renewed_for_the_same_account_only ... ok
+test a_cancelled_or_refused_sign_in_saves_nothing_and_can_be_tried_again ... ok
+test mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings ... ok
+test the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+

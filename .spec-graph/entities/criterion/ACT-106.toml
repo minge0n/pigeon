@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-106"
+type = "criterion"
+title = "MIME Parser Decodes EUC-KR, CP949, ks_c_5601-1987 & Legacy Charsets Losslessly"
+description = "parse_mime_message decodes EUC-KR, CP949, ks_c_5601-1987, and other legacy charset headers, bodies, HTML <meta> charsets, and attachment filenames cleanly without U+FFFD corruption."
+status = "active"
+created_at = 2026-12-25T21:30:00+09:00
+updated_at = 2026-12-25T21:30:00+09:00

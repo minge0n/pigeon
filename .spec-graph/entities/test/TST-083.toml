@@ -1,0 +1,25 @@
+schema = 1
+id = "TST-083"
+type = "test"
+title = "GPUI Tests for the Thread Row Exit"
+description = "Headless GPUI tests press E and advance the GPUI clock to check the list, the selection and the row positions during and after the exit, with and without Reduce Motion."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test thread_list_exit --test mail_triage --test workspace_shortcuts --test inbox_filter"
+paths = [
+  "crates/pim-ui/tests/thread_list_exit.rs",
+  "crates/pim-ui/tests/mail_triage.rs",
+  "crates/pim-ui/tests/workspace_shortcuts.rs",
+  "crates/pim-ui/tests/inbox_filter.rs",
+]
+
+[[relations]]
+to = "ACT-083"
+type = "verifies"
+
+[[relations]]
+to = "API-083"
+type = "verifies"

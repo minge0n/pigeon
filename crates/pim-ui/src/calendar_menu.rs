@@ -10,12 +10,13 @@ use pim_core::model::RsvpStatus;
 
 use crate::actions::{CTX_POPOVER, ConfirmItem, SelectNextItem, SelectPrevItem};
 use crate::bridge::CalendarEventCardVm;
-use crate::calendar_change::CalendarChange;
+use crate::event_scope::CalendarChange;
 use crate::workspace::{Overlay, PigeonWorkspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventCommand {
     Edit,
+    OpenWindow,
     Join,
     Respond(RsvpStatus),
     Duplicate,
@@ -26,6 +27,7 @@ impl EventCommand {
     fn id(self) -> &'static str {
         match self {
             Self::Edit => "event-menu-edit",
+            Self::OpenWindow => "event-menu-open-window",
             Self::Join => "event-menu-join",
             Self::Respond(RsvpStatus::Accepted) => "event-menu-accept",
             Self::Respond(RsvpStatus::Tentative) => "event-menu-tentative",
@@ -54,7 +56,11 @@ pub(crate) fn invited_status(event: &CalendarEventCardVm) -> Option<RsvpStatus> 
 
 /// What the menu of an event offers. `None` is a separator.
 fn event_menu_rows(event: &CalendarEventCardVm) -> Vec<Option<EventCommand>> {
-    let mut rows = vec![Some(EventCommand::Edit)];
+    let mut rows = Vec::new();
+    if event.is_writable {
+        rows.push(Some(EventCommand::Edit));
+    }
+    rows.push(Some(EventCommand::OpenWindow));
     if event.conference_url.is_some() {
         rows.push(Some(EventCommand::Join));
     }
@@ -146,12 +152,12 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) -> MenuEntryItem {
         let (label, icon) = match command {
-            EventCommand::Edit if event.is_writable => ("Edit…", IconName::SquarePen),
-            EventCommand::Edit => ("Show details", IconName::Info),
-            EventCommand::Join => ("Join meeting", IconName::External),
+            EventCommand::Edit => ("Edit…", IconName::SquarePen),
+            EventCommand::OpenWindow => ("Open in New Window", IconName::External),
+            EventCommand::Join => ("Join meeting", IconName::Link),
             EventCommand::Respond(RsvpStatus::Accepted) => ("Accept", IconName::CheckCircle),
             EventCommand::Respond(RsvpStatus::Declined) => ("Decline", IconName::XCircle),
-            EventCommand::Respond(_) => ("Tentative", IconName::Help),
+            EventCommand::Respond(_) => ("Maybe", IconName::Help),
             EventCommand::Duplicate => ("Duplicate", IconName::Copy),
             EventCommand::Delete => ("Delete", IconName::Trash),
         };
@@ -219,7 +225,14 @@ impl PigeonWorkspace {
         };
         let event = *menu.event;
         match command {
-            EventCommand::Edit => self.open_event(event, window, cx),
+            EventCommand::Edit => {
+                self.close_overlay(window, cx);
+                self.edit_event(event, cx);
+            }
+            EventCommand::OpenWindow => {
+                self.close_overlay(window, cx);
+                self.view_event(event, cx);
+            }
             EventCommand::Join => {
                 if let Some(url) = &event.conference_url {
                     cx.open_url(url);
@@ -234,7 +247,7 @@ impl PigeonWorkspace {
                 let change = CalendarChange::Delete {
                     event: Box::new(event),
                 };
-                self.request_calendar_change(change, None, window, cx);
+                self.request_calendar_change(change, window, cx);
             }
         }
     }
@@ -254,8 +267,9 @@ impl PigeonWorkspace {
             event: None,
             request: Box::new(request),
             label: format!("Duplicated {}", event.summary).into(),
+            reminder: None,
         };
-        self.request_calendar_change(change, None, window, cx);
+        self.request_calendar_change(change, window, cx);
     }
 
     pub(crate) fn render_event_menu(&self, menu: &EventMenu, cx: &mut Context<Self>) -> AnyElement {

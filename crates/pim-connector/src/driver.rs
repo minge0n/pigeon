@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -212,15 +212,19 @@ pub enum RemoteMutation {
         restore_to_inbox: bool,
     },
     SetThreadsSpam {
+        remote_thread_ids: Vec<String>,
         copies: Vec<FolderCopies>,
         is_spam: bool,
     },
     DeleteForever {
+        remote_thread_ids: Vec<String>,
+        remote_message_ids: Vec<String>,
         copies: Vec<FolderCopies>,
     },
     /// Deletes `uids`, and every message below `below_uid`.
     EmptyFolder {
         collection_remote_id: String,
+        remote_message_ids: Vec<String>,
         uids: Vec<u32>,
         below_uid: u32,
     },
@@ -314,18 +318,36 @@ impl RemoteMutation {
                 add_copies(copies, more_copies);
             }
             (
-                Self::SetThreadsSpam { copies, is_spam },
                 Self::SetThreadsSpam {
+                    remote_thread_ids,
+                    copies,
+                    is_spam,
+                },
+                Self::SetThreadsSpam {
+                    remote_thread_ids: more_threads,
                     copies: more_copies,
                     is_spam: other_spam,
                 },
-            ) if *is_spam == other_spam => add_copies(copies, more_copies),
+            ) if *is_spam == other_spam => {
+                remote_thread_ids.extend(more_threads);
+                add_copies(copies, more_copies);
+            }
             (
-                Self::DeleteForever { copies },
                 Self::DeleteForever {
+                    remote_thread_ids,
+                    remote_message_ids,
+                    copies,
+                },
+                Self::DeleteForever {
+                    remote_thread_ids: more_threads,
+                    remote_message_ids: more_messages,
                     copies: more_copies,
                 },
-            ) => add_copies(copies, more_copies),
+            ) => {
+                remote_thread_ids.extend(more_threads);
+                remote_message_ids.extend(more_messages);
+                add_copies(copies, more_copies);
+            }
             (_, other) => return Err(Box::new(other)),
         }
         Ok(())
@@ -341,6 +363,211 @@ fn add_copies(folders: &mut Vec<FolderCopies>, more: Vec<FolderCopies>) {
             Some(known) => known.copies.extend(folder.copies),
             None => folders.push(folder),
         }
+    }
+}
+
+pub(crate) fn sanitize_header_value(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| match ch {
+            '\r' | '\n' => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn build_rfc5322_header_bytes(headers: &[(String, String)]) -> Vec<u8> {
+    let mut out = String::new();
+    for (name, value) in headers {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let cleaned = sanitize_header_value(value);
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(&cleaned);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+/// Builds a lightweight RFC 5322 message containing only headers, text/HTML body, and inline
+/// calendar parts (zero file attachment bytes) so AST rendering and Original HTML work offline
+/// while multi-MB file attachments stay strictly on-demand.
+pub(crate) fn synthesize_body_only_rfc5322(
+    headers: &[(String, String)],
+    text_plain: Option<&str>,
+    text_html: Option<&str>,
+    calendar_ics: &[String],
+) -> Vec<u8> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    let mut out = String::new();
+    for (name, value) in headers {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty()
+            || trimmed_name.eq_ignore_ascii_case("content-type")
+            || trimmed_name.eq_ignore_ascii_case("content-transfer-encoding")
+            || trimmed_name.eq_ignore_ascii_case("mime-version")
+        {
+            continue;
+        }
+        out.push_str(trimmed_name);
+        out.push_str(": ");
+        out.push_str(&sanitize_header_value(value));
+        out.push_str("\r\n");
+    }
+    out.push_str("MIME-Version: 1.0\r\n");
+
+    let has_plain = text_plain.is_some();
+    let has_html = text_html.is_some();
+    let has_cal = !calendar_ics.is_empty();
+
+    let encode_b64_lines = |text: &str| -> String {
+        let encoded = BASE64_STANDARD.encode(text.as_bytes());
+        let mut wrapped = String::with_capacity(encoded.len() + encoded.len() / 76 * 2 + 2);
+        for chunk in encoded.as_bytes().chunks(76) {
+            if let Ok(line) = std::str::from_utf8(chunk) {
+                wrapped.push_str(line);
+                wrapped.push_str("\r\n");
+            }
+        }
+        wrapped
+    };
+
+    if !has_cal {
+        match (text_plain, text_html) {
+            (Some(plain), Some(html)) => {
+                let alt = "pigeon-alt-boundary-9f3c7e";
+                out.push_str(&format!(
+                    "Content-Type: multipart/alternative; boundary=\"{alt}\"\r\n\r\n"
+                ));
+                out.push_str(&format!(
+                    "--{alt}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                    encode_b64_lines(plain)
+                ));
+                out.push_str(&format!(
+                    "--{alt}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                    encode_b64_lines(html)
+                ));
+                out.push_str(&format!("--{alt}--\r\n"));
+            }
+            (None, Some(html)) => {
+                out.push_str("Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+                out.push_str(&encode_b64_lines(html));
+            }
+            (Some(plain), None) => {
+                out.push_str("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
+                out.push_str(&encode_b64_lines(plain));
+            }
+            (None, None) => {
+                out.push_str("Content-Type: text/plain; charset=UTF-8\r\n\r\n");
+            }
+        }
+        return out.into_bytes();
+    }
+
+    let mixed = "pigeon-mixed-boundary-7a2d5b";
+    out.push_str(&format!(
+        "Content-Type: multipart/mixed; boundary=\"{mixed}\"\r\n\r\n"
+    ));
+    if has_plain && has_html {
+        let alt = "pigeon-alt-boundary-9f3c7e";
+        out.push_str(&format!(
+            "--{mixed}\r\nContent-Type: multipart/alternative; boundary=\"{alt}\"\r\n\r\n"
+        ));
+        if let Some(plain) = text_plain {
+            out.push_str(&format!(
+                "--{alt}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                encode_b64_lines(plain)
+            ));
+        }
+        if let Some(html) = text_html {
+            out.push_str(&format!(
+                "--{alt}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+                encode_b64_lines(html)
+            ));
+        }
+        out.push_str(&format!("--{alt}--\r\n"));
+    } else if let Some(html) = text_html {
+        out.push_str(&format!(
+            "--{mixed}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            encode_b64_lines(html)
+        ));
+    } else if let Some(plain) = text_plain {
+        out.push_str(&format!(
+            "--{mixed}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            encode_b64_lines(plain)
+        ));
+    }
+
+    for ics in calendar_ics {
+        out.push_str(&format!(
+            "--{mixed}\r\nContent-Type: text/calendar; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            encode_b64_lines(ics)
+        ));
+    }
+    out.push_str(&format!("--{mixed}--\r\n"));
+    out.into_bytes()
+}
+
+pub(crate) fn decode_transfer_encoding(raw: &[u8], encoding: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+
+    match encoding.trim().to_ascii_lowercase().as_str() {
+        "base64" => {
+            let compact: Vec<u8> = raw
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            BASE64_STANDARD
+                .decode(&compact)
+                .unwrap_or_else(|_| raw.to_vec())
+        }
+        "quoted-printable" => decode_quoted_printable(raw),
+        _ => raw.to_vec(),
+    }
+}
+
+fn decode_quoted_printable(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'=' {
+            if i + 2 < raw.len() && raw[i + 1] == b'\r' && raw[i + 2] == b'\n' {
+                i += 3;
+                continue;
+            }
+            if i + 1 < raw.len() && raw[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < raw.len()
+                && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -457,6 +684,12 @@ pub trait AccountSyncDriver: Send {
         &mut self,
         cancel: CancellationToken,
     ) -> Result<RealtimeWakeReason, ConnectorError>;
+
+    fn is_opportunistic_push(&self) -> bool {
+        false
+    }
+
+    fn attach_push_mode_sink(&mut self, _sink: Arc<AtomicU8>) {}
 }
 
 #[async_trait]
@@ -576,6 +809,13 @@ pub trait MailStorePort: Send + Sync {
         &self,
         mutation: &OutboxMutation,
     ) -> Result<RemoteMutation, PortError>;
+
+    async fn mutation_message_remote_ids(
+        &self,
+        _mutation_id: MutationId,
+    ) -> Result<Vec<String>, PortError> {
+        Ok(Vec::new())
+    }
 
     async fn mark_mutation_in_flight(&self, mutation_id: MutationId) -> Result<(), PortError>;
 

@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-144"
+type = "test"
+title = "Pinned Calendar and Notification Defaults — Tests"
+description = "A new event carries the pinned calendar, length and reminder, every week and month grid starts on the chosen day, and a banner click follows the chosen action."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test pinned_calendar"
+paths = [
+  "crates/pim-ui/tests/pinned_calendar.rs",
+]
+
+[[relations]]
+to = "ACT-144"
+type = "verifies"
+
+[[relations]]
+to = "API-144"
+type = "verifies"

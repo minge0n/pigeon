@@ -1,0 +1,22 @@
+schema = 1
+id = "API-150"
+type = "interface"
+title = "Bottom-Right Notification Toasts"
+description = "NotificationToast windows and their places on the screen, NotificationStyle in the preferences, and the anchor of the toast stack in noon."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-ui/src/notification_toast.rs",
+  "crates/pim-ui/src/notifications.rs",
+  "crates/pim-ui/src/preferences.rs",
+  "crates/pim-ui/src/settings.rs",
+  "crates/noon/src/domain/toast.rs",
+  "crates/gpui-mail/src/notifications.rs",
+]
+
+[[relations]]
+to = "REQ-150"
+type = "implements"

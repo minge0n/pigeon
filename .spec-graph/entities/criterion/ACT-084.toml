@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-084"
+type = "criterion"
+title = "Dark Neutrals Have No Hue, and Every Text Color Keeps WCAG AA"
+description = "Every neutral color of the dark theme has equal red, green and blue. The sidebar is darker than the canvas and the canvas darker than every elevated surface. Primary text on the canvas has a contrast between 12:1 and 16:1. Primary, secondary and tertiary text reach 4.5:1 on the sidebar, the canvas, elevated surfaces and selected rows. The Original HTML view uses the same canvas and text colors."
+status = "active"
+created_at = 2026-12-25T09:00:00+09:00
+updated_at = 2026-12-25T09:00:00+09:00

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-090"
+type = "criterion"
+title = "Granular Scopes Requested and Both Granular and Legacy Mail Tokens Validated"
+description = "GoogleOAuthScopes emits gmail.modify + gmail.send + gmail.settings.basic for Mail, calendar for Calendar, and openid email profile; scope validation accepts both gmail.modify and legacy https://mail.google.com/ while rejecting missing mail or calendar scopes with AuthRevoked."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00

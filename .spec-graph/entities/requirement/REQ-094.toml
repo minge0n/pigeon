@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-094"
+type = "requirement"
+title = "Unified Google REST Verification, AccountCoordinator & SqliteMailUiBackend Wiring"
+description = "Probe Gmail API v1 and Google Calendar API v3 directly over HTTPS during Google OAuth verification and wire ProviderKind::GoogleApi through AccountCoordinator and SqliteMailUiBackend across Mail+Calendar, Mail-only, and Calendar-only service modes with live reconfigure while keeping ImapSmtpCalDav intact for App-Password and non-Google accounts."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+source = "PHS-010 / TSK-032: First-Tier Native Google REST API"
+
+[[relations]]
+to = "ACT-094"
+type = "has_criterion"

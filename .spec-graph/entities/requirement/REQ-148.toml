@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-148"
+type = "requirement"
+title = "On-Demand Attachment Downloads in the Reader"
+description = "An attachment that is not on this Mac shows its name and size with a download mark. It is fetched only when asked for, once, and says so when the network is missing."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-036)"
+
+[[relations]]
+to = "ACT-148"
+type = "has_criterion"

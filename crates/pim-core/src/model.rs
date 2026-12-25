@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -71,12 +71,16 @@ define_uuid_id!(MutationId, "mutation");
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     ImapSmtpCalDav,
+    GoogleApi,
+    MicrosoftGraph,
 }
 
 impl ProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ImapSmtpCalDav => "imap_smtp_caldav",
+            Self::GoogleApi => "google_api",
+            Self::MicrosoftGraph => "microsoft_graph",
         }
     }
 }
@@ -87,6 +91,8 @@ impl FromStr for ProviderKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "imap_smtp_caldav" => Ok(Self::ImapSmtpCalDav),
+            "google_api" => Ok(Self::GoogleApi),
+            "microsoft_graph" => Ok(Self::MicrosoftGraph),
             other => Err(PimCoreError::InvalidEnumValue {
                 kind: "provider",
                 value: other.to_string(),
@@ -135,6 +141,38 @@ impl ProviderCapabilities {
             max_concurrent_connections: 2,
         }
     }
+
+    pub fn google_api_default() -> Self {
+        Self {
+            provider_kind: ProviderKind::GoogleApi,
+            supports_multi_membership: true,
+            supports_server_thread_id: true,
+            supports_native_query_syntax: true,
+            supports_push_idle: false,
+            supports_qresync: false,
+            supports_condstore: false,
+            supports_uid_move: false,
+            supports_append_uid: false,
+            smtp_auto_saves_to_sent: AutoSaveSentBehavior::KnownAutoSaves,
+            max_concurrent_connections: 8,
+        }
+    }
+
+    pub fn microsoft_graph_default() -> Self {
+        Self {
+            provider_kind: ProviderKind::MicrosoftGraph,
+            supports_multi_membership: false,
+            supports_server_thread_id: true,
+            supports_native_query_syntax: true,
+            supports_push_idle: false,
+            supports_qresync: false,
+            supports_condstore: false,
+            supports_uid_move: false,
+            supports_append_uid: false,
+            smtp_auto_saves_to_sent: AutoSaveSentBehavior::KnownAutoSaves,
+            max_concurrent_connections: 4,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +186,20 @@ impl CalendarCapabilities {
         Self {
             supports_sync_token: false,
             supports_caldav_auto_schedule: false,
+        }
+    }
+
+    pub fn google_api_default() -> Self {
+        Self {
+            supports_sync_token: true,
+            supports_caldav_auto_schedule: true,
+        }
+    }
+
+    pub fn microsoft_graph_default() -> Self {
+        Self {
+            supports_sync_token: true,
+            supports_caldav_auto_schedule: true,
         }
     }
 }
@@ -187,12 +239,58 @@ impl Default for GoogleSignInServices {
     }
 }
 
+pub const DEFAULT_RECENT_FULL_BODY_COUNT: u32 = 100;
+
+fn default_recent_full_body_count() -> u32 {
+    DEFAULT_RECENT_FULL_BODY_COUNT
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushTransportMode {
+    ImapIdleActive,
+    ImapIdleConnecting,
+    #[default]
+    PollingFallback,
+}
+
+impl PushTransportMode {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::PollingFallback => 0,
+            Self::ImapIdleConnecting => 1,
+            Self::ImapIdleActive => 2,
+        }
+    }
+
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::ImapIdleConnecting,
+            2 => Self::ImapIdleActive,
+            _ => Self::PollingFallback,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSettings {
     pub sync_window_days: Option<u32>,
     pub undo_send_delay_secs: u16,
     #[serde(default = "default_true")]
     pub mail_enabled: bool,
+    /// Outbound recipient-visible sender name for RFC 5322 `From:` and iMIP `CN=` parameters.
+    ///
+    /// - `None`: unset/legacy; falls back to `Account.display_name` unless it matches `primary_email`.
+    /// - `Some("")` (or whitespace): explicitly send with a bare email address and no display name.
+    /// - `Some(name)`: send with `name` independently of the in-app `Account.display_name` label.
+    #[serde(default)]
+    pub send_as_name: Option<String>,
+    #[serde(default)]
+    pub default_new_signature_id: Option<String>,
+    #[serde(default)]
+    pub default_reply_signature_id: Option<String>,
+    #[serde(default = "default_recent_full_body_count")]
+    pub recent_full_body_count: u32,
 }
 
 impl Default for AccountSettings {
@@ -201,7 +299,214 @@ impl Default for AccountSettings {
             sync_window_days: Some(90),
             undo_send_delay_secs: 10,
             mail_enabled: true,
+            send_as_name: None,
+            default_new_signature_id: None,
+            default_reply_signature_id: None,
+            recent_full_body_count: DEFAULT_RECENT_FULL_BODY_COUNT,
         }
+    }
+}
+
+/// Reusable email signature supporting both plain-text and HTML templates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureTemplate {
+    pub id: String,
+    pub name: String,
+    pub body: String,
+    #[serde(default)]
+    pub is_html: bool,
+}
+
+impl SignatureTemplate {
+    pub fn new(name: impl Into<String>, body: impl Into<String>, is_html: bool) -> Self {
+        Self {
+            id: Uuid::now_v7().to_string(),
+            name: name.into().trim().to_string(),
+            body: body.into().trim_end().to_string(),
+            is_html,
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.id = self.id.trim().to_string();
+        if self.id.is_empty() {
+            self.id = Uuid::now_v7().to_string();
+        }
+        self.name = self.name.trim().to_string();
+        self.body = self.body.trim_end().to_string();
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.body.trim().is_empty()
+    }
+
+    pub fn plain_text_body(&self) -> String {
+        if self.is_html {
+            crate::email_ast::html_to_plain_text(&self.body)
+        } else {
+            self.body.trim_end().to_string()
+        }
+    }
+
+    pub fn sanitized_html_body(&self) -> String {
+        if self.is_html {
+            crate::email_ast::sanitize_html_fragment(&self.body)
+        } else {
+            plain_text_to_html_fragment(self.body.trim_end())
+        }
+    }
+}
+
+fn plain_text_to_html_fragment(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let normalized = text.replace("\r\n", "\n");
+    let mut out = String::new();
+    for para in normalized.split("\n\n") {
+        out.push_str("<p style=\"margin:0 0 8px 0;\">");
+        for (idx, line) in para.lines().enumerate() {
+            if idx > 0 {
+                out.push_str("<br>");
+            }
+            for ch in line.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    _ => out.push(ch),
+                }
+            }
+        }
+        out.push_str("</p>");
+    }
+    out
+}
+
+pub const DEFAULT_WORK_DAYS: [bool; 7] = [true, true, true, true, true, false, false];
+pub const DEFAULT_WORK_DAY_START_HOUR: u8 = 9;
+pub const DEFAULT_WORK_DAY_END_HOUR: u8 = 18;
+
+/// Weekly work days and working hours for Calendar Work Week layout and off-hours shading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkSchedule {
+    /// Monday = 0 .. Sunday = 6. At least one day remains enabled after normalization.
+    pub work_days: [bool; 7],
+    /// Inclusive working-day start hour in `0..=23`.
+    pub work_day_start_hour: u8,
+    /// Exclusive working-day end hour in `1..=24` (`work_day_start_hour < work_day_end_hour`).
+    pub work_day_end_hour: u8,
+}
+
+impl Default for WorkSchedule {
+    fn default() -> Self {
+        Self {
+            work_days: DEFAULT_WORK_DAYS,
+            work_day_start_hour: DEFAULT_WORK_DAY_START_HOUR,
+            work_day_end_hour: DEFAULT_WORK_DAY_END_HOUR,
+        }
+    }
+}
+
+impl WorkSchedule {
+    pub fn normalize(&mut self) {
+        if !self.work_days.iter().any(|&enabled| enabled) {
+            self.work_days[0] = true;
+        }
+        self.work_day_start_hour = self.work_day_start_hour.min(23);
+        self.work_day_end_hour = self.work_day_end_hour.clamp(1, 24);
+        if self.work_day_start_hour >= self.work_day_end_hour {
+            self.work_day_end_hour = (self.work_day_start_hour + 1).min(24);
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
+    pub fn is_work_day(&self, weekday: Weekday) -> bool {
+        self.work_days[weekday.num_days_from_monday() as usize]
+    }
+
+    pub fn is_working_hour(&self, hour: u8) -> bool {
+        hour >= self.work_day_start_hour && hour < self.work_day_end_hour
+    }
+
+    pub fn is_working_datetime(&self, weekday: Weekday, hour: u8) -> bool {
+        self.is_work_day(weekday) && self.is_working_hour(hour)
+    }
+
+    pub fn count(&self) -> usize {
+        self.work_days.iter().filter(|&&enabled| enabled).count()
+    }
+
+    pub fn set_work_day(&mut self, weekday: Weekday, enabled: bool) -> bool {
+        let index = weekday.num_days_from_monday() as usize;
+        if !enabled && self.work_days[index] && self.count() <= 1 {
+            return false;
+        }
+        self.work_days[index] = enabled;
+        true
+    }
+
+    pub fn toggle_work_day(&mut self, weekday: Weekday) -> bool {
+        self.set_work_day(weekday, !self.is_work_day(weekday))
+    }
+
+    pub fn set_work_hours(&mut self, start_hour: u8, end_hour: u8) -> bool {
+        if start_hour > 23 || !(1..=24).contains(&end_hour) || start_hour >= end_hour {
+            return false;
+        }
+        self.work_day_start_hour = start_hour;
+        self.work_day_end_hour = end_hour;
+        true
+    }
+
+    pub fn set_work_day_start_hour(&mut self, start_hour: u8) -> bool {
+        if start_hour > 23 {
+            return false;
+        }
+        self.work_day_start_hour = start_hour;
+        if self.work_day_end_hour <= start_hour {
+            self.work_day_end_hour = (start_hour + 1).min(24);
+        }
+        true
+    }
+
+    pub fn set_work_day_end_hour(&mut self, end_hour: u8) -> bool {
+        if !(1..=24).contains(&end_hour) {
+            return false;
+        }
+        self.work_day_end_hour = end_hour;
+        if self.work_day_start_hour >= end_hour {
+            self.work_day_start_hour = end_hour - 1;
+        }
+        true
+    }
+
+    pub fn ordered_weekdays(&self, week_starts_on: Weekday) -> Vec<Weekday> {
+        let normalized = self.normalized();
+        let mut day = week_starts_on;
+        let mut result = Vec::with_capacity(7);
+        for _ in 0..7 {
+            if normalized.is_work_day(day) {
+                result.push(day);
+            }
+            day = day.succ();
+        }
+        result
+    }
+
+    pub fn work_dates_in_week(&self, week_start: NaiveDate) -> Vec<NaiveDate> {
+        let normalized = self.normalized();
+        (0..7u64)
+            .filter_map(|offset| week_start.checked_add_days(Days::new(offset)))
+            .filter(|date| normalized.is_work_day(date.weekday()))
+            .collect()
     }
 }
 
@@ -227,6 +532,15 @@ pub enum SyncCursor {
     None,
     Imap {
         folders: BTreeMap<String, ImapFolderCursor>,
+    },
+    Gmail {
+        #[serde(default)]
+        history_id: Option<String>,
+        #[serde(default)]
+        backfill_page_token: Option<String>,
+    },
+    MicrosoftGraph {
+        folder_delta_links: BTreeMap<String, String>,
     },
 }
 
@@ -257,16 +571,54 @@ pub struct Account {
     pub created_at: DateTime<Utc>,
 }
 
+impl Account {
+    /// Explicit outbound sender name, when configured and non-empty.
+    pub fn send_as_name(&self) -> Option<&str> {
+        self.settings
+            .send_as_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Recipient-visible sender name for RFC 5322 `From:` headers and iMIP `CN=` parameters.
+    ///
+    /// Returns `None` when the sender address should be formatted as a bare email address.
+    pub fn outbound_sender_name(&self) -> Option<&str> {
+        match self.settings.send_as_name.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            None => {
+                let trimmed = self.display_name.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(self.primary_email.trim()) {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+        }
+    }
+
+    /// Outbound sender mailbox combining [`Self::outbound_sender_name`] and [`Self::primary_email`].
+    pub fn outbound_email_address(&self) -> EmailAddress {
+        EmailAddress::new(self.outbound_sender_name(), &self.primary_email)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CollectionKind {
     ImapFolder,
+    GmailLabel,
 }
 
 impl CollectionKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ImapFolder => "imap_folder",
+            Self::GmailLabel => "gmail_label",
         }
     }
 }
@@ -277,6 +629,7 @@ impl FromStr for CollectionKind {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "imap_folder" => Ok(Self::ImapFolder),
+            "gmail_label" => Ok(Self::GmailLabel),
             other => Err(PimCoreError::InvalidEnumValue {
                 kind: "collection_kind",
                 value: other.to_string(),
@@ -564,6 +917,23 @@ pub struct AttachmentMeta {
     pub is_calendar_invite: bool,
     pub sha256_hex: Option<String>,
     pub local_cache_relpath: Option<String>,
+}
+
+impl AttachmentMeta {
+    pub fn is_downloaded(&self) -> bool {
+        self.local_cache_relpath.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredAttachmentMeta {
+    pub remote_part_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
+    pub is_calendar_invite: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1137,6 +1507,8 @@ pub struct HydratedPayload {
     pub raw_headers: Option<Vec<u8>>,
     pub snippet: Option<String>,
     pub internal_date: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub deferred_attachments: Vec<DeferredAttachmentMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1200,6 +1572,9 @@ pub struct MutationReceipt {
     pub moves: Vec<FolderMove>,
     /// The copies that were deleted for good.
     pub expunged: Vec<FolderUids>,
+    /// Remote message IDs deleted permanently on non-IMAP providers.
+    #[serde(default)]
+    pub deleted_remote_ids: Vec<String>,
     /// Folders that had to be created first.
     pub created_collections: Vec<RemoteCollection>,
 }

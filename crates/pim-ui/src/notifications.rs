@@ -7,7 +7,9 @@ use gpui::{App, AppContext, Context, Entity, Global, Subscription, Task};
 use pim_core::model::{DirtyEvent, EventId, Message, MessageId, ThreadId, ThreadSummary};
 
 use crate::bridge::{MailUiBackend, ThreadListQuery};
-use crate::preferences::{PreferenceStore, Preferences};
+use crate::event_reminders::EventReminders;
+use crate::notification_toast::show_notification_toast;
+use crate::preferences::{NotificationStyle, PreferenceStore, Preferences};
 use crate::reminders::{
     REMINDER_HORIZON, REMINDER_LOOKBACK, Reminder, ReminderSchedule, reminder_summary,
 };
@@ -128,6 +130,21 @@ pub(crate) enum NotificationTarget {
 }
 
 impl NotificationTarget {
+    pub(crate) fn of(notification: &DesktopNotification) -> Self {
+        match notification {
+            DesktopNotification::NewActiveMail { thread_id, .. }
+            | DesktopNotification::SnoozeEnded { thread_id, .. } => Self::Thread(*thread_id),
+            DesktopNotification::UpcomingMeeting {
+                event_id,
+                start_utc,
+                ..
+            } => Self::Event {
+                event_id: *event_id,
+                start_utc: *start_utc,
+            },
+        }
+    }
+
     fn from_tag(tag: &str) -> Option<Self> {
         let (kind, rest) = tag.split_once(':')?;
         let (id, time) = rest.split_once(':')?;
@@ -147,6 +164,8 @@ pub trait NotificationSink: Send + Sync + 'static {
     /// Asks macOS for permission, so the first notification is not lost to the question itself.
     fn request_permission(&self) {}
     fn set_dock_badge(&self, _label: Option<&str>) {}
+    /// Plays the sound of a notification that Notification Center does not show.
+    fn play_sound(&self) {}
 }
 
 pub struct NotificationHost {
@@ -165,13 +184,15 @@ impl NotificationHost {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct NotificationSettings {
     mail: bool,
     calendar: bool,
     badge: bool,
     sound: bool,
+    style: NotificationStyle,
     default_lead: Option<Duration>,
+    event_reminders: EventReminders,
 }
 
 impl NotificationSettings {
@@ -182,9 +203,11 @@ impl NotificationSettings {
             calendar: preferences.enable_calendar_notifications,
             badge: preferences.show_dock_badge,
             sound: preferences.play_notification_sound,
+            style: preferences.notification_style,
             default_lead: preferences
                 .default_reminder_mins
                 .map(|minutes| Duration::minutes(i64::from(minutes))),
+            event_reminders: preferences.event_reminders.clone(),
         }
     }
 }
@@ -248,7 +271,7 @@ impl Watcher {
     fn look(
         &mut self,
         changes: Changes,
-        settings: NotificationSettings,
+        settings: &NotificationSettings,
         now: DateTime<Utc>,
     ) -> Findings {
         let mut findings = Findings {
@@ -270,7 +293,7 @@ impl Watcher {
             .planned_at
             .is_none_or(|planned_at| now - planned_at >= REPLAN_INTERVAL);
         if changes.has_events || is_plan_old {
-            self.plan_reminders(settings.default_lead, now);
+            self.plan_reminders(settings, now);
             due.extend(self.reminders.take_due(now));
         }
         findings.reminded_at = due.iter().map(|reminder| reminder.at).max();
@@ -377,13 +400,15 @@ impl Watcher {
         })
     }
 
-    fn plan_reminders(&mut self, default_lead: Option<Duration>, now: DateTime<Utc>) {
+    fn plan_reminders(&mut self, settings: &NotificationSettings, now: DateTime<Utc>) {
         self.planned_at = Some(now);
         let occurrences = self
             .backend
             .list_occurrence_alarms(now - REMINDER_LOOKBACK, now + REMINDER_HORIZON);
         let tz = self.backend.display_timezone();
-        self.reminders.plan(occurrences, default_lead, tz, now);
+        let occurrences = settings.event_reminders.apply(occurrences);
+        self.reminders
+            .plan(occurrences, settings.default_lead, tz, now);
     }
 
     fn next_check(&self, now: DateTime<Utc>) -> std::time::Duration {
@@ -483,12 +508,12 @@ impl NotificationManager {
                     return;
                 };
                 let look = cx.background_executor().spawn(async move {
-                    let findings = watcher.look(changes, settings, Utc::now());
-                    (watcher, findings)
+                    let findings = watcher.look(changes, &settings, Utc::now());
+                    (watcher, findings, settings)
                 });
-                let (looked, findings) = look.await;
+                let (looked, findings, settings) = look.await;
                 watcher = looked;
-                let shown = this.update(cx, |this, cx| this.show(findings, settings, cx));
+                let shown = this.update(cx, |this, cx| this.show(findings, &settings, cx));
                 if shown.is_err() {
                     return;
                 }
@@ -528,7 +553,12 @@ impl NotificationManager {
         }
     }
 
-    fn show(&mut self, findings: Findings, settings: NotificationSettings, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        findings: Findings,
+        settings: &NotificationSettings,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(reminded_at) = findings.reminded_at {
             Preferences::update(cx, |preferences| {
                 preferences.last_reminder_at = preferences.last_reminder_at.max(Some(reminded_at));
@@ -543,13 +573,22 @@ impl NotificationManager {
         if !findings.has_accounts || !(settings.mail || settings.calendar) {
             return;
         }
-        if !self.asked_permission {
+        let style = settings.style;
+        if style.uses_notification_center() && !self.asked_permission {
             self.asked_permission = true;
             sink.request_permission();
         }
-        for alert in &findings.alerts {
-            if let Err(err) = sink.deliver(alert, settings.sound) {
+        if settings.sound && !style.uses_notification_center() && !findings.alerts.is_empty() {
+            sink.play_sound();
+        }
+        for alert in findings.alerts {
+            if style.uses_notification_center()
+                && let Err(err) = sink.deliver(&alert, settings.sound)
+            {
                 tracing::warn!(error = %err, "could not deliver a notification");
+            }
+            if style.shows_toast() {
+                show_notification_toast(alert, cx);
             }
         }
     }

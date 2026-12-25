@@ -1,0 +1,22 @@
+schema = 1
+id = "API-092"
+type = "interface"
+title = "Gmail REST API v1 Client, HTTP Transport & AccountSyncDriver"
+description = "Shared GoogleHttpClient with single-flight 401 token refresh and 429/5xx Retry-After backoff plus GmailApiClient and GmailApiDriver implementing AccountSyncDriver in crates/pim-connector/src/google_api/."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-connector/src/lib.rs",
+  "crates/pim-connector/src/driver.rs",
+  "crates/pim-connector/src/store_adapter.rs",
+  "crates/pim-connector/src/google_api/mod.rs",
+  "crates/pim-connector/src/google_api/http.rs",
+  "crates/pim-connector/src/google_api/gmail.rs",
+]
+
+[[relations]]
+to = "REQ-092"
+type = "implements"

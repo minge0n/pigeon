@@ -28,6 +28,7 @@ pub mod switch;
 pub mod table;
 pub mod tabs;
 pub mod text;
+pub mod toggle_chip;
 pub mod toolbar;
 pub mod tooltip;
 
@@ -61,5 +62,6 @@ pub use switch::Switch;
 pub use table::{Table, TableCell, TableHead, TableRow, TableWrap};
 pub use tabs::{Tab, TabList, TabPanel, Tabs};
 pub use text::Truncate;
+pub use toggle_chip::ToggleChip;
 pub use toolbar::{MAX_PRIMARY_TOOLBAR_SLOTS, Toolbar};
 pub use tooltip::{NoonTooltipOverlay, Tooltip, TooltipPayload, TooltipState, tooltip_view};

@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-141"
+type = "requirement"
+title = "Alpha-Only Settings Developer Tab"
+description = "On alpha builds or the Alpha update channel, Settings has a Developer tab with live push transport, storage and two-tier sync numbers, cache maintenance and a confirmed reset of all local app data."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-036)"
+
+[[relations]]
+to = "ACT-141"
+type = "has_criterion"

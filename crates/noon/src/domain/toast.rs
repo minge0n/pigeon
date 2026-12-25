@@ -1,6 +1,6 @@
 use gpui::{
-    App, ClickEvent, ElementId, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
-    Styled, Window, deferred, div, px, relative,
+    App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce,
+    SharedString, Styled, Window, deferred, div, px, relative,
 };
 
 use crate::components::button::{Button, ButtonSize, IconButton};
@@ -11,6 +11,8 @@ use crate::utils::motion::{MotionDuration, MotionExt, TOAST_RISE_PX};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
+/// The room between toasts and the edges of their window.
+const TOAST_INSET_PX: f32 = 16.0;
 pub const MAX_VISIBLE_TOASTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -217,6 +219,7 @@ impl RenderOnce for Toast {
     }
 }
 
+/// Toasts in the bottom right corner of a window, the newest at the bottom.
 #[derive(IntoElement)]
 pub struct ToastStack {
     toasts: Vec<Toast>,
@@ -261,9 +264,11 @@ impl ToastStack {
 
 impl RenderOnce for ToastStack {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let bottom = self
-            .bottom_offset
-            .unwrap_or_else(|| if self.dock_active { px(84.0) } else { px(24.0) });
+        let bottom = self.bottom_offset.unwrap_or(px(if self.dock_active {
+            84.0
+        } else {
+            TOAST_INSET_PX
+        }));
         let keep_from = self.toasts.len().saturating_sub(MAX_VISIBLE_TOASTS);
         let visible = self.toasts.into_iter().skip(keep_from);
 
@@ -273,13 +278,14 @@ impl RenderOnce for ToastStack {
             .right_0()
             .bottom(bottom)
             .flex()
-            .justify_center()
-            .px(px(16.0))
+            .justify_end()
+            .px(px(TOAST_INSET_PX))
             .child(
                 div()
+                    .debug_selector(|| "toast-stack".to_string())
                     .flex()
                     .flex_col()
-                    .items_center()
+                    .items_end()
                     .gap(px(8.0))
                     .w(px(self.width_px))
                     .max_w_full()

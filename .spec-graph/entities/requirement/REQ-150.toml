@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-150"
+type = "requirement"
+title = "Bottom-Right Notification Toasts"
+description = "New mail, snoozed mail that returns and event reminders show as a card in the bottom-right corner of the screen, in Notification Center, or in both. Messages inside a window sit in its bottom-right corner."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-036)"
+
+[[relations]]
+to = "ACT-150"
+type = "has_criterion"

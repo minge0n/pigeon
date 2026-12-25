@@ -1,7 +1,10 @@
+mod support;
+
 use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use pim_core::model::EmailAddress;
+use pim_ui::composer::Composer;
 use pim_ui::{InMemoryDemoBackend, LaunchOptions, PigeonWorkspace, WorkspaceMode};
 
 struct Harness<'a> {
@@ -26,31 +29,33 @@ fn open_demo(cx: &mut TestAppContext) -> Harness<'_> {
 }
 
 impl Harness<'_> {
+    fn front(&mut self) -> VisualTestContext {
+        support::front(self.cx)
+    }
+
+    fn composer(&mut self) -> Entity<Composer> {
+        support::composer(self.cx).expect("composer open")
+    }
+
     fn is_composing(&mut self) -> bool {
-        self.workspace
-            .read_with(self.cx, |ws, _| ws.composer().is_some())
+        support::composer(self.cx).is_some()
     }
 
     fn body(&mut self) -> String {
-        self.workspace.read_with(self.cx, |ws, cx| {
-            ws.composer().expect("composer open").read(cx).body_text(cx)
-        })
+        self.composer()
+            .read_with(self.cx, |composer, cx| composer.body_text(cx))
     }
 
     fn recipients(&mut self) -> Vec<EmailAddress> {
-        self.workspace.read_with(self.cx, |ws, cx| {
-            ws.composer()
-                .expect("composer open")
-                .read(cx)
-                .recipients(cx)
-        })
+        self.composer()
+            .read_with(self.cx, |composer, cx| composer.recipients(cx))
     }
 
     fn assert_navigation_keys_work(&mut self) {
         let before = self
             .workspace
             .read_with(self.cx, |ws, _| ws.selected_thread_id());
-        self.cx.simulate_keystrokes("j");
+        self.front().simulate_keystrokes("j");
         let after = self
             .workspace
             .read_with(self.cx, |ws, _| ws.selected_thread_id());
@@ -65,15 +70,15 @@ async fn new_message_types_shortcut_letters_and_escape_saves_a_draft(cx: &mut Te
         .workspace
         .read_with(app.cx, |ws, _| ws.selected_thread_id());
 
-    app.cx.simulate_keystrokes("c");
+    app.front().simulate_keystrokes("c");
     assert!(app.is_composing());
-    app.cx.simulate_input("sync@example.com,");
-    app.cx.simulate_keystrokes("tab");
-    app.cx.simulate_input("Subject e d j k");
-    app.cx.simulate_keystrokes("tab");
-    app.cx.simulate_keystrokes("e d j k # 1");
-    app.cx.simulate_keystrokes("enter");
-    app.cx.simulate_input("안녕하세요");
+    app.front().simulate_input("sync@example.com,");
+    app.front().simulate_keystrokes("tab");
+    app.front().simulate_input("Subject e d j k");
+    app.front().simulate_keystrokes("tab");
+    app.front().simulate_keystrokes("e d j k # 1");
+    app.front().simulate_keystrokes("enter");
+    app.front().simulate_input("안녕하세요");
 
     assert_eq!(app.body(), "edjk#1\n안녕하세요");
     assert_eq!(app.recipients()[0].email, "sync@example.com");
@@ -82,7 +87,7 @@ async fn new_message_types_shortcut_letters_and_escape_saves_a_draft(cx: &mut Te
         assert_eq!(ws.mode(), WorkspaceMode::Mail);
     });
 
-    app.cx.simulate_keystrokes("escape");
+    app.front().simulate_keystrokes("escape");
     assert!(!app.is_composing());
     assert!(
         app.workspace
@@ -96,11 +101,11 @@ async fn new_message_types_shortcut_letters_and_escape_saves_a_draft(cx: &mut Te
 #[gpui::test]
 async fn untouched_reply_closes_without_a_draft_and_restores_focus(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.cx.simulate_keystrokes("r");
+    app.front().simulate_keystrokes("r");
     assert!(app.is_composing());
     assert!(!app.recipients().is_empty(), "reply fills in the sender");
 
-    app.cx.simulate_keystrokes("escape");
+    app.front().simulate_keystrokes("escape");
     assert!(!app.is_composing());
     assert!(
         app.workspace
@@ -111,46 +116,41 @@ async fn untouched_reply_closes_without_a_draft_and_restores_focus(cx: &mut Test
 }
 
 #[gpui::test]
-async fn docked_reply_leaves_calendar_shortcuts_working(cx: &mut TestAppContext) {
+async fn a_reply_leaves_the_shortcuts_of_the_main_window_working(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.cx.simulate_keystrokes("r");
-    app.cx.simulate_input("draft");
+    app.front().simulate_keystrokes("r");
+    app.front().simulate_input("draft");
     app.cx.simulate_keystrokes("cmd-2");
-    let anchor = app
-        .workspace
-        .read_with(app.cx, |ws, _| ws.calendar().anchor);
+    let anchor = |app: &mut Harness| {
+        let workspace = app.workspace.clone();
+        workspace.read_with(app.cx, |ws, _| ws.calendar().anchor)
+    };
+    let before = anchor(&mut app);
     app.cx.simulate_keystrokes("]");
-    assert_ne!(
-        app.workspace
-            .read_with(app.cx, |ws, _| ws.calendar().anchor),
-        anchor,
-        "the hidden reply must not hold focus in Calendar"
-    );
-
-    app.cx.simulate_keystrokes("cmd-1");
-    app.cx.simulate_input("!");
-    assert_eq!(app.body(), "draft!", "the reply is still there in Mail");
+    assert_ne!(anchor(&mut app), before);
+    app.front().simulate_input("!");
+    assert_eq!(app.body(), "draft!", "the reply is still there");
 }
 
 #[gpui::test]
 async fn cmd_enter_queues_the_send_and_undo_reopens_the_message(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.cx.simulate_keystrokes("cmd-n cmd-enter");
+    app.front().simulate_keystrokes("cmd-n cmd-enter");
     assert!(
         app.is_composing(),
         "a message without recipients stays open"
     );
 
-    app.cx.simulate_input("minji@example.com");
-    app.cx.simulate_keystrokes("tab tab");
-    app.cx.simulate_input("Lunch?");
-    app.cx.simulate_keystrokes("cmd-enter");
+    app.front().simulate_input("minji@example.com");
+    app.front().simulate_keystrokes("tab tab");
+    app.front().simulate_input("Lunch?");
+    app.front().simulate_keystrokes("cmd-enter");
     assert!(!app.is_composing());
     assert!(pim_ui::MailUiBackend::has_pending_hold_sends(
         app.backend.as_ref()
     ));
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.front().simulate_keystrokes("cmd-z");
     assert!(!pim_ui::MailUiBackend::has_pending_hold_sends(
         app.backend.as_ref()
     ));

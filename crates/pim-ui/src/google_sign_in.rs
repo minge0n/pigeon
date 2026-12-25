@@ -220,11 +220,13 @@ impl AccountSetup {
     }
 
     pub(crate) fn browser_fields(&self) -> Vec<AccountField> {
-        let name = (self.google.goal == GoogleGoal::Reconnect).then_some(AccountField::DisplayName);
+        let names = [AccountField::DisplayName, AccountField::SendAsName]
+            .into_iter()
+            .filter(|_| self.google.goal == GoogleGoal::Reconnect);
         let client = AccountField::GOOGLE_CLIENT
             .into_iter()
             .filter(|_| self.google.shows_client);
-        name.into_iter().chain(client).collect()
+        names.chain(client).collect()
     }
 
     /// Whether Google can only be reached with an OAuth client that the user brings.
@@ -458,11 +460,7 @@ impl AccountSetup {
                     )
             }
             GoogleGoal::Reconnect => choices
-                .child(
-                    Field::new()
-                        .label(Label::new("Display name"))
-                        .control(self.input(AccountField::DisplayName).clone()),
-                )
+                .children(self.render_name_fields())
                 .child(choice(
                     "reconnect-google",
                     sign_in("reconnect-google", "Reconnect Google…"),

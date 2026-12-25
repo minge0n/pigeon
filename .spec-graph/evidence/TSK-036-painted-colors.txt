@@ -1,0 +1,3 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.21s
+     Running tests/painted_colors.rs (target/debug/build/pim-ui/dbb80558f7286065/out/painted_colors-dbb80558f7286065)
+painted colors verified in all three themes

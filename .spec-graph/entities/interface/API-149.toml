@@ -1,0 +1,21 @@
+schema = 1
+id = "API-149"
+type = "interface"
+title = "Background QA Never Shows or Focuses a Window"
+description = "One function builds the options of every window, and one guards reveal_path."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-ui/src/windows.rs",
+  "crates/pim-ui/src/alert_window.rs",
+  "crates/pim-ui/src/env_file.rs",
+  "crates/gpui-mail/src/main.rs",
+  "scripts/capture-window-screenshot.sh",
+]
+
+[[relations]]
+to = "REQ-149"
+type = "implements"

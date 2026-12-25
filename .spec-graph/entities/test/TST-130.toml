@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-130"
+type = "test"
+title = "Gmail API Live IMAP IDLE Push Wake-Up & Silent REST Fallback Tests"
+description = "End-to-end AccountCoordinator tests driving GmailApiDriver against local mock TLS IMAP IDLE and mock Gmail REST servers, verifying sub-500ms history.list ingestion on * EXISTS and silent REST polling fallback with zero SyncState::Error/AuthRequired on XOAUTH2 rejection or TCP refusal."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test idle_push_fallback_tests gmail"
+paths = [
+  "crates/pim-connector/tests/idle_push_fallback_tests.rs",
+]
+
+[[relations]]
+to = "ACT-130"
+type = "verifies"
+
+[[relations]]
+to = "API-130"
+type = "verifies"

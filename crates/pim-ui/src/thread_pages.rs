@@ -6,7 +6,7 @@ use pim_core::model::{InboxFilterMode, ThreadId, ThreadSummary};
 use pim_store::{ThreadListPage, ThreadPageCursor};
 
 use crate::bridge::{MailUiBackend, MailboxScope, ThreadListQuery};
-use crate::thread_list::{CompletingThread, MailFolder};
+use crate::thread_list::MailFolder;
 use crate::workspace::PigeonWorkspace;
 
 /// How close to the last loaded row scrolling gets before the next page is read.
@@ -125,6 +125,10 @@ impl PigeonWorkspace {
     /// Reads the list again. Its first page is ready on return, except for a search, which has to
     /// look through all mail. Rows of later pages stay and are checked in the background.
     pub(crate) fn reload_threads(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread_id) = self.viewed_thread {
+            self.reload_viewed_thread(thread_id, cx);
+            return;
+        }
         let listing = self.mail.listing();
         if !listing.is_search() {
             let page = self.backend.list_threads_page(&listing.query, None);
@@ -153,14 +157,11 @@ impl PigeonWorkspace {
             .filter(|thread| listing.shows(thread))
             .collect();
         let first_page_ids: HashSet<ThreadId> = threads.iter().map(|thread| thread.id).collect();
-        let completing = &self.mail.completing;
         let older: Vec<ThreadSummary> = match &next_cursor {
             Some(cursor) if is_same_list => std::mem::take(&mut self.mail.threads)
                 .into_iter()
                 .filter(|thread| {
-                    !first_page_ids.contains(&thread.id)
-                        && !completing.contains_key(&thread.id)
-                        && listing.is_after(thread, cursor)
+                    !first_page_ids.contains(&thread.id) && listing.is_after(thread, cursor)
                 })
                 .collect(),
             _ => Vec::new(),
@@ -172,8 +173,10 @@ impl PigeonWorkspace {
         pages.loading = None;
         pages.next_cursor = next_cursor;
         if !is_same_list {
+            self.mail.resting_at = None;
             pages.revealing = None;
             pages.asked_for_older_at = None;
+            self.mail.exits.clear();
         }
         pages.listing = listing;
         let goal = match pages.revealing {
@@ -189,21 +192,13 @@ impl PigeonWorkspace {
         }
     }
 
-    /// Lists `threads`, with the rows that still dissolve in their old places. An account whose
-    /// mail was disconnected leaves its messages on this Mac, and they are not listed.
+    /// Lists `threads`. An account whose mail was disconnected leaves its messages on this Mac, and
+    /// they are not listed.
     fn show_threads(&mut self, mut threads: Vec<ThreadSummary>) {
         threads.retain(|thread| {
             let mut accounts = self.mail_accounts.iter();
             accounts.any(|account| account.id == thread.account_id)
         });
-        let mut completing: Vec<&CompletingThread> = self.mail.completing.values().collect();
-        completing.sort_by_key(|entry| entry.index);
-        for entry in completing {
-            if threads.iter().all(|thread| thread.id != entry.summary.id) {
-                let index = entry.index.min(threads.len());
-                threads.insert(index, entry.summary.clone());
-            }
-        }
         self.mail.threads = threads;
         self.mail.selection.retain_listed(&self.mail.threads);
 
@@ -211,14 +206,12 @@ impl PigeonWorkspace {
             self.mail.pages.revealing == Some(id)
                 || self.mail.threads.iter().any(|thread| thread.id == id)
         });
-        if !is_kept {
-            let first = self
-                .mail
-                .threads
-                .iter()
-                .find(|thread| !self.mail.completing.contains_key(&thread.id))
-                .map(|thread| thread.id);
-            self.mail.selected = first;
+        if is_kept {
+            self.mail.resting_at = None;
+        } else if self.mail.resting_at.is_some() {
+            self.mail.selected = None;
+        } else {
+            self.mail.selected = self.mail.threads.first().map(|thread| thread.id);
         }
     }
 
@@ -231,7 +224,6 @@ impl PigeonWorkspace {
             .mail
             .threads
             .iter()
-            .filter(|thread| !self.mail.completing.contains_key(&thread.id))
             .take(kept_rows)
             .map(|thread| thread.id)
             .collect();
@@ -312,14 +304,7 @@ impl PigeonWorkspace {
             self.read_from(rows, Goal::Thread(thread_id), cx);
         }
         self.reload_detail(cx);
-        let is_unread = self
-            .mail
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail.summary.unread_count > 0);
-        if is_unread && self.backend.set_thread_unread(thread_id, false).is_ok() {
-            self.reload_threads(cx);
-        }
+        self.note_reading(cx);
         self.scroll_to_selected();
         cx.notify();
     }

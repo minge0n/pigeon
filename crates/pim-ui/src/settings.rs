@@ -6,45 +6,72 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use noon::{
-    FontTokens, FontWeight, Kbd, MotionDuration, MotionExt, NoonAppExt, Radius, SETTLE_RISE_PX,
-    Segment, SegmentedControl, SegmentedSize, SettingRow, Switch, ThemePreference, TypeScale,
+    DarkStyle, FontTokens, FontWeight, Kbd, MotionDuration, MotionExt, NoonAppExt, Radius,
+    SETTLE_RISE_PX, Segment, SegmentedControl, SegmentedSize, SettingRow, Switch, ThemePreference,
+    TypeScale,
 };
 use pim_core::model::{Account, AccountId, Collection, InboxFilterMode, SyncState};
 
+use crate::account_identity::IdentityForm;
 use crate::account_settings::{
-    AccountForm, AccountQuestion, AccountSignIn, SYNC_AGE_REFRESH_INTERVAL, SignatureEditor,
+    AccountForm, AccountQuestion, AccountSignIn, SYNC_AGE_REFRESH_INTERVAL,
 };
 use crate::actions::{
     AddAccount, CTX_SETTINGS, CloseWindow, Dismiss, NextControl, NextSettingsTab, OpenSettings,
     PrevControl, PrevSettingsTab, SyncNow, ToggleTheme,
 };
 use crate::bridge::{AccountSyncDetails, MailUiBackend};
+use crate::calendar_settings::CalendarField;
 use crate::chrome::{toolbar, toolbar_group};
+use crate::developer_settings::DeveloperPanel;
 use crate::env_file::PigeonEnv;
 use crate::lifecycle::follow_activation;
-use crate::preferences::{
-    DEFAULT_REMINDER_CHOICES_MINS, PreferenceStore, Preferences, UNDO_SEND_DELAYS_SECS,
-};
+use crate::mail_settings::SenderField;
+use crate::preferences::{NotificationClick, NotificationStyle, PreferenceStore, Preferences};
+use crate::privacy_settings::TrustedSenders;
+use crate::signature_settings::SignatureManager;
+use crate::signatures;
 use crate::theme::toggle_appearance;
 use crate::thread_list::{ThreadListDensity, inbox_filter_label};
 use crate::updater_ui::render_software_update_section;
+use crate::work_schedule_settings::WorkHourFields;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
     General,
+    Mail,
+    Calendar,
+    Privacy,
     Accounts,
+    Signatures,
     Shortcuts,
+    /// Only for alpha testers.
+    Developer,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 3] = [Self::General, Self::Accounts, Self::Shortcuts];
+    const ALL: [Self; 8] = [
+        Self::General,
+        Self::Mail,
+        Self::Calendar,
+        Self::Privacy,
+        Self::Accounts,
+        Self::Signatures,
+        Self::Shortcuts,
+        Self::Developer,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Mail => "Mail",
+            Self::Calendar => "Calendar",
+            Self::Privacy => "Privacy & Security",
             Self::Accounts => "Accounts",
+            Self::Signatures => "Signatures",
             Self::Shortcuts => "Shortcuts",
+            Self::Developer => "Developer",
         }
     }
 }
@@ -68,6 +95,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
                 ("Compact or ultra-dense list", &["⇧⌘L"]),
                 ("Light or dark appearance", &["⇧⌘T"]),
                 ("Sync all accounts", &["⌘R"]),
+                ("Open in new window", &["⌘O"]),
                 ("Settings", &["⌘,"]),
             ],
         ),
@@ -78,6 +106,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
                 ("Today", &["T"]),
                 ("Previous or next", &["[", "]"]),
                 ("Day to month view", &["1", "2", "3", "4"]),
+                ("Edit selected event", &["↵"]),
                 ("Drag in 5-minute steps", &["⌥ drag"]),
                 ("Cancel a drag", &["esc"]),
             ],
@@ -144,7 +173,13 @@ pub struct SettingsWindow {
     pub(crate) sync_details: HashMap<AccountId, AccountSyncDetails>,
     pub(crate) collections: Vec<Collection>,
     pub(crate) sign_ins: HashMap<AccountId, AccountSignIn>,
-    pub(crate) signatures: HashMap<AccountId, SignatureEditor>,
+    pub(crate) identities: HashMap<AccountId, IdentityForm>,
+    pub(crate) signatures: SignatureManager,
+    pub(crate) work_hours: WorkHourFields,
+    pub(crate) sender: SenderField,
+    pub(crate) new_event_calendar: CalendarField,
+    pub(crate) trusted_senders: TrustedSenders,
+    pub(crate) developer: DeveloperPanel,
     pub(crate) confirming: Option<(AccountId, AccountQuestion)>,
     pub(crate) error: Option<SharedString>,
     _preferences: Subscription,
@@ -158,6 +193,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        signatures::prepare(backend.as_ref(), cx);
         let dirty = backend.subscribe_dirty();
         follow_activation(window, cx);
         let watch_changes = cx.spawn_in(window, async move |this, cx| {
@@ -189,13 +225,26 @@ impl SettingsWindow {
             sync_details: HashMap::new(),
             collections: Vec::new(),
             sign_ins: HashMap::new(),
-            signatures: HashMap::new(),
+            identities: HashMap::new(),
+            signatures: SignatureManager::default(),
+            work_hours: WorkHourFields::new(window, cx),
+            sender: SenderField::new(window, cx),
+            new_event_calendar: CalendarField::new(window, cx),
+            trusted_senders: TrustedSenders::new(window, cx),
+            developer: DeveloperPanel::new(cx),
             confirming: None,
             error: None,
-            _preferences: cx.observe_global::<PreferenceStore>(|_, cx| cx.notify()),
+            _preferences: cx.observe_global_in::<PreferenceStore>(window, |this, window, cx| {
+                this.work_hours.refresh(cx);
+                this.refresh_sender_field(cx);
+                this.refresh_calendar_field(cx);
+                this.leave_hidden_tab(window, cx);
+                cx.notify();
+            }),
             _tasks: [watch_changes, watch_clock],
         };
         settings.reload(window, cx);
+        settings.refresh_diagnostics(window, cx);
         settings.focus_tab(window, cx);
         settings
     }
@@ -212,8 +261,20 @@ impl SettingsWindow {
         self.tab = tab;
         self.form = None;
         self.confirming = None;
+        if tab == SettingsTab::Developer {
+            self.refresh_diagnostics(window, cx);
+        }
         self.focus_tab(window, cx);
         cx.notify();
+    }
+
+    /// The tabs of this build, in order.
+    pub fn tabs(&self, cx: &App) -> Vec<SettingsTab> {
+        let shows_developer = self.shows_developer_tab(cx);
+        SettingsTab::ALL
+            .into_iter()
+            .filter(|tab| *tab != SettingsTab::Developer || shows_developer)
+            .collect()
     }
 
     fn focus_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -223,21 +284,30 @@ impl SettingsWindow {
         }
     }
 
-    fn step_tab(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let tabs = SettingsTab::ALL;
+    fn step_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.tabs(cx);
         let current = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
-        self.select_tab(tabs[(current + step) % tabs.len()], window, cx);
+        let next = (current as isize + step).rem_euclid(tabs.len() as isize) as usize;
+        self.select_tab(tabs[next], window, cx);
     }
 
     pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.accounts = self.backend.accounts();
         self.sync_states = self.backend.sync_states();
         self.collections = self.backend.collections(None);
-        self.refresh_account_cards(window, cx);
+        self.refresh_account_cards();
+        self.refresh_identities(window, cx);
+        self.refresh_signatures(window, cx);
+        self.refresh_sender_field(cx);
+        self.refresh_calendar_field(cx);
+        self.refresh_trusted_senders();
+        if self.tab == SettingsTab::Developer {
+            self.refresh_diagnostics(window, cx);
+        }
         cx.notify();
     }
 
-    fn render_section(
+    pub(crate) fn render_section(
         &self,
         title: &'static str,
         content: impl IntoElement,
@@ -258,7 +328,7 @@ impl SettingsWindow {
             .child(content.into_any_element())
     }
 
-    fn render_card(&self, rows: Vec<AnyElement>, cx: &App) -> gpui::Div {
+    pub(crate) fn render_card(&self, rows: Vec<AnyElement>, cx: &App) -> gpui::Div {
         div()
             .px(px(16.0))
             .rounded(px(Radius::LG))
@@ -269,101 +339,76 @@ impl SettingsWindow {
 
     fn render_general(&self, cx: &mut Context<Self>) -> AnyElement {
         let preferences = Preferences::get(cx);
-        let appearance = SegmentedControl::new("setting-appearance")
-            .size(SegmentedSize::Sm)
-            .tab_stop(true)
-            .segments(
-                [
-                    ("System", ThemePreference::System),
-                    ("Light", ThemePreference::Light),
-                    ("Dark", ThemePreference::Dark),
-                ]
-                .map(|(label, choice)| {
-                    Segment::new(SharedString::from(format!("appearance-{label}")), label)
-                        .active(preferences.appearance == choice)
-                        .on_click(move |_, _, cx| {
-                            Preferences::update(cx, |preferences| preferences.appearance = choice)
-                        })
-                }),
-            );
-        let density = SegmentedControl::new("setting-density")
-            .size(SegmentedSize::Sm)
-            .tab_stop(true)
-            .segments(
-                [
-                    ("Compact", ThreadListDensity::Compact),
-                    ("Ultra-Dense", ThreadListDensity::UltraDense),
-                ]
-                .map(|(label, choice)| {
-                    Segment::new(SharedString::from(format!("density-{label}")), label)
-                        .active(preferences.density == choice)
-                        .on_click(move |_, _, cx| {
-                            Preferences::update(cx, |preferences| preferences.density = choice)
-                        })
-                }),
-            );
-        let filter = SegmentedControl::new("setting-filter")
-            .size(SegmentedSize::Sm)
-            .tab_stop(true)
-            .segments(
-                [
-                    InboxFilterMode::ActiveOnly,
-                    InboxFilterMode::DoneOnly,
-                    InboxFilterMode::ActiveAndDoneInline,
-                    InboxFilterMode::All,
-                ]
-                .map(|choice| {
-                    let label = inbox_filter_label(choice);
-                    Segment::new(SharedString::from(format!("filter-{label}")), label)
-                        .active(preferences.inbox_filter == choice)
-                        .on_click(move |_, _, cx| {
-                            Preferences::update(cx, |preferences| preferences.inbox_filter = choice)
-                        })
-                }),
-            );
+        let appearance = choice_control(
+            "appearance",
+            [
+                (ThemePreference::System, "System"),
+                (ThemePreference::Light, "Light"),
+                (ThemePreference::Dark, "Dark"),
+                (ThemePreference::TrueBlack, "True Black"),
+            ],
+            preferences.appearance,
+            Preferences::choose_appearance,
+        );
+        let density = choice_control(
+            "density",
+            [
+                (ThreadListDensity::Compact, "Compact"),
+                (ThreadListDensity::UltraDense, "Ultra-Dense"),
+            ],
+            preferences.density,
+            |preferences, density| preferences.density = density,
+        );
+        let filter = choice_control(
+            "filter",
+            [
+                InboxFilterMode::ActiveOnly,
+                InboxFilterMode::DoneOnly,
+                InboxFilterMode::ActiveAndDoneInline,
+                InboxFilterMode::All,
+            ]
+            .map(|filter| (filter, inbox_filter_label(filter))),
+            preferences.inbox_filter,
+            |preferences, filter| preferences.inbox_filter = filter,
+        );
+        let dark_style = (preferences.appearance == ThemePreference::System).then(|| {
+            div()
+                .debug_selector(|| "dark-style-row".to_string())
+                .child(
+                    SettingRow::new("Dark style")
+                        .description("Used while macOS is dark.")
+                        .control(choice_control(
+                            "dark-style",
+                            [
+                                (DarkStyle::Dark, "Dark"),
+                                (DarkStyle::TrueBlack, "True Black"),
+                            ],
+                            preferences.dark_style,
+                            |preferences, style| preferences.dark_style = style,
+                        ))
+                        .hairline_top(true),
+                )
+                .into_any_element()
+        });
 
-        let display = self.render_card(
-            vec![
-                SettingRow::new("Appearance")
-                    .control(appearance)
-                    .into_any_element(),
-                SettingRow::new("Thread list")
-                    .control(density)
-                    .hairline_top(true)
-                    .into_any_element(),
-                SettingRow::new("Inbox opens on")
-                    .control(filter)
-                    .hairline_top(true)
-                    .into_any_element(),
-            ],
-            cx,
-        );
+        let mut display = vec![
+            SettingRow::new("Appearance")
+                .control(appearance)
+                .into_any_element(),
+        ];
+        display.extend(dark_style);
+        display.extend([
+            SettingRow::new("Thread list")
+                .control(density)
+                .hairline_top(true)
+                .into_any_element(),
+            SettingRow::new("Inbox opens on")
+                .control(filter)
+                .hairline_top(true)
+                .into_any_element(),
+        ]);
+        let display = self.render_card(display, cx);
         let notifications = self.render_card(notification_rows(&preferences), cx);
-        let undo_send = SegmentedControl::new("setting-undo-send")
-            .size(SegmentedSize::Sm)
-            .tab_stop(true)
-            .segments(UNDO_SEND_DELAYS_SECS.map(|seconds| {
-                let label = match seconds {
-                    0 => "Off".to_string(),
-                    seconds => format!("{seconds}s"),
-                };
-                Segment::new(SharedString::from(format!("undo-send-{seconds}")), label)
-                    .active(preferences.undo_send_delay_secs == seconds)
-                    .on_click(move |_, _, cx| {
-                        Preferences::update(cx, |preferences| {
-                            preferences.undo_send_delay_secs = seconds
-                        })
-                    })
-            }));
-        let sending = self.render_card(
-            vec![
-                SettingRow::new("Undo Send")
-                    .description("How long you can take back a sent message.")
-                    .control(undo_send)
-                    .into_any_element(),
-            ],
-            cx,
-        );
         div()
             .flex()
             .flex_col()
@@ -371,7 +416,6 @@ impl SettingsWindow {
             .children(render_software_update_section(cx))
             .child(self.render_section("Display", display, cx))
             .child(self.render_section("Notifications", notifications, cx))
-            .child(self.render_section("Sending", sending, cx))
             .child(self.render_section("Storage", self.render_storage(cx), cx))
             .into_any_element()
     }
@@ -465,16 +509,35 @@ impl SettingsWindow {
     }
 }
 
-fn reminder_label(minutes: Option<u16>) -> String {
-    match minutes {
-        None => "None".to_string(),
-        Some(0) => "At time of event".to_string(),
-        Some(60) => "1h".to_string(),
-        Some(minutes) => format!("{minutes}m"),
-    }
+/// One choice out of a few, which is saved as soon as it is made.
+pub(crate) fn choice_control<T, L, const N: usize>(
+    id: &'static str,
+    choices: [(T, L); N],
+    current: T,
+    set: fn(&mut Preferences, T),
+) -> SegmentedControl
+where
+    T: Copy + PartialEq + 'static,
+    L: Into<SharedString>,
+{
+    SegmentedControl::new(id)
+        .size(SegmentedSize::Sm)
+        .tab_stop(true)
+        .segments(choices.map(|(choice, label)| {
+            let label: SharedString = label.into();
+            Segment::new(SharedString::from(format!("{id}-{label}")), label)
+                .active(current == choice)
+                .on_click(move |_, _, cx| {
+                    Preferences::update(cx, |preferences| set(preferences, choice))
+                })
+        }))
 }
 
-fn setting_switch(id: &'static str, is_on: bool, set: fn(&mut Preferences, bool)) -> gpui::Div {
+pub(crate) fn setting_switch(
+    id: &'static str,
+    is_on: bool,
+    set: fn(&mut Preferences, bool),
+) -> gpui::Div {
     div().debug_selector(move || id.to_string()).child(
         Switch::new(id)
             .checked(is_on)
@@ -487,20 +550,6 @@ fn setting_switch(id: &'static str, is_on: bool, set: fn(&mut Preferences, bool)
 
 fn notification_rows(preferences: &Preferences) -> Vec<AnyElement> {
     let has_reminders = preferences.enable_calendar_notifications;
-    let default_reminder = SegmentedControl::new("setting-default-reminder")
-        .size(SegmentedSize::Sm)
-        .tab_stop(true)
-        .segments(DEFAULT_REMINDER_CHOICES_MINS.map(|minutes| {
-            let label = reminder_label(minutes);
-            Segment::new(SharedString::from(format!("reminder-{label}")), label)
-                .active(preferences.default_reminder_mins == minutes)
-                .disabled(!has_reminders)
-                .on_click(move |_, _, cx| {
-                    Preferences::update(cx, |preferences| {
-                        preferences.default_reminder_mins = minutes
-                    })
-                })
-        }));
     let is_quiet = !has_reminders && !preferences.enable_mail_notifications;
     let sound = Switch::new("setting-notification-sound")
         .checked(preferences.play_notification_sound)
@@ -529,9 +578,30 @@ fn notification_rows(preferences: &Preferences) -> Vec<AnyElement> {
             ))
             .hairline_top(true)
             .into_any_element(),
-        SettingRow::new("Default Reminder")
-            .description("For events without an alarm.")
-            .control(default_reminder)
+        SettingRow::new("Notification style")
+            .description("macOS shows its own banners in the top right corner.")
+            .control(choice_control(
+                "notification-style",
+                [
+                    (NotificationStyle::Toast, "Bottom-right toast"),
+                    (NotificationStyle::NotificationCenter, "Notification Center"),
+                    (NotificationStyle::Both, "Both"),
+                ],
+                preferences.notification_style,
+                |preferences, style| preferences.notification_style = style,
+            ))
+            .hairline_top(true)
+            .into_any_element(),
+        SettingRow::new("Click a notification to")
+            .control(choice_control(
+                "notification-click",
+                [
+                    (NotificationClick::ViewerWindow, "Open in new window"),
+                    (NotificationClick::MainWindow, "Open in main window"),
+                ],
+                preferences.notification_click,
+                |preferences, click| preferences.notification_click = click,
+            ))
             .hairline_top(true)
             .into_any_element(),
         SettingRow::new("Notification Sound")
@@ -567,8 +637,10 @@ impl Render for SettingsWindow {
             });
         }
         let current = self.tab;
-        let tabs =
-            SettingsTab::ALL.map(|tab| {
+        let tabs: Vec<Segment> = self
+            .tabs(cx)
+            .into_iter()
+            .map(|tab| {
                 Segment::new(
                     SharedString::from(format!("tab-{}", tab.label())),
                     tab.label(),
@@ -577,12 +649,19 @@ impl Render for SettingsWindow {
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.select_tab(tab, window, cx)
                 }))
-            });
+            })
+            .collect();
         let content = match current {
             SettingsTab::General => self.render_general(cx),
-            SettingsTab::Accounts => self.render_accounts(window, cx),
+            SettingsTab::Mail => self.render_mail(cx),
+            SettingsTab::Calendar => self.render_calendar(cx),
+            SettingsTab::Privacy => self.render_privacy(cx),
+            SettingsTab::Accounts => self.render_accounts(cx),
+            SettingsTab::Signatures => self.render_signatures(window, cx),
             SettingsTab::Shortcuts => self.render_shortcuts(cx),
+            SettingsTab::Developer => self.render_developer(cx),
         };
+        let reset_question = self.render_reset_question(cx);
 
         div()
             .id("settings-root")
@@ -594,7 +673,11 @@ impl Render for SettingsWindow {
             .bg(colors.bg)
             .text_color(colors.text_1)
             .text_size(px(TypeScale::SM))
-            .on_action(cx.listener(|_, _: &Dismiss, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if !this.cancel_reset(window, cx) {
+                    window.remove_window();
+                }
+            }))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .on_action(|_: &ToggleTheme, _, cx| toggle_appearance(cx))
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.sync(None, window, cx)))
@@ -610,9 +693,9 @@ impl Render for SettingsWindow {
             )
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PrevControl, window, cx| window.focus_prev(cx)))
-            .on_action(cx.listener(|this, _: &PrevSettingsTab, window, cx| {
-                this.step_tab(SettingsTab::ALL.len() - 1, window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &PrevSettingsTab, window, cx| this.step_tab(-1, window, cx)),
+            )
             .child(
                 toolbar("settings-toolbar", colors).justify_center().child(
                     toolbar_group().child(
@@ -645,5 +728,6 @@ impl Render for SettingsWindow {
                     ))
                     .into_any_element(),
             })
+            .children(reset_question)
     }
 }

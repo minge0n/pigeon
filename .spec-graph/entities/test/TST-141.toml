@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-141"
+type = "test"
+title = "Alpha-Only Settings Developer Tab — Tests"
+description = "The tab is hidden on Stable and leaving Alpha returns to General. A confirmed reset wipes local data and preferences, closes every secondary window and opens onboarding at its first step."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+command = "cargo test -p pim-ui --test developer_tab"
+paths = [
+  "crates/pim-ui/tests/developer_tab.rs",
+]
+
+[[relations]]
+to = "ACT-141"
+type = "verifies"
+
+[[relations]]
+to = "API-141"
+type = "verifies"

@@ -50,6 +50,8 @@ pub struct MultilineTextInput {
     /// The height it still accepts from a parent that runs out of room.
     min_height: Pixels,
     max_height: Pixels,
+    /// Takes the room its parent has left, so a click below the text still lands in the field.
+    fills: bool,
     newline_rule: Option<NewlineRule>,
     scroll_handle: ScrollHandle,
     viewport_height: Pixels,
@@ -256,6 +258,7 @@ impl MultilineTextInput {
             preferred_height: min_height,
             min_height,
             max_height,
+            fills: false,
             newline_rule: None,
             scroll_handle: ScrollHandle::new(),
             viewport_height: px(0.0),
@@ -269,6 +272,11 @@ impl MultilineTextInput {
     /// Lets a parent with little room squeeze the field down to `min_height`.
     pub fn shrinking_to(mut self, min_height: Pixels) -> Self {
         self.min_height = min_height.min(self.preferred_height);
+        self
+    }
+
+    pub fn filling(mut self) -> Self {
+        self.fills = true;
         self
     }
 
@@ -934,7 +942,8 @@ impl Render for MultilineTextInput {
             .track_focus(&self.core.focus_handle)
             .track_scroll(&self.scroll_handle)
             .w_full()
-            .flex_initial()
+            .when(self.fills, |el| el.flex_1())
+            .when(!self.fills, |el| el.flex_initial())
             .min_h(self.min_height)
             .max_h(self.max_height)
             .overflow_y_scroll()

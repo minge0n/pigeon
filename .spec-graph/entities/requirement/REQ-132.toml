@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-132"
+type = "requirement"
+title = "Two-Tier Mail Sync (Recent N Full Bodies + Older Metadata/Header-Only List) & Instant On-Demand Hydration"
+description = "Enforce two-tier mail sync and lazy on-demand attachment downloads across IMAP, Gmail API v1, and Microsoft Graph v1.0 using configurable AccountSettings.recent_full_body_count (default DEFAULT_RECENT_FULL_BODY_COUNT = 100): download message bodies without file attachment bytes for the newest N messages and new incoming delta arrivals (Gmail format=full, Microsoft Graph $select + $expand=attachments without contentBytes, IMAP BODYSTRUCTURE + text/HTML/calendar sections), while fetching lightweight metadata/headers only for older initial and backfill messages stored as HeadersOnly rows. Opening an unhydrated message hydrates its body on demand without downloading file attachments, and file attachment bytes are downloaded strictly on explicit download/save/Quick Look request and cached in blobs/."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-037): Two-tier recent-N full-body sync + older list metadata + on-demand hydration"
+
+[[relations]]
+to = "ACT-132"
+type = "has_criterion"

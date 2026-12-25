@@ -55,7 +55,7 @@ fn the_thread_list_setting_has_no_description(cx: &mut TestAppContext) {
     let mut cx = VisualTestContext::from_window(settings.into(), cx);
     assert!(cx.debug_bounds("density-Compact").is_some());
     assert!(cx.debug_bounds("Thread list-description").is_none());
-    assert!(cx.debug_bounds("Undo Send-description").is_some());
+    assert!(cx.debug_bounds("Mail Notifications-description").is_some());
 }
 
 #[test]

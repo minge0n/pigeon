@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-094"
+type = "test"
+title = "Google REST Verification & 3-Mode Coordinator/Backend Integration Tests"
+description = "Tests verifying verify_google_oauth_account_for_services over mock HTTPS/HTTP REST endpoints and AccountCoordinator + SqliteMailUiBackend across Mail+Calendar, Mail-only, Calendar-only, and live reconfigure."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test google_api_tests --test verify_tests && cargo test -p pim-ui --lib sqlite_backend"
+paths = [
+  "crates/pim-connector/tests/google_api_tests.rs",
+  "crates/pim-connector/tests/verify_tests.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "ACT-094"
+type = "verifies"
+
+[[relations]]
+to = "API-094"
+type = "verifies"

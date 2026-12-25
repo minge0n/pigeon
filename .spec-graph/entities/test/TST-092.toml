@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-092"
+type = "test"
+title = "Gmail API v1 Mock-Server Sync, Delta, Recovery, Mutation & Search Tests"
+description = "Mock HTTP server integration tests exercising Gmail API v1 profile/sendAs, nested labels, initial sync and backfill, history.list delta, 404 expired historyId recovery, single-flight 401 refresh, outbox mutations, send with threadId, and remote search."
+status = "active"
+created_at = 2026-12-25T02:40:00+09:00
+updated_at = 2026-12-25T02:40:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test google_api_tests"
+paths = [
+  "crates/pim-connector/tests/google_api_tests.rs",
+]
+
+[[relations]]
+to = "ACT-092"
+type = "verifies"
+
+[[relations]]
+to = "API-092"
+type = "verifies"

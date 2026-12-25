@@ -65,21 +65,91 @@ impl ArenaDom {
     }
 
     pub(crate) fn collect_plain_text(&self, id: usize) -> String {
+        let preserve_newlines = matches!(self.tag_name(id), Some("pre" | "code"));
         let mut out = String::new();
-        self.collect_plain_text_into(id, &mut out);
+        self.collect_plain_text_into(id, preserve_newlines, &mut out);
+        if !preserve_newlines {
+            while out.ends_with([' ', '\n']) {
+                out.pop();
+            }
+        }
         out
     }
 
-    fn collect_plain_text_into(&self, id: usize, out: &mut String) {
+    fn collect_plain_text_into(&self, id: usize, preserve_newlines: bool, out: &mut String) {
         match &self.nodes[id].kind {
-            DomNodeKind::Text(t) => out.push_str(t),
-            DomNodeKind::Element(el) if &*el.name.local == "br" => out.push('\n'),
-            DomNodeKind::Element(_) | DomNodeKind::Document => {
-                for &child in &self.nodes[id].children {
-                    self.collect_plain_text_into(child, out);
+            DomNodeKind::Text(t) => {
+                if preserve_newlines {
+                    out.push_str(t);
+                } else {
+                    push_collapsed_plain_text(t, out);
                 }
             }
             DomNodeKind::Comment => {}
+            DomNodeKind::Document => {
+                for &child in &self.nodes[id].children {
+                    self.collect_plain_text_into(child, preserve_newlines, out);
+                }
+            }
+            DomNodeKind::Element(el) => {
+                let tag = el.name.local.as_ref();
+                if tag == "br" {
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push('\n');
+                    return;
+                }
+                let child_preserve = preserve_newlines || matches!(tag, "pre" | "code");
+                let is_block = !preserve_newlines
+                    && matches!(
+                        tag,
+                        "p" | "div"
+                            | "li"
+                            | "tr"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "blockquote"
+                            | "hr"
+                    );
+                if is_block {
+                    push_block_newline(out);
+                }
+                if tag == "tr" {
+                    let mut wrote_cell = false;
+                    for &child in &self.nodes[id].children {
+                        if let DomNodeKind::Text(t) = &self.nodes[child].kind
+                            && t.trim().is_empty()
+                        {
+                            continue;
+                        }
+                        let is_cell = matches!(self.tag_name(child), Some("td" | "th"));
+                        if is_cell
+                            && wrote_cell
+                            && !out.is_empty()
+                            && !out.ends_with([' ', '\t', '\n'])
+                        {
+                            out.push(' ');
+                        }
+                        let before = out.len();
+                        self.collect_plain_text_into(child, child_preserve, out);
+                        if is_cell && out.len() > before {
+                            wrote_cell = true;
+                        }
+                    }
+                } else {
+                    for &child in &self.nodes[id].children {
+                        self.collect_plain_text_into(child, child_preserve, out);
+                    }
+                }
+                if is_block {
+                    push_block_newline(out);
+                }
+            }
         }
     }
 
@@ -93,6 +163,33 @@ impl ArenaDom {
             }
         }
         None
+    }
+}
+
+fn push_block_newline(out: &mut String) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+fn push_collapsed_plain_text(raw: &str, out: &mut String) {
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() && !out.ends_with([' ', '\n']) {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    if pending_space && !out.is_empty() && !out.ends_with([' ', '\n']) {
+        out.push(' ');
     }
 }
 
@@ -114,7 +211,7 @@ fn walk_tables(dom: &ArenaDom, id: usize, current_depth: usize, stats: &mut Tabl
     let next_depth = if is_table {
         let depth = current_depth + 1;
         stats.max_table_depth = stats.max_table_depth.max(depth);
-        inspect_table_layout(dom, id, stats);
+        inspect_table_layout(dom, id, depth, stats);
         depth
     } else {
         current_depth
@@ -125,11 +222,17 @@ fn walk_tables(dom: &ArenaDom, id: usize, current_depth: usize, stats: &mut Tabl
     }
 }
 
-fn inspect_table_layout(dom: &ArenaDom, table_id: usize, stats: &mut TableComplexity) {
+fn inspect_table_layout(
+    dom: &ArenaDom,
+    table_id: usize,
+    depth: usize,
+    stats: &mut TableComplexity,
+) {
     let rows = direct_table_rows(dom, table_id);
     for row_id in rows {
         let cells = direct_row_cells(dom, row_id);
         let mut rich_cells = 0usize;
+        let mut interactive_or_rich_cells = 0usize;
         for &cell_id in &cells {
             let colspan = dom
                 .attr(cell_id, "colspan")
@@ -144,12 +247,26 @@ fn inspect_table_layout(dom: &ArenaDom, table_id: usize, stats: &mut TableComple
             }
             if contains_layout_descendant(dom, cell_id) {
                 rich_cells += 1;
+                interactive_or_rich_cells += 1;
+            } else if contains_link_descendant(dom, cell_id) {
+                interactive_or_rich_cells += 1;
             }
         }
-        if cells.len() >= 2 && rich_cells >= 2 {
+        if cells.len() >= 2 && (rich_cells >= 2 || (depth >= 2 && interactive_or_rich_cells >= 1)) {
             stats.has_multi_column_layout_table = true;
         }
     }
+}
+
+fn contains_link_descendant(dom: &ArenaDom, id: usize) -> bool {
+    for &child in &dom.node(id).children {
+        if (dom.tag_name(child) == Some("a") && dom.attr(child, "href").is_some())
+            || contains_link_descendant(dom, child)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn direct_table_rows(dom: &ArenaDom, table_id: usize) -> Vec<usize> {

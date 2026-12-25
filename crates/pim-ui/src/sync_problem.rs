@@ -1,13 +1,11 @@
-//! Short phrases for what connectors, macOS and Google report when a connection fails.
+//! Short phrases for what connectors, macOS, Google and Microsoft report when a connection fails.
 
 use pim_connector::driver::ConnectorError;
 use pim_connector::{ConnectionProbeError, ProbeFailure, ProbeService};
 
-const PHRASES: [(&[&str], &str); 7] = [
-    (
-        &["invalid_grant", "oauth token rejected", "refresh token is"],
-        "Google sign-in expired",
-    ),
+const EXPIRED_SIGN_IN: [&str; 3] = ["invalid_grant", "oauth token rejected", "refresh token is"];
+
+const PHRASES: [(&[&str], &str); 6] = [
     (
         &["caldav returned 401"],
         "The calendar server refused the sign-in",
@@ -58,6 +56,14 @@ const PHRASES: [(&[&str], &str); 7] = [
 /// Says in a few words what went wrong. What a server said itself stays, without its codes.
 pub(crate) fn plain_problem(raw: &str) -> String {
     let lowercase = raw.to_lowercase();
+    if EXPIRED_SIGN_IN.iter().any(|sign| lowercase.contains(sign)) {
+        let provider = if lowercase.contains("microsoft") {
+            "Microsoft"
+        } else {
+            "Google"
+        };
+        return format!("{provider} sign-in expired");
+    }
     let known = PHRASES
         .iter()
         .find(|(signs, _)| signs.iter().any(|sign| lowercase.contains(sign)));
@@ -184,6 +190,10 @@ mod tests {
             (
                 "Google Calendar OAuth token rejected (invalid_grant: Token has been expired or revoked.)",
                 "Google sign-in expired",
+            ),
+            (
+                "Microsoft OAuth token rejected (invalid_grant: AADSTS700082)",
+                "Microsoft sign-in expired",
             ),
             ("Invalid credentials (Failure)", "Invalid credentials"),
             (

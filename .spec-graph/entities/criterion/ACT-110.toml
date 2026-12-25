@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-110"
+type = "criterion"
+title = "Dual-Stack Localhost PKCE, State-First Callback, Scope Verification & Refresh Rotation"
+description = "start_microsoft_loopback_flow binds http://localhost:<port> on both IPv6 ::1 and IPv4 127.0.0.1 (same ephemeral port), validates state before inspecting error parameters, omits client_secret by default, verifies Mail.ReadWrite / Calendars.ReadWrite on token exchange, resolves user identity from GET /me (mail or userPrincipalName + displayName), and persists rotated refresh_token values returned during single-flight access-token refresh."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00

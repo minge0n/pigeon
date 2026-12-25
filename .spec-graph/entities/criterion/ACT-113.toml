@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-113"
+type = "criterion"
+title = "All 3 Microsoft Service Modes & Live Connect/Disconnect Lifecycle Work Through SqliteMailUiBackend"
+description = "SqliteMailUiBackend supports Mail+Calendar, Mail-only, and Calendar-only Microsoft Graph accounts, spawns and reconfigures AccountCoordinator live when attaching or disconnecting Mail or Calendar, persists rotated refresh_token back to CredentialVault, exposes OAuthProviderKind without breaking AccountServiceStatus, and cleans up all vault secrets on remove_account."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-147"
+type = "criterion"
+title = "Standalone Conversation Viewer Windows"
+description = "Each conversation has at most one viewer window. Its actions change the shared mailbox, and replies from it open composer windows."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00

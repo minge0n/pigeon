@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-084"
+type = "requirement"
+title = "Neutral Graphite Dark Theme Without Halation"
+description = "The dark theme is easy on the eyes for hours of reading. White text on pure black blooms on bright displays, and a tinted dark theme would break Pigeon's monochrome look. The dark theme is therefore a ramp of pure grays without any hue: recessed chrome at #111111, the reading canvas at #161616, elevated surfaces from #1D1D1D to #222222, and text at #EAEAEA, with secondary text and hairlines stepped in proportion."
+status = "active"
+created_at = 2026-12-25T09:00:00+09:00
+updated_at = 2026-12-25T09:00:00+09:00
+
+[metadata]
+source = "Owner feedback on 0.0.2-alpha: true dark tires the eyes, and other colors would not fit"
+
+[[relations]]
+to = "ACT-084"
+type = "has_criterion"

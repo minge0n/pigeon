@@ -1,0 +1,470 @@
+schema = 1
+id = "TSK-036"
+type = "task"
+title = "Multi-Window Mail & Calendar, Two Dark Themes, Pinned Settings & Alpha Developer Tab"
+description = "Ship standalone composer, event editor, conversation viewer and event viewer windows, the Dark and True Black themes, one-time settings for privacy, mail, calendar and notifications, the alpha-only Developer tab, on-demand attachment downloads, and bottom-right notification toasts."
+status = "resolved"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+acceptance = [
+  "Each concrete palette draws its own canvas offscreen, text and status colors pass WCAG AA on every surface they sit on, System maps to the chosen dark style, and Original HTML gets the background of the active dark style.",
+  "The tab is hidden on Stable and leaving Alpha returns to General. A confirmed reset wipes local data and preferences, closes every secondary window and opens onboarding at its first step.",
+  "Always loading images needs no per-message choice, trusted senders can be added and removed in Settings, a clicked link keeps its host, path and other parameters, and Original HTML opens on its own when it is the default.",
+  "The body count reaches the settings of every account, mail is marked read at once, after two seconds or never, the list moves to the next or previous conversation or rests, and new mail uses the default sender.",
+  "A new event carries the pinned calendar, length and reminder, every week and month grid starts on the chosen day, and a banner click follows the chosen action.",
+  "Composing opens a separate window for each message, closing keeps a draft that has text and drops an empty one, and sending reports to the main window with Undo Send.",
+  "New Event, a calendar slot and Edit open an editor window whose save reaches the calendar at once. An event opens in at most one viewer window, which answers invitations and hands edits to the editor window.",
+  "Each conversation has at most one viewer window. Its actions change the shared mailbox, and replies from it open composer windows.",
+  "Opening a missing attachment shows Downloading, ignores further clicks, ends with a local mark, and a failure leaves a message and the mark to try again.",
+  "The options of every window are hidden and unfocused under background QA, and revealing a path does nothing.",
+  "Under the default style a notification opens an unfocused pop-up that leads to its viewer window on a click, closes by its button and leaves after six seconds unless the pointer rests on it. In-window toasts sit 16px from the bottom and right edges.",
+]
+instructions = [
+  "ThemePreference, DarkStyle and ThemeScheme in noon, the dark palettes in tokens.rs, and ThemeMode in pim-ui for the web page behind Original HTML.",
+  "Developer tab and its panel state in SettingsWindow, on top of the developer methods of MailUiBackend.",
+  "Privacy preferences, the trusted sender list on MailUiBackend and PimStore, and link cleaning for the native reader and the sandboxed web view.",
+  "Mail preferences, MailUiBackend::save_account_settings, and their use in the thread list and the composer.",
+  "Calendar and notification preferences and their use in the calendar views, the event editor and notification clicks.",
+  "ComposerWindow hosts the Composer entity and reports its outcome to the main window.",
+  "EventEditorWindow, EventViewerWindow, the EventDetails card they share with the calendar popover, and the series scope question.",
+  "ThreadViewerWindow hosts the reader surface for one conversation, and the window registry reuses open viewers.",
+  "Attachment chips in the reader and their download state, in the main window and in viewer windows.",
+  "One function builds the options of every window, and one guards reveal_path.",
+  "NotificationToast windows and their places on the screen, NotificationStyle in the preferences, and the anchor of the toast stack in noon.",
+  "Name Microsoft in the message and the button of an expired Microsoft sign-in, in sync_problem.rs and workspace.rs.",
+]
+must_not = [
+  "Never show or focus a window while PIGEON_QA_BACKGROUND=1.",
+  "Do not edit account_setup.rs, account_settings.rs or microsoft_sign_in.rs.",
+  "Never send a remote delete while resetting or clearing local data.",
+]
+order = 5.0
+qa = [
+  {command = "cargo test -p noon -p pim-ui", evidence = ".spec-graph/evidence/TSK-036-ui-tests.txt", expected = "All theme, settings, window, reader and calendar tests pass"},
+  {command = "cargo test -p pim-ui --test painted_colors", evidence = ".spec-graph/evidence/TSK-036-painted-colors.txt", expected = "Light, Dark and True Black draw their own surfaces offscreen"},
+  {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-036-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues and 11/11 doctor checks"},
+]
+references = [
+  "crates/gpui-mail/src/main.rs",
+  "crates/gpui-mail/src/notifications.rs",
+  "crates/noon/examples/storybook.rs",
+  "crates/noon/src/components/kbd.rs",
+  "crates/noon/src/components/menu.rs",
+  "crates/noon/src/components/switch.rs",
+  "crates/noon/src/domain/pickers.rs",
+  "crates/noon/src/domain/toast.rs",
+  "crates/noon/src/theme.rs",
+  "crates/noon/src/tokens.rs",
+  "crates/pim-store/src/mail_queries.rs",
+  "crates/pim-ui/src/actions.rs",
+  "crates/pim-ui/src/alert_window.rs",
+  "crates/pim-ui/src/bridge.rs",
+  "crates/pim-ui/src/calendar.rs",
+  "crates/pim-ui/src/calendar_change.rs",
+  "crates/pim-ui/src/calendar_day_list.rs",
+  "crates/pim-ui/src/calendar_editor.rs",
+  "crates/pim-ui/src/calendar_event_row.rs",
+  "crates/pim-ui/src/calendar_layout.rs",
+  "crates/pim-ui/src/calendar_menu.rs",
+  "crates/pim-ui/src/calendar_month.rs",
+  "crates/pim-ui/src/calendar_settings.rs",
+  "crates/pim-ui/src/calendar_week.rs",
+  "crates/pim-ui/src/composer.rs",
+  "crates/pim-ui/src/composer_draft.rs",
+  "crates/pim-ui/src/composer_view.rs",
+  "crates/pim-ui/src/composer_window.rs",
+  "crates/pim-ui/src/developer_settings.rs",
+  "crates/pim-ui/src/env_file.rs",
+  "crates/pim-ui/src/event_details.rs",
+  "crates/pim-ui/src/event_editor_window.rs",
+  "crates/pim-ui/src/event_popover.rs",
+  "crates/pim-ui/src/event_scope.rs",
+  "crates/pim-ui/src/event_viewer.rs",
+  "crates/pim-ui/src/external_urls.rs",
+  "crates/pim-ui/src/link_tracking.rs",
+  "crates/pim-ui/src/mail_settings.rs",
+  "crates/pim-ui/src/mini_calendar.rs",
+  "crates/pim-ui/src/multiline_input.rs",
+  "crates/pim-ui/src/notification_toast.rs",
+  "crates/pim-ui/src/notifications.rs",
+  "crates/pim-ui/src/palette.rs",
+  "crates/pim-ui/src/preferences.rs",
+  "crates/pim-ui/src/privacy_settings.rs",
+  "crates/pim-ui/src/reader.rs",
+  "crates/pim-ui/src/reader_attachments.rs",
+  "crates/pim-ui/src/reader_files.rs",
+  "crates/pim-ui/src/reader_images.rs",
+  "crates/pim-ui/src/reader_menus.rs",
+  "crates/pim-ui/src/secondary_windows.rs",
+  "crates/pim-ui/src/settings.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pim-ui/src/sync_problem.rs",
+  "crates/pim-ui/src/theme.rs",
+  "crates/pim-ui/src/thread_list.rs",
+  "crates/pim-ui/src/thread_list_triage.rs",
+  "crates/pim-ui/src/thread_pages.rs",
+  "crates/pim-ui/src/thread_viewer.rs",
+  "crates/pim-ui/src/webview.rs",
+  "crates/pim-ui/src/windows.rs",
+  "crates/pim-ui/src/work_schedule_settings.rs",
+  "crates/pim-ui/src/workspace.rs",
+  "scripts/capture-window-screenshot.sh",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-140"
+type = "covers"
+
+[[relations]]
+to = "ACT-140"
+type = "covers"
+
+[[relations]]
+to = "API-140"
+type = "covers"
+
+[[relations]]
+to = "TST-140"
+type = "covers"
+
+[[relations]]
+to = "REQ-141"
+type = "covers"
+
+[[relations]]
+to = "ACT-141"
+type = "covers"
+
+[[relations]]
+to = "API-141"
+type = "covers"
+
+[[relations]]
+to = "TST-141"
+type = "covers"
+
+[[relations]]
+to = "REQ-142"
+type = "covers"
+
+[[relations]]
+to = "ACT-142"
+type = "covers"
+
+[[relations]]
+to = "API-142"
+type = "covers"
+
+[[relations]]
+to = "TST-142"
+type = "covers"
+
+[[relations]]
+to = "REQ-143"
+type = "covers"
+
+[[relations]]
+to = "ACT-143"
+type = "covers"
+
+[[relations]]
+to = "API-143"
+type = "covers"
+
+[[relations]]
+to = "TST-143"
+type = "covers"
+
+[[relations]]
+to = "REQ-144"
+type = "covers"
+
+[[relations]]
+to = "ACT-144"
+type = "covers"
+
+[[relations]]
+to = "API-144"
+type = "covers"
+
+[[relations]]
+to = "TST-144"
+type = "covers"
+
+[[relations]]
+to = "REQ-145"
+type = "covers"
+
+[[relations]]
+to = "ACT-145"
+type = "covers"
+
+[[relations]]
+to = "API-145"
+type = "covers"
+
+[[relations]]
+to = "TST-145"
+type = "covers"
+
+[[relations]]
+to = "REQ-146"
+type = "covers"
+
+[[relations]]
+to = "ACT-146"
+type = "covers"
+
+[[relations]]
+to = "API-146"
+type = "covers"
+
+[[relations]]
+to = "TST-146"
+type = "covers"
+
+[[relations]]
+to = "REQ-147"
+type = "covers"
+
+[[relations]]
+to = "ACT-147"
+type = "covers"
+
+[[relations]]
+to = "API-147"
+type = "covers"
+
+[[relations]]
+to = "TST-147"
+type = "covers"
+
+[[relations]]
+to = "REQ-148"
+type = "covers"
+
+[[relations]]
+to = "ACT-148"
+type = "covers"
+
+[[relations]]
+to = "API-148"
+type = "covers"
+
+[[relations]]
+to = "TST-148"
+type = "covers"
+
+[[relations]]
+to = "REQ-149"
+type = "covers"
+
+[[relations]]
+to = "ACT-149"
+type = "covers"
+
+[[relations]]
+to = "API-149"
+type = "covers"
+
+[[relations]]
+to = "TST-149"
+type = "covers"
+
+[[relations]]
+to = "REQ-150"
+type = "covers"
+
+[[relations]]
+to = "ACT-150"
+type = "covers"
+
+[[relations]]
+to = "API-150"
+type = "covers"
+
+[[relations]]
+to = "TST-150"
+type = "covers"
+
+[[relations]]
+to = "REQ-140"
+type = "delivers"
+
+[[relations]]
+to = "ACT-140"
+type = "delivers"
+
+[[relations]]
+to = "API-140"
+type = "delivers"
+
+[[relations]]
+to = "TST-140"
+type = "delivers"
+
+[[relations]]
+to = "REQ-141"
+type = "delivers"
+
+[[relations]]
+to = "ACT-141"
+type = "delivers"
+
+[[relations]]
+to = "API-141"
+type = "delivers"
+
+[[relations]]
+to = "TST-141"
+type = "delivers"
+
+[[relations]]
+to = "REQ-142"
+type = "delivers"
+
+[[relations]]
+to = "ACT-142"
+type = "delivers"
+
+[[relations]]
+to = "API-142"
+type = "delivers"
+
+[[relations]]
+to = "TST-142"
+type = "delivers"
+
+[[relations]]
+to = "REQ-143"
+type = "delivers"
+
+[[relations]]
+to = "ACT-143"
+type = "delivers"
+
+[[relations]]
+to = "API-143"
+type = "delivers"
+
+[[relations]]
+to = "TST-143"
+type = "delivers"
+
+[[relations]]
+to = "REQ-144"
+type = "delivers"
+
+[[relations]]
+to = "ACT-144"
+type = "delivers"
+
+[[relations]]
+to = "API-144"
+type = "delivers"
+
+[[relations]]
+to = "TST-144"
+type = "delivers"
+
+[[relations]]
+to = "REQ-145"
+type = "delivers"
+
+[[relations]]
+to = "ACT-145"
+type = "delivers"
+
+[[relations]]
+to = "API-145"
+type = "delivers"
+
+[[relations]]
+to = "TST-145"
+type = "delivers"
+
+[[relations]]
+to = "REQ-146"
+type = "delivers"
+
+[[relations]]
+to = "ACT-146"
+type = "delivers"
+
+[[relations]]
+to = "API-146"
+type = "delivers"
+
+[[relations]]
+to = "TST-146"
+type = "delivers"
+
+[[relations]]
+to = "REQ-147"
+type = "delivers"
+
+[[relations]]
+to = "ACT-147"
+type = "delivers"
+
+[[relations]]
+to = "API-147"
+type = "delivers"
+
+[[relations]]
+to = "TST-147"
+type = "delivers"
+
+[[relations]]
+to = "REQ-148"
+type = "delivers"
+
+[[relations]]
+to = "ACT-148"
+type = "delivers"
+
+[[relations]]
+to = "API-148"
+type = "delivers"
+
+[[relations]]
+to = "TST-148"
+type = "delivers"
+
+[[relations]]
+to = "REQ-149"
+type = "delivers"
+
+[[relations]]
+to = "ACT-149"
+type = "delivers"
+
+[[relations]]
+to = "API-149"
+type = "delivers"
+
+[[relations]]
+to = "TST-149"
+type = "delivers"
+
+[[relations]]
+to = "REQ-150"
+type = "delivers"
+
+[[relations]]
+to = "ACT-150"
+type = "delivers"
+
+[[relations]]
+to = "API-150"
+type = "delivers"
+
+[[relations]]
+to = "TST-150"
+type = "delivers"

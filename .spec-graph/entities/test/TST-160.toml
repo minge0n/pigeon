@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-160"
+type = "test"
+title = "Headless Styled macOS DMG Layout, Retina TIFF, Bookmark & .DS_Store Verification Tests"
+description = "Integration tests in crates/pim-updater/tests/release_signer.rs that build real DMGs via scripts/package-macos-dmg.sh and scripts/package-update-release.sh against signed Pigeon.app bundles, mount them headlessly (-readonly -nobrowse -noautoopen), and verify deep code signatures, Applications symlink, UF_HIDDEN .background, @1x/@2x background.tiff geometry and studio-white pixels, Bud1 .DS_Store B-tree key ordering, bwsp/icvp/vSrn/vstl/Iloc records, Carbon alis v2 CNIDs, and live URL(resolvingBookmarkData:) resolution of pBBk."
+status = "active"
+created_at = 2026-12-25T22:12:00+09:00
+updated_at = 2026-12-25T22:12:00+09:00
+
+[metadata]
+command = "cargo test -p pim-updater --test release_signer"
+paths = [
+  "crates/pim-updater/tests/release_signer.rs",
+]
+
+[[relations]]
+to = "ACT-160"
+type = "verifies"
+
+[[relations]]
+to = "API-160"
+type = "verifies"

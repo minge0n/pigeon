@@ -1,0 +1,24 @@
+schema = 1
+id = "API-143"
+type = "interface"
+title = "Pinned Mail and Composing Defaults"
+description = "Mail preferences, MailUiBackend::save_account_settings, and their use in the thread list and the composer."
+status = "active"
+created_at = 2026-12-25T23:10:00+09:00
+updated_at = 2026-12-25T23:33:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-ui/src/mail_settings.rs",
+  "crates/pim-ui/src/preferences.rs",
+  "crates/pim-ui/src/thread_list.rs",
+  "crates/pim-ui/src/thread_list_triage.rs",
+  "crates/pim-ui/src/thread_pages.rs",
+  "crates/pim-ui/src/composer_draft.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pim-ui/src/bridge.rs",
+]
+
+[[relations]]
+to = "REQ-143"
+type = "implements"

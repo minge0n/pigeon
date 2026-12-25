@@ -921,6 +921,10 @@ impl Render for StorybookView {
             cx.set_global(NoonTheme::with_preference(ThemePreference::Dark));
             window.refresh();
         });
+        let on_true_black = cx.listener(|_, _, window, cx| {
+            cx.set_global(NoonTheme::with_preference(ThemePreference::TrueBlack));
+            window.refresh();
+        });
 
         let on_sec_tokens = cx.listener(|view, _, _, cx| {
             view.section = StorybookSection::Tokens;
@@ -1007,6 +1011,11 @@ impl Render for StorybookView {
                         Segment::new("th-dark", "Dark")
                             .active(scheme == ThemeScheme::Dark)
                             .on_click(on_dark),
+                    )
+                    .segment(
+                        Segment::new("th-true-black", "True Black")
+                            .active(scheme == ThemeScheme::TrueBlack)
+                            .on_click(on_true_black),
                     ),
             );
 
@@ -1056,6 +1065,8 @@ fn main() {
         Some(ThemePreference::Light)
     } else if args.iter().any(|arg| arg == "--dark") {
         Some(ThemePreference::Dark)
+    } else if args.iter().any(|arg| arg == "--true-black") {
+        Some(ThemePreference::TrueBlack)
     } else {
         None
     };

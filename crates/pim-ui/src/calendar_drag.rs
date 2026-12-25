@@ -9,9 +9,9 @@ use gpui::{
 use pim_core::ical::Tz;
 
 use crate::bridge::CalendarEventCardVm;
-use crate::calendar::{CalendarViewMode, HOUR_HEIGHT};
+use crate::calendar::{CalendarViewMode, HOUR_HEIGHT, default_event_minutes};
 use crate::calendar_layout::{
-    DAY_MINUTES, EventSpan, moved_span, resized_span, slot_selection, snap_step, visible_dates,
+    DAY_MINUTES, EventSpan, moved_span, resized_span, slot_selection, snap_step,
 };
 use crate::workspace::PigeonWorkspace;
 
@@ -54,6 +54,12 @@ pub(crate) enum CalendarDrag {
         anchor_min: i64,
         slot: (i64, i64),
     },
+    /// Days for a new all-day event, picked in the month grid or in the all-day strip.
+    Days {
+        anchor: NaiveDate,
+        to: NaiveDate,
+        has_moved: bool,
+    },
     Event(Box<EventDrag>),
 }
 
@@ -61,6 +67,7 @@ impl CalendarDrag {
     fn is_dragging(&self) -> bool {
         match self {
             Self::Create { .. } => true,
+            Self::Days { has_moved, .. } => *has_moved,
             Self::Event(drag) => drag.has_moved,
         }
     }
@@ -68,13 +75,14 @@ impl CalendarDrag {
     fn follows_time(&self) -> bool {
         match self {
             Self::Create { .. } => true,
+            Self::Days { .. } => false,
             Self::Event(drag) => drag.has_moved && drag.kind != EventDragKind::MoveDay,
         }
     }
 
     fn cursor(&self) -> CursorStyle {
         match self {
-            Self::Create { .. } => CursorStyle::Arrow,
+            Self::Create { .. } | Self::Days { .. } => CursorStyle::Arrow,
             Self::Event(drag) if drag.kind == EventDragKind::ResizeEnd => CursorStyle::ResizeUpDown,
             Self::Event(_) => CursorStyle::ClosedHand,
         }
@@ -111,7 +119,7 @@ impl PigeonWorkspace {
 
     /// The day under the pointer, or the nearest one when the pointer left the grid.
     fn date_at(&self, position: Point<Pixels>) -> Option<NaiveDate> {
-        let dates = visible_dates(self.calendar.view, self.calendar.anchor);
+        let dates = self.calendar.dates();
         let columns = if self.calendar.view == CalendarViewMode::Month {
             7
         } else {
@@ -134,13 +142,42 @@ impl PigeonWorkspace {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.is_rest_of_double_click(event.click_count) {
+            return;
+        }
         let anchor_min = self.minute_at(event.position);
         let step = snap_step(event.modifiers.alt);
         self.calendar.pointer = event.position;
         self.calendar.drag = Some(CalendarDrag::Create {
             date,
             anchor_min,
-            slot: slot_selection(anchor_min, anchor_min, step),
+            slot: slot_selection(anchor_min, anchor_min, step, default_event_minutes(cx)),
+        });
+        cx.notify();
+    }
+
+    /// The first click of a double-click already started an event, so the second one does nothing.
+    fn is_rest_of_double_click(&mut self, click_count: usize) -> bool {
+        let is_rest = click_count > 1;
+        self.calendar.press_became_drag |= is_rest;
+        is_rest
+    }
+
+    /// A press on a day that has no hours. Moving on to another day starts an all-day event.
+    pub(crate) fn press_day(
+        &mut self,
+        date: NaiveDate,
+        press: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_rest_of_double_click(press.click_count) {
+            return;
+        }
+        self.calendar.pointer = press.position;
+        self.calendar.drag = Some(CalendarDrag::Days {
+            anchor: date,
+            to: date,
+            has_moved: false,
         });
         cx.notify();
     }
@@ -177,6 +214,7 @@ impl PigeonWorkspace {
         let minute = self.minute_at(position);
         let pointer_date = self.date_at(position);
         let step = snap_step(modifiers.alt);
+        let click_minutes = default_event_minutes(cx);
         let tz = self.calendar.tz;
         let Some(drag) = &mut self.calendar.drag else {
             return;
@@ -185,9 +223,20 @@ impl PigeonWorkspace {
             CalendarDrag::Create {
                 anchor_min, slot, ..
             } => {
-                let next = slot_selection(*anchor_min, minute, step);
+                let next = slot_selection(*anchor_min, minute, step, click_minutes);
                 std::mem::replace(slot, next) != next
             }
+            CalendarDrag::Days {
+                anchor,
+                to,
+                has_moved,
+            } => match pointer_date {
+                Some(date) => {
+                    *has_moved |= date != *anchor;
+                    std::mem::replace(to, date) != date
+                }
+                None => false,
+            },
             CalendarDrag::Event(drag) => {
                 let distance = position - drag.pressed_at;
                 let starts_now =
@@ -241,7 +290,16 @@ impl PigeonWorkspace {
         self.calendar.autoscroll = None;
         cx.notify();
         match drag {
-            CalendarDrag::Create { date, slot, .. } => self.create_event_at(date, slot, window, cx),
+            CalendarDrag::Create { date, slot, .. } => self.create_event_at(date, slot, cx),
+            CalendarDrag::Days {
+                anchor,
+                to,
+                has_moved,
+            } => {
+                if has_moved {
+                    self.create_all_day_event((anchor.min(to), anchor.max(to)), cx);
+                }
+            }
             CalendarDrag::Event(drag) => {
                 let event = &drag.preview.event;
                 let is_unchanged = drag.preview.span == (event.start_utc, event.end_utc);

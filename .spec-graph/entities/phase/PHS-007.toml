@@ -3,9 +3,9 @@ id = "PHS-007"
 type = "phase"
 title = "Phase 7 — Live QA Feedback: Gmail App-Password Fix, DNS MX/SRV Autodiscovery, Determinate Sync Progress, 4-Way Inbox Filter, Motion & Copy Polish"
 description = "Address live QA feedback across backend and frontend: add DNS MX/SRV/SPF provider and server autodiscovery for custom email domains, normalize 16-letter grouped Gmail/Yahoo app passwords and remove Google's deprecated Basic-Auth CalDAV default, plumb determinate sync and backfill progress into the sidebar footer, add the 4th InboxFilterMode::All filter, clean up bundle copyright metadata and UI copy, and add 120 Hz spring-animated active pill transitions to SegmentedControl and TabList."
-status = "draft"
+status = "resolved"
 created_at = 2026-12-24T23:10:00+09:00
-updated_at = 2026-12-24T23:10:00+09:00
+updated_at = 2026-12-25T02:20:00+09:00
 
 [metadata]
 goal = "Custom email domains auto-detect their mail provider or RFC 6186/6764 servers via DNS MX/SRV/SPF; Gmail/Yahoo grouped app passwords sign in cleanly without hitting Google's deprecated Basic-Auth CalDAV URL; sidebar footer shows determinate folder and message sync/backfill progress; Inbox supports Active | Done | Inline | All; Info.plist copyright and onboarding/settings copy match owner instructions; and SegmentedControl/TabList animate active pills smoothly."

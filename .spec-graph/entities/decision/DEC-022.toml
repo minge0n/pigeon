@@ -1,0 +1,8 @@
+schema = 1
+id = "DEC-022"
+type = "decision"
+title = "This and Following Splits a Series Into Two"
+description = "iCalendar RANGE=THISANDFUTURE is not supported by Google Calendar or by many CalDAV servers, and RecurrenceScope has no such case. MailUiBackend therefore ends the old series with UNTIL before the chosen occurrence and creates a new series from it, as Google Calendar and Outlook do. Both changes are ordinary series changes with one CalendarUndoReceipt, so upload, retry and undo need nothing new. Occurrences that were changed or removed before the split stay with the old series; later ones are dropped with it. On the first occurrence it equals the whole series and is saved as such. It is not offered for events someone else organizes."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T22:00:00+09:00

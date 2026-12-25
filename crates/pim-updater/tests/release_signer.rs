@@ -234,6 +234,10 @@ fn ci_can_pass_the_key_in_the_environment() {
 }
 
 const RELEASE_VERSION: &str = include_str!("../../../scripts/release-version.sh");
+const PACKAGE_MACOS_DMG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/package-macos-dmg.sh"
+);
 const PACKAGE_UPDATE_RELEASE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/package-update-release.sh"
@@ -547,6 +551,500 @@ fn a_stable_version_never_reaches_the_alpha_release() {
 }
 
 #[cfg(target_os = "macos")]
+struct MountedDmg {
+    _root: TempDir,
+    mount_point: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl MountedDmg {
+    fn attach_readonly(dmg: &Path) -> Self {
+        let root = TempDir::new().expect("mount temp dir");
+        let mount_point = root.path().join("mount");
+        fs::create_dir_all(&mount_point).expect("mount point");
+        succeed(
+            Command::new("/usr/bin/hdiutil")
+                .args([
+                    "attach",
+                    "-readonly",
+                    "-noverify",
+                    "-noautoopen",
+                    "-nobrowse",
+                    "-mountpoint",
+                ])
+                .arg(&mount_point)
+                .arg(dmg)
+                .output()
+                .expect("hdiutil attach"),
+        );
+        Self {
+            _root: root,
+            mount_point,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.mount_point
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MountedDmg {
+    fn drop(&mut self) {
+        let detached = Command::new("/usr/bin/hdiutil")
+            .args(["detach"])
+            .arg(&self.mount_point)
+            .arg("-quiet")
+            .status()
+            .is_ok_and(|s| s.success());
+        if !detached {
+            let _ = Command::new("/usr/bin/hdiutil")
+                .args(["detach"])
+                .arg(&self.mount_point)
+                .args(["-force", "-quiet"])
+                .status();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_be_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_be_bytes(bytes[offset..offset + 2].try_into().expect("u16 slice"))
+}
+
+#[cfg(target_os = "macos")]
+fn read_be_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(bytes[offset..offset + 4].try_into().expect("u32 slice"))
+}
+
+#[cfg(target_os = "macos")]
+enum ParsedDsStoreValue {
+    Long(u32),
+    Type([u8; 4]),
+    Blob(Vec<u8>),
+}
+
+#[cfg(target_os = "macos")]
+struct ParsedDsStoreRecord {
+    filename: String,
+    code: [u8; 4],
+    value: ParsedDsStoreValue,
+}
+
+#[cfg(target_os = "macos")]
+fn parse_and_validate_ds_store(bytes: &[u8]) -> Vec<ParsedDsStoreRecord> {
+    assert_eq!(read_be_u32(bytes, 0), 1, "alignment header");
+    assert_eq!(&bytes[4..8], b"Bud1", "Bud1 magic");
+    let root_offset = read_be_u32(bytes, 8) as usize;
+    let root_size = read_be_u32(bytes, 12) as usize;
+    let root_offset_dup = read_be_u32(bytes, 16) as usize;
+    assert_eq!(root_offset, root_offset_dup, "matching Bud1 root offsets");
+    assert!(4 + root_offset + root_size <= bytes.len(), "root in bounds");
+
+    let root = &bytes[4 + root_offset..4 + root_offset + root_size];
+    let block_count = read_be_u32(root, 0) as usize;
+    assert!(block_count >= 3, "expected at least 3 Bud1 blocks");
+    let mut blocks = Vec::with_capacity(block_count);
+    for i in 0..block_count {
+        let addr = read_be_u32(root, 8 + i * 4) as usize;
+        let offset = addr & !0x1f;
+        let size = 1usize << (addr & 0x1f);
+        assert!(4 + offset + size <= bytes.len(), "block {i} in bounds");
+        blocks.push((offset, size));
+    }
+
+    let toc_offset = 8 + block_count.div_ceil(256) * 256 * 4;
+    let toc_count = read_be_u32(root, toc_offset) as usize;
+    assert_eq!(toc_count, 1, "single DSDB TOC entry");
+    let toc_name_len = root[toc_offset + 4] as usize;
+    let toc_name = &root[toc_offset + 5..toc_offset + 5 + toc_name_len];
+    assert_eq!(toc_name, b"DSDB");
+    let dsdb_block_id = read_be_u32(root, toc_offset + 5 + toc_name_len) as usize;
+
+    let (dsdb_off, dsdb_size) = blocks[dsdb_block_id];
+    let dsdb = &bytes[4 + dsdb_off..4 + dsdb_off + dsdb_size];
+    let leaf_block_id = read_be_u32(dsdb, 0) as usize;
+    let levels = read_be_u32(dsdb, 4);
+    let record_count = read_be_u32(dsdb, 8) as usize;
+    let node_count = read_be_u32(dsdb, 12);
+    assert_eq!(levels, 0, "single-level leaf B-tree");
+    assert_eq!(node_count, 1, "single B-tree node");
+
+    let (leaf_off, leaf_size) = blocks[leaf_block_id];
+    let leaf = &bytes[4 + leaf_off..4 + leaf_off + leaf_size];
+    assert_eq!(read_be_u32(leaf, 0), 0, "leaf node next-page must be 0");
+    let leaf_record_count = read_be_u32(leaf, 4) as usize;
+    assert_eq!(leaf_record_count, record_count, "DSDB record count matches");
+
+    let mut pos = 8usize;
+    let mut records = Vec::with_capacity(leaf_record_count);
+    for _ in 0..leaf_record_count {
+        let name_len = read_be_u32(leaf, pos) as usize;
+        pos += 4;
+        let mut units = Vec::with_capacity(name_len);
+        for _ in 0..name_len {
+            units.push(read_be_u16(leaf, pos));
+            pos += 2;
+        }
+        let filename = String::from_utf16(&units).expect("valid UTF-16BE filename");
+        let code: [u8; 4] = leaf[pos..pos + 4].try_into().expect("code");
+        pos += 4;
+        let dtype: [u8; 4] = leaf[pos..pos + 4].try_into().expect("dtype");
+        pos += 4;
+        let value = match &dtype {
+            b"long" => {
+                let n = read_be_u32(leaf, pos);
+                pos += 4;
+                ParsedDsStoreValue::Long(n)
+            }
+            b"type" => {
+                let t: [u8; 4] = leaf[pos..pos + 4].try_into().expect("type");
+                pos += 4;
+                ParsedDsStoreValue::Type(t)
+            }
+            b"blob" => {
+                let len = read_be_u32(leaf, pos) as usize;
+                pos += 4;
+                let data = leaf[pos..pos + len].to_vec();
+                pos += len;
+                ParsedDsStoreValue::Blob(data)
+            }
+            other => panic!("unexpected DS_Store value type: {other:?}"),
+        };
+        records.push(ParsedDsStoreRecord {
+            filename,
+            code,
+            value,
+        });
+    }
+
+    for pair in records.windows(2) {
+        let left_key = (
+            pair[0]
+                .filename
+                .to_lowercase()
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+            pair[0].code,
+        );
+        let right_key = (
+            pair[1]
+                .filename
+                .to_lowercase()
+                .encode_utf16()
+                .collect::<Vec<_>>(),
+            pair[1].code,
+        );
+        assert!(
+            left_key < right_key,
+            "DS_Store B-tree keys must be strictly sorted: ({}, {:?}) vs ({}, {:?})",
+            pair[0].filename,
+            pair[0].code,
+            pair[1].filename,
+            pair[1].code
+        );
+    }
+
+    records
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn package_macos_dmg_builds_headless_styled_white_retina_installer() {
+    use std::os::macos::fs::MetadataExt;
+
+    let work = TempDir::new().expect("work dir");
+    let app = work.path().join("Pigeon.app");
+    let macos_dir = app.join("Contents/MacOS");
+    fs::create_dir_all(&macos_dir).expect("app dirs");
+    fs::write(macos_dir.join("pigeon"), "#!/bin/sh\necho Pigeon\n").expect("binary");
+    fs::set_permissions(macos_dir.join("pigeon"), fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>pigeon</string>
+  <key>CFBundleIdentifier</key><string>me.mingeon.pigeon.dmgtest</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1.0.0</string>
+</dict>
+</plist>
+"#;
+    fs::write(app.join("Contents/Info.plist"), plist).expect("plist");
+    succeed(
+        Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app)
+            .output()
+            .expect("codesign"),
+    );
+
+    let dmg = work.path().join("Pigeon-1.0.0-macos-aarch64.dmg");
+    succeed(
+        Command::new("bash")
+            .arg(PACKAGE_MACOS_DMG)
+            .arg(&app)
+            .arg(&dmg)
+            .arg("Pigeon")
+            .output()
+            .expect("package-macos-dmg.sh"),
+    );
+
+    let image_info = succeed(
+        Command::new("/usr/bin/hdiutil")
+            .arg("imageinfo")
+            .arg(&dmg)
+            .output()
+            .expect("hdiutil imageinfo"),
+    );
+    assert!(image_info.contains("Format: UDZO"), "{image_info}");
+
+    let mounted = MountedDmg::attach_readonly(&dmg);
+    let root = mounted.path();
+
+    succeed(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(root.join("Pigeon.app"))
+            .output()
+            .expect("codesign verify"),
+    );
+
+    let applications_target = fs::read_link(root.join("Applications")).expect("Applications link");
+    assert_eq!(applications_target, Path::new("/Applications"));
+
+    let bg_dir = root.join(".background");
+    let bg_dir_meta = fs::symlink_metadata(&bg_dir).expect(".background metadata");
+    const UF_HIDDEN: u32 = 0x8000;
+    assert_ne!(
+        bg_dir_meta.st_flags() & UF_HIDDEN,
+        0,
+        ".background must have UF_HIDDEN set"
+    );
+
+    let bg_file = bg_dir.join("background.tiff");
+    let bg_file_meta = fs::metadata(&bg_file).expect("background.tiff metadata");
+    let expected_parent_cnid = bg_dir_meta.st_ino() as u32;
+    let expected_file_cnid = bg_file_meta.st_ino() as u32;
+
+    let ds_store_bytes = fs::read(root.join(".DS_Store")).expect(".DS_Store");
+    let records = parse_and_validate_ds_store(&ds_store_bytes);
+    let find_record = |name: &str, code: &[u8; 4]| -> &ParsedDsStoreValue {
+        &records
+            .iter()
+            .find(|r| r.filename == name && &r.code == code)
+            .unwrap_or_else(|| panic!("missing DS_Store record ({name}, {code:?})"))
+            .value
+    };
+
+    assert!(matches!(
+        find_record(".", b"vSrn"),
+        ParsedDsStoreValue::Long(1)
+    ));
+    assert!(matches!(
+        find_record(".", b"vstl"),
+        ParsedDsStoreValue::Type([b'i', b'c', b'n', b'v'])
+    ));
+
+    let iloc_xy = |name: &str| -> (u32, u32) {
+        let ParsedDsStoreValue::Blob(blob) = find_record(name, b"Iloc") else {
+            panic!("Iloc for {name} must be blob");
+        };
+        assert_eq!(blob.len(), 16, "Iloc for {name} must be 16 bytes");
+        (read_be_u32(blob, 0), read_be_u32(blob, 4))
+    };
+    assert_eq!(iloc_xy("Pigeon.app"), (180, 188));
+    assert_eq!(iloc_xy("Applications"), (480, 188));
+    for hidden in [
+        ".background",
+        ".DS_Store",
+        ".fseventsd",
+        ".metadata_never_index",
+        ".Trashes",
+    ] {
+        let (_, y) = iloc_xy(hidden);
+        assert!(y > 400, "{hidden} Iloc y={y} must sit offscreen below 400");
+    }
+
+    let ParsedDsStoreValue::Blob(bwsp_blob) = find_record(".", b"bwsp") else {
+        panic!("bwsp must be blob");
+    };
+    let ParsedDsStoreValue::Blob(icvp_blob) = find_record(".", b"icvp") else {
+        panic!("icvp must be blob");
+    };
+    let ParsedDsStoreValue::Blob(pbbk_blob) = find_record(".", b"pBBk") else {
+        panic!("pBBk must be blob");
+    };
+
+    let inspect_dir = TempDir::new().expect("inspect dir");
+    let bwsp_path = inspect_dir.path().join("bwsp.plist");
+    let icvp_path = inspect_dir.path().join("icvp.plist");
+    let pbbk_path = inspect_dir.path().join("pbbk.bin");
+    fs::write(&bwsp_path, bwsp_blob).expect("bwsp write");
+    fs::write(&icvp_path, icvp_blob).expect("icvp write");
+    fs::write(&pbbk_path, pbbk_blob).expect("pbbk write");
+
+    let canonical_bg = fs::canonicalize(&bg_file).expect("canonical bg path");
+    let swift_verifier = r#"
+import CoreGraphics
+import Foundation
+import ImageIO
+
+func require(_ cond: Bool, _ msg: String) {
+    if !cond {
+        FileHandle.standardError.write(Data("FAIL: \(msg)\n".utf8))
+        exit(1)
+    }
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+let bwspPath = args[0]
+let icvpPath = args[1]
+let pbbkPath = args[2]
+let bgPath = args[3]
+let expectedParentCNID = UInt32(args[4])!
+let expectedFileCNID = UInt32(args[5])!
+
+let bwsp = try PropertyListSerialization.propertyList(
+    from: Data(contentsOf: URL(fileURLWithPath: bwspPath)), format: nil
+) as! [String: Any]
+require(bwsp["WindowBounds"] as? String == "{{200, 140}, {660, 428}}", "WindowBounds mismatch")
+for key in ["ShowToolbar", "ShowSidebar", "ShowStatusBar", "ShowPathbar", "ShowTabView", "ContainerShowSidebar", "PreviewPaneVisibility"] {
+    require(bwsp[key] as? Bool == false, "bwsp.\(key) must be false")
+}
+require(bwsp["SidebarWidth"] as? Int == 0, "SidebarWidth must be 0")
+
+let icvp = try PropertyListSerialization.propertyList(
+    from: Data(contentsOf: URL(fileURLWithPath: icvpPath)), format: nil
+) as! [String: Any]
+require(icvp["backgroundType"] as? Int == 2, "backgroundType must be 2")
+require(icvp["backgroundColorRed"] as? Double == 1.0, "backgroundColorRed must be 1.0")
+require(icvp["backgroundColorGreen"] as? Double == 1.0, "backgroundColorGreen must be 1.0")
+require(icvp["backgroundColorBlue"] as? Double == 1.0, "backgroundColorBlue must be 1.0")
+require(icvp["iconSize"] as? Double == 120.0, "iconSize must be 120.0")
+require(icvp["labelOnBottom"] as? Bool == true, "labelOnBottom must be true")
+require(icvp["arrangeBy"] as? String == "none", "arrangeBy must be none")
+
+let alias = icvp["backgroundImageAlias"] as! Data
+func u16(_ d: Data, _ o: Int) -> UInt16 { (UInt16(d[o]) << 8) | UInt16(d[o + 1]) }
+func u32(_ d: Data, _ o: Int) -> UInt32 {
+    (UInt32(d[o]) << 24) | (UInt32(d[o + 1]) << 16) | (UInt32(d[o + 2]) << 8) | UInt32(d[o + 3])
+}
+require(alias.count >= 154, "alias too short")
+require(Int(u16(alias, 4)) == alias.count, "alias recordSize mismatch")
+require(u16(alias, 6) == 2, "alias version must be 2")
+require(String(bytes: alias[42..<44], encoding: .ascii) == "H+", "alias volume signature must be H+")
+require(u32(alias, 46) == expectedParentCNID, "alias parentCNID mismatch: \(u32(alias, 46)) != \(expectedParentCNID)")
+require(u32(alias, 114) == expectedFileCNID, "alias fileCNID mismatch: \(u32(alias, 114)) != \(expectedFileCNID)")
+
+var extraPos = 150
+var extras: [Int16: Data] = [:]
+while extraPos + 4 <= alias.count {
+    let tag = Int16(bitPattern: u16(alias, extraPos))
+    let len = Int(u16(alias, extraPos + 2))
+    extraPos += 4
+    if tag == -1 { break }
+    require(extraPos + len <= alias.count, "alias extra out of bounds")
+    extras[tag] = alias.subdata(in: extraPos..<(extraPos + len))
+    extraPos += len + (len % 2)
+}
+require(String(data: extras[18] ?? Data(), encoding: .utf8) == "/.background/background.tiff", "alias tag 18 mismatch")
+require(String(data: extras[19] ?? Data(), encoding: .utf8) == "/", "alias tag 19 mismatch")
+
+let pbbk = try Data(contentsOf: URL(fileURLWithPath: pbbkPath))
+var isStale = false
+let resolved = try URL(
+    resolvingBookmarkData: pbbk,
+    options: [.withoutUI, .withoutMounting],
+    relativeTo: nil,
+    bookmarkDataIsStale: &isStale
+)
+require(!isStale, "pBBk bookmark should not be stale")
+require(resolved.standardizedFileURL.path == URL(fileURLWithPath: bgPath).standardizedFileURL.path,
+    "pBBk resolved to \(resolved.path), expected \(bgPath)")
+
+let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: bgPath) as CFURL, nil)!
+let pageCount = CGImageSourceGetCount(src)
+require(pageCount == 2, "background.tiff must contain 2 HiDPI pages, got \(pageCount)")
+
+var saw1x = false
+var saw2x = false
+for idx in 0..<pageCount {
+    let props = CGImageSourceCopyPropertiesAtIndex(src, idx, nil) as! [CFString: Any]
+    let w = props[kCGImagePropertyPixelWidth] as! Int
+    let h = props[kCGImagePropertyPixelHeight] as! Int
+    let dpi = Int(((props[kCGImagePropertyDPIWidth] as? Double) ?? 0).rounded())
+    if w == 660 && h == 400 && dpi == 72 { saw1x = true }
+    if w == 1320 && h == 800 && dpi == 144 { saw2x = true }
+}
+require(saw1x && saw2x, "background.tiff must include both 660x400@72dpi and 1320x800@144dpi")
+
+let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil)!
+let w = cgImg.width
+let h = cgImg.height
+require(w == 660 && h == 400, "page 0 must be 660x400")
+var pixels = [UInt8](repeating: 0, count: w * h * 4)
+let ctx = CGContext(
+    data: &pixels,
+    width: w,
+    height: h,
+    bitsPerComponent: 8,
+    bytesPerRow: w * 4,
+    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+)!
+ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+func isPureWhite(_ x: Int, _ yTop: Int) -> Bool {
+    let o = (yTop * w + x) * 4
+    return pixels[o] == 255 && pixels[o + 1] == 255 && pixels[o + 2] == 255
+}
+for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (330, 0), (330, h - 1)] {
+    require(isPureWhite(x, y), "edge pixel (\(x), \(y)) must be pure #FFFFFF")
+}
+var topBandNonWhite = 0
+for y in 40..<80 {
+    for x in 200..<460 where !isPureWhite(x, y) {
+        topBandNonWhite += 1
+    }
+}
+require(topBandNonWhite == 0, "top band must be pure white (no vertical flip)")
+
+var arrowNonWhite = 0
+for y in 176..<200 {
+    for x in 310..<352 where !isPureWhite(x, y) {
+        arrowNonWhite += 1
+    }
+}
+require(arrowNonWhite > 40, "center arrow must draw non-white pixels (found \(arrowNonWhite))")
+
+var captionNonWhite = 0
+for y in 330..<356 {
+    for x in 220..<440 where !isPureWhite(x, y) {
+        captionNonWhite += 1
+    }
+}
+require(captionNonWhite > 80, "bottom caption must draw non-white pixels (found \(captionNonWhite))")
+"#;
+
+    let verifier_path = inspect_dir.path().join("verify_dmg.swift");
+    fs::write(&verifier_path, swift_verifier).expect("write swift verifier");
+    succeed(
+        Command::new("/usr/bin/swift")
+            .arg(&verifier_path)
+            .arg(&bwsp_path)
+            .arg(&icvp_path)
+            .arg(&pbbk_path)
+            .arg(&canonical_bg)
+            .arg(expected_parent_cnid.to_string())
+            .arg(expected_file_cnid.to_string())
+            .output()
+            .expect("swift verify_dmg"),
+    );
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn package_update_release_produces_headless_udzo_dmg_alongside_zip_and_manifest() {
     let release = Release::new();
@@ -617,6 +1115,16 @@ fn package_update_release_produces_headless_udzo_dmg_alongside_zip_and_manifest(
             .expect("hdiutil imageinfo"),
     );
     assert!(info.contains("Format: UDZO"), "{info}");
+
+    let mounted = MountedDmg::attach_readonly(&dmg);
+    assert!(mounted.path().join(".DS_Store").is_file());
+    assert!(mounted.path().join(".background/background.tiff").is_file());
+    assert!(mounted.path().join("Pigeon.app").is_dir());
+    assert_eq!(
+        fs::read_link(mounted.path().join("Applications")).expect("Applications link"),
+        Path::new("/Applications")
+    );
+    drop(mounted);
 
     let manifest =
         UpdateManifest::parse(&fs::read(&manifest_path).expect("latest.json")).expect("manifest");

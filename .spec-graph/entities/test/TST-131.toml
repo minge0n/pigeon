@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-131"
+type = "test"
+title = "Microsoft Graph Live IMAP IDLE Push, Rotated Refresh Token & Silent Fallback Tests"
+description = "End-to-end AccountCoordinator tests driving MicrosoftGraphMailDriver against mock /token, mock TLS IMAP IDLE, and mock Graph servers, verifying atomic rotated refresh_token sharing, <500ms messages/delta wake-up on * EXISTS, and silent Graph polling fallback on AADSTS65001 consent_required or IMAP rejection."
+status = "active"
+created_at = 2026-12-25T21:55:00+09:00
+updated_at = 2026-12-25T21:55:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test idle_push_fallback_tests microsoft"
+paths = [
+  "crates/pim-connector/tests/idle_push_fallback_tests.rs",
+]
+
+[[relations]]
+to = "ACT-131"
+type = "verifies"
+
+[[relations]]
+to = "API-131"
+type = "verifies"

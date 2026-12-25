@@ -93,6 +93,15 @@ impl NotificationSink for MacOsNotificationSink {
         }
     }
 
+    fn play_sound(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(sound) =
+            objc2_app_kit::NSSound::soundNamed(objc2_foundation::ns_string!("Glass"))
+        {
+            sound.play();
+        }
+    }
+
     fn set_dock_badge(&self, label: Option<&str>) {
         #[cfg(target_os = "macos")]
         if let Some(main_thread) = objc2::MainThreadMarker::new() {

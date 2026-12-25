@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-077"
+type = "criterion"
+title = "Outbound Mail & iMIP Invites Use Send-As Name While Sidebar Keeps Account Label"
+description = "An account with display_name='Work' and send_as_name=Some('Mingeon Kim') emits From: 'Mingeon Kim <addr>' and ORGANIZER/ATTENDEE CN='Mingeon Kim' while keeping display_name='Work'; send_as_name=Some('') emits a bare email address without leaking 'Work'; Google OAuth populates send_as_name from profile name; update_account_identity persists both fields across SQLite reopen and emits CollectionsChanged."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:10:00+09:00

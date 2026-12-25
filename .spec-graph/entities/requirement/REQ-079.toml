@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-079"
+type = "requirement"
+title = "Calendar Spanning, Legibility, Work Week & Navigation, Mini-Calendar Dots, Native Reader Fidelity, Signature Templates & Identity UI"
+description = "Deliver the 0.0.2-alpha GPUI frontend on top of TSK-030's backend contracts: (1) continuous multi-day event bars with collision-free lane packing in Month rows and in the Week, Work Week and Day header strip, and overnight events split at midnight; (2) commercial-grade Calendar contrast from Noon tokens in both themes; (3) a Work Week view, non-workday and off-hours shading, and Work days and Working hours settings bound to WorkSchedule; (4) up to three calendar-colored dots under each mini-calendar date; (5) Previous, Next, range label and Today in fixed places in the Calendar toolbar; (6) separate Account label and Send-as name in Settings, account setup and Composer; (7) a plain-text and HTML signature template manager with per-account defaults and a Composer switcher; and (8) mail that is designed as nested tables, such as a Google Calendar invitation, reads well in the native reader itself: detail tables as label and value lists, data tables with columns sized to their content, neighboring buttons in one row, long addresses shortened, and no boxes for blocked icons. Original HTML stays a view the user asks for, on a light page with a Light and Dark switch."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T03:00:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha feature wave (PHS-009): all frontend UI deliverables for Claude Opus 5.6"
+
+[[relations]]
+to = "ACT-079"
+type = "has_criterion"

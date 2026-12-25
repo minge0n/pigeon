@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-110"
+type = "test"
+title = "Microsoft Entra ID Dual-Stack Loopback PKCE & Token Rotation Tests"
+description = "Integration tests verifying dual-stack IPv4/IPv6 http://localhost:<port> loopback callbacks, state-first validation before error handling, PKCE S256 without client_secret, granted scope validation, GET /me identity resolution, and rotated refresh_token persistence."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test microsoft_graph_tests oauth"
+paths = [
+  "crates/pim-connector/tests/microsoft_graph_tests.rs",
+]
+
+[[relations]]
+to = "ACT-110"
+type = "verifies"
+
+[[relations]]
+to = "API-110"
+type = "verifies"

@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-115"
+type = "requirement"
+title = "Microsoft Addresses Go Straight to Browser Sign-In"
+description = "Personal Microsoft addresses, custom domains whose DNS names Exchange Online, and a Microsoft choice in Change provider open Sign in with Microsoft with Mail and Calendar tiles. The browser sign-in can be cancelled, a refused sign-in shows a reason, and Settings -> Accounts connects, disconnects and reconnects each Microsoft service. A build without a Microsoft client says so instead of offering a dead button."
+status = "active"
+created_at = 2026-12-25T23:00:00+09:00
+updated_at = 2026-12-25T23:00:00+09:00
+
+[metadata]
+source = "PHS-011 (TSK-034): native Microsoft sign-in replaces the Outlook.com dead end"
+
+[[relations]]
+to = "ACT-115"
+type = "has_criterion"

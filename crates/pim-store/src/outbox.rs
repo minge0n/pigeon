@@ -2871,6 +2871,19 @@ fn delete_expunged_tx(
             }
         }
     }
+    for remote_id in &receipt.deleted_remote_ids {
+        let message_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                [&account_id.to_string(), remote_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(message_id) = message_id {
+            threads.extend(thread_of_message_tx(tx, &message_id)?);
+            deleted.extend(delete_message_tx(tx, &message_id)?);
+        }
+    }
     Ok(deleted)
 }
 

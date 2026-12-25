@@ -1,18 +1,14 @@
-use std::sync::Arc;
-use std::time::Duration;
-
 use gpui::{Context, MouseDownEvent, SharedString, Window};
-use noon::utils::dissolve::{DissolveEffect, DissolveOptions};
-use noon::{IconName, MotionDuration, NoonAppExt, ToastTone};
+use noon::{IconName, ToastTone};
 use pim_core::markdown_mime::ComposeMode;
 use pim_core::model::{InboxFilterMode, SystemRole, ThreadId, ThreadSummary};
 
 use crate::bridge::{BackendError, UndoReceipt};
-use crate::thread_list::{CompletingThread, DISSOLVE_MS, GapClose, MailFolder};
+use crate::preferences::{AfterFiling, Preferences};
+use crate::thread_list::MailFolder;
+use crate::thread_list_exit::ExitSide;
 use crate::workspace::{PigeonWorkspace, UndoEntry, WorkspaceMode};
 use crate::workspace_menu::{MenuPlacement, MenuSpec};
-
-const DISSOLVE_INK_WIDTH_PX: f32 = 640.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Triage {
@@ -138,20 +134,31 @@ impl PigeonWorkspace {
             .filter(|(_, result)| result.is_ok())
             .map(|(thread, _)| thread.clone())
             .collect();
-        let leaves_list = match triage {
-            Triage::Done | Triage::Mute => is_active_inbox && turns_on,
-            Triage::Trash => true,
-            Triage::Read | Triage::Pin | Triage::Star => false,
+        let shows_only_done = self.mail.folder == MailFolder::Archive
+            || self.mail.folder == MailFolder::Inbox
+                && self.mail.inbox_filter == InboxFilterMode::DoneOnly;
+        let exit = match (triage, turns_on) {
+            _ if self.viewed_thread.is_some() => None,
+            (Triage::Done | Triage::Mute, true) if is_active_inbox => Some(ExitSide::Right),
+            (Triage::Done, false) if shows_only_done => Some(ExitSide::Left),
+            (Triage::Trash, _) => Some(ExitSide::Left),
+            _ => None,
         };
         let label = triage.bulk_label(changed.len(), turns_on);
-        if leaves_list {
+        // Opening the next conversation can already reload the list.
+        let before = self.selectable_ids();
+        if exit.is_some() {
             self.advance_past(&changed, window, cx);
-        }
-        if triage == Triage::Done && leaves_list {
-            self.begin_dissolve(changed, cx);
         }
         self.record_results(results, label, cx);
         self.reload_snapshot(cx);
+        let was_trashed = triage == Triage::Trash && !changed.is_empty();
+        if let Some(side) = exit {
+            self.begin_row_exit(&before, changed, side, cx);
+        }
+        if was_trashed {
+            self.leave_viewer(window, cx);
+        }
         self.ensure_valid_focus(window, cx);
         cx.notify();
     }
@@ -187,8 +194,8 @@ impl PigeonWorkspace {
         }
     }
 
-    /// Opens the conversation that takes the place of the ones about to leave the list: the next
-    /// one below them, or else the closest one above.
+    /// Opens what the user wants to see after the open conversation leaves the list: the next one
+    /// below, the closest one above, or none. At the end of the list the other neighbor opens.
     pub(crate) fn advance_past(
         &mut self,
         leaving: &[ThreadSummary],
@@ -196,91 +203,34 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.mail.selection.clear();
+        if self.viewed_thread.is_some() {
+            return;
+        }
         let leaves = |id: ThreadId| leaving.iter().any(|thread| thread.id == id);
         if !self.mail.selected.is_some_and(leaves) {
             return;
         }
         let ids = self.selectable_ids();
+        let first_leaving = ids.iter().position(|id| leaves(*id)).unwrap_or(0);
         let last_leaving = ids.iter().rposition(|id| leaves(*id)).unwrap_or(0);
-        let next = ids[last_leaving..]
-            .iter()
-            .chain(ids[..last_leaving].iter().rev())
-            .copied()
-            .find(|id| !leaves(*id));
-        match next {
-            Some(next) => self.select_thread(next, window, cx),
-            None => self.mail.selected = None,
+        let stays = |id: &ThreadId| !leaves(*id);
+        let below = ids[last_leaving..].iter().copied().find(stays);
+        let above = ids[..last_leaving].iter().rev().copied().find(stays);
+        let after_filing = Preferences::global(cx).after_filing;
+        let neighbor = match after_filing {
+            AfterFiling::NextConversation => below.or(above),
+            AfterFiling::PreviousConversation => above.or(below),
+            AfterFiling::ReturnToList => None,
+        };
+        match neighbor {
+            Some(neighbor) => self.select_thread(neighbor, window, cx),
+            None => {
+                self.mail.selected = None;
+                self.mail.reading = None;
+                self.mail.resting_at =
+                    (after_filing == AfterFiling::ReturnToList).then_some(first_leaving);
+            }
         }
-    }
-
-    fn begin_dissolve(&mut self, leaving: Vec<ThreadSummary>, cx: &mut Context<Self>) {
-        let ink = cx.noon().colors.text_3.opacity(0.45);
-        let effect = Arc::new(DissolveEffect::from_rect(
-            DISSOLVE_INK_WIDTH_PX,
-            self.density.row_height(),
-            ink,
-            DissolveOptions {
-                duration_ms: DISSOLVE_MS,
-                collapse: false,
-                stagger_ms: 30,
-            },
-        ));
-        let ids: Vec<ThreadId> = leaving.iter().map(|thread| thread.id).collect();
-        for summary in leaving {
-            let index = self
-                .mail
-                .threads
-                .iter()
-                .position(|thread| thread.id == summary.id)
-                .unwrap_or(0);
-            self.mail.completing.insert(
-                summary.id,
-                CompletingThread {
-                    index,
-                    summary,
-                    effect: effect.clone(),
-                },
-            );
-        }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(DISSOLVE_MS))
-                .await;
-            this.update(cx, |this, cx| this.finish_dissolve(&ids, cx))
-                .ok();
-            cx.background_executor().timer(MotionDuration::PANEL).await;
-            this.update(cx, |this, cx| {
-                this.mail.gap_close = None;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn finish_dissolve(&mut self, ids: &[ThreadId], cx: &mut Context<Self>) {
-        let finished: Vec<ThreadId> = ids
-            .iter()
-            .copied()
-            .filter(|id| self.mail.completing.remove(id).is_some())
-            .collect();
-        let removed: Vec<usize> = self
-            .mail
-            .threads
-            .iter()
-            .enumerate()
-            .filter(|(_, thread)| finished.contains(&thread.id))
-            .map(|(index, _)| index)
-            .collect();
-        self.reload_threads(cx);
-        if !removed.is_empty() {
-            self.mail.gap_generation += 1;
-            self.mail.gap_close = Some(GapClose {
-                removed,
-                generation: self.mail.gap_generation,
-            });
-        }
-        cx.notify();
     }
 
     pub(crate) fn filing_entries(&self, targets: &[ThreadSummary]) -> Vec<MenuSpec> {
@@ -362,7 +312,7 @@ impl PigeonWorkspace {
             MenuSpec::item(label, icon, move |this, window, cx| {
                 this.clear_multi_selection(cx);
                 this.select_thread(thread_id, window, cx);
-                this.open_reply(mode, window, cx);
+                this.open_reply(mode, cx);
             })
         };
 
@@ -381,7 +331,7 @@ impl PigeonWorkspace {
                     IconName::SquarePen,
                     move |this, window, cx| {
                         this.select_thread(thread_id, window, cx);
-                        this.resume_draft(window, cx);
+                        this.resume_draft(cx);
                     },
                 )
                 .keys("↵"),
@@ -392,6 +342,16 @@ impl PigeonWorkspace {
                 respond("Reply All", IconName::ReplyAll, ComposeMode::ReplyAll).keys("A"),
                 respond("Forward", IconName::Forward, ComposeMode::Forward).keys("F"),
             ]);
+        }
+        if is_single {
+            entries.push(
+                MenuSpec::item(
+                    "Open in New Window",
+                    IconName::External,
+                    move |this, _, cx| this.view_thread(thread_id, cx),
+                )
+                .keys("⌘O"),
+            );
         }
         entries.extend([
             MenuSpec::Separator,

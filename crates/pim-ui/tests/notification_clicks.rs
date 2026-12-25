@@ -9,8 +9,8 @@ use gpui::{SystemNotificationResponse, TestAppContext, VisualTestContext, Window
 use pim_core::model::{InboxFilterMode, ThreadId};
 use pim_ui::notifications::DesktopNotification;
 use pim_ui::{
-    LaunchOptions, MailFolder, MailUiBackend, PigeonWorkspace, Preferences, SqliteMailUiBackend,
-    WorkspaceMode, open_launch_window,
+    LaunchOptions, MailFolder, MailUiBackend, NotificationClick, PigeonWorkspace, Preferences,
+    SqliteMailUiBackend, WorkspaceMode, open_launch_window,
 };
 use support::{DesktopRecorder, Letter, Mailbox, eventually, ics_time, start_notifications};
 
@@ -21,8 +21,14 @@ struct App {
 }
 
 impl App {
+    /// The app of someone who reads what a banner is about in the main window.
     fn start(mailbox: Mailbox, cx: &mut TestAppContext) -> Self {
         let backend = mailbox.backend(cx);
+        cx.update(|cx| {
+            Preferences::update(cx, |preferences| {
+                preferences.notification_click = NotificationClick::MainWindow
+            })
+        });
         let desktop = start_notifications(backend.clone(), cx);
         let app = Self {
             mailbox,

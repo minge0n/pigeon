@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-081"
+type = "requirement"
+title = "Complex HTML/Google Calendar RSVP Fidelity, Mini-Calendar Indicators & Round-4 Fable Closures"
+description = "Fix HTML email sanitization and AST/fallback detection for complex table emails and Google Calendar RSVP notifications (strip hidden preheaders/xml/zero-width noise, preserve links inside tables, accurately set requires_webview_fallback, and preserve full layout HTML in OriginalHtml); add MailUiBackend::calendar_day_indicators for mini-calendar event dots; and close Round-4 Fable findings P2-1 (blob directory cleanup on account/mail delete), P3-1 (CalDAV protocol error classification), P3-2 (OAuth granted scope verification), and P3-4 (test email hygiene)."
+status = "active"
+created_at = 2026-12-25T02:20:00+09:00
+updated_at = 2026-12-25T02:20:00+09:00
+
+[metadata]
+source = "Owner 0.0.2-alpha feature wave (PHS-009) + Round-4 Fable P2/P3 closures"
+
+[[relations]]
+to = "ACT-081"
+type = "has_criterion"

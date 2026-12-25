@@ -267,6 +267,7 @@ impl FakeMailConnector {
             raw_headers: None,
             snippet: Some(msg.snippet.clone()),
             internal_date: Some(msg.internal_date),
+            deferred_attachments: Vec::new(),
         }
     }
 }
@@ -308,7 +309,7 @@ impl AccountSyncDriver for FakeMailConnector {
         }
 
         let items = match context.cursor {
-            SyncCursor::None => {
+            SyncCursor::None | SyncCursor::Gmail { .. } | SyncCursor::MicrosoftGraph { .. } => {
                 self.pending_deltas.clear();
                 self.messages
                     .values()

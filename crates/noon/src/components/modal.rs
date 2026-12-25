@@ -1,34 +1,55 @@
 use gpui::{
     AnimationExt, AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, deferred,
-    div, px,
+    MouseDownEvent, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    Window, deferred, div, px,
 };
 
 use crate::components::button::{Button, ButtonSize, IconButton};
 use crate::icons::IconName;
 use crate::theme::NoonAppExt;
 use crate::tokens::{FontWeight, Radius, TypeScale};
-use crate::utils::motion::{CubicBezier, MotionDuration, MotionExt, OVERLAY_RISE_PX};
+use crate::utils::motion::{CubicBezier, MotionDuration, MotionExt, OVERLAY_RISE_PX, lerp};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type PressHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(IntoElement)]
 pub struct ModalOverlay {
     id: ElementId,
+    is_centered: bool,
+    is_leaving: bool,
     on_dismiss: Option<ClickHandler>,
+    capture_press: Option<PressHandler>,
     child: Option<AnyElement>,
 }
 
 impl ModalOverlay {
     /// How far below the top of the window the modal starts.
     pub const TOP_INSET_PX: f32 = 88.0;
+    pub const EDGE_INSET_PX: f32 = 16.0;
 
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             id: id.into(),
+            is_centered: false,
+            is_leaving: false,
             on_dismiss: None,
+            capture_press: None,
             child: None,
         }
+    }
+
+    /// Puts the modal in the middle of the window, for one that fills most of its height.
+    pub fn centered(mut self, is_centered: bool) -> Self {
+        self.is_centered = is_centered;
+        self
+    }
+
+    /// Plays the way out over [`MotionDuration::OVERLAY`]. The caller removes the modal after
+    /// that. What is behind it can be used again at once.
+    pub fn leaving(mut self, is_leaving: bool) -> Self {
+        self.is_leaving = is_leaving;
+        self
     }
 
     pub fn on_dismiss(
@@ -36,6 +57,15 @@ impl ModalOverlay {
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_dismiss = Some(Box::new(handler));
+        self
+    }
+
+    /// Sees every press on the modal and around it first, and can keep it from both.
+    pub fn capture_press(
+        mut self,
+        handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.capture_press = Some(Box::new(handler));
         self
     }
 
@@ -56,14 +86,46 @@ impl RenderOnce for ModalOverlay {
             .id(self.id)
             .absolute()
             .inset_0()
-            .occlude()
             .flex()
-            .items_start()
             .justify_center()
-            .pt(px(Self::TOP_INSET_PX))
-            .px(px(16.0))
-            .pb(px(16.0));
+            .px(px(16.0));
+        el = if self.is_centered {
+            el.items_center().py(px(Self::EDGE_INSET_PX))
+        } else {
+            el.items_start()
+                .pt(px(Self::TOP_INSET_PX))
+                .pb(px(Self::EDGE_INSET_PX))
+        };
 
+        if self.is_leaving {
+            let cover = div().absolute().inset_0().occlude();
+            if let Some(child) = self.child {
+                el = el.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(child)
+                        .child(cover)
+                        .with_animation(
+                            "modal-surface-out",
+                            CubicBezier::EASE_OUT.animation(MotionDuration::OVERLAY),
+                            |el, t| el.top(px(lerp(0.0, OVERLAY_RISE_PX, t))).opacity(1.0 - t),
+                        ),
+                );
+            }
+            return el.with_animation(
+                "modal-scrim-out",
+                CubicBezier::EASE_OUT.animation(MotionDuration::OVERLAY),
+                move |el, t| el.bg(scrim.opacity(1.0 - t)),
+            );
+        }
+
+        el = el.occlude();
+        if let Some(handler) = self.capture_press {
+            el = el.capture_any_mouse_down(handler);
+        }
         if let Some(handler) = self.on_dismiss {
             el = el.on_click(move |event, window, cx| handler(event, window, cx));
         }
@@ -345,7 +407,11 @@ impl RenderOnce for ConfirmModal {
                         .child(self.message),
                 )
                 .footer(cancel_btn)
-                .footer(confirm_btn),
+                .footer(
+                    div()
+                        .debug_selector(|| "confirm-ok".to_string())
+                        .child(confirm_btn),
+                ),
         )
     }
 }

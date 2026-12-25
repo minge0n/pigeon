@@ -1,0 +1,21 @@
+schema = 1
+id = "API-077"
+type = "interface"
+title = "Account Send-As Name Helpers, Outbound Identity Wiring & update_account_identity API"
+description = "AccountSettings.send_as_name, Account::send_as_name / outbound_sender_name / outbound_email_address in pim-core, outbound identity resolution in pim-connector (account_identity, CalDAV/iMIP), ImapCalDavAccountRequest.send_as_name, Google OAuth send_as_name population, and MailUiBackend::update_account_identity on SqliteMailUiBackend and InMemoryDemoBackend."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:10:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-core/src/model.rs",
+  "crates/pim-core/src/itip.rs",
+  "crates/pim-connector/src/store_adapter.rs",
+  "crates/pim-ui/src/bridge.rs",
+  "crates/pim-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "REQ-077"
+type = "implements"

@@ -1,0 +1,25 @@
+schema = 1
+id = "TST-077"
+type = "test"
+title = "Backend Behavioral Tests for Separate Account Display Name & Send-As Identity"
+description = "Behavioral tests verifying 3-state Account::outbound_sender_name resolution, RFC 5322 From header formatting, RFC 5546/6047 iMIP ORGANIZER/ATTENDEE CN formatting, Google OAuth initial send_as_name population, and MailUiBackend::update_account_identity persistence across SQLite reopen with CollectionsChanged events."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T02:10:00+09:00
+
+[metadata]
+command = "cargo test -p pim-core --test account_and_work_schedule_tests && cargo test -p pim-connector --test caldav_imip_tests && cargo test -p pim-ui --test backend_bridges --test sqlite_drafts"
+paths = [
+  "crates/pim-core/tests/account_and_work_schedule_tests.rs",
+  "crates/pim-connector/tests/caldav_imip_tests.rs",
+  "crates/pim-ui/tests/backend_bridges.rs",
+  "crates/pim-ui/tests/sqlite_drafts.rs",
+]
+
+[[relations]]
+to = "ACT-077"
+type = "verifies"
+
+[[relations]]
+to = "API-077"
+type = "verifies"

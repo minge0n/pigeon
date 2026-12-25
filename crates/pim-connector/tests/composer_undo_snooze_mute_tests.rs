@@ -47,6 +47,7 @@ impl FakeRemote {
                 raw_headers: None,
                 snippet: None,
                 internal_date: None,
+                deferred_attachments: Vec::new(),
             });
     }
 }
@@ -206,6 +207,8 @@ async fn undo_send_cancel_before_hold_expiry_never_transmits() {
         in_reply_to: None,
         references: Vec::new(),
         markdown_body: "Cancel before sending!".to_string(),
+        html_body: None,
+        signature_html: None,
         quoted_context: None,
         inline_resources: Vec::new(),
         attachments: Vec::new(),
@@ -275,6 +278,8 @@ async fn undo_send_hold_expiration_and_quit_flush_transmit_once_and_update_frece
         in_reply_to: None,
         references: Vec::new(),
         markdown_body: "안녕하세요! 종료 전 즉시 전송 테스트입니다.".to_string(),
+        html_body: None,
+        signature_html: None,
         quoted_context: None,
         inline_resources: Vec::new(),
         attachments: Vec::new(),
@@ -707,6 +712,8 @@ async fn undo_send_hold_timer_expires_naturally_and_transmits_via_coordinator() 
         in_reply_to: None,
         references: Vec::new(),
         markdown_body: "Deliver once hold timer elapses.".to_string(),
+        html_body: None,
+        signature_html: None,
         quoted_context: None,
         inline_resources: Vec::new(),
         attachments: Vec::new(),

@@ -5,6 +5,7 @@ use pim_core::model::{AttachmentMeta, EmailAddress, MessageId};
 
 use crate::bridge::MessageDetail;
 use crate::composer::{ComposeRequest, blocks_to_plain_text};
+use crate::link_tracking::open_message_link;
 use crate::reader::{newest_html_message, newest_message_id, previewable_attachments};
 use crate::reader_body::{MessageBodyHost, QuoteKey, outer_quote_keys};
 use crate::reader_images::sender_of;
@@ -28,7 +29,7 @@ impl PigeonWorkspace {
         messages.find(|message| message.message.id == message_id)
     }
 
-    fn compose_to(&mut self, address: &EmailAddress, window: &mut Window, cx: &mut Context<Self>) {
+    fn compose_to(&mut self, address: &EmailAddress, cx: &mut Context<Self>) {
         let target = MailtoTarget {
             to: vec![formatted_address(address)],
             cc: Vec::new(),
@@ -36,7 +37,7 @@ impl PigeonWorkspace {
             subject: None,
             body: None,
         };
-        self.open_composer(ComposeRequest::Mailto(target), window, cx);
+        self.open_composer(ComposeRequest::Mailto(target), cx);
     }
 
     fn address_entries(address: &EmailAddress) -> Vec<MenuSpec> {
@@ -49,7 +50,7 @@ impl PigeonWorkspace {
             MenuSpec::item(
                 format!("Compose to {}…", address.display_label()),
                 IconName::SquarePen,
-                move |this, window, cx| this.compose_to(&recipient, window, cx),
+                move |this, _, cx| this.compose_to(&recipient, cx),
             ),
         ]
     }
@@ -88,14 +89,14 @@ impl PigeonWorkspace {
             return;
         };
         let mut entries = vec![
-            MenuSpec::item("Reply", IconName::Reply, move |this, window, cx| {
-                this.open_reply_to(Some(message_id), ComposeMode::Reply, window, cx)
+            MenuSpec::item("Reply", IconName::Reply, move |this, _, cx| {
+                this.open_reply_to(Some(message_id), ComposeMode::Reply, cx)
             }),
-            MenuSpec::item("Reply All", IconName::ReplyAll, move |this, window, cx| {
-                this.open_reply_to(Some(message_id), ComposeMode::ReplyAll, window, cx)
+            MenuSpec::item("Reply All", IconName::ReplyAll, move |this, _, cx| {
+                this.open_reply_to(Some(message_id), ComposeMode::ReplyAll, cx)
             }),
-            MenuSpec::item("Forward", IconName::Forward, move |this, window, cx| {
-                this.open_reply_to(Some(message_id), ComposeMode::Forward, window, cx)
+            MenuSpec::item("Forward", IconName::Forward, move |this, _, cx| {
+                this.open_reply_to(Some(message_id), ComposeMode::Forward, cx)
             }),
             MenuSpec::Separator,
         ];
@@ -141,8 +142,8 @@ impl PigeonWorkspace {
                 .count()
         });
         let mut entries = vec![
-            MenuSpec::item("Quick Look", IconName::Eye, move |this, _, cx| {
-                this.preview_attachment(attachment_id, cx)
+            MenuSpec::item("Quick Look", IconName::Eye, move |this, window, cx| {
+                this.preview_attachment(attachment_id, window, cx)
             }),
             MenuSpec::item(
                 "Save Attachment As…",
@@ -174,13 +175,14 @@ impl PigeonWorkspace {
                 !outer_quote_keys(message.message.id, &message.ast.blocks).is_empty()
             });
         let label = |is_on: bool, on: &'static str, off: &'static str| if is_on { off } else { on };
+        let thread_id = summary.id;
         let mut entries = vec![
-            MenuSpec::item("Reply All", IconName::ReplyAll, |this, window, cx| {
-                this.open_reply(ComposeMode::ReplyAll, window, cx)
+            MenuSpec::item("Reply All", IconName::ReplyAll, |this, _, cx| {
+                this.open_reply(ComposeMode::ReplyAll, cx)
             })
             .keys("A"),
-            MenuSpec::item("Forward", IconName::Forward, |this, window, cx| {
-                this.open_reply(ComposeMode::Forward, window, cx)
+            MenuSpec::item("Forward", IconName::Forward, |this, _, cx| {
+                this.open_reply(ComposeMode::Forward, cx)
             })
             .keys("F"),
             MenuSpec::Separator,
@@ -232,6 +234,14 @@ impl PigeonWorkspace {
             MenuSpec::Separator,
         ];
         entries.extend(self.filing_entries(std::slice::from_ref(summary)));
+        if self.viewed_thread.is_none() {
+            let open = MenuSpec::item(
+                "Open in New Window",
+                IconName::External,
+                move |this, _, cx| this.view_thread(thread_id, cx),
+            );
+            entries.splice(0..0, [open.keys("⌘O"), MenuSpec::Separator]);
+        }
         self.open_menu(MenuPlacement::ReaderOverflow, None, entries, window, cx);
     }
 
@@ -286,10 +296,10 @@ impl MessageBodyHost for PigeonWorkspace {
         self.reader.text.has_marked_text()
     }
 
-    fn open_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_link(&mut self, href: &str, _: &mut Window, cx: &mut Context<Self>) {
         match parse_mailto_url(href) {
-            Some(target) => self.open_composer(ComposeRequest::Mailto(target), window, cx),
-            None => cx.open_url(href),
+            Some(target) => self.open_composer(ComposeRequest::Mailto(target), cx),
+            None => open_message_link(href, cx),
         }
     }
 
@@ -309,7 +319,7 @@ impl MessageBodyHost for PigeonWorkspace {
         let (open, copy) = (href.to_string(), href.to_string());
         let entries = vec![
             MenuSpec::item("Open Link", IconName::External, move |_, _, cx| {
-                cx.open_url(&open)
+                open_message_link(&open, cx)
             }),
             MenuSpec::item("Copy Link URL", IconName::Copy, move |this, _, cx| {
                 this.copy_text(copy.clone(), "Copied link", cx)

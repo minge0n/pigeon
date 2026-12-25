@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-080"
+type = "criterion"
+title = "Signature Templates Persist, Compose Clean Multipart/Alternative HTML+Text MIME & Preserve Legacy Signatures"
+description = "SignatureTemplate CRUD persists across restart, deleting a template clears dangling account defaults, AccountSettings stores default_new_signature_id and default_reply_signature_id while legacy account_signatures still resolve when unset, and ComposerDraftPayload with signature_html/html_body produces valid multipart/alternative (and multipart/mixed with attachments) with sanitized HTML and stripped plain-text companion rendered in Pigeon's Reader."
+status = "active"
+created_at = 2026-12-25T02:20:00+09:00
+updated_at = 2026-12-25T02:20:00+09:00

@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
+use pim_core::email_ast::{EmailBodyInput, build_email_ast};
+use pim_core::mime::parse_mime_message;
 use pim_core::model::{
-    Account, AccountId, AccountSettings, AttachmentMeta, BodyCacheState, Calendar, CalendarEvent,
-    CalendarId, CalendarOccurrence, CalendarOutboxMutation, Collection, CollectionId, DirtyEvent,
-    EmailAddress, EventAttendee, EventId, InviteLink, Message, MessageId, MutationId,
-    MutationReceipt, OutboxMutation, OutboxOp, RemoteCollection, SenderPreference, SnoozeEntry,
+    Account, AccountId, AccountSettings, AttachmentMeta, BodyCacheState, Calendar,
+    CalendarCapabilities, CalendarEvent, CalendarId, CalendarOccurrence, CalendarOutboxMutation,
+    Collection, CollectionId, DirtyEvent, EmailAddress, EventAttendee, EventId, InviteLink,
+    Message, MessageId, MutationId, MutationReceipt, OutboxMutation, OutboxOp, OutboxStatus,
+    ProviderCapabilities, ProviderKind, RemoteCollection, SenderPreference, SnoozeEntry,
     SyncCursor, SystemRole, ThreadId, ThreadSummary, normalize_subject,
 };
 use rusqlite::{
@@ -27,9 +30,9 @@ use crate::codec::{
 };
 use crate::error::{StoreError, StoreResult};
 use crate::folder_copies::{
-    CopyFlags, add_membership_tx, bind_copy_tx, has_copies_tx, imap_message_key, locate_copy_tx,
-    orphan_message_tx, refresh_thread_tx, remote_draft_id, remote_ids_of_messages,
-    thread_of_message_tx, unbind_copy_tx,
+    CopyFlags, add_membership_tx, bind_copy_tx, has_copies_tx, imap_message_key,
+    is_server_assigned, locate_copy_tx, orphan_message_tx, refresh_thread_tx, remote_draft_id,
+    remote_ids_of_messages, thread_of_message_tx, unbind_copy_tx,
 };
 use crate::imap_reconcile::{
     DeletedMessage, IdentifiedMessage, adopt_uid_validity_tx, find_message_by_identity,
@@ -109,6 +112,13 @@ pub struct CopyFlagChange {
     pub flags: CopyFlags,
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteFlagChange {
+    pub remote_id: String,
+    pub is_unread: Option<bool>,
+    pub is_starred: Option<bool>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MailSyncBatch {
     pub collections: Vec<Collection>,
@@ -117,6 +127,7 @@ pub struct MailSyncBatch {
     pub upserted_messages: Vec<IngestMessage>,
     pub located_copies: Vec<LocatedCopy>,
     pub flag_changes: Vec<CopyFlagChange>,
+    pub remote_flag_changes: Vec<RemoteFlagChange>,
     pub collection_updates: Vec<MessageCollectionDelta>,
     pub deleted_remote_ids: Vec<String>,
     pub updated_cursor: Option<SyncCursor>,
@@ -498,7 +509,16 @@ pub struct PimStore {
     inner: Arc<PimStoreInner>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreDiagnosticsCounts {
+    pub total_messages: usize,
+    pub hydrated_messages: usize,
+    pub header_only_messages: usize,
+    pub pending_outbox_mutations: usize,
+}
+
 struct PimStoreInner {
+    db_path: PathBuf,
     writer: StoreWriter,
     read_pool: StoreReadPool,
     blobs: BlobStore,
@@ -516,15 +536,515 @@ impl PimStore {
             Arc::clone(&dirty_hub),
         )?;
         let read_pool = StoreReadPool::open(&config.db_path, config.read_pool_size)?;
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(PimStoreInner {
+                db_path: config.db_path,
                 writer,
                 read_pool,
                 blobs,
                 vault,
                 dirty_hub,
             }),
+        };
+        if let Err(err) = store.repair_garbled_messages_from_raw_eml() {
+            warn!("startup garbled-message repair skipped: {err}");
+        }
+        Ok(store)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.inner.db_path
+    }
+
+    pub fn sqlite_bytes(&self) -> u64 {
+        let base = self.inner.db_path.as_os_str();
+        let mut wal = base.to_os_string();
+        wal.push("-wal");
+        let mut shm = base.to_os_string();
+        shm.push("-shm");
+        [
+            self.inner.db_path.as_path(),
+            Path::new(&wal),
+            Path::new(&shm),
+        ]
+        .into_iter()
+        .filter_map(|path| std::fs::metadata(path).ok().map(|m| m.len()))
+        .sum()
+    }
+
+    pub fn storage_diagnostics(&self) -> StoreResult<StoreDiagnosticsCounts> {
+        self.inner.read_pool.with_conn(|conn| {
+            let total_messages: i64 =
+                conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+            let hydrated_messages: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE body_cache_state = ?1",
+                [BodyCacheState::BodyCached.as_i64()],
+                |r| r.get(0),
+            )?;
+            let header_only_messages = total_messages.saturating_sub(hydrated_messages);
+            let pending_outbox_mutations: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM outbox_mutations WHERE status != ?1",
+                [OutboxStatus::FailedPermanent.as_str()],
+                |r| r.get(0),
+            )?;
+            Ok(StoreDiagnosticsCounts {
+                total_messages: usize::try_from(total_messages).unwrap_or(0),
+                hydrated_messages: usize::try_from(hydrated_messages).unwrap_or(0),
+                header_only_messages: usize::try_from(header_only_messages).unwrap_or(0),
+                pending_outbox_mutations: usize::try_from(pending_outbox_mutations).unwrap_or(0),
+            })
         })
+    }
+
+    pub fn wipe_all_local_data(&self) -> StoreResult<Vec<AccountId>> {
+        let removed_accounts = self.inner.writer.transact(move |tx| {
+            let account_ids: Vec<AccountId> = tx
+                .prepare("SELECT id FROM accounts")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(|row| row.ok().and_then(|id| parse_id::<AccountId>(id).ok()))
+                .collect();
+
+            for sql in [
+                "DELETE FROM calendar_outbox",
+                "DELETE FROM invite_states",
+                "DELETE FROM invite_links",
+                "DELETE FROM event_attendees",
+                "DELETE FROM calendar_occurrences",
+                "DELETE FROM calendar_events",
+                "DELETE FROM calendars",
+                "DELETE FROM snooze_entries",
+                "DELETE FROM outbox_mutations",
+                "DELETE FROM attachments",
+                "DELETE FROM thread_references",
+                "DELETE FROM message_copies",
+                "DELETE FROM message_collections",
+                "DELETE FROM messages",
+                "DELETE FROM messages_fts",
+                "DELETE FROM message_words_fts",
+                "DELETE FROM threads",
+                "DELETE FROM collections",
+                "DELETE FROM accounts",
+                "DELETE FROM sender_preferences",
+                "DELETE FROM contacts_frecency",
+            ] {
+                tx.execute(sql, [])?;
+            }
+
+            let events: Vec<DirtyEvent> = account_ids
+                .iter()
+                .copied()
+                .map(|account_id| DirtyEvent::CollectionsChanged { account_id })
+                .collect();
+            Ok((account_ids, events))
+        })?;
+        self.inner.blobs.delete_all_blobs()?;
+        Ok(removed_accounts)
+    }
+
+    pub fn clear_local_sync_cache(&self) -> StoreResult<Vec<AccountId>> {
+        let empty_cursor = serde_json::to_string(&SyncCursor::None)?;
+        let account_ids = self.inner.writer.transact(move |tx| {
+            let account_ids: Vec<AccountId> = tx
+                .prepare("SELECT id FROM accounts")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(|row| row.ok().and_then(|id| parse_id::<AccountId>(id).ok()))
+                .collect();
+
+            for sql in [
+                "DELETE FROM calendar_outbox",
+                "DELETE FROM invite_states",
+                "DELETE FROM invite_links",
+                "DELETE FROM event_attendees",
+                "DELETE FROM calendar_occurrences",
+                "DELETE FROM calendar_events",
+                "DELETE FROM calendars",
+                "DELETE FROM snooze_entries",
+                "DELETE FROM outbox_mutations",
+                "DELETE FROM attachments",
+                "DELETE FROM thread_references",
+                "DELETE FROM message_copies",
+                "DELETE FROM message_collections",
+                "DELETE FROM messages",
+                "DELETE FROM messages_fts",
+                "DELETE FROM message_words_fts",
+                "DELETE FROM threads",
+                "DELETE FROM collections",
+            ] {
+                tx.execute(sql, [])?;
+            }
+            tx.execute(
+                "UPDATE accounts SET mail_sync_cursor_json = ?1",
+                [&empty_cursor],
+            )?;
+
+            let events: Vec<DirtyEvent> = account_ids
+                .iter()
+                .copied()
+                .map(|account_id| DirtyEvent::CollectionsChanged { account_id })
+                .collect();
+            Ok((account_ids, events))
+        })?;
+        self.inner.blobs.delete_all_blobs()?;
+        Ok(account_ids)
+    }
+
+    pub fn rebuild_email_ast_cache(&self) -> StoreResult<usize> {
+        let _ = self.inner.blobs.delete_all_rendered_ast_blobs()?;
+        let repaired = self.repair_garbled_messages_from_raw_eml()?;
+
+        let raw_messages: Vec<(MessageId, AccountId, String, Option<String>)> =
+            self.inner.read_pool.with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, account_id, raw_eml_relpath, sanitized_html_relpath
+                     FROM messages
+                     WHERE raw_eml_relpath IS NOT NULL",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut out = Vec::with_capacity(rows.len());
+                for (mid, aid, raw_relpath, ast_relpath) in rows {
+                    if let (Ok(message_id), Ok(account_id)) =
+                        (parse_id::<MessageId>(mid), parse_id::<AccountId>(aid))
+                    {
+                        out.push((message_id, account_id, raw_relpath, ast_relpath));
+                    }
+                }
+                Ok(out)
+            })?;
+
+        let mut updates: Vec<(MessageId, String)> = Vec::new();
+        let mut refreshed = repaired;
+        for (message_id, account_id, raw_relpath, existing_ast_relpath) in raw_messages {
+            let already_rebuilt = existing_ast_relpath
+                .as_deref()
+                .and_then(|rel| self.inner.blobs.resolve_path(rel).ok())
+                .is_some_and(|p| p.exists());
+            if already_rebuilt {
+                continue;
+            }
+            let Ok(raw_bytes) = self.inner.blobs.read_raw_eml(&raw_relpath, None) else {
+                continue;
+            };
+            let Ok(parsed) = parse_mime_message(&raw_bytes) else {
+                continue;
+            };
+            let known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+            let ast = build_email_ast(&EmailBodyInput {
+                html: parsed.text_html.as_deref(),
+                plain_text: parsed.text_plain.as_deref(),
+                known_cids: &known_cids,
+                calendar_banner: None,
+            });
+            if let Ok(relpath) = self
+                .inner
+                .blobs
+                .write_email_ast(account_id, message_id, &ast)
+            {
+                updates.push((message_id, relpath));
+                refreshed += 1;
+            }
+        }
+
+        if !updates.is_empty() {
+            self.inner.writer.transact(move |tx| {
+                for (message_id, relpath) in updates {
+                    tx.execute(
+                        "UPDATE messages SET sanitized_html_relpath = ?2 WHERE id = ?1",
+                        params![message_id.to_string(), relpath],
+                    )?;
+                }
+                Ok(((), Vec::new()))
+            })?;
+        }
+        Ok(refreshed)
+    }
+
+    fn repair_garbled_messages_from_raw_eml(&self) -> StoreResult<usize> {
+        struct GarbledCandidate {
+            rowid: i64,
+            message_id: MessageId,
+            thread_id: ThreadId,
+            account_id: AccountId,
+            raw_eml_relpath: String,
+            sanitized_html_relpath: Option<String>,
+            subject: String,
+            from_addr_json: String,
+            to_addrs_json: String,
+            cc_addrs_json: String,
+            bcc_addrs_json: String,
+            reply_to_json: String,
+            novel_snippet: String,
+            plain_search_text: String,
+        }
+
+        struct RepairedMessage {
+            rowid: i64,
+            message_id: MessageId,
+            thread_id: ThreadId,
+            subject: String,
+            from_addr_json: String,
+            to_addrs_json: String,
+            cc_addrs_json: String,
+            bcc_addrs_json: String,
+            reply_to_json: String,
+            novel_snippet: String,
+            plain_search_text: String,
+            sanitized_html_relpath: Option<String>,
+            attachment_renames: Vec<(String, String)>,
+        }
+
+        let candidates: Vec<GarbledCandidate> = self.inner.read_pool.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.rowid, m.id, m.thread_id, m.account_id, m.raw_eml_relpath,
+                        m.sanitized_html_relpath, m.subject, m.from_addr_json, m.to_addrs_json,
+                        m.cc_addrs_json, m.bcc_addrs_json, m.reply_to_json, m.novel_snippet,
+                        m.plain_search_text
+                 FROM messages m
+                 WHERE m.raw_eml_relpath IS NOT NULL
+                   AND (
+                       instr(m.subject, ?1) > 0
+                       OR instr(m.from_addr_json, ?1) > 0
+                       OR instr(m.to_addrs_json, ?1) > 0
+                       OR instr(m.cc_addrs_json, ?1) > 0
+                       OR instr(m.bcc_addrs_json, ?1) > 0
+                       OR instr(m.reply_to_json, ?1) > 0
+                       OR instr(m.novel_snippet, ?1) > 0
+                       OR instr(m.plain_search_text, ?1) > 0
+                       OR EXISTS (
+                           SELECT 1 FROM attachments a
+                           WHERE a.message_id = m.id AND instr(a.filename, ?1) > 0
+                       )
+                   )",
+            )?;
+            let rows = stmt
+                .query_map(["\u{FFFD}"], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (
+                rowid,
+                msg_id,
+                tid,
+                aid,
+                raw_eml_relpath,
+                sanitized_html_relpath,
+                subject,
+                from_addr_json,
+                to_addrs_json,
+                cc_addrs_json,
+                bcc_addrs_json,
+                reply_to_json,
+                novel_snippet,
+                plain_search_text,
+            ) in rows
+            {
+                let (Ok(message_id), Ok(thread_id), Ok(account_id)) = (
+                    parse_id::<MessageId>(msg_id),
+                    parse_id::<ThreadId>(tid),
+                    parse_id::<AccountId>(aid),
+                ) else {
+                    continue;
+                };
+                out.push(GarbledCandidate {
+                    rowid,
+                    message_id,
+                    thread_id,
+                    account_id,
+                    raw_eml_relpath,
+                    sanitized_html_relpath,
+                    subject,
+                    from_addr_json,
+                    to_addrs_json,
+                    cc_addrs_json,
+                    bcc_addrs_json,
+                    reply_to_json,
+                    novel_snippet,
+                    plain_search_text,
+                });
+            }
+            Ok(out)
+        })?;
+
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut repairs = Vec::new();
+        for item in candidates {
+            let Ok(raw_bytes) = self.inner.blobs.read_raw_eml(&item.raw_eml_relpath, None) else {
+                continue;
+            };
+            let Ok(parsed) = parse_mime_message(&raw_bytes) else {
+                continue;
+            };
+
+            let known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+            let ast = build_email_ast(&EmailBodyInput {
+                html: parsed.text_html.as_deref(),
+                plain_text: parsed.text_plain.as_deref(),
+                known_cids: &known_cids,
+                calendar_banner: None,
+            });
+            let new_ast_relpath = self
+                .inner
+                .blobs
+                .write_email_ast(item.account_id, item.message_id, &ast)
+                .ok()
+                .or_else(|| item.sanitized_html_relpath.clone());
+
+            let subject = if !parsed.subject.is_empty() {
+                parsed.subject
+            } else {
+                item.subject.clone()
+            };
+            let from_addr_json = if !parsed.from.is_empty() {
+                serde_json::to_string(&parsed.from)?
+            } else {
+                item.from_addr_json.clone()
+            };
+            let to_addrs_json = if !parsed.to.is_empty() {
+                serde_json::to_string(&parsed.to)?
+            } else {
+                item.to_addrs_json.clone()
+            };
+            let cc_addrs_json = if !parsed.cc.is_empty() {
+                serde_json::to_string(&parsed.cc)?
+            } else {
+                item.cc_addrs_json.clone()
+            };
+            let bcc_addrs_json = if !parsed.bcc.is_empty() {
+                serde_json::to_string(&parsed.bcc)?
+            } else {
+                item.bcc_addrs_json.clone()
+            };
+            let reply_to_json = if !parsed.reply_to.is_empty() {
+                serde_json::to_string(&parsed.reply_to)?
+            } else {
+                item.reply_to_json.clone()
+            };
+            let novel_snippet = if !ast.novel_snippet.is_empty() {
+                ast.novel_snippet
+            } else {
+                item.novel_snippet.clone()
+            };
+            let plain_search_text = if !ast.plain_search_text.is_empty() {
+                ast.plain_search_text
+            } else {
+                item.plain_search_text.clone()
+            };
+
+            let attachment_renames: Vec<(String, String)> = parsed
+                .attachments
+                .into_iter()
+                .map(|att| (att.part_id, att.filename))
+                .collect();
+
+            let changed = subject != item.subject
+                || from_addr_json != item.from_addr_json
+                || to_addrs_json != item.to_addrs_json
+                || cc_addrs_json != item.cc_addrs_json
+                || bcc_addrs_json != item.bcc_addrs_json
+                || reply_to_json != item.reply_to_json
+                || novel_snippet != item.novel_snippet
+                || plain_search_text != item.plain_search_text
+                || new_ast_relpath != item.sanitized_html_relpath
+                || !attachment_renames.is_empty();
+
+            if changed {
+                repairs.push(RepairedMessage {
+                    rowid: item.rowid,
+                    message_id: item.message_id,
+                    thread_id: item.thread_id,
+                    subject,
+                    from_addr_json,
+                    to_addrs_json,
+                    cc_addrs_json,
+                    bcc_addrs_json,
+                    reply_to_json,
+                    novel_snippet,
+                    plain_search_text,
+                    sanitized_html_relpath: new_ast_relpath,
+                    attachment_renames,
+                });
+            }
+        }
+
+        if repairs.is_empty() {
+            return Ok(0);
+        }
+
+        let repaired_count = repairs.len();
+        self.inner.writer.transact(move |tx| {
+            let mut touched_threads = HashSet::new();
+            for repair in repairs {
+                let msg_id_str = repair.message_id.to_string();
+                tx.execute(
+                    "UPDATE messages
+                     SET subject = ?2,
+                         from_addr_json = ?3,
+                         to_addrs_json = ?4,
+                         cc_addrs_json = ?5,
+                         bcc_addrs_json = ?6,
+                         reply_to_json = ?7,
+                         novel_snippet = ?8,
+                         plain_search_text = ?9,
+                         sanitized_html_relpath = ?10
+                     WHERE id = ?1",
+                    params![
+                        msg_id_str,
+                        repair.subject,
+                        repair.from_addr_json,
+                        repair.to_addrs_json,
+                        repair.cc_addrs_json,
+                        repair.bcc_addrs_json,
+                        repair.reply_to_json,
+                        repair.novel_snippet,
+                        repair.plain_search_text,
+                        repair.sanitized_html_relpath,
+                    ],
+                )?;
+                for (part_id, filename) in repair.attachment_renames {
+                    tx.execute(
+                        "UPDATE attachments
+                         SET filename = ?3
+                         WHERE message_id = ?1 AND remote_part_id = ?2 AND instr(filename, ?4) > 0",
+                        params![msg_id_str, part_id, filename, "\u{FFFD}"],
+                    )?;
+                }
+                index_message_tx(tx, repair.rowid)?;
+                touched_threads.insert(repair.thread_id);
+            }
+            for thread_id in touched_threads {
+                recompute_thread_aggregates_tx(tx, thread_id)?;
+            }
+            Ok(((), Vec::new()))
+        })?;
+
+        Ok(repaired_count)
     }
 
     pub fn read_pool(&self) -> &StoreReadPool {
@@ -631,7 +1151,8 @@ impl PimStore {
                 [account_id.to_string()],
             )?;
             Ok(((), vec![DirtyEvent::CollectionsChanged { account_id }]))
-        })
+        })?;
+        self.inner.blobs.delete_account_dir(account_id)
     }
 
     pub fn set_account_display_name(
@@ -677,6 +1198,65 @@ impl PimStore {
         })
     }
 
+    pub fn migrate_account_to_google_api(&self, account_id: AccountId) -> StoreResult<()> {
+        let empty_cursor = serde_json::to_string(&SyncCursor::None)?;
+        let mail_caps = serde_json::to_string(&ProviderCapabilities::google_api_default())?;
+        let cal_caps = serde_json::to_string(&CalendarCapabilities::google_api_default())?;
+        self.inner.writer.transact(move |tx| {
+            let aid = account_id.to_string();
+            tx.execute(
+                "UPDATE accounts
+                 SET provider = ?2,
+                     mail_sync_cursor_json = ?3,
+                     mail_capabilities_json = ?4,
+                     cal_capabilities_json = ?5
+                 WHERE id = ?1",
+                params![
+                    aid,
+                    ProviderKind::GoogleApi.as_str(),
+                    empty_cursor,
+                    mail_caps,
+                    cal_caps,
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM message_copies
+                 WHERE collection_id IN (SELECT id FROM collections WHERE account_id = ?1)",
+                [&aid],
+            )?;
+            let calendars: Vec<(String, String)> = tx
+                .prepare("SELECT id, remote_id_or_href FROM calendars WHERE account_id = ?1")?
+                .query_map([&aid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (cal_id, remote_href) in calendars {
+                if let Some(decoded_cal_id) = extract_google_caldav_calendar_id(&remote_href) {
+                    let collision: bool = tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM calendars
+                            WHERE account_id = ?1 AND remote_id_or_href = ?2 AND id != ?3
+                         )",
+                        params![&aid, &decoded_cal_id, &cal_id],
+                        |r| r.get(0),
+                    )?;
+                    if !collision {
+                        tx.execute(
+                            "UPDATE calendars
+                             SET remote_id_or_href = ?2, sync_token_or_ctag = NULL
+                             WHERE id = ?1",
+                            params![&cal_id, &decoded_cal_id],
+                        )?;
+                        continue;
+                    }
+                }
+                tx.execute(
+                    "UPDATE calendars SET sync_token_or_ctag = NULL WHERE id = ?1",
+                    [&cal_id],
+                )?;
+            }
+            Ok(((), vec![DirtyEvent::CollectionsChanged { account_id }]))
+        })
+    }
+
     pub fn delete_account_mail(&self, account_id: AccountId) -> StoreResult<()> {
         let empty_cursor = serde_json::to_string(&SyncCursor::None)?;
         self.inner.writer.transact(move |tx| {
@@ -695,7 +1275,8 @@ impl PimStore {
                 params![aid, empty_cursor],
             )?;
             Ok(((), vec![DirtyEvent::CollectionsChanged { account_id }]))
-        })
+        })?;
+        self.inner.blobs.delete_account_mail_blobs(account_id)
     }
 
     pub fn upsert_collection(&self, collection: &Collection) -> StoreResult<()> {
@@ -786,7 +1367,21 @@ impl PimStore {
                         params![account_id.to_string(), item.message.remote_id],
                         |r| r.get(0),
                     )?;
-                let identified = if item.remote_thread_id.is_some() || is_stored {
+                let identified = if is_stored {
+                    None
+                } else if !has_uids && item.remote_thread_id.is_some() {
+                    match find_message_by_identity(
+                        tx,
+                        account_id,
+                        item.message.rfc_message_id.as_deref(),
+                        &item.message.header_fingerprint,
+                    )? {
+                        Some(known) if !stored_remote_is_server_assigned_tx(tx, known.message_id)? => {
+                            Some(known)
+                        }
+                        _ => None,
+                    }
+                } else if item.remote_thread_id.is_some() {
                     None
                 } else if let Some(known) = message_at_copies_tx(tx, &item.collection_ids)? {
                     Some(known)
@@ -801,6 +1396,62 @@ impl PimStore {
                 let already_exists = is_stored || identified.is_some();
                 if has_uids && identified.is_none() {
                     item.message.remote_id = imap_message_key(item.message.id);
+                }
+
+                if let Some(known) = &identified
+                    && !has_uids
+                    && item.remote_thread_id.is_some()
+                {
+                    let canonical_thread_id = adopt_migrated_server_identity_tx(
+                        tx,
+                        account_id,
+                        known,
+                        &mut item,
+                    )?;
+                    let message_key = known.message_id.to_string();
+                    if takes_new_content_tx(tx, known, &item.message)? {
+                        let (rowid, persisted_msg_id) =
+                            upsert_message_tx(tx, canonical_thread_id, &item.message)?;
+                        index_message_tx(tx, rowid)?;
+                        let persisted_key = persisted_msg_id.to_string();
+                        tx.execute(
+                            "DELETE FROM message_collections WHERE message_id = ?1",
+                            [&persisted_key],
+                        )?;
+                        for (collection_id, _) in &item.collection_ids {
+                            add_membership_tx(tx, &persisted_key, &collection_id.to_string())?;
+                        }
+                    } else {
+                        tx.execute(
+                            "UPDATE messages
+                             SET remote_id = ?2,
+                                 thread_id = ?3,
+                                 is_unread = ?4,
+                                 is_starred = ?5,
+                                 is_draft = ?6,
+                                 is_optimistic_send = 0,
+                                 orphaned_at_ms = NULL
+                             WHERE id = ?1",
+                            params![
+                                &message_key,
+                                &item.message.remote_id,
+                                canonical_thread_id.to_string(),
+                                i64::from(item.message.is_unread),
+                                i64::from(item.message.is_starred),
+                                i64::from(item.message.is_draft),
+                            ],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM message_collections WHERE message_id = ?1",
+                            [&message_key],
+                        )?;
+                        for (collection_id, _) in &item.collection_ids {
+                            add_membership_tx(tx, &message_key, &collection_id.to_string())?;
+                        }
+                    }
+                    touched_threads.remove(&known.thread_id);
+                    touched_threads.insert(canonical_thread_id);
+                    continue;
                 }
 
                 if let Some(known) = &identified
@@ -1013,6 +1664,10 @@ impl PimStore {
 
             for change in batch.flag_changes {
                 touched_threads.extend(change_copy_flags_tx(tx, &change)?);
+            }
+
+            for change in batch.remote_flag_changes {
+                touched_threads.extend(change_remote_flags_tx(tx, account_id, &change)?);
             }
 
             for delta in batch.collection_updates {
@@ -2441,6 +3096,118 @@ fn change_copy_flags_tx(
         )?;
     }
     thread_of_message_tx(tx, &message_id)
+}
+
+fn stored_remote_is_server_assigned_tx(
+    tx: &Transaction<'_>,
+    message_id: MessageId,
+) -> StoreResult<bool> {
+    let remote_id: Option<String> = tx
+        .query_row(
+            "SELECT remote_id FROM messages WHERE id = ?1",
+            [message_id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(remote_id.is_some_and(|id| is_server_assigned(&id)))
+}
+
+fn adopt_migrated_server_identity_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    known: &IdentifiedMessage,
+    item: &mut IngestMessage,
+) -> StoreResult<ThreadId> {
+    item.message.id = known.message_id;
+    let Some(remote_tid) = item.remote_thread_id.as_deref() else {
+        return Ok(known.thread_id);
+    };
+    let existing_target: Option<String> = tx
+        .query_row(
+            "SELECT id FROM threads WHERE account_id = ?1 AND remote_thread_id = ?2 LIMIT 1",
+            params![account_id.to_string(), remote_tid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let canonical_thread_id = match existing_target {
+        Some(target_str) => {
+            let target_tid: ThreadId = parse_id(target_str)?;
+            if target_tid != known.thread_id {
+                merge_threads_tx(tx, account_id, target_tid, &[known.thread_id])?;
+            }
+            target_tid
+        }
+        None => {
+            tx.execute(
+                "UPDATE threads SET remote_thread_id = ?2 WHERE id = ?1",
+                params![known.thread_id.to_string(), remote_tid],
+            )?;
+            known.thread_id
+        }
+    };
+    item.message.thread_id = canonical_thread_id;
+    Ok(canonical_thread_id)
+}
+
+fn change_remote_flags_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    change: &RemoteFlagChange,
+) -> StoreResult<Option<ThreadId>> {
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT id, thread_id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id.to_string(), change.remote_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((message_id, thread_id)) = row else {
+        return Ok(None);
+    };
+    if let Some(is_unread) = change.is_unread {
+        tx.execute(
+            "UPDATE messages SET is_unread = ?2 WHERE id = ?1",
+            params![&message_id, i64::from(is_unread)],
+        )?;
+    }
+    if let Some(is_starred) = change.is_starred {
+        tx.execute(
+            "UPDATE messages SET is_starred = ?2 WHERE id = ?1",
+            params![&message_id, i64::from(is_starred)],
+        )?;
+    }
+    Ok(Some(parse_id(thread_id)?))
+}
+
+fn extract_google_caldav_calendar_id(remote_href: &str) -> Option<String> {
+    let lower = remote_href.to_ascii_lowercase();
+    let marker = "/caldav/v2/";
+    let idx = lower.find(marker)?;
+    let rest = &remote_href[idx + marker.len()..];
+    let segment = rest.split('/').next()?;
+    if segment.is_empty() || segment.eq_ignore_ascii_case("user") {
+        return None;
+    }
+    let decoded = percent_decode_segment(segment)?;
+    (!decoded.trim().is_empty()).then_some(decoded)
+}
+
+fn percent_decode_segment(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn resolve_or_create_thread_tx(

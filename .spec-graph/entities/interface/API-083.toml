@@ -1,0 +1,20 @@
+schema = 1
+id = "API-083"
+type = "interface"
+title = "Thread Row Exits"
+description = "thread_list_exit in pim-ui: the rows that left, kept by the row that took their place, and how far each row below still has to glide, timed by the GPUI clock and drawn at the refresh rate of the display. The list itself never holds a row that is gone."
+status = "active"
+created_at = 2026-12-25T03:00:00+09:00
+updated_at = 2026-12-25T22:00:00+09:00
+
+[metadata]
+paths = [
+  "crates/pim-ui/src/thread_list_exit.rs",
+  "crates/pim-ui/src/thread_list.rs",
+  "crates/pim-ui/src/thread_list_triage.rs",
+  "crates/pim-ui/src/thread_pages.rs",
+]
+
+[[relations]]
+to = "REQ-083"
+type = "implements"

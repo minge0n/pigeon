@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-111"
+type = "test"
+title = "Microsoft Graph Mail v1.0 Sync, Mutations, MIME sendMail & Recovery Tests"
+description = "End-to-end integration tests driving AccountCoordinator + PimStore against a mock Microsoft Graph v1.0 server covering folder discovery, initial and delta sync (@removed, flag changes, $value MIME), Done/Archive/Trash/Star/MarkRead/Draft/Delete/Search, base64 MIME sendMail preserving send_as_name and HTML signatures, 401 refresh retry, 429 Retry-After, and 410 delta expiry recovery."
+status = "active"
+created_at = 2026-12-25T02:45:00+09:00
+updated_at = 2026-12-25T02:45:00+09:00
+
+[metadata]
+command = "cargo test -p pim-connector --test microsoft_graph_tests mail"
+paths = [
+  "crates/pim-connector/tests/microsoft_graph_tests.rs",
+]
+
+[[relations]]
+to = "ACT-111"
+type = "verifies"
+
+[[relations]]
+to = "API-111"
+type = "verifies"

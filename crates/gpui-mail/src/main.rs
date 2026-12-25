@@ -29,7 +29,7 @@ use pim_ui::updater_ui::{running_version, start_updater};
 use pim_ui::webview::WindowWebViewRegistry;
 use pim_ui::{
     BackgroundQa, ConnectionVerifier, InMemoryDemoBackend, LaunchOptions, MailUiBackend, PigeonEnv,
-    PigeonWorkspace, Preferences, QuickLookHost, SettingsTab, SqliteMailUiBackend,
+    PigeonWorkspace, Preferences, QuickLookHost, ScreenshotQa, SettingsTab, SqliteMailUiBackend,
     ThreadListDensity, TokioRuntime, WorkspaceMode, activate_app, open_launch_window, register_ui,
     simulate_sign_in,
 };
@@ -227,6 +227,7 @@ fn parse_flags(args: &[String]) -> (LaunchOptions, PreferenceFlags) {
         match flag {
             "--light" => preferences.appearance = Some(ThemePreference::Light),
             "--dark" => preferences.appearance = Some(ThemePreference::Dark),
+            "--true-black" => preferences.appearance = Some(ThemePreference::TrueBlack),
             "--ultra-dense" => preferences.ultra_dense = true,
             "--onboarding" => options.force_onboarding = true,
             "--open-composer" => options.open_composer = true,
@@ -387,6 +388,7 @@ fn main() {
     let demo_needs_sign_in = args.iter().any(|arg| arg == "--demo-sign-in-required");
     let runs_background_qa =
         env.runs_background_qa() || args.iter().any(|arg| arg == "--qa-background");
+    let takes_qa_screenshots = env.takes_qa_screenshots();
     let (launch_options, preference_flags) = parse_flags(&args);
 
     let app = application().with_assets(noon::NoonAssetSource);
@@ -402,6 +404,9 @@ fn main() {
         }
         if runs_background_qa {
             cx.set_global(BackgroundQa);
+        }
+        if takes_qa_screenshots {
+            cx.set_global(ScreenshotQa);
         }
         cx.on_action(|_: &ShowAbout, _| show_about_panel());
         apply_preferences(&env, &preference_flags, is_demo, cx);

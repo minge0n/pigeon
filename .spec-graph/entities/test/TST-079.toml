@@ -1,0 +1,31 @@
+schema = 1
+id = "TST-079"
+type = "test"
+title = "GPUI & Offscreen Pixel Tests for the Calendar Grid, Native Reader, Signatures & Identity UI"
+description = "Headless GPUI tests measure bars, lanes, the split at midnight, shading, Work Week columns, mini-calendar dots, the day list and the paging buttons; read a message with details, data tables, buttons, long addresses and blocked images in the native reader; and send, switch and restore signatures. Unit and property tests cover lane packing and table layout. painted_colors draws both themes offscreen with Metal and checks bars without seams, one color per RSVP answer and graphite surfaces. The Noon House Rules lints run on both crates."
+status = "active"
+created_at = 2026-12-25T02:10:00+09:00
+updated_at = 2026-12-25T22:00:00+09:00
+
+[metadata]
+command = "cargo test -p noon --test house_rules_lint --test token_parity_and_contrast && cargo test -p pim-ui --lib --test noon_house_rules_gate --test calendar_grid --test reader_layout --test reader_selection --test composer_signature --test preferences --test calendar_backends --test painted_colors"
+paths = [
+  "crates/pim-ui/tests/calendar_grid.rs",
+  "crates/pim-ui/tests/reader_layout.rs",
+  "crates/pim-ui/tests/reader_selection.rs",
+  "crates/pim-ui/tests/composer_signature.rs",
+  "crates/pim-ui/tests/preferences.rs",
+  "crates/pim-ui/tests/calendar_backends.rs",
+  "crates/pim-ui/tests/painted_colors.rs",
+  "crates/pim-ui/tests/noon_house_rules_gate.rs",
+  "crates/noon/tests/house_rules_lint.rs",
+  "crates/noon/tests/token_parity_and_contrast.rs",
+]
+
+[[relations]]
+to = "ACT-079"
+type = "verifies"
+
+[[relations]]
+to = "API-079"
+type = "verifies"

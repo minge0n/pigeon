@@ -702,3 +702,231 @@ fn workflow_supply_chain_guard_catches_every_forbidden_pattern() {
             .any(|v| v.contains("persist-credentials: false"))
     );
 }
+
+fn run_commit_msg_script(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(repository_root().join("scripts/check-commit-msg.sh"))
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run scripts/check-commit-msg.sh")
+}
+
+#[test]
+fn commit_msg_linter_accepts_valid_conventional_and_merge_messages() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = repository_root();
+    let exact_72_char_header = format!("feat(ci): {}", "a".repeat(62));
+    assert_eq!(exact_72_char_header.len(), 72);
+
+    let valid_cases = [
+        ("scoped_feat", "feat(calendar): add work-week toggle\n"),
+        (
+            "breaking_fix",
+            "fix(imap)!: handle EUC-KR selective part decoding\n",
+        ),
+        (
+            "unscoped_docs",
+            "docs: document atomic Conventional Commits rules\n",
+        ),
+        ("exact_72", &format!("{exact_72_char_header}\n")),
+        ("acronym_imap", "fix(imap): IMAP UIDPLUS handling\n"),
+        ("acronym_oauth", "feat(auth): OAuth token refresh\n"),
+        ("acronym_sqlite", "perf(store): SQLite WAL checkpoint\n"),
+        ("camel_caldav", "fix(cal): CalDAV ETag conflict\n"),
+        (
+            "body_and_footer",
+            "refactor(store): split outbox query builder\n\n\
+             Keeps retry scheduling isolated from FTS indexing.\n\n\
+             BREAKING CHANGE: drops legacy v1 outbox column\n",
+        ),
+        ("merge_branch", "Merge branch 'feat/x'\n"),
+        (
+            "merge_remote",
+            "Merge remote-tracking branch 'origin/main'\n",
+        ),
+        (
+            "merge_github_pr",
+            "Merge 0123456789abcdef0123456789abcdef01234567 into 8d03175c176cd3cbcb55ed8c348a9e0597f15514\n",
+        ),
+        (
+            "verbose_scissors",
+            "feat(noon): add status badge variant\n\n\
+             # Please enter the commit message for your changes.\n\
+             # ------------------------ >8 ------------------------\n\
+             # Do not modify or remove the line above.\n\
+             diff --git a/crates/noon/src/lib.rs b/crates/noon/src/lib.rs\n\
+             This unprefixed diff text must be ignored.\n",
+        ),
+    ];
+
+    for (name, message) in valid_cases {
+        let msg_path = temp.path().join(format!("{name}.txt"));
+        fs::write(&msg_path, message).expect("write commit message");
+        let msg_arg = msg_path.to_str().expect("UTF-8 path");
+
+        let out = run_commit_msg_script(&root, &["--file", msg_arg]);
+        assert!(
+            out.status.success(),
+            "expected valid case `{name}` to pass; stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let positional_path = temp.path().join("positional.txt");
+    fs::write(&positional_path, "chore(git): verify positional path\n").expect("write message");
+    let positional_arg = positional_path.to_str().expect("UTF-8 path");
+    let positional_out = run_commit_msg_script(&root, &[positional_arg]);
+    assert!(
+        positional_out.status.success(),
+        "expected positional file arg to pass; stderr: {}",
+        String::from_utf8_lossy(&positional_out.stderr)
+    );
+
+    let hook_out = Command::new(root.join(".githooks/commit-msg"))
+        .arg(positional_arg)
+        .current_dir(&root)
+        .output()
+        .expect("run .githooks/commit-msg");
+    assert!(
+        hook_out.status.success(),
+        "expected .githooks/commit-msg to pass; stderr: {}",
+        String::from_utf8_lossy(&hook_out.stderr)
+    );
+}
+
+#[test]
+fn commit_msg_linter_rejects_invalid_messages_with_diagnostics() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = repository_root();
+    let over_72_header = format!("feat(ci): {}", "a".repeat(63));
+    assert_eq!(over_72_header.len(), 73);
+
+    let invalid_cases = [
+        ("missing_type", "Update README\n", "Conventional Commits"),
+        (
+            "unknown_type",
+            "feature: x\n",
+            "unknown or invalid commit type",
+        ),
+        ("uppercase_scope", "fix(UI): align icon\n", "invalid scope"),
+        ("empty_scope", "fix(): align icon\n", "invalid scope"),
+        (
+            "missing_space",
+            "fix:align icon\n",
+            "single space after ':'",
+        ),
+        ("vague_wip", "fix: wip\n", "vague placeholder"),
+        ("vague_update", "chore: update\n", "vague placeholder"),
+        ("vague_stuff", "fix: stuff\n", "vague placeholder"),
+        ("title_case_desc", "fix: Add timeout\n", "lowercase ASCII"),
+        ("trailing_period", "fix(ui): align icon.\n", "period"),
+        (
+            "over_72_chars",
+            &format!("{over_72_header}\n"),
+            "maximum is 72",
+        ),
+        (
+            "non_blank_line2",
+            "feat(ci): add lint\nbody starts on line two\n",
+            "line 2 must be blank",
+        ),
+        (
+            "comments_only",
+            "# comment\n# ------------------------ >8 ------------------------\ndiff --git a/f b/f\n",
+            "empty",
+        ),
+    ];
+
+    for (name, message, expected_diagnostic) in invalid_cases {
+        let msg_path = temp.path().join(format!("{name}.txt"));
+        fs::write(&msg_path, message).expect("write commit message");
+        let msg_arg = msg_path.to_str().expect("UTF-8 path");
+
+        let out = run_commit_msg_script(&root, &["--file", msg_arg]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "expected invalid case `{name}` to fail, but it passed"
+        );
+        assert!(
+            stderr.contains(expected_diagnostic),
+            "expected stderr for `{name}` to mention `{expected_diagnostic}`, got:\n{stderr}"
+        );
+    }
+
+    let bad_hook_path = temp.path().join("bad_hook.txt");
+    fs::write(&bad_hook_path, "Update README\n").expect("write bad message");
+    let hook_out = Command::new(root.join(".githooks/commit-msg"))
+        .arg(&bad_hook_path)
+        .current_dir(&root)
+        .output()
+        .expect("run .githooks/commit-msg");
+    assert!(
+        !hook_out.status.success(),
+        "expected .githooks/commit-msg to reject invalid message"
+    );
+}
+
+#[test]
+fn commit_msg_linter_validates_git_ranges_and_repo_baseline() {
+    let root = repository_root();
+    let baseline_out = run_commit_msg_script(&root, &["--since-baseline"]);
+    assert!(
+        baseline_out.status.success(),
+        "expected --since-baseline to pass on repo; stderr: {}",
+        String::from_utf8_lossy(&baseline_out.stderr)
+    );
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(temp.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init", "-q"]);
+    fs::write(temp.path().join("a.txt"), "1\n").expect("write a.txt");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "chore: initial baseline"]);
+    let base_sha = git(&["rev-parse", "HEAD"]);
+
+    fs::write(temp.path().join("a.txt"), "2\n").expect("update a.txt");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "feat(core): add parser"]);
+
+    let range = format!("{base_sha}..HEAD");
+    let pass_out = run_commit_msg_script(temp.path(), &["--range", &range]);
+    assert!(
+        pass_out.status.success(),
+        "expected valid range to pass; stderr: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+
+    fs::write(temp.path().join("a.txt"), "3\n").expect("update a.txt");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "Update README"]);
+
+    let fail_out = run_commit_msg_script(temp.path(), &["--range", &range]);
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        !fail_out.status.success(),
+        "expected range with invalid commit to fail"
+    );
+    assert!(
+        stderr.contains("Update README"),
+        "expected stderr to cite offending commit header, got:\n{stderr}"
+    );
+}

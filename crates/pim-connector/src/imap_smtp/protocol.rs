@@ -22,8 +22,10 @@ use imap_codec::imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use imap_codec::imap_types::status::{StatusDataItem, StatusDataItemName};
 use imap_next::client::{Client as ImapNextClient, Event as ImapEvent};
 use imap_next::{Interrupt, Io, State};
+use pim_core::mime::{decode_header_bytes, decode_text_bytes};
 use pim_core::model::{
     AutoSaveSentBehavior, ImapFolderCursor, ProviderCapabilities, ProviderKind, SystemRole,
+    normalize_filename_nfc,
 };
 
 use pim_store::CopyFlags;
@@ -926,23 +928,176 @@ fn find_param(params: &[(IString<'_>, IString<'_>)], key: &str) -> Option<String
     })
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%'
+            && i + 2 < input.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(input[i + 1]), hex_nibble(input[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+fn split_rfc2231_prefix(raw: &[u8]) -> Option<(Option<&str>, &[u8])> {
+    let first_quote = raw.iter().position(|&b| b == b'\'')?;
+    let after_first = &raw[first_quote + 1..];
+    let second_quote = after_first.iter().position(|&b| b == b'\'')?;
+    let charset = std::str::from_utf8(&raw[..first_quote])
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let value = &after_first[second_quote + 1..];
+    Some((charset, value))
+}
+
+fn decode_rfc2231_extended(raw: &[u8], fallback_charset: Option<&str>) -> String {
+    if let Some((charset, value)) = split_rfc2231_prefix(raw) {
+        let bytes = percent_decode_bytes(value);
+        decode_text_bytes(&bytes, charset, false, fallback_charset)
+    } else {
+        let bytes = percent_decode_bytes(raw);
+        decode_header_bytes(&bytes, fallback_charset)
+    }
+}
+
+fn decode_filename_param(
+    params: &[(IString<'_>, IString<'_>)],
+    key: &str,
+    fallback_charset: Option<&str>,
+) -> Option<String> {
+    let key_lower = key.to_ascii_lowercase();
+    let extended_single = format!("{key_lower}*");
+    let continuation_prefix = format!("{key_lower}*");
+
+    let mut single_extended: Option<&[u8]> = None;
+    let mut continuations: Vec<(usize, bool, &[u8])> = Vec::new();
+    let mut plain: Option<&[u8]> = None;
+
+    for (k, v) in params {
+        let k_lower = istring_lossy(k).trim().to_ascii_lowercase();
+        let raw_val = v.as_ref();
+        if k_lower == extended_single {
+            single_extended = Some(raw_val);
+        } else if let Some(rest) = k_lower.strip_prefix(&continuation_prefix) {
+            let (digits, is_extended) = match rest.strip_suffix('*') {
+                Some(prefix) => (prefix, true),
+                None => (rest, false),
+            };
+            if !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(index) = digits.parse::<usize>()
+            {
+                continuations.push((index, is_extended, raw_val));
+            }
+        } else if k_lower == key_lower && plain.is_none() {
+            plain = Some(raw_val);
+        }
+    }
+
+    let decoded = if let Some(raw) = single_extended {
+        Some(decode_rfc2231_extended(raw, fallback_charset))
+    } else if !continuations.is_empty() {
+        continuations.sort_by_key(|(idx, _, _)| *idx);
+        let any_extended = continuations.iter().any(|(_, ext, _)| *ext);
+        if any_extended {
+            let mut charset: Option<String> = None;
+            let mut combined = Vec::new();
+            for (pos, (_, is_extended, raw)) in continuations.into_iter().enumerate() {
+                if pos == 0 && is_extended {
+                    if let Some((cs, value)) = split_rfc2231_prefix(raw) {
+                        charset = cs.map(ToString::to_string);
+                        combined.extend_from_slice(&percent_decode_bytes(value));
+                    } else {
+                        combined.extend_from_slice(&percent_decode_bytes(raw));
+                    }
+                } else if is_extended {
+                    combined.extend_from_slice(&percent_decode_bytes(raw));
+                } else {
+                    combined.extend_from_slice(raw);
+                }
+            }
+            Some(decode_text_bytes(
+                &combined,
+                charset.as_deref(),
+                false,
+                fallback_charset,
+            ))
+        } else {
+            let mut combined = Vec::new();
+            for (_, _, raw) in continuations {
+                combined.extend_from_slice(raw);
+            }
+            Some(decode_header_bytes(&combined, fallback_charset))
+        }
+    } else {
+        plain.map(|raw| decode_header_bytes(raw, fallback_charset))
+    };
+
+    decoded
+        .map(|s| normalize_filename_nfc(s.trim()))
+        .filter(|s| !s.is_empty())
+}
+
+fn is_ascii_or_utf8_charset(label: &str) -> bool {
+    let trimmed = label.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "ansi_x3.4-1968"
+    )
+}
+
+fn find_body_charset_hint(structure: &BodyStructure<'_>) -> Option<String> {
+    match structure {
+        BodyStructure::Multi { bodies, .. } => {
+            bodies.as_ref().iter().find_map(find_body_charset_hint)
+        }
+        BodyStructure::Single { body, .. } => {
+            if matches!(body.specific, SpecificFields::Text { .. }) {
+                find_param(&body.basic.parameter_list, "charset")
+                    .filter(|cs| !cs.trim().is_empty() && !is_ascii_or_utf8_charset(cs))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 pub fn plan_body_structure(structure: &BodyStructure<'_>) -> ImapBodyPartPlan {
     let mut plan = ImapBodyPartPlan::default();
     let mut path = Vec::new();
-    walk_body_structure(structure, &mut path, &mut plan);
+    let charset_hint = find_body_charset_hint(structure);
+    walk_body_structure(structure, &mut path, charset_hint.as_deref(), &mut plan);
     plan
 }
 
 fn walk_body_structure(
     structure: &BodyStructure<'_>,
     path: &mut Vec<u32>,
+    charset_hint: Option<&str>,
     plan: &mut ImapBodyPartPlan,
 ) {
     match structure {
         BodyStructure::Multi { bodies, .. } => {
             for (idx, child) in bodies.as_ref().iter().enumerate() {
                 path.push((idx + 1) as u32);
-                walk_body_structure(child, path, plan);
+                walk_body_structure(child, path, charset_hint, plan);
                 path.pop();
             }
         }
@@ -992,15 +1147,13 @@ fn walk_body_structure(
                 .map(|(kind, params)| {
                     (
                         Some(istring_lossy(kind).to_ascii_lowercase()),
-                        find_param(params, "filename"),
+                        decode_filename_param(params, "filename", charset_hint),
                     )
                 })
                 .unwrap_or((None, None));
-            let param_name = find_param(&body.basic.parameter_list, "name");
-            let filename = disp_filename
-                .or(param_name)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let param_name =
+                decode_filename_param(&body.basic.parameter_list, "name", charset_hint);
+            let filename = disp_filename.or(param_name);
             let is_attachment_disp = disp_type.as_deref() == Some("attachment");
             let is_inline = disp_type.as_deref() == Some("inline") || content_id.is_some();
             let is_calendar = mime_type == "text/calendar" || mime_type == "application/ics";

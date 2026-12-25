@@ -179,3 +179,13 @@ fn mislabeled_utf8_us_ascii_and_cjk_windows1252_legacy_charsets_decode_cleanly()
     assert_eq!(parsed_att.attachments.len(), 1);
     assert_eq!(parsed_att.attachments[0].filename, "과제안내.pdf");
 }
+
+#[test]
+fn decode_text_bytes_honors_html_meta_charset_when_declared_iso_8859_1() {
+    let html = cp949_bytes(
+        "<html><head><meta charset=\"euc-kr\"></head><body>한글 공지사항 뷁</body></html>",
+    );
+    let decoded = pim_core::mime::decode_text_bytes(&html, Some("iso-8859-1"), true, None);
+    assert!(decoded.contains("한글 공지사항 뷁"), "decoded={decoded}");
+    assert!(!decoded.contains('\u{FFFD}'));
+}

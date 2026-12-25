@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
 use imap_codec::imap_types::flag::Flag;
-use pim_core::mime::parse_mime_message;
+use pim_core::mime::{decode_text_bytes, parse_mime_message, sniff_html_meta_charset};
 use pim_core::model::{
     AccountIdentity, AppendedCopy, AutoSaveSentBehavior, BackfillOutcome, BackfillRequest,
     DeferredAttachmentMeta, FolderMove, FolderPath, FolderUids, HydratedPayload, HydrationMode,
@@ -1181,17 +1181,43 @@ async fn fetch_selective_body_payload(
     let mut text_plain: Option<String> = None;
     let mut text_html: Option<String> = None;
     let mut calendar_ics: Vec<String> = Vec::new();
+    let mut body_charset_hint = plan
+        .body_sections
+        .iter()
+        .filter_map(|part| part.charset.as_deref())
+        .find(|cs| !is_ascii_or_utf8_charset(cs))
+        .map(ToString::to_string);
 
     if let Some(fetched) = &fetched {
-        for part in &plan.body_sections {
-            let Some(raw) = fetched.fetched_sections.get(&part.section) else {
-                continue;
-            };
-            let decoded = decode_transfer_encoding(raw, &part.encoding);
-            let text = String::from_utf8_lossy(&decoded).into_owned();
+        let decoded_sections: Vec<(&crate::imap_smtp::protocol::ImapBodySectionMeta, Vec<u8>)> =
+            plan.body_sections
+                .iter()
+                .filter_map(|part| {
+                    let raw = fetched.fetched_sections.get(&part.section)?;
+                    Some((part, decode_transfer_encoding(raw, &part.encoding)))
+                })
+                .collect();
+
+        if body_charset_hint.is_none() {
+            body_charset_hint = decoded_sections
+                .iter()
+                .filter(|(part, _)| part.mime_type == "text/html")
+                .find_map(|(_, bytes)| {
+                    sniff_html_meta_charset(bytes).filter(|cs| !is_ascii_or_utf8_charset(cs))
+                });
+        }
+
+        for (part, decoded) in decoded_sections {
+            let is_html = part.mime_type == "text/html";
+            let text = decode_text_bytes(
+                &decoded,
+                part.charset.as_deref(),
+                is_html,
+                body_charset_hint.as_deref(),
+            );
             if part.mime_type == "text/calendar" || part.mime_type == "application/ics" {
                 calendar_ics.push(text);
-            } else if part.mime_type == "text/html" && text_html.is_none() {
+            } else if is_html && text_html.is_none() {
                 text_html = Some(text);
             } else if part.mime_type == "text/plain" && text_plain.is_none() {
                 text_plain = Some(text);
@@ -1199,7 +1225,10 @@ async fn fetch_selective_body_payload(
         }
     }
 
-    let headers = extract_raw_header_pairs(header_item.header_bytes.as_deref().unwrap_or(&[]));
+    let headers = extract_raw_header_pairs(
+        header_item.header_bytes.as_deref().unwrap_or(&[]),
+        body_charset_hint.as_deref(),
+    );
     let body_only_eml = synthesize_body_only_rfc5322(
         &headers,
         text_plain.as_deref(),
@@ -1238,26 +1267,63 @@ async fn fetch_selective_body_payload(
     })
 }
 
-fn extract_raw_header_pairs(raw: &[u8]) -> Vec<(String, String)> {
-    let text = String::from_utf8_lossy(raw);
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
+fn is_ascii_or_utf8_charset(label: &str) -> bool {
+    let trimmed = label.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "ansi_x3.4-1968"
+    )
+}
+
+fn trim_ascii_ws(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+fn extract_raw_header_pairs(raw: &[u8], fallback_charset: Option<&str>) -> Vec<(String, String)> {
+    let mut raw_pairs: Vec<(String, Vec<u8>)> = Vec::new();
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
             break;
         }
-        if line.starts_with(' ') || line.starts_with('\t') {
-            if let Some((_, val)) = pairs.last_mut() {
-                val.push(' ');
-                val.push_str(line.trim());
+        if matches!(line[0], b' ' | b'\t') {
+            if let Some((_, val)) = raw_pairs.last_mut() {
+                let trimmed = trim_ascii_ws(line);
+                if !trimmed.is_empty() {
+                    if !val.is_empty() {
+                        val.push(b' ');
+                    }
+                    val.extend_from_slice(trimmed);
+                }
             }
             continue;
         }
-        if let Some((name, val)) = line.split_once(':') {
-            pairs.push((name.trim().to_string(), val.trim().to_string()));
+        if let Some(colon) = line.iter().position(|&b| b == b':')
+            && let Ok(name) = std::str::from_utf8(&line[..colon])
+        {
+            raw_pairs.push((
+                name.trim().to_string(),
+                trim_ascii_ws(&line[colon + 1..]).to_vec(),
+            ));
         }
     }
-    pairs
+    raw_pairs
+        .into_iter()
+        .map(|(name, raw_val)| {
+            (
+                name,
+                decode_text_bytes(&raw_val, None, false, fallback_charset),
+            )
+        })
+        .collect()
 }
 
 fn parse_imap_attachment_locator(part_id: &str) -> Option<(String, u32, String, String)> {

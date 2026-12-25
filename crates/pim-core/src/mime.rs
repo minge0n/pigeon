@@ -614,6 +614,21 @@ fn is_ascii_or_utf8_label(label: &str) -> bool {
     )
 }
 
+fn is_latin1_label(label: &str) -> bool {
+    let trimmed = label.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "iso-8859-1"
+            | "iso_8859-1"
+            | "iso8859-1"
+            | "iso88591"
+            | "latin1"
+            | "l1"
+            | "ibm819"
+            | "cp819"
+    )
+}
+
 fn resolve_charset(label: &str) -> Option<&'static Encoding> {
     let trimmed = label.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     if trimmed.is_empty() {
@@ -630,7 +645,7 @@ fn resolve_charset(label: &str) -> Option<&'static Encoding> {
     }
 }
 
-fn decode_text_bytes(
+pub fn decode_text_bytes(
     bytes: &[u8],
     declared_charset: Option<&str>,
     html_sniff: bool,
@@ -658,6 +673,25 @@ fn decode_text_bytes(
             .decode_without_bom_handling(bytes)
             .0
             .into_owned();
+    }
+
+    if html_sniff
+        && declared_charset.is_some_and(is_latin1_label)
+        && let Some(sniffed) = sniff_html_meta_charset(bytes)
+    {
+        if matches!(sniffed.to_ascii_lowercase().as_str(), "utf-8" | "utf8") {
+            if let Ok(utf8) = std::str::from_utf8(bytes) {
+                return utf8.to_string();
+            }
+        } else if !is_ascii_or_utf8_label(&sniffed)
+            && !is_latin1_label(&sniffed)
+            && let Some(enc) = resolve_charset(&sniffed)
+        {
+            let (decoded, had_errors) = enc.decode_without_bom_handling(bytes);
+            if !had_errors {
+                return decoded.into_owned();
+            }
+        }
     }
 
     if let Some(label) = declared_charset
@@ -728,7 +762,7 @@ fn decode_text_bytes(
         .into_owned()
 }
 
-fn sniff_html_meta_charset(bytes: &[u8]) -> Option<String> {
+pub fn sniff_html_meta_charset(bytes: &[u8]) -> Option<String> {
     let head = &bytes[..bytes.len().min(8192)];
     let mut pos = 0;
     while pos + 5 < head.len() {
@@ -1092,7 +1126,7 @@ enum HeaderSegment {
     EncodedWord { charset: String, payload: Vec<u8> },
 }
 
-fn decode_header_bytes(raw: &[u8], fallback_charset: Option<&str>) -> String {
+pub fn decode_header_bytes(raw: &[u8], fallback_charset: Option<&str>) -> String {
     let mut segments: Vec<HeaderSegment> = Vec::new();
     let mut pos = 0usize;
 

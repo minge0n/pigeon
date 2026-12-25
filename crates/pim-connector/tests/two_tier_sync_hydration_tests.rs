@@ -864,3 +864,248 @@ async fn imap_selective_bodystructure_sync_defers_5mb_attachment_until_download(
     let _ = join.await;
     server_task.abort();
 }
+
+#[tokio::test]
+async fn imap_selective_sync_decodes_korean_charsets_and_encoded_attachment_filenames() {
+    let (ca_der, acceptor) = imap_server::loopback_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+
+    let mut header_raw = Vec::new();
+    header_raw.extend_from_slice(b"From: \"");
+    header_raw.extend_from_slice(&[0xC7, 0xD1, 0xB1, 0xDB]);
+    header_raw.extend_from_slice(b"\" <korea@example.test>\r\n");
+    header_raw.extend_from_slice(b"To: user@example.test\r\n");
+    header_raw.extend_from_slice(b"Subject: ");
+    header_raw.extend_from_slice(&[0xC7, 0xD1, 0xB1, 0xDB, b' ', 0xBE, 0xC8, 0xB3, 0xE7]);
+    header_raw.extend_from_slice(b"\r\n");
+    header_raw.extend_from_slice(b"Date: Thu, 24 Dec 2026 10:00:00 +0000\r\n");
+    header_raw.extend_from_slice(b"Message-ID: <imap-kr-selective@example.test>\r\n");
+    header_raw.extend_from_slice(b"MIME-Version: 1.0\r\n\r\n");
+
+    let mut plain_euc_kr = Vec::new();
+    plain_euc_kr.extend_from_slice(&[0xBE, 0xC8, 0xB3, 0xE7]);
+    plain_euc_kr.extend_from_slice(b" EUC-KR ");
+    plain_euc_kr.extend_from_slice(&[0xC7, 0xD1, 0xB1, 0xDB]);
+
+    let mut html_cp949 = Vec::new();
+    html_cp949.extend_from_slice(b"<p>");
+    html_cp949.extend_from_slice(&[0x94, 0xEE]);
+    html_cp949.extend_from_slice(b" CP949 ");
+    html_cp949.extend_from_slice(&[0xBE, 0xC8, 0xB3, 0xE7]);
+    html_cp949.extend_from_slice(b"</p>");
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let header_raw = header_raw.clone();
+            let plain_euc_kr = plain_euc_kr.clone();
+            let html_cp949 = html_cp949.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let (read_half, mut write_half) = tokio::io::split(tls);
+                let mut reader = BufReader::new(read_half);
+                let _ = write_half
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n")
+                    .await;
+                let _ = write_half.flush().await;
+                loop {
+                    let mut line = String::new();
+                    let Ok(n) = reader.read_line(&mut line).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    let mut parts = trimmed.splitn(3, ' ');
+                    let Some(tag) = parts.next() else { continue };
+                    let Some(cmd) = parts.next() else { continue };
+                    let rest = parts.next().unwrap_or("");
+                    let upper = cmd.to_ascii_uppercase();
+
+                    match upper.as_str() {
+                        "CAPABILITY" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK done\r\n")
+                                        .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "LOGIN" => {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                                .await;
+                        }
+                        "LIST" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "SELECT" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 8] ok\r\n* OK [UIDNEXT 2] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "UID" => {
+                            let rest_upper = rest.to_ascii_uppercase();
+                            if rest_upper.starts_with("SEARCH") {
+                                let _ = write_half
+                                    .write_all(
+                                        format!("* SEARCH 1\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                                    )
+                                    .await;
+                            } else if rest_upper.contains("BODYSTRUCTURE") {
+                                let bs = concat!(
+                                    "(",
+                                    "(",
+                                    "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"EUC-KR\") NIL NIL \"8BIT\" 16 1 NIL NIL NIL NIL)",
+                                    "(\"TEXT\" \"HTML\" (\"CHARSET\" \"CP949\") NIL NIL \"8BIT\" 20 1 NIL NIL NIL NIL)",
+                                    " \"ALTERNATIVE\" (\"BOUNDARY\" \"alt1\") NIL NIL NIL)",
+                                    "(\"APPLICATION\" \"PDF\" (\"NAME\" \"=?EUC-KR?B?uriw7bytLnBkZg==?=\") NIL NIL \"BASE64\" 1024 NIL (\"ATTACHMENT\" (\"FILENAME\" \"=?EUC-KR?B?uriw7bytLnBkZg==?=\")) NIL NIL)",
+                                    "(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 2048 NIL (\"ATTACHMENT\" (\"FILENAME*0*\" \"UTF-8''%EA%B3%84%EC%95\" \"FILENAME*1*\" \"%BD%EC%84%9C.pdf\")) NIL NIL)",
+                                    " \"MIXED\" (\"BOUNDARY\" \"mix1\") NIL NIL NIL)"
+                                );
+                                let prefix = format!(
+                                    "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"24-Dec-2026 10:00:00 +0000\" RFC822.SIZE 4096 BODYSTRUCTURE {bs} BODY[HEADER] {{{}}}\r\n",
+                                    header_raw.len()
+                                );
+                                let _ = write_half.write_all(prefix.as_bytes()).await;
+                                let _ = write_half.write_all(&header_raw).await;
+                                let _ = write_half
+                                    .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else if rest_upper.contains("BODY.PEEK[1.1]")
+                                && rest_upper.contains("BODY.PEEK[1.2]")
+                            {
+                                let prefix1 = format!(
+                                    "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"24-Dec-2026 10:00:00 +0000\" BODY[1.1] {{{}}}\r\n",
+                                    plain_euc_kr.len()
+                                );
+                                let _ = write_half.write_all(prefix1.as_bytes()).await;
+                                let _ = write_half.write_all(&plain_euc_kr).await;
+                                let prefix2 = format!(" BODY[1.2] {{{}}}\r\n", html_cp949.len());
+                                let _ = write_half.write_all(prefix2.as_bytes()).await;
+                                let _ = write_half.write_all(&html_cp949).await;
+                                let _ = write_half
+                                    .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else {
+                                let _ = write_half
+                                    .write_all(
+                                        format!("{tag} NO unexpected FETCH {rest}\r\n").as_bytes(),
+                                    )
+                                    .await;
+                            }
+                        }
+                        "IDLE" => {
+                            let _ = write_half.write_all(b"+ idling\r\n").await;
+                            let _ = write_half.flush().await;
+                            let mut done = String::new();
+                            if matches!(reader.read_line(&mut done).await, Ok(0) | Err(_)) {
+                                break;
+                            }
+                            let _ = write_half
+                                .write_all(format!("{tag} OK IDLE done\r\n").as_bytes())
+                                .await;
+                        }
+                        _ => {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK done\r\n").as_bytes())
+                                .await;
+                        }
+                    }
+                    let _ = write_half.flush().await;
+                }
+            });
+        }
+    });
+
+    let (store, _dir) = open_test_store();
+    let account = seed_account(&store, ProviderKind::ImapSmtpCalDav, "user@example.test");
+    let mut cfg = ImapSmtpConfig::standard("user@example.test", "127.0.0.1", "127.0.0.1");
+    cfg.imap_port = port;
+    cfg.imap_tls = ImapTlsMode::ImplicitTls;
+    cfg.server_name_override = Some("localhost".to_string());
+    cfg.custom_ca_der = Some(ca_der);
+    let driver = ImapSmtpConnector::new(
+        cfg,
+        ImapAuth::Login {
+            username: "user@example.test".to_string(),
+            password: Zeroizing::new("secret".to_string()),
+        },
+    );
+
+    let (dirty_tx, _dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig {
+            focused_poll_interval: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_condition("Korean IMAP thread synced", Duration::from_secs(3), || {
+        active_threads(&store, account.id).len() == 1
+    })
+    .await;
+
+    let threads = active_threads(&store, account.id);
+    let detail = store
+        .get_thread_detail(threads[0].id)
+        .expect("detail")
+        .expect("exists");
+    let msg = &detail.messages[0];
+    assert_eq!(msg.subject, "한글 안녕");
+    assert_eq!(msg.from.len(), 1);
+    assert_eq!(msg.from[0].name.as_deref(), Some("한글"));
+    assert!(
+        msg.plain_search_text.contains("뷁 CP949 안녕"),
+        "plain_search_text={}",
+        msg.plain_search_text
+    );
+    assert!(!msg.plain_search_text.contains('\u{FFFD}'));
+    let raw_eml = store
+        .blobs()
+        .read_raw_eml(msg.raw_eml_relpath.as_deref().expect("eml relpath"), None)
+        .expect("read raw eml");
+    let parsed = pim_core::mime::parse_mime_message(&raw_eml).expect("parse synthesized eml");
+    assert_eq!(parsed.text_plain.as_deref(), Some("안녕 EUC-KR 한글"));
+    assert_eq!(parsed.text_html.as_deref(), Some("<p>뷁 CP949 안녕</p>"));
+
+    let filenames: Vec<&str> = detail
+        .attachments
+        .iter()
+        .map(|att| att.filename.as_str())
+        .collect();
+    assert_eq!(filenames, vec!["보고서.pdf", "계약서.pdf"]);
+    assert!(detail.attachments.iter().all(|att| !att.is_downloaded()));
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+    server_task.abort();
+}

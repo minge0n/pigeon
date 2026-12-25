@@ -8,6 +8,7 @@ use noon::{
 };
 use pim_core::model::{ProviderKind, PushTransportMode, SyncState};
 use pim_updater::UpdateChannel;
+use semver::Version;
 
 use crate::actions::CTX_POPOVER;
 use crate::attachment_files::human_size;
@@ -82,12 +83,15 @@ fn counted(count: usize) -> String {
 impl SettingsWindow {
     /// Only alpha testers see the Developer tab.
     pub fn shows_developer_tab(&self, cx: &App) -> bool {
-        let is_alpha_build = self
-            .developer
-            .diagnostics
-            .as_ref()
-            .is_some_and(|diagnostics| diagnostics.is_alpha_build);
-        is_alpha_build || Preferences::global(cx).update_channel == Some(UpdateChannel::Alpha)
+        let chosen = Preferences::global(cx).update_channel;
+        let Some(diagnostics) = &self.developer.diagnostics else {
+            return chosen == Some(UpdateChannel::Alpha);
+        };
+        let channel = chosen.or_else(|| {
+            let version = Version::parse(&diagnostics.app_version).ok()?;
+            Some(UpdateChannel::default_for(&version))
+        });
+        diagnostics.is_alpha_build || channel == Some(UpdateChannel::Alpha)
     }
 
     pub fn developer_outcome(&self) -> Option<SharedString> {

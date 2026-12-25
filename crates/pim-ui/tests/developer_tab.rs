@@ -95,6 +95,26 @@ fn only_alpha_builds_and_the_alpha_channel_have_the_tab(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn an_unchosen_update_channel_follows_the_app_version(cx: &mut TestAppContext) {
+    let (_, cx) = open_demo(InMemoryDemoBackend::seeded(), WorkspaceMode::Mail, cx);
+    for (app_version, has_tab) in [("0.0.2-alpha.2", true), ("0.0.1", false)] {
+        let backend = InMemoryDemoBackend::seeded();
+        let diagnostics = DeveloperDiagnostics {
+            app_version: app_version.to_string(),
+            ..diagnostics(&backend, false)
+        };
+        let backend = backend.with_diagnostics(diagnostics);
+        let (_, mut window) = open_settings(Arc::new(backend), SettingsTab::General, cx);
+        assert_eq!(
+            shows(&mut window, "tab-Developer"),
+            has_tab,
+            "{app_version}"
+        );
+        window.update(|window, _| window.remove_window());
+    }
+}
+
+#[gpui::test]
 fn it_reports_the_transport_of_each_account_and_rebuilds_the_reader(cx: &mut TestAppContext) {
     let backend = backend(true);
     let (_, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);

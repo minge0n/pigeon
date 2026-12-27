@@ -5,8 +5,8 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px,
 };
 use noon::TypeScale;
-use pigeon_ui::PigeonWorkspace;
-use support::{Letter, Mailbox, open_workspace, prefer_simplified_text};
+use pigeon_ui::{PigeonWorkspace, ThreadViewerWindow};
+use support::{Letter, Mailbox, only_window, open_workspace, prefer_simplified_text};
 
 /// The test text system draws every letter this wide in message text, and an emoji twice as wide.
 const LETTER: f32 = TypeScale::MD * 0.6;
@@ -249,4 +249,15 @@ async fn a_right_click_offers_to_copy_the_word_under_it(cx: &mut TestAppContext)
     reader.cx.simulate_keystrokes("down enter");
     let copied = reader.cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("this"));
+}
+
+/// A window with one conversation has no list, so Select All can only mean the text.
+#[gpui::test]
+async fn select_all_in_a_viewer_takes_the_text_without_a_click_first(cx: &mut TestAppContext) {
+    let reader = open_message("<p>One</p><p>Two</p>", cx);
+    reader.cx.simulate_keystrokes("cmd-o");
+    let (_, mut viewer) = only_window::<ThreadViewerWindow>(reader.cx);
+    viewer.simulate_keystrokes("cmd-a cmd-c");
+    let copied = viewer.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("One\n\nTwo"));
 }

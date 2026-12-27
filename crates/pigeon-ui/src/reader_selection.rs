@@ -5,15 +5,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, DispatchPhase, HighlightStyle, HitboxBehavior,
-    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle,
-    SharedString, Task, TextLayout, Window, canvas, point, prelude::*, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, Focusable,
+    HighlightStyle, HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Task, TextLayout, Window, canvas,
+    point, prelude::*, px,
 };
 use noon::IconName;
 use pigeon_core::model::MessageId;
 use pigeon_core::text_buffer::{TextBuffer, grapheme_range_at};
 
 use crate::composer::blocks_to_plain_text;
+use crate::webview::{WebViewSlot, WindowWebViewRegistry};
 use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::{MenuPlacement, MenuSpec};
 
@@ -622,15 +624,35 @@ impl PigeonWorkspace {
         self.open_menu(MenuPlacement::At(event.position), None, entries, window, cx);
     }
 
-    pub(crate) fn copy_selected_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    /// The web view that shows the open mail in its own design. It keeps a selection of its own.
+    fn open_page(&self, window: &Window, cx: &App) -> Option<Entity<WebViewSlot>> {
+        let window = Window::window_handle(window);
+        WindowWebViewRegistry::slot_for_window(window, cx).filter(|slot| !slot.read(cx).is_blank())
+    }
+
+    pub(crate) fn copy_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.reader.text.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else if let Some(page) = self.open_page(window, cx) {
+            page.update(cx, |page, cx| page.copy_selection(cx));
         }
     }
 
-    /// Selects the text of the message that was clicked last, or else every conversation.
+    /// Selects the text of the mail that was clicked last, or else every conversation. A window
+    /// with one conversation has only its text to select.
     pub(crate) fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.reader.text.focused {
+        let is_viewer = self.viewed_thread.is_some();
+        if let Some(page) = self.open_page(window, cx)
+            && (is_viewer || page.focus_handle(cx).is_focused(window))
+        {
+            page.read(cx).select_all();
+            return;
+        }
+        let only_message = self.mail.detail.as_ref().filter(|_| is_viewer);
+        let only_message = only_message
+            .and_then(|detail| self.page_message(detail, cx))
+            .map(|message| message.message.id);
+        match self.reader.text.focused.or(only_message) {
             Some(message_id) => {
                 self.reader.text.select_all(message_id);
                 cx.notify();

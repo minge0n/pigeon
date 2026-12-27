@@ -1,26 +1,37 @@
 #[cfg(target_os = "macos")]
 mod macos_sandbox_tests {
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::net::TcpListener;
     use std::process::Command;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    use gpui::{
+        AnyWindowHandle, AppContext, ClipboardItem, Focusable, HeadlessAppContext, Keystroke, px,
+        size,
+    };
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, msg_send};
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
+    use objc2_app_kit::{NSMenu, NSMenuItem, NSUserInterfaceItemIdentification};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop, NSString};
     use pigeon_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
     use pigeon_core::email_ast::OriginalHtml;
     use pigeon_core::model::MessageId;
     use pigeon_ui::conversation_page::{ConversationMessage, SandboxedConversation};
     use pigeon_ui::theme::ThemeMode;
+    use pigeon_ui::webview::WindowWebViewRegistry;
     use pigeon_ui::webview::{
         InlineCidResource, MailtoTarget, SANDBOX_CSP_HEADER, SandboxedMessageDocument,
-        SandboxedPage, SandboxedWebView, SchemeHandlerStats, SchemeTaskRegistry,
+        SandboxedPage, SandboxedWebView, SchemeHandlerStats, SchemeTaskRegistry, SelectedText,
         TRANSPARENT_1X1_PNG, WebViewBridgeEvent, WebViewSandboxConfig,
         build_sandboxed_html_document, classify_navigation_url, declares_dark_mode,
         parse_mailto_url,
+    };
+    use pigeon_ui::{
+        InMemoryDemoBackend, LaunchOptions, MailUiBackend, PigeonWorkspace, ThreadViewerWindow,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1123,6 +1134,302 @@ mod macos_sandbox_tests {
         );
     }
 
+    fn selected(webview: &SandboxedWebView) -> Option<SelectedText> {
+        let answer = Rc::new(RefCell::new(None));
+        let heard = answer.clone();
+        webview.read_selection(move |selected| *heard.borrow_mut() = Some(selected));
+        assert!(wait_until(Duration::from_secs(3), || answer
+            .borrow()
+            .is_some()));
+        answer.take().flatten()
+    }
+
+    /// Selects from the first letter of one element to the last of another. `find` is a script that
+    /// looks an element up.
+    fn select(webview: &SandboxedWebView, from: &str, to: &str) {
+        ask(
+            webview,
+            &format!(
+                "getSelection().setBaseAndExtent({from}.firstChild, 0, {to}.firstChild, \
+                 {to}.firstChild.length); 'selected'"
+            ),
+        );
+    }
+
+    fn verify_what_is_selected_can_be_copied(webview: &mut SandboxedWebView) {
+        let html = r##"<body bgcolor="#ffffff"><p id="one" style="color:#222222">First <b>bold</b></p>
+            <p id="two">Second <a href="https://a.example/x">link</a></p><p id="three">Third</p></body>"##;
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            load(webview, in_theme(theme, html));
+            assert_eq!(selected(webview), None, "nothing is selected at first");
+            let by_id = |id: &str| format!("document.getElementById('{id}')");
+            select(webview, &by_id("three"), &by_id("three"));
+            assert_eq!(selected(webview).expect("a selection").text, "Third");
+
+            webview.select_all();
+            let all = selected(webview).expect("everything");
+            assert_eq!(all.text.trim(), "First bold\n\nSecond link\n\nThird");
+            assert!(all.html.contains("<b>bold</b>"), "{}", all.html);
+            assert!(
+                all.html
+                    .contains(r#"<a href="https://a.example/x">link</a>"#),
+                "{}",
+                all.html
+            );
+            assert!(
+                !all.html.contains("style") && !all.html.contains("color"),
+                "ink for a dark page is unreadable where it is pasted: {}",
+                all.html
+            );
+        }
+    }
+
+    fn verify_text_of_a_conversation_can_be_copied(webview: &mut SandboxedWebView) {
+        load(
+            webview,
+            conversation(
+                ThemeMode::Dark,
+                &[
+                    "<p>One</p><pre>a  b\nc</pre>",
+                    "<style>gpui-copy, div{display:none}</style><p>Two</p>",
+                    "<table><tr><td>x</td><td>y</td></tr></table>",
+                ],
+            ),
+        );
+        let inside = |index: usize, query: &str| {
+            format!(
+                "document.querySelectorAll('.gpui-letter')[{index}].shadowRoot.querySelector('{query}')"
+            )
+        };
+        select(webview, &inside(1, "p"), &inside(1, "p"));
+        assert_eq!(selected(webview).expect("a selection").text, "Two");
+        select(webview, &inside(0, "pre"), &inside(0, "pre"));
+        assert_eq!(selected(webview).expect("a selection").text, "a  b\nc");
+
+        webview.select_all();
+        let all = selected(webview).expect("everything").text;
+        let lines: Vec<&str> = all.lines().filter(|line| !line.is_empty()).collect();
+        assert_eq!(
+            lines,
+            [
+                "Sender <0> 0:00",
+                "One",
+                "a  b",
+                "c",
+                "Sender <1> 1:00",
+                "Two",
+                "Sender <2> 2:00",
+                "x\ty"
+            ]
+        );
+        assert_eq!(
+            ask(
+                webview,
+                "String(document.querySelectorAll('gpui-copy').length)"
+            ),
+            ["0"]
+        );
+    }
+
+    /// The Copy commands of macOS raise this event. Its data replaces what WebKit would copy.
+    fn verify_a_native_copy_takes_the_same_text(webview: &mut SandboxedWebView) {
+        load(
+            webview,
+            conversation(ThemeMode::Dark, &["<p>One</p>", "<p>Two</p>"]),
+        );
+        webview.select_all();
+        let copied = ask(
+            webview,
+            r#"(function () {
+              const event = new ClipboardEvent("copy", {
+                clipboardData: new DataTransfer(), bubbles: true, cancelable: true,
+              });
+              document.dispatchEvent(event);
+              return [event.defaultPrevented, event.clipboardData.getData("text/plain")].join("\n");
+            })()"#,
+        );
+        assert_eq!(copied[0], "true");
+        assert!(copied.contains(&"One".to_string()) && copied.contains(&"Two".to_string()));
+    }
+
+    fn verify_the_context_menu_only_offers_what_is_safe(
+        webview: &SandboxedWebView,
+        mtm: MainThreadMarker,
+    ) {
+        let menu = NSMenu::new(mtm);
+        for name in [
+            "Reload",
+            "Copy",
+            "OpenLink",
+            "DownloadLinkedFile",
+            "InspectElement",
+            "CopyLink",
+        ] {
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&NSString::from_str(name));
+            let identifier = NSString::from_str(&format!("WKMenuItemIdentifier{name}"));
+            item.setIdentifier(Some(&identifier));
+            menu.addItem(&item);
+        }
+        let view = webview.raw_nsview_ptr().cast::<AnyObject>();
+        // SAFETY: The pointer is the live view of `webview`, on the main thread, and AppKit allows
+        // the call without an event to look at.
+        #[allow(unsafe_code)]
+        let _: () = unsafe {
+            msg_send![view.as_ref(), willOpenMenu: &*menu, withEvent: std::ptr::null::<AnyObject>()]
+        };
+        let titles: Vec<String> = menu
+            .itemArray()
+            .iter()
+            .map(|item| item.title().to_string())
+            .collect();
+        assert_eq!(titles, ["Copy", "CopyLink", "Select All"]);
+    }
+
+    /// The app with real web views in windows that are only drawn offscreen. Its clipboard is one of
+    /// the test, so the one of the Mac stays as it is.
+    struct OffscreenApp {
+        cx: HeadlessAppContext,
+    }
+
+    impl OffscreenApp {
+        fn launch() -> (Self, AnyWindowHandle) {
+            let mut cx = HeadlessAppContext::with_platform(
+                gpui_platform::current_platform(true).text_system(),
+                Arc::new(noon::NoonAssetSource),
+                || Ok(None),
+            );
+            cx.update(|cx| pigeon_ui::register_ui(cx).expect("register Pigeon UI"));
+            let backend: Arc<dyn MailUiBackend> = Arc::new(InMemoryDemoBackend::seeded());
+            let window = cx
+                .open_window(size(px(1200.0), px(800.0)), |window, cx| {
+                    cx.new(|cx| PigeonWorkspace::new(backend, LaunchOptions::default(), window, cx))
+                })
+                .expect("the main window");
+            (Self { cx }, window.into())
+        }
+
+        /// Lets the app and WebKit take turns until `check` finds something.
+        fn wait_for<T>(
+            &mut self,
+            what: &str,
+            mut check: impl FnMut(&mut HeadlessAppContext) -> Option<T>,
+        ) -> T {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.cx.advance_clock(Duration::from_millis(50));
+                self.cx.run_until_parked();
+                for window in self.cx.update(|cx| cx.windows()) {
+                    self.cx
+                        .update_window(window, |_, window, cx| {
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                        })
+                        .expect("draw");
+                }
+                pump_main_run_loop(Duration::from_millis(10));
+                if let Some(found) = check(&mut self.cx) {
+                    return found;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            }
+        }
+
+        /// Asks the page of `window`, once it is there.
+        fn ask(&mut self, window: AnyWindowHandle, script: &str) -> String {
+            self.wait_for(script, |cx| {
+                cx.update(|cx| {
+                    let slot = WindowWebViewRegistry::slot_for_window(window, cx)?;
+                    let answer = slot
+                        .read(cx)
+                        .sandbox()?
+                        .eval_in_bridge_world_string(script, Duration::from_secs(2));
+                    answer.ok().filter(|answer| !answer.is_empty())
+                })
+            })
+        }
+
+        fn press(&mut self, window: AnyWindowHandle, keys: &'static str) {
+            let keystroke = Keystroke::parse(keys).expect("a key");
+            self.cx
+                .update_window(window, |_, window, cx| {
+                    window.dispatch_keystroke(keystroke, cx)
+                })
+                .expect("press a key");
+        }
+
+        /// Presses Cmd+C and returns what arrives on the clipboard.
+        fn copied(&mut self, window: AnyWindowHandle) -> String {
+            self.cx
+                .update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
+            self.press(window, "cmd-c");
+            self.wait_for("the clipboard", |cx| {
+                let item = cx.update(|cx| cx.read_from_clipboard())?;
+                item.text().filter(|text| !text.is_empty())
+            })
+        }
+
+        /// What a click on the page does.
+        fn focus_page(&mut self, window: AnyWindowHandle) {
+            self.cx
+                .update_window(window, |_, window, cx| {
+                    let slot = WindowWebViewRegistry::slot_for_window(window.window_handle(), cx);
+                    let focus = slot.expect("a page").focus_handle(cx);
+                    focus.focus(window, cx);
+                })
+                .expect("focus the page");
+        }
+    }
+
+    /// The whole way from the keys to the clipboard: the app, its key bindings and a real web view.
+    fn verify_the_reader_copies_from_the_page() {
+        const NEWEST: &str =
+            "확인했습니다! 한글 IME preedit 처리와 uniform_list 낙관적 Done 토글 모두 깔끔합니다.";
+        const OLDEST: &str =
+            "Attached the final latency benchmarks for the 120 Hz GPUI mail shell.";
+        const SELECT_FIRST: &str = r#"(function () {
+          const p = (document.querySelector(".gpui-letter")?.shadowRoot ?? document).querySelector("p");
+          if (!p) return "";
+          getSelection().setBaseAndExtent(p, 0, p, p.childNodes.length);
+          return p.textContent;
+        })()"#;
+        const LETTERS: &str =
+            r#"document.querySelectorAll(".gpui-letter").length === 2 ? "both" : """#;
+        let (mut app, main) = OffscreenApp::launch();
+        app.press(main, "cmd-o");
+        let viewer = app.wait_for("the viewer", |cx| {
+            let windows = cx.update(|cx| cx.windows());
+            let mut viewers = windows.into_iter();
+            viewers.find(|window| window.downcast::<ThreadViewerWindow>().is_some())
+        });
+
+        for window in [main, viewer] {
+            assert_eq!(app.ask(window, SELECT_FIRST), NEWEST);
+            assert_eq!(app.copied(window), NEWEST);
+            app.focus_page(window);
+            app.press(window, "cmd-a");
+            let message = app.copied(window);
+            assert!(message.starts_with(NEWEST), "{message}");
+            assert!(message.contains("GPUI Mail Spec"), "{message}");
+            assert!(!message.contains("RSVP"), "{message}");
+        }
+
+        app.cx
+            .update_window(main, |view, _, cx| {
+                let workspace = view.downcast::<PigeonWorkspace>().expect("the workspace");
+                workspace.update(cx, |workspace, cx| workspace.toggle_conversation(cx));
+            })
+            .expect("expand the conversation");
+        app.ask(main, LETTERS);
+        app.focus_page(main);
+        app.ask(main, SELECT_FIRST);
+        assert_eq!(app.copied(main), OLDEST);
+        app.press(main, "cmd-a");
+        let conversation = app.copied(main);
+        let (oldest, newest) = (conversation.find(OLDEST), conversation.find(NEWEST));
+        assert!(oldest.is_some() && oldest < newest, "{conversation}");
+    }
+
     pub fn run_all() {
         let mtm = MainThreadMarker::new()
             .expect("webview_sandbox (harness = false) must execute on the macOS main thread");
@@ -1331,6 +1638,10 @@ mod macos_sandbox_tests {
             verify_colors_that_change_during_a_load(&mut webview);
             verify_messages_of_a_conversation_keep_to_themselves(&mut webview);
             verify_a_conversation_changes_colors_in_place(&mut webview);
+            verify_what_is_selected_can_be_copied(&mut webview);
+            verify_text_of_a_conversation_can_be_copied(&mut webview);
+            verify_a_native_copy_takes_the_same_text(&mut webview);
+            verify_the_context_menu_only_offers_what_is_safe(&webview, mtm);
             verify_a_dark_design_of_the_sender_is_left_alone(&mut webview);
             verify_a_light_design_that_mentions_dark_mode_is_adapted(&mut webview);
 
@@ -1492,6 +1803,8 @@ mod macos_sandbox_tests {
             0,
             "SandboxedWebView teardown + drop must release all Objective-C delegate retain cycles"
         );
+
+        verify_the_reader_copies_from_the_page();
 
         println!("webview_sandbox: all 6 sandbox controls + stopped-task cancellation verified OK");
     }

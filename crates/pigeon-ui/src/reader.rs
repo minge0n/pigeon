@@ -295,7 +295,7 @@ impl PigeonWorkspace {
     }
 
     /// Opens every message, or goes back to the one that was open before.
-    pub(crate) fn toggle_conversation(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_conversation(&mut self, cx: &mut Context<Self>) {
         self.reader.expands_all = !self.reader.expands_all;
         self.reader.message_overrides.clear();
         self.reader.initially_expanded.clear();

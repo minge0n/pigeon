@@ -77,6 +77,13 @@ pub struct SandboxedMessageDocument {
     pub chosen_page: Option<ThemeMode>,
 }
 
+/// What is selected on the page. The markup has no colors, which are those of the theme.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SelectedText {
+    pub text: String,
+    pub html: String,
+}
+
 /// The page a message is drawn on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageCanvas {
@@ -532,17 +539,19 @@ mod macos_webkit {
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::sel;
     use objc2::{
         AnyThread, DeclaredClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     };
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-        NSWorkspace,
+        NSEvent, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeHTML,
+        NSUserInterfaceItemIdentification, NSWorkspace,
     };
     use objc2_foundation::{
-        NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError, NSHTTPURLResponse, NSNumber,
-        NSObject, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
-        NSURL, NSURLRequest, NSURLResponse, ns_string,
+        NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSError, NSHTTPURLResponse,
+        NSNumber, NSObject, NSObjectProtocol, NSOperationQueue, NSPoint, NSRect, NSRunLoop, NSSize,
+        NSString, NSURL, NSURLRequest, NSURLResponse, ns_string,
     };
     use objc2_web_kit::{
         WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
@@ -560,13 +569,14 @@ mod macos_webkit {
 
     use super::{
         BRIDGE_CONTENT_WORLD_NAME, BRIDGE_MESSAGE_HANDLER_NAME, InlineCidResource,
-        SANDBOX_CSP_HEADER, SandboxedPage, SchemeHandlerStats, SchemeTaskRegistry,
+        SANDBOX_CSP_HEADER, SandboxedPage, SchemeHandlerStats, SchemeTaskRegistry, SelectedText,
         TRANSPARENT_1X1_PNG, ThemeMode, WebViewBridgeEvent, WebViewSandboxConfig,
         build_sandboxed_html_document, classify_navigation_url, parse_css_rgb_color, theme_styles,
     };
 
     const CONVERSATION_USER_SCRIPT: &str = include_str!("webview_conversation.js");
     const DARK_MODE_USER_SCRIPT: &str = include_str!("webview_dark.js");
+    const SELECTION_USER_SCRIPT: &str = include_str!("webview_selection.js");
 
     const BRIDGE_USER_SCRIPT: &str = r#"(function () {
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.gpuiMailBridge;
@@ -1330,8 +1340,87 @@ mod macos_webkit {
         }
     }
 
+    /// What a right-click on the page may offer. Everything else would leave the message, load it
+    /// again, or fetch something.
+    const KEPT_MENU_ITEMS: [&str; 7] = [
+        "WKMenuItemIdentifierCopy",
+        "WKMenuItemIdentifierCopyLink",
+        "WKMenuItemIdentifierLookUp",
+        "WKMenuItemIdentifierTranslate",
+        "WKMenuItemIdentifierSearchWeb",
+        "WKMenuItemIdentifierShareMenu",
+        "WKMenuItemIdentifierSpeechMenu",
+    ];
+
+    define_class!(
+        // SAFETY: The only override keeps the contract of NSView, and there is no Drop.
+        #[unsafe(super(WKWebView))]
+        #[thread_kind = MainThreadOnly]
+        struct MessageWebView;
+
+        impl MessageWebView {
+            #[unsafe(method(willOpenMenu:withEvent:))]
+            fn will_open_menu(&self, menu: &NSMenu, event: &NSEvent) {
+                // SAFETY: Both arguments are the live ones that AppKit passed in.
+                let _: () = unsafe { msg_send![super(self), willOpenMenu: menu, withEvent: event] };
+                self.keep_safe_items(menu);
+            }
+        }
+    );
+
+    impl MessageWebView {
+        fn new(
+            mtm: MainThreadMarker,
+            frame: NSRect,
+            config: &WKWebViewConfiguration,
+        ) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(());
+            // SAFETY: This is the designated initializer of WKWebView, called on the main thread.
+            unsafe { msg_send![super(this), initWithFrame: frame, configuration: config] }
+        }
+
+        fn keep_safe_items(&self, menu: &NSMenu) {
+            for item in menu.itemArray() {
+                let is_kept = item.identifier().is_some_and(|identifier| {
+                    KEPT_MENU_ITEMS.contains(&identifier.to_string().as_str())
+                });
+                if !is_kept {
+                    menu.removeItem(&item);
+                }
+            }
+            // SAFETY: `selectAll:` takes the sender alone, and the menu closes before the view goes.
+            let select_all = unsafe {
+                let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                    self.mtm().alloc(),
+                    ns_string!("Select All"),
+                    Some(sel!(selectAll:)),
+                    ns_string!(""),
+                );
+                item.setTarget(Some(self));
+                item
+            };
+            menu.addItem(&select_all);
+        }
+    }
+
+    /// Puts `selected` on the clipboard of the app, and its markup next to it when that is the
+    /// clipboard of the Mac.
+    pub(super) fn copy_to_clipboard(selected: SelectedText, cx: &mut gpui::App) {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let before = pasteboard.changeCount();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.text));
+        if pasteboard.changeCount() == before {
+            return;
+        }
+        // SAFETY: The type name is an AppKit constant, and there is no owner to call back.
+        unsafe {
+            pasteboard.addTypes_owner(&NSArray::from_slice(&[NSPasteboardTypeHTML]), None);
+            pasteboard.setString_forType(&NSString::from_str(&selected.html), NSPasteboardTypeHTML);
+        }
+    }
+
     pub struct SandboxedWebView {
-        web_view: Retained<WKWebView>,
+        web_view: Retained<MessageWebView>,
         bridge_world: Retained<WKContentWorld>,
         _scheme_handler: Retained<GpuiMailSchemeHandler>,
         _script_bridge: Retained<GpuiMailScriptBridge>,
@@ -1380,6 +1469,7 @@ mod macos_webkit {
                 for source in [
                     CONVERSATION_USER_SCRIPT,
                     DARK_MODE_USER_SCRIPT,
+                    SELECTION_USER_SCRIPT,
                     BRIDGE_USER_SCRIPT,
                 ] {
                     let script =
@@ -1411,11 +1501,7 @@ mod macos_webkit {
                 }
 
                 let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 480.0));
-                let web_view = WKWebView::initWithFrame_configuration(
-                    mtm.alloc::<WKWebView>(),
-                    frame,
-                    &wk_config,
-                );
+                let web_view = MessageWebView::new(mtm, frame, &wk_config);
 
                 let nav_proto: &ProtocolObject<dyn WKNavigationDelegate> =
                     ProtocolObject::from_ref(&*nav_delegate);
@@ -1533,17 +1619,43 @@ mod macos_webkit {
             self.set_appearance(canvas.design());
             let styles = serde_json::Value::from(theme_styles(canvas));
             let script = format!("window.gpuiShowTheme({styles}, {});", canvas.is_adapted);
-            // SAFETY: The script runs in the bridge world on the main thread, and WebKit copies it.
+            self.run_in_bridge_world(&script, |_| {});
+            true
+        }
+
+        /// Selects everything on the page.
+        pub fn select_all(&self) {
+            self.run_in_bridge_world("window.gpuiSelectAll?.();", |_| {});
+        }
+
+        /// Calls `then` with what is selected on the page, or `None`.
+        pub fn read_selection(&self, then: impl Fn(Option<SelectedText>) + 'static) {
+            self.run_in_bridge_world("window.gpuiSelection?.() ?? \"\"", move |answer| {
+                then(answer.and_then(|json| serde_json::from_str(&json).ok()))
+            });
+        }
+
+        fn run_in_bridge_world(&self, script: &str, then: impl Fn(Option<String>) + 'static) {
+            let block = RcBlock::new(move |value: *mut AnyObject, _: *mut NSError| {
+                // SAFETY: WebKit passes a live object, or null.
+                let value = unsafe { value.as_ref() };
+                then(
+                    value
+                        .and_then(|it| it.downcast_ref::<NSString>())
+                        .map(ToString::to_string),
+                );
+            });
+            // SAFETY: The script runs in the bridge world on the main thread, and WebKit copies the
+            // script and the block.
             unsafe {
                 self.web_view
                     .evaluateJavaScript_inFrame_inContentWorld_completionHandler(
-                        &NSString::from_str(&script),
+                        &NSString::from_str(script),
                         None,
                         &self.bridge_world,
-                        None,
+                        Some(&block),
                     );
             }
-            true
         }
 
         /// Shows `page`, which differs from what is drawn at most in its colors.
@@ -1837,29 +1949,30 @@ impl WebViewSlot {
         #[cfg(target_os = "macos")]
         let (native_view, sandbox) = {
             let tokio_handle = cx.try_global::<TokioRuntime>().map(TokioRuntime::handle);
-            if is_appkit_window && let Some(mtm) = objc2::MainThreadMarker::new() {
-                let sandbox = SandboxedWebView::new(
+            // WebKit only works on the main thread, where every window of the app is.
+            let sandbox = objc2::MainThreadMarker::new().map(|mtm| {
+                SandboxedWebView::new(
                     mtm,
                     WebViewSandboxConfig {
                         open_external_links_with_workspace: true,
                         image_proxy,
                         tokio_handle,
                     },
-                );
-                let ptr = sandbox.raw_nsview_ptr();
-                // SAFETY: `ptr` points to a newly allocated, unattached `WKWebView` owned by `sandbox`
-                // on the macOS main thread, and `sandbox` outlives `native_view` in `WebViewSlot`.
-                #[allow(unsafe_code)]
-                let native_view = unsafe { NativeView::new(ptr, window, cx)? };
-                (native_view, Some(sandbox))
-            } else {
-                // SAFETY: `HasWindowHandle::window_handle` returned non-AppKit (`TestWindow` in headless tests),
-                // whose `attach_native_view` explicitly documents ignoring the view pointer.
-                #[allow(unsafe_code)]
-                let native_view =
-                    unsafe { NativeView::new(std::ptr::NonNull::dangling(), window, cx)? };
-                (native_view, None)
-            }
+                )
+            });
+            let view = match &sandbox {
+                Some(sandbox) => sandbox.raw_nsview_ptr(),
+                None if is_appkit_window => {
+                    return Err(std::io::Error::other("a web view needs the main thread").into());
+                }
+                None => std::ptr::NonNull::dangling(),
+            };
+            // SAFETY: In an AppKit window `view` is a new, unattached `WKWebView`, which `sandbox`
+            // keeps alive for longer than `native_view` in `WebViewSlot`. Any other window is one of
+            // a test, whose `attach_native_view` is documented to ignore the pointer.
+            #[allow(unsafe_code)]
+            let native_view = unsafe { NativeView::new(view, window, cx)? };
+            (native_view, sandbox)
         };
 
         #[cfg(not(target_os = "macos"))]
@@ -1924,6 +2037,37 @@ impl WebViewSlot {
         }
         self.loaded = None;
         self.clear_count += 1;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn sandbox(&self) -> Option<&SandboxedWebView> {
+        self.sandbox.as_ref()
+    }
+
+    pub fn select_all(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(sandbox) = &self.sandbox {
+            sandbox.select_all();
+        }
+    }
+
+    /// Copies what is selected on the page, if anything is.
+    pub fn copy_selection(&self, cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        if let Some(sandbox) = &self.sandbox {
+            let (sender, answer) = async_channel::bounded(1);
+            sandbox.read_selection(move |selected| {
+                sender.try_send(selected).ok();
+            });
+            cx.spawn(async move |cx| {
+                if let Ok(Some(selected)) = answer.recv().await {
+                    cx.update(|cx| macos_webkit::copy_to_clipboard(selected, cx));
+                }
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
     }
 
     pub fn is_blank(&self) -> bool {

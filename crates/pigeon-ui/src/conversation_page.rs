@@ -98,7 +98,7 @@ impl ConversationMessage {
         let css = css.replace("</", "<\\/").replace(":root", "html");
         format!(
             "<section class=\"gpui-message\">\
-<header class=\"gpui-heading\"><span class=\"gpui-sender\">{sender}</span>\
+<header class=\"gpui-heading\"><span class=\"gpui-sender\">{sender}</span> \
 <time class=\"gpui-time\">{sent_at}</time></header>\
 <div class=\"gpui-letter\"><template>\
 <i data-gpui-images=\"{images}\"{html_attributes}></i><i{body_attributes}></i>\

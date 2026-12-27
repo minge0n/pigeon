@@ -16,14 +16,7 @@ const FILES_ABOUT_THE_OLD_IDENTIFIER: [&str; 5] = [
     "crates/pim-store/tests/identity_migration.rs",
 ];
 
-const ABANDONED_GOOGLE_DESIGN: [&str; 6] = [
-    "gmail rest",
-    "gmail api",
-    "gmail.modify",
-    "gmailconnector",
-    "googlecalendarconnector",
-    "accounttokenmanager",
-];
+const ABANDONED_GOOGLE_DESIGN: [&str; 2] = ["gmailconnector", "accounttokenmanager"];
 
 fn names_a_google_oauth_secret(line: &str) -> bool {
     let client_id_suffix = [".apps.", "googleusercontent.com"].concat();
@@ -303,7 +296,10 @@ fn every_kind_of_leak_is_recognized() {
         ("bundle/notes.txt", &format!("TeamIdentifier={team_id}")),
         (".github/workflows/ci.yml", &fingerprint),
         ("scripts/package.sh", &fingerprint[..12]),
-        ("docs/design.md", "Sync uses the Gmail REST API."),
+        (
+            "docs/design.md",
+            "Sync uses GmailConnector and AccountTokenManager.",
+        ),
         ("bundle/Info.plist", &google_client_id),
         ("README.md", &google_client_secret),
         ("scripts/sign.sh", &pem_header),

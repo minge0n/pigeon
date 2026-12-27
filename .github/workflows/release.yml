@@ -273,7 +273,8 @@ jobs:
                 --version "${TAG#v}" \
                 --head "$GITHUB_SHA" \
                 --repo "$GH_REPO" \
-                --out "$RUNNER_TEMP/notes.md"
+                --out "$RUNNER_TEMP/notes.md" \
+                --plain-out "$RUNNER_TEMP/updater-notes.txt"
               gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
             fi
           else
@@ -282,7 +283,8 @@ jobs:
               --version "${TAG#v}" \
               --head "$GITHUB_SHA" \
               --repo "$GH_REPO" \
-              --out "$RUNNER_TEMP/notes.md"
+              --out "$RUNNER_TEMP/notes.md" \
+              --plain-out "$RUNNER_TEMP/updater-notes.txt"
             gh release create "$TAG" --draft --verify-tag \
               --title "Pigeon ${TAG#v}" \
               --notes-file "$RUNNER_TEMP/notes.md"
@@ -300,7 +302,8 @@ jobs:
             --version "$version" \
             --head "$GITHUB_SHA" \
             --repo "$GH_REPO" \
-            --out "$RUNNER_TEMP/notes.md"
+            --out "$RUNNER_TEMP/notes.md" \
+            --plain-out "$RUNNER_TEMP/updater-notes.txt"
 
       - name: Sign, notarize, and package
         if: steps.secrets_check.outputs.proceed == 'true'
@@ -327,10 +330,12 @@ jobs:
           if [[ "$PIGEON_RELEASE_CHANNEL" == alpha ]]; then
             release_tag="alpha-$(./scripts/release-version.sh alpha)"
           fi
-          sed '/^<!-- pigeon-release-/d' "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/updater-notes.md"
+          if [[ ! -s "$RUNNER_TEMP/updater-notes.txt" ]]; then
+            sed '/^<!-- pigeon-release-/d' "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/updater-notes.txt"
+          fi
           export PIGEON_PREBUILT_BIN="$PWD/target/release/pigeon"
           export PIGEON_RELEASE_SIGNER="$PWD/target/release/pigeon-release-signer"
-          export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/updater-notes.md"
+          export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/updater-notes.txt"
           export PIGEON_RELEASE_DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$release_tag"
           ./scripts/package-update-release.sh
 

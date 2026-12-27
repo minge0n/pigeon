@@ -14,7 +14,8 @@
 #   --base-label <LABEL>         Display label for --base
 #   --curr-ref <REF>             Compare target ref (default: alpha-<version> or v<version>)
 #   --repo <OWNER/NAME>          GitHub repository slug (default: GH_REPO / origin / minge0n/pigeon)
-#   --out <FILE>                 Write output to FILE instead of stdout
+#   --out <FILE>                 Write Markdown release notes to FILE instead of stdout
+#   --plain-out <FILE>           Also write plain-text in-app updater notes to FILE
 #   --offline                    Skip GitHub API lookups and use local git tags only
 set -euo pipefail
 
@@ -28,6 +29,7 @@ BASE_LABEL=""
 CURR_REF=""
 REPO="${GH_REPO:-${GITHUB_REPOSITORY:-}}"
 OUT_FILE=""
+PLAIN_OUT_FILE=""
 OFFLINE="${PIGEON_RELEASE_NOTES_OFFLINE:-0}"
 
 fail() {
@@ -36,7 +38,7 @@ fail() {
 }
 
 usage() {
-    sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -71,6 +73,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --out)
             OUT_FILE="${2:-}"
+            shift 2
+            ;;
+        --plain-out)
+            PLAIN_OUT_FILE="${2:-}"
             shift 2
             ;;
         --offline)
@@ -293,6 +299,10 @@ refactor_items=()
 docs_items=()
 maintenance_items=()
 other_items=()
+plain_breaking_items=()
+plain_feat_items=()
+plain_fix_items=()
+plain_perf_items=()
 commit_count=0
 
 re_conventional='^([a-zA-Z]+)(\(([^)]+)\))?(!)?:[[:space:]]+(.+)$'
@@ -308,13 +318,26 @@ escape_markdown_comments() {
     fi
 }
 
+format_plain_text() {
+    local text="$1"
+    text="${text//\`/}"
+    if [[ "$text" =~ ^([a-z])(.*)$ ]]; then
+        local first
+        first="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:lower:]' '[:upper:]')"
+        printf '%s%s' "$first" "${BASH_REMATCH[2]}"
+    else
+        printf '%s' "$text"
+    fi
+}
+
 while IFS= read -r -d '' record; do
     [[ -n "$record" ]] || continue
     full_sha="${record%%"$us"*}"
     rest="${record#*"$us"}"
     short_sha="${rest%%"$us"*}"
     rest="${rest#*"$us"}"
-    subject="$(escape_markdown_comments "${rest%%"$us"*}")"
+    raw_subject="${rest%%"$us"*}"
+    subject="$(escape_markdown_comments "$raw_subject")"
     body="${rest#*"$us"}"
 
     commit_count=$((commit_count + 1))
@@ -322,23 +345,27 @@ while IFS= read -r -d '' record; do
     commit_link="([\`${short_sha}\`](https://github.com/${REPO}/commit/${full_sha}))"
     is_breaking=0
     breaking_detail=""
+    raw_breaking_detail=""
 
     while IFS= read -r body_line; do
         body_line="${body_line%$'\r'}"
         if [[ "$body_line" =~ $re_breaking_footer ]]; then
             is_breaking=1
-            if [[ -z "$breaking_detail" && -n "${BASH_REMATCH[1]}" ]]; then
-                breaking_detail="$(escape_markdown_comments "${BASH_REMATCH[1]}")"
+            if [[ -z "$raw_breaking_detail" && -n "${BASH_REMATCH[1]}" ]]; then
+                raw_breaking_detail="${BASH_REMATCH[1]}"
+                breaking_detail="$(escape_markdown_comments "$raw_breaking_detail")"
             fi
         fi
     done <<< "$body"
 
-    if [[ "$subject" =~ $re_conventional ]]; then
+    if [[ "$raw_subject" =~ $re_conventional ]]; then
         raw_type="${BASH_REMATCH[1]}"
         scope="${BASH_REMATCH[3]}"
         bang="${BASH_REMATCH[4]}"
-        desc="${BASH_REMATCH[5]}"
+        raw_desc="${BASH_REMATCH[5]}"
+        desc="$(escape_markdown_comments "$raw_desc")"
         commit_type="$(printf '%s' "$raw_type" | tr '[:upper:]' '[:lower:]')"
+        plain_line="• $(format_plain_text "$raw_desc")"
 
         if [[ -n "$bang" ]]; then
             is_breaking=1
@@ -353,13 +380,24 @@ while IFS= read -r -d '' record; do
         if [[ "$is_breaking" == 1 ]]; then
             if [[ -n "$breaking_detail" && "$breaking_detail" != "$desc" ]]; then
                 bullet="${bullet} — ${breaking_detail}"
+                plain_line="${plain_line} — ${raw_breaking_detail//\`/}"
             fi
             breaking_items+=("${bullet} ${commit_link}")
+            plain_breaking_items+=("${plain_line}")
         else
             case "$commit_type" in
-                feat) feat_items+=("${bullet} ${commit_link}") ;;
-                fix) fix_items+=("${bullet} ${commit_link}") ;;
-                perf) perf_items+=("${bullet} ${commit_link}") ;;
+                feat)
+                    feat_items+=("${bullet} ${commit_link}")
+                    plain_feat_items+=("${plain_line}")
+                    ;;
+                fix)
+                    fix_items+=("${bullet} ${commit_link}")
+                    plain_fix_items+=("${plain_line}")
+                    ;;
+                perf)
+                    perf_items+=("${bullet} ${commit_link}")
+                    plain_perf_items+=("${plain_line}")
+                    ;;
                 refactor) refactor_items+=("${bullet} ${commit_link}") ;;
                 docs) docs_items+=("${bullet} ${commit_link}") ;;
                 test|build|ci|chore|style|revert) maintenance_items+=("${bullet} ${commit_link}") ;;
@@ -369,10 +407,13 @@ while IFS= read -r -d '' record; do
     else
         bullet="- ${subject}"
         if [[ "$is_breaking" == 1 ]]; then
+            plain_line="• $(format_plain_text "$raw_subject")"
             if [[ -n "$breaking_detail" && "$breaking_detail" != "$subject" ]]; then
                 bullet="${bullet} — ${breaking_detail}"
+                plain_line="${plain_line} — ${raw_breaking_detail//\`/}"
             fi
             breaking_items+=("${bullet} ${commit_link}")
+            plain_breaking_items+=("${plain_line}")
         else
             other_items+=("${bullet} ${commit_link}")
         fi
@@ -422,8 +463,28 @@ render_notes() {
     printf '<!-- pigeon-release-sha: %s -->\n' "$HEAD_SHA"
 }
 
+render_plain_notes() {
+    local emitted=0
+    local item
+    for item in \
+        ${plain_breaking_items[@]+"${plain_breaking_items[@]}"} \
+        ${plain_feat_items[@]+"${plain_feat_items[@]}"} \
+        ${plain_fix_items[@]+"${plain_fix_items[@]}"} \
+        ${plain_perf_items[@]+"${plain_perf_items[@]}"}; do
+        printf '%s\n' "$item"
+        emitted=1
+    done
+    if [[ "$emitted" == 0 ]]; then
+        printf 'Bug fixes and performance improvements.\n'
+    fi
+}
+
 if [[ -n "$OUT_FILE" ]]; then
     render_notes > "$OUT_FILE"
 else
     render_notes
+fi
+
+if [[ -n "$PLAIN_OUT_FILE" ]]; then
+    render_plain_notes > "$PLAIN_OUT_FILE"
 fi

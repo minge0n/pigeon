@@ -1996,3 +1996,130 @@ fn release_notes_escape_html_comments_and_anchor_release_sha_marker() {
         "must anchor marker to standalone line instead of inline spoofed SHA ({prev_short}):\n{discovered_notes}"
     );
 }
+
+#[test]
+fn plain_updater_notes_omit_markdown_shas_and_internal_commits() {
+    let repo = TempDir::new().expect("repo");
+    let git = |args: &[&str]| -> String {
+        succeed(
+            Command::new("git")
+                .current_dir(repo.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git"),
+        )
+    };
+    let commit = |msg: &str| -> String {
+        git(&["commit", "--quiet", "--allow-empty", "--message", msg]);
+        git(&["rev-parse", "HEAD"]).trim().to_string()
+    };
+
+    git(&["init", "--quiet"]);
+    let base_sha = commit("feat: base release");
+    commit("feat(reader): preserve inline `SVG` drawings");
+    commit("fix(imap): decode EUC-KR header subjects");
+    commit("perf(store): batch FTS index updates");
+    commit("chore(ci): enable rust-cache on failure");
+    commit("test(store): add outbox regression");
+    commit("docs: refresh README");
+    commit("refactor(sync): simplify retry loop");
+
+    let md_out = repo.path().join("notes.md");
+    let plain_out = repo.path().join("updater-notes.txt");
+    succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .args([
+                "--channel",
+                "alpha",
+                "--version",
+                "0.0.2-alpha.9",
+                "--base",
+                &base_sha,
+                "--base-label",
+                "0.0.2-alpha.2",
+                "--repo",
+                "owner/pigeon",
+                "--out",
+                md_out.to_str().expect("utf8"),
+                "--plain-out",
+                plain_out.to_str().expect("utf8"),
+                "--offline",
+            ])
+            .output()
+            .expect("generate-release-notes.sh"),
+    );
+
+    let md = fs::read_to_string(&md_out).expect("notes.md");
+    let plain = fs::read_to_string(&plain_out).expect("updater-notes.txt");
+
+    assert!(md.contains("### Features"), "{md}");
+    assert!(md.contains("<!-- pigeon-release-sha:"), "{md}");
+
+    assert_eq!(
+        plain,
+        "\
+• Preserve inline SVG drawings
+• Decode EUC-KR header subjects
+• Batch FTS index updates
+",
+        "plain updater notes must contain clean capitalized bullets only"
+    );
+    for forbidden in [
+        "###",
+        "**",
+        "`",
+        "https://",
+        "<!--",
+        "rust-cache",
+        "README",
+        "retry loop",
+    ] {
+        assert!(
+            !plain.contains(forbidden),
+            "found {forbidden:?} in:\n{plain}"
+        );
+    }
+
+    // Maintenance-only ranges fall back to a clean plain summary sentence.
+    let maint_base = git(&["rev-parse", "HEAD"]).trim().to_string();
+    commit("chore(ci): tweak workflow");
+    commit("docs: fix typo");
+    let maint_plain_out = repo.path().join("maint-updater-notes.txt");
+    succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .args([
+                "--channel",
+                "alpha",
+                "--version",
+                "0.0.2-alpha.11",
+                "--base",
+                &maint_base,
+                "--repo",
+                "owner/pigeon",
+                "--out",
+                md_out.to_str().expect("utf8"),
+                "--plain-out",
+                maint_plain_out.to_str().expect("utf8"),
+                "--offline",
+            ])
+            .output()
+            .expect("generate-release-notes.sh maint"),
+    );
+    assert_eq!(
+        fs::read_to_string(&maint_plain_out).expect("maint plain"),
+        "Bug fixes and performance improvements.\n"
+    );
+
+    assert!(
+        RELEASE_WORKFLOW.contains("--plain-out \"$RUNNER_TEMP/updater-notes.txt\"")
+            && RELEASE_WORKFLOW
+                .contains("PIGEON_RELEASE_NOTES_FILE=\"$RUNNER_TEMP/updater-notes.txt\""),
+        "release.yml must feed plain-text updater notes into latest.json"
+    );
+}

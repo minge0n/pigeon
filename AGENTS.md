@@ -23,7 +23,7 @@ Before writing implementation code for any feature, bugfix wave, or architectura
 
 - **Frontend UI -> Claude** (`claudeAgent`, e.g. `claude-opus-5-6`): all GPUI components, layout, styling, animations, design-system, and interaction work in `crates/noon`, `crates/pigeon-ui`, and windowing/menus/native chrome in `crates/pigeon`.
 - **All non-frontend work -> Gemini** (`antigravity` `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`): `crates/pigeon-core`, `crates/pigeon-store`, `crates/pigeon-connector`, `crates/pigeon-updater`, CLI/bootstrap, `.spec-graph/` planning and merges, CI workflows, `scripts/`, packaging/signing/notarization, GitHub/repo ops, and backend/protocol debugging. Never route ordinary non-frontend implementation or merge tasks to Claude Opus.
-- **Verification / Audit (`verifier`) -> Claude Fable** (`claudeAgent` `claude-fable-5-2`): mandatory independent read-only verification and audit before any phase, milestone, or release is marked complete or shipped.
+- **Verification / Audit (`verifier`) -> Claude Opus 5.6** (`claudeAgent` `claude-opus-5-6`, `effort: "high"` or `"xhigh"` — do not use `claude-fable-5-2`): mandatory independent read-only verification and audit before any phase, milestone, or release is marked complete or shipped.
 
 ## 3. Linting & Verification Gates
 
@@ -34,9 +34,9 @@ Run the workspace gate before completing work:
 ./scripts/check.sh --pre-commit  # fast incremental gate
 ```
 
-**Mandatory Claude Fable Verification Gate**:
-- No phase, milestone, or release may be marked complete or shipped until `./scripts/check.sh` passes **AND** an independent read-only **Claude Fable (`claude-fable-5-2`)** verification audit returns `CLEAN_PASS`.
-- Any findings from the Fable audit must be planned in `.spec-graph/`, fixed by the appropriate Frontend (Claude) or Non-Frontend (Gemini) builder, and re-audited by a fresh Claude Fable verifier run.
+**Mandatory Claude Opus 5.6 Verification Gate**:
+- No phase, milestone, or release may be marked complete or shipped until `./scripts/check.sh` passes **AND** an independent read-only **Claude Opus 5.6 (`claude-opus-5-6`, `effort: "high"` or `"xhigh"` — do not use `claude-fable-5-2`)** verification audit returns `CLEAN_PASS`.
+- Any findings from the Opus verification audit must be planned in `.spec-graph/`, fixed by the appropriate Frontend (Claude) or Non-Frontend (Gemini) builder, and re-audited by a fresh Claude Opus 5.6 verifier run.
 
 One-time local git hook setup (wires `.githooks/pre-commit` to `./scripts/check.sh --pre-commit` and `.githooks/commit-msg` to `./scripts/check-commit-msg.sh --file`):
 

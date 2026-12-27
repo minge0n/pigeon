@@ -1732,10 +1732,12 @@ fn normalize_cell_multiline_text(input: &str) -> String {
     lines.join("\n")
 }
 
+const MAX_PLAIN_QUOTE_DEPTH: usize = 64;
+
 fn build_from_plain_text(plain: &str, calendar_banner: Option<CalendarInviteBanner>) -> EmailAst {
     let normalized = plain.replace("\r\n", "\n");
     let raw_lines: Vec<&str> = normalized.lines().collect();
-    let blocks = parse_plain_lines(&raw_lines);
+    let blocks = parse_plain_lines(&raw_lines, 0);
 
     let novel_snippet = compute_novel_snippet(&blocks);
     let plain_search_text = compute_plain_search_text(&blocks);
@@ -1754,7 +1756,46 @@ fn build_from_plain_text(plain: &str, calendar_banner: Option<CalendarInviteBann
     }
 }
 
-fn parse_plain_lines(lines: &[&str]) -> Vec<EmailBlock> {
+fn strip_one_quote_prefix(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn strip_all_quote_prefixes(mut line: &str) -> &str {
+    while let Some(rest) = strip_one_quote_prefix(line) {
+        line = rest;
+    }
+    line
+}
+
+fn parse_plain_flat_paragraphs(lines: &[&str]) -> Vec<EmailBlock> {
+    let mut blocks = Vec::new();
+    let mut idx = 0;
+    while idx < lines.len() {
+        if lines[idx].trim().is_empty() {
+            idx += 1;
+            continue;
+        }
+        let mut para_lines = Vec::new();
+        while idx < lines.len() {
+            let t = lines[idx].trim();
+            if t.is_empty() {
+                break;
+            }
+            para_lines.push(t);
+            idx += 1;
+        }
+        let joined = para_lines.join(" ");
+        if !joined.is_empty() {
+            blocks.push(EmailBlock::Paragraph {
+                spans: linkify_plain_text(&joined),
+            });
+        }
+    }
+    blocks
+}
+
+fn parse_plain_lines(lines: &[&str], quote_depth: usize) -> Vec<EmailBlock> {
     let mut blocks = Vec::new();
     let mut idx = 0;
 
@@ -1766,8 +1807,8 @@ fn parse_plain_lines(lines: &[&str]) -> Vec<EmailBlock> {
             continue;
         }
 
-        if is_reply_attribution_line(trimmed) {
-            let quoted = parse_plain_quoted_tail(&lines[idx + 1..]);
+        if quote_depth < MAX_PLAIN_QUOTE_DEPTH && is_reply_attribution_line(trimmed) {
+            let quoted = parse_plain_quoted_tail(&lines[idx + 1..], quote_depth + 1);
             blocks.push(EmailBlock::CollapsedQuote {
                 attribution: Some(trimmed.to_string()),
                 blocks: quoted,
@@ -1779,7 +1820,10 @@ fn parse_plain_lines(lines: &[&str]) -> Vec<EmailBlock> {
             let mut sig_lines = Vec::new();
             let mut j = idx;
             while j < lines.len() {
-                if j > idx && is_reply_attribution_line(lines[j].trim()) {
+                if j > idx
+                    && quote_depth < MAX_PLAIN_QUOTE_DEPTH
+                    && is_reply_attribution_line(lines[j].trim())
+                {
                     break;
                 }
                 sig_lines.push(lines[j]);
@@ -1806,18 +1850,21 @@ fn parse_plain_lines(lines: &[&str]) -> Vec<EmailBlock> {
         if trimmed.starts_with('>') {
             let mut quoted_lines = Vec::new();
             while idx < lines.len() && lines[idx].trim_start().starts_with('>') {
-                let stripped = lines[idx]
-                    .trim_start()
-                    .strip_prefix('>')
-                    .unwrap_or("")
-                    .strip_prefix(' ')
-                    .unwrap_or_else(|| lines[idx].trim_start().strip_prefix('>').unwrap_or(""));
+                let stripped = if quote_depth >= MAX_PLAIN_QUOTE_DEPTH {
+                    strip_all_quote_prefixes(lines[idx])
+                } else {
+                    strip_one_quote_prefix(lines[idx]).unwrap_or("")
+                };
                 quoted_lines.push(stripped);
                 idx += 1;
             }
-            let inner = parse_plain_lines(&quoted_lines);
-            if !inner.is_empty() {
-                blocks.push(EmailBlock::Blockquote { blocks: inner });
+            if quote_depth >= MAX_PLAIN_QUOTE_DEPTH {
+                blocks.extend(parse_plain_flat_paragraphs(&quoted_lines));
+            } else {
+                let inner = parse_plain_lines(&quoted_lines, quote_depth + 1);
+                if !inner.is_empty() {
+                    blocks.push(EmailBlock::Blockquote { blocks: inner });
+                }
             }
             continue;
         }
@@ -1828,7 +1875,7 @@ fn parse_plain_lines(lines: &[&str]) -> Vec<EmailBlock> {
             let t = l.trim();
             if t.is_empty()
                 || t.starts_with('>')
-                || is_reply_attribution_line(t)
+                || (quote_depth < MAX_PLAIN_QUOTE_DEPTH && is_reply_attribution_line(t))
                 || is_signature_start_line(l)
             {
                 break;
@@ -1847,20 +1894,12 @@ fn parse_plain_lines(lines: &[&str]) -> Vec<EmailBlock> {
     blocks
 }
 
-fn parse_plain_quoted_tail(lines: &[&str]) -> Vec<EmailBlock> {
-    let cleaned: Vec<String> = lines
+fn parse_plain_quoted_tail(lines: &[&str], quote_depth: usize) -> Vec<EmailBlock> {
+    let cleaned: Vec<&str> = lines
         .iter()
-        .map(|l| {
-            let trimmed = l.trim_start();
-            if let Some(rest) = trimmed.strip_prefix('>') {
-                rest.strip_prefix(' ').unwrap_or(rest).to_string()
-            } else {
-                (*l).to_string()
-            }
-        })
+        .map(|&l| strip_one_quote_prefix(l).unwrap_or(l))
         .collect();
-    let refs: Vec<&str> = cleaned.iter().map(String::as_str).collect();
-    parse_plain_lines(&refs)
+    parse_plain_lines(&cleaned, quote_depth)
 }
 
 fn linkify_plain_text(text: &str) -> Vec<InlineSpan> {

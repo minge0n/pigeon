@@ -9,8 +9,11 @@ use html5ever::tree_builder::{Tracer, TreeBuilder, TreeBuilderOpts};
 use html5ever::{Attribute, LocalName, QualName, TokenizerResult};
 
 pub(crate) const MAX_DOM_DEPTH: usize = 256;
+pub(crate) const MAX_DOM_NODES: usize = 65_536;
+const UNCAPPED_VERIFY_MAX_DOM_NODES: usize = MAX_DOM_NODES * 2;
 const TOKEN_DEPTH_CAP: usize = MAX_DOM_DEPTH - 2;
 const MAX_SVG_TEXT_PASSTHROUGH: usize = 2;
+const MAX_ACTIVE_FORMATTING: usize = 16;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ElementData {
@@ -38,6 +41,7 @@ pub(crate) struct DomNode {
 #[derive(Debug, Clone)]
 pub(crate) struct ArenaDom {
     pub nodes: Vec<DomNode>,
+    pub truncated: bool,
 }
 
 impl ArenaDom {
@@ -46,7 +50,25 @@ impl ArenaDom {
     }
 
     pub(crate) fn parse_with_scripting(html: &str, scripting_enabled: bool) -> Self {
-        let sink = ArenaTreeSink::new();
+        Self::parse_internal(
+            html,
+            scripting_enabled,
+            Some(TOKEN_DEPTH_CAP),
+            MAX_DOM_NODES,
+        )
+    }
+
+    pub(crate) fn parse_with_scripting_uncapped(html: &str, scripting_enabled: bool) -> Self {
+        Self::parse_internal(html, scripting_enabled, None, UNCAPPED_VERIFY_MAX_DOM_NODES)
+    }
+
+    fn parse_internal(
+        html: &str,
+        scripting_enabled: bool,
+        depth_cap: Option<usize>,
+        max_nodes: usize,
+    ) -> Self {
+        let sink = ArenaTreeSink::new(depth_cap.map(|_| MAX_DOM_DEPTH as u16), max_nodes);
         let tree_builder = TreeBuilder::new(
             sink,
             TreeBuilderOpts {
@@ -54,7 +76,7 @@ impl ArenaDom {
                 ..TreeBuilderOpts::default()
             },
         );
-        let capped = DepthCappedTokenSink::new(tree_builder);
+        let capped = DepthCappedTokenSink::new(tree_builder, depth_cap, scripting_enabled);
         let tokenizer = Tokenizer::new(capped, TokenizerOpts::default());
         let input = BufferQueue::default();
         input.push_back(StrTendril::from(html));
@@ -270,29 +292,327 @@ pub(crate) fn flatten_html_if_deep(html: &str) -> Cow<'_, str> {
 
 fn may_exceed_nesting_limit(html: &str, limit: usize) -> bool {
     let bytes = html.as_bytes();
-    let mut depth = 0usize;
+    let mut stack: Vec<&[u8]> = Vec::new();
+    let mut foreign_depth = 0usize;
+    let mut total_tags = 0usize;
+    let mut unclosed_formatting = 0usize;
+    let mut peak_formatting = 0usize;
     let mut idx = 0usize;
+
     while idx < bytes.len() {
-        if bytes[idx] == b'<'
-            && let Some(&next) = bytes.get(idx + 1)
-        {
-            if next == b'/' {
-                depth = depth.saturating_sub(1);
-                idx += 2;
-                continue;
-            }
-            if next.is_ascii_alphabetic() {
-                depth += 1;
-                if depth >= limit {
-                    return true;
+        if bytes[idx] != b'<' {
+            idx += 1;
+            continue;
+        }
+
+        if bytes[idx..].starts_with(b"<!--") {
+            match find_subslice(bytes, idx + 4, b"-->") {
+                Some(end) => {
+                    idx = end + 3;
+                    continue;
                 }
-                idx += 2;
-                continue;
+                None => break,
             }
         }
-        idx += 1;
+
+        if bytes[idx..].starts_with(b"<![CDATA[") {
+            match find_subslice(bytes, idx + 9, b"]]>") {
+                Some(end) => {
+                    idx = end + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        let Some(&next) = bytes.get(idx + 1) else {
+            break;
+        };
+
+        if matches!(next, b'!' | b'?') {
+            match bytes[idx + 2..].iter().position(|&b| b == b'>') {
+                Some(rel) => {
+                    idx += 2 + rel + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        if next == b'/' {
+            let name_start = idx + 2;
+            if bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+                let mut name_end = name_start + 1;
+                while bytes
+                    .get(name_end)
+                    .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+                {
+                    name_end += 1;
+                }
+                let name = &bytes[name_start..name_end];
+                let Some((after_tag, _)) = scan_tag_end(bytes, name_end) else {
+                    break;
+                };
+                idx = after_tag;
+
+                total_tags += 1;
+                if is_html_formatting_tag_bytes(name) {
+                    unclosed_formatting = unclosed_formatting.saturating_sub(1);
+                }
+
+                let search_start = stack.len().saturating_sub(8);
+                if let Some(rel) = stack[search_start..]
+                    .iter()
+                    .rposition(|t| t.eq_ignore_ascii_case(name))
+                {
+                    let cut = search_start + rel;
+                    for popped in stack.drain(cut..) {
+                        if popped.eq_ignore_ascii_case(b"svg")
+                            || popped.eq_ignore_ascii_case(b"math")
+                        {
+                            foreign_depth = foreign_depth.saturating_sub(1);
+                        }
+                    }
+                }
+
+                if total_tags > MAX_DOM_NODES
+                    || peak_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
+                    || unclosed_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
+                {
+                    return true;
+                }
+                continue;
+            }
+            idx += 2;
+            continue;
+        }
+
+        if !next.is_ascii_alphabetic() {
+            idx += 1;
+            continue;
+        }
+
+        let name_start = idx + 1;
+        let mut name_end = name_start + 1;
+        while bytes
+            .get(name_end)
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        {
+            name_end += 1;
+        }
+        let name = &bytes[name_start..name_end];
+
+        let Some((after_tag, last_non_ws)) = scan_tag_end(bytes, name_end) else {
+            break;
+        };
+        idx = after_tag;
+
+        let self_closing = last_non_ws == b'/';
+        if foreign_depth > 0 && is_foreign_html_breakout_tag_bytes(name) {
+            while let Some(popped) = stack.pop() {
+                if popped.eq_ignore_ascii_case(b"svg") || popped.eq_ignore_ascii_case(b"math") {
+                    foreign_depth = foreign_depth.saturating_sub(1);
+                    if foreign_depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let is_foreign_root =
+            name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math");
+        if foreign_depth == 0 && is_html_void_tag_bytes(name) {
+            continue;
+        }
+        if (foreign_depth > 0 || is_foreign_root) && self_closing {
+            continue;
+        }
+
+        if foreign_depth == 0 && name.eq_ignore_ascii_case(b"plaintext") {
+            break;
+        }
+        if foreign_depth == 0 && is_html_raw_text_or_rcdata_tag_bytes(name) {
+            match find_raw_text_end_tag(bytes, idx, name) {
+                Some(after_end) => {
+                    idx = after_end;
+                    continue;
+                }
+                None => break,
+            }
+        }
+
+        total_tags += 1;
+        if is_foreign_root {
+            foreign_depth += 1;
+        }
+        if foreign_depth == 0 && is_html_formatting_tag_bytes(name) {
+            unclosed_formatting += 1;
+            peak_formatting = peak_formatting.max(unclosed_formatting);
+        }
+        stack.push(name);
+
+        if stack.len() >= limit
+            || total_tags > MAX_DOM_NODES
+            || peak_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
+            || unclosed_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
+        {
+            return true;
+        }
     }
+
     false
+}
+
+fn scan_tag_end(bytes: &[u8], mut scan: usize) -> Option<(usize, u8)> {
+    let mut quote: Option<u8> = None;
+    let mut expect_attr_value = false;
+    let mut last_non_ws = 0u8;
+
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        scan += 1;
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+                last_non_ws = b;
+            }
+            continue;
+        }
+        match b {
+            b'>' => return Some((scan, last_non_ws)),
+            b'=' => {
+                expect_attr_value = true;
+                last_non_ws = b;
+            }
+            b'"' | b'\'' if expect_attr_value => {
+                quote = Some(b);
+                expect_attr_value = false;
+                last_non_ws = b;
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => {
+                expect_attr_value = false;
+                last_non_ws = b;
+            }
+        }
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
+    haystack
+        .get(start..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|rel| start + rel)
+}
+
+fn find_raw_text_end_tag(bytes: &[u8], mut idx: usize, tag: &[u8]) -> Option<usize> {
+    while idx + 2 + tag.len() < bytes.len() {
+        let rel = bytes[idx..].iter().position(|&b| b == b'<')?;
+        let pos = idx + rel;
+        let name_start = pos + 2;
+        let name_end = name_start + tag.len();
+        if bytes.get(pos + 1) == Some(&b'/')
+            && bytes
+                .get(name_start..name_end)
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(tag))
+            && bytes
+                .get(name_end)
+                .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
+        {
+            let close_rel = bytes[name_end..].iter().position(|&b| b == b'>')?;
+            return Some(name_end + close_rel + 1);
+        }
+        idx = pos + 1;
+    }
+    None
+}
+
+fn is_html_void_tag_bytes(name: &[u8]) -> bool {
+    std::str::from_utf8(name)
+        .ok()
+        .is_some_and(|s| is_html_void_tag(&s.to_ascii_lowercase()))
+}
+
+fn is_html_raw_text_or_rcdata_tag_bytes(name: &[u8]) -> bool {
+    std::str::from_utf8(name)
+        .ok()
+        .is_some_and(|s| is_html_raw_text_or_rcdata_tag(&s.to_ascii_lowercase()))
+}
+
+fn is_html_formatting_tag_bytes(name: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(name) else {
+        return false;
+    };
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "a" | "b"
+            | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
+}
+
+fn is_foreign_html_breakout_tag_bytes(name: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(name) else {
+        return false;
+    };
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
 }
 
 fn serialize_html_children(dom: &ArenaDom, root: usize, out: &mut String) {
@@ -335,6 +655,18 @@ fn serialize_html_children(dom: &ArenaDom, root: usize, out: &mut String) {
                 }
                 DomNodeKind::Element(el) => {
                     let tag = el.name.local.as_ref();
+                    if matches!(tag, "script" | "style" | "iframe" | "title" | "noscript") {
+                        continue;
+                    }
+                    if matches!(
+                        tag,
+                        "xmp" | "plaintext" | "noembed" | "noframes" | "textarea"
+                    ) {
+                        for &child in dom.node(id).children.iter().rev() {
+                            stack.push(Step::Enter(child));
+                        }
+                        continue;
+                    }
                     out.push('<');
                     out.push_str(tag);
                     for (name, value) in &el.attrs {
@@ -511,10 +843,13 @@ fn contains_layout_descendant(dom: &ArenaDom, root: usize) -> bool {
 struct ArenaTreeSink {
     nodes: RefCell<Vec<DomNode>>,
     last_inserted_depth: Cell<Option<u16>>,
+    depth_cap: Option<u16>,
+    max_nodes: usize,
+    truncated: Cell<bool>,
 }
 
 impl ArenaTreeSink {
-    fn new() -> Self {
+    fn new(depth_cap: Option<u16>, max_nodes: usize) -> Self {
         let doc = DomNode {
             kind: DomNodeKind::Document,
             parent: None,
@@ -525,7 +860,23 @@ impl ArenaTreeSink {
         Self {
             nodes: RefCell::new(vec![doc]),
             last_inserted_depth: Cell::new(None),
+            depth_cap,
+            max_nodes,
+            truncated: Cell::new(false),
         }
+    }
+
+    fn is_node_budget_exhausted(&self) -> bool {
+        let reserve = if self.depth_cap.is_some() {
+            MAX_DOM_DEPTH
+        } else {
+            0
+        };
+        self.nodes.borrow().len().saturating_add(reserve) >= self.max_nodes
+    }
+
+    fn mark_truncated(&self) {
+        self.truncated.set(true);
     }
 
     fn clear_last_inserted_depth(&self) {
@@ -539,6 +890,9 @@ impl ArenaTreeSink {
     fn alloc(&self, kind: DomNodeKind, template_contents: Option<usize>) -> usize {
         let mut nodes = self.nodes.borrow_mut();
         let id = nodes.len();
+        if id >= self.max_nodes {
+            self.truncated.set(true);
+        }
         nodes.push(DomNode {
             kind,
             parent: None,
@@ -554,22 +908,25 @@ impl ArenaTreeSink {
             nodes[old_parent].children.retain(|&c| c != target);
         }
     }
-}
 
-fn capped_parent(nodes: &[DomNode], mut parent: usize) -> usize {
-    while nodes[parent].depth as usize >= MAX_DOM_DEPTH {
-        match nodes[parent].parent {
-            Some(grandparent) => parent = grandparent,
-            None => break,
+    fn resolve_parent(&self, nodes: &[DomNode], mut parent: usize) -> usize {
+        let Some(limit) = self.depth_cap else {
+            return parent;
+        };
+        while nodes[parent].depth >= limit {
+            match nodes[parent].parent {
+                Some(grandparent) => parent = grandparent,
+                None => break,
+            }
         }
+        parent
     }
-    parent
 }
 
-fn update_subtree_depths(nodes: &mut [DomNode], root: usize) {
+fn update_subtree_depths(nodes: &mut [DomNode], root: usize, depth_cap: u16) {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        let child_depth = nodes[id].depth.saturating_add(1).min(MAX_DOM_DEPTH as u16);
+        let child_depth = nodes[id].depth.saturating_add(1).min(depth_cap);
         let children = nodes[id].children.clone();
         for child in children {
             if nodes[child].depth != child_depth {
@@ -590,6 +947,7 @@ impl TreeSink for ArenaTreeSink {
     fn finish(self) -> Self::Output {
         ArenaDom {
             nodes: self.nodes.into_inner(),
+            truncated: self.truncated.get(),
         }
     }
 
@@ -650,6 +1008,10 @@ impl TreeSink for ArenaTreeSink {
                     existing.push_str(&text);
                     return;
                 }
+                if nodes.len() >= self.max_nodes {
+                    self.truncated.set(true);
+                    return;
+                }
                 let child_depth = nodes[target_parent].depth.saturating_add(1);
                 let id = nodes.len();
                 nodes.push(DomNode {
@@ -662,13 +1024,15 @@ impl TreeSink for ArenaTreeSink {
                 nodes[target_parent].children.push(id);
             }
             NodeOrText::AppendNode(node_id) => {
-                let target_parent = capped_parent(&nodes, *parent);
+                let target_parent = self.resolve_parent(&nodes, *parent);
                 self.detach_node(&mut nodes, node_id);
                 let child_depth = nodes[target_parent].depth.saturating_add(1);
                 nodes[node_id].parent = Some(target_parent);
                 nodes[node_id].depth = child_depth;
-                if !nodes[node_id].children.is_empty() {
-                    update_subtree_depths(&mut nodes, node_id);
+                if let Some(limit) = self.depth_cap
+                    && !nodes[node_id].children.is_empty()
+                {
+                    update_subtree_depths(&mut nodes, node_id, limit);
                 }
                 nodes[target_parent].children.push(node_id);
                 self.last_inserted_depth.set(Some(child_depth));
@@ -715,7 +1079,7 @@ impl TreeSink for ArenaTreeSink {
         let Some(parent) = nodes[*sibling].parent else {
             return;
         };
-        let Some(pos) = nodes[parent].children.iter().position(|&c| c == *sibling) else {
+        let Some(pos) = nodes[parent].children.iter().rposition(|&c| c == *sibling) else {
             return;
         };
 
@@ -727,6 +1091,10 @@ impl TreeSink for ArenaTreeSink {
                         existing.push_str(&text);
                         return;
                     }
+                }
+                if nodes.len() >= self.max_nodes {
+                    self.truncated.set(true);
+                    return;
                 }
                 let child_depth = nodes[parent].depth.saturating_add(1);
                 let id = nodes.len();
@@ -740,19 +1108,21 @@ impl TreeSink for ArenaTreeSink {
                 nodes[parent].children.insert(pos, id);
             }
             NodeOrText::AppendNode(node_id) => {
-                let target_parent = capped_parent(&nodes, parent);
+                let target_parent = self.resolve_parent(&nodes, parent);
                 self.detach_node(&mut nodes, node_id);
                 let child_depth = nodes[target_parent].depth.saturating_add(1);
                 nodes[node_id].parent = Some(target_parent);
                 nodes[node_id].depth = child_depth;
-                if !nodes[node_id].children.is_empty() {
-                    update_subtree_depths(&mut nodes, node_id);
+                if let Some(limit) = self.depth_cap
+                    && !nodes[node_id].children.is_empty()
+                {
+                    update_subtree_depths(&mut nodes, node_id, limit);
                 }
                 if target_parent == parent {
                     let insert_pos = nodes[parent]
                         .children
                         .iter()
-                        .position(|&c| c == *sibling)
+                        .rposition(|&c| c == *sibling)
                         .unwrap_or(nodes[parent].children.len());
                     nodes[parent].children.insert(insert_pos, node_id);
                 } else {
@@ -782,14 +1152,16 @@ impl TreeSink for ArenaTreeSink {
 
     fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
         let mut nodes = self.nodes.borrow_mut();
-        let target_parent = capped_parent(&nodes, *new_parent);
+        let target_parent = self.resolve_parent(&nodes, *new_parent);
         let child_depth = nodes[target_parent].depth.saturating_add(1);
         let moved = std::mem::take(&mut nodes[*node].children);
         for child in moved {
             nodes[child].parent = Some(target_parent);
             nodes[child].depth = child_depth;
-            if !nodes[child].children.is_empty() {
-                update_subtree_depths(&mut nodes, child);
+            if let Some(limit) = self.depth_cap
+                && !nodes[child].children.is_empty()
+            {
+                update_subtree_depths(&mut nodes, child, limit);
             }
             nodes[target_parent].children.push(child);
         }
@@ -798,6 +1170,10 @@ impl TreeSink for ArenaTreeSink {
 
 struct DepthCappedTokenSink {
     inner: TreeBuilder<usize, ArenaTreeSink>,
+    depth_cap: Option<usize>,
+    scripting_enabled: bool,
+    in_tree_builder_text_mode: Cell<bool>,
+    unclosed_formatting_tags: Cell<usize>,
     estimated_depth: Cell<usize>,
     needs_depth_refresh: Cell<bool>,
     suppressed_tags: RefCell<Vec<LocalName>>,
@@ -806,15 +1182,31 @@ struct DepthCappedTokenSink {
 }
 
 impl DepthCappedTokenSink {
-    fn new(inner: TreeBuilder<usize, ArenaTreeSink>) -> Self {
+    fn new(
+        inner: TreeBuilder<usize, ArenaTreeSink>,
+        depth_cap: Option<usize>,
+        scripting_enabled: bool,
+    ) -> Self {
         Self {
             inner,
+            depth_cap,
+            scripting_enabled,
+            in_tree_builder_text_mode: Cell::new(false),
+            unclosed_formatting_tags: Cell::new(0),
             estimated_depth: Cell::new(0),
             needs_depth_refresh: Cell::new(false),
             suppressed_tags: RefCell::new(Vec::new()),
             suppressed_svg_count: Cell::new(0),
             passthrough_tags: RefCell::new(Vec::new()),
         }
+    }
+
+    fn forward_to_inner(&self, token: Token, line_number: u64) -> TokenSinkResult<usize> {
+        let res = self.inner.process_token(token, line_number);
+        if matches!(res, TokenSinkResult::RawData(_)) {
+            self.in_tree_builder_text_mode.set(true);
+        }
+        res
     }
 
     fn refresh_depth_if_needed(&self) {
@@ -923,8 +1315,45 @@ impl TokenSink for DepthCappedTokenSink {
     type Handle = usize;
 
     fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<Self::Handle> {
+        // html5ever's TreeBuilder panics if it stays in Text insertion mode after the tokenizer
+        // exits raw-text state on the matching end tag, so always forward end tags and EOF while
+        // Text mode is active regardless of suppressed_tags or node budget.
+        if self.in_tree_builder_text_mode.get() {
+            return match &token {
+                Token::TagToken(tag) if matches!(tag.kind, TagKind::EndTag) => {
+                    self.in_tree_builder_text_mode.set(false);
+                    self.inner.process_token(token, line_number)
+                }
+                Token::EOFToken => {
+                    self.in_tree_builder_text_mode.set(false);
+                    self.inner.process_token(token, line_number)
+                }
+                _ => {
+                    if self.inner.sink.is_node_budget_exhausted() {
+                        self.inner.sink.mark_truncated();
+                        TokenSinkResult::Continue
+                    } else {
+                        self.inner.process_token(token, line_number)
+                    }
+                }
+            };
+        }
+
+        if self.inner.sink.is_node_budget_exhausted() {
+            self.inner.sink.mark_truncated();
+            return if matches!(token, Token::EOFToken) {
+                self.inner.process_token(token, line_number)
+            } else {
+                TokenSinkResult::Continue
+            };
+        }
+
+        let Some(depth_cap) = self.depth_cap else {
+            return self.forward_to_inner(token, line_number);
+        };
+
         let Token::TagToken(ref tag) = token else {
-            return self.inner.process_token(token, line_number);
+            return self.forward_to_inner(token, line_number);
         };
 
         let in_foreign = self
@@ -936,31 +1365,35 @@ impl TokenSink for DepthCappedTokenSink {
                 if self.pop_suppressed_for_end_tag(&tag.name, in_foreign) {
                     return TokenSinkResult::Continue;
                 }
-                if self.estimated_depth.get() >= TOKEN_DEPTH_CAP {
+                if !in_foreign && is_stackable_html_formatting_tag(&tag.name) {
+                    self.unclosed_formatting_tags
+                        .set(self.unclosed_formatting_tags.get().saturating_sub(1));
+                }
+                if self.estimated_depth.get() >= depth_cap {
                     self.needs_depth_refresh.set(true);
                 } else {
                     self.estimated_depth
                         .set(self.estimated_depth.get().saturating_sub(1));
                 }
-                self.inner.process_token(token, line_number)
+                self.forward_to_inner(token, line_number)
             }
             TagKind::StartTag => {
                 if ((in_foreign || matches!(&*tag.name, "svg" | "math")) && tag.self_closing)
                     || (!in_foreign && is_html_void_tag(&tag.name))
                 {
-                    return self.inner.process_token(token, line_number);
+                    return self.forward_to_inner(token, line_number);
                 }
 
-                if !in_foreign && is_html_raw_text_or_rcdata_tag(&tag.name) {
-                    if !self.suppressed_tags.borrow().is_empty() {
-                        self.passthrough_tags.borrow_mut().push(tag.name.clone());
-                    }
-                    return self.inner.process_token(token, line_number);
+                if !in_foreign
+                    && (is_html_raw_text_or_rcdata_tag(&tag.name)
+                        || (self.scripting_enabled && &*tag.name == "noscript"))
+                {
+                    return self.forward_to_inner(token, line_number);
                 }
 
                 self.refresh_depth_if_needed();
 
-                if self.estimated_depth.get() >= TOKEN_DEPTH_CAP
+                if self.estimated_depth.get() >= depth_cap
                     || !self.suppressed_tags.borrow().is_empty()
                 {
                     if in_foreign
@@ -968,14 +1401,22 @@ impl TokenSink for DepthCappedTokenSink {
                         && self.passthrough_tags.borrow().len() < MAX_SVG_TEXT_PASSTHROUGH
                     {
                         self.passthrough_tags.borrow_mut().push(tag.name.clone());
-                        return self.inner.process_token(token, line_number);
+                        return self.forward_to_inner(token, line_number);
                     }
                     self.push_suppressed(tag.name.clone());
                     return TokenSinkResult::Continue;
                 }
 
+                if !in_foreign && is_stackable_html_formatting_tag(&tag.name) {
+                    if self.unclosed_formatting_tags.get() >= MAX_ACTIVE_FORMATTING {
+                        return TokenSinkResult::Continue;
+                    }
+                    self.unclosed_formatting_tags
+                        .set(self.unclosed_formatting_tags.get() + 1);
+                }
+
                 self.inner.sink.clear_last_inserted_depth();
-                let res = self.inner.process_token(token, line_number);
+                let res = self.forward_to_inner(token, line_number);
                 if let Some(depth) = self.inner.sink.take_last_inserted_depth() {
                     self.estimated_depth.set(depth as usize);
                 }
@@ -1014,6 +1455,24 @@ fn is_html_void_tag(name: &str) -> bool {
             | "source"
             | "track"
             | "wbr"
+    )
+}
+
+fn is_stackable_html_formatting_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "b" | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "nobr"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
     )
 }
 

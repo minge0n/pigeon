@@ -563,9 +563,18 @@ impl<'a> DomSanitizer<'a> {
 }
 
 fn is_clean_html5_body(body_html: &str, allow_svg: bool) -> bool {
-    for scripting_enabled in [false, true] {
-        let dom = ArenaDom::parse_with_scripting(body_html, scripting_enabled);
-        if !verify_dom_invariants(&dom, allow_svg) {
+    let modes: &[bool] = if body_html
+        .as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"noscript"))
+    {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for &scripting_enabled in modes {
+        let dom = ArenaDom::parse_with_scripting_uncapped(body_html, scripting_enabled);
+        if dom.truncated || !verify_dom_invariants(&dom, allow_svg) {
             return false;
         }
     }
@@ -1757,5 +1766,278 @@ mod tests {
         handle
             .join()
             .expect("512 KB worker thread must complete without stack overflow or panic");
+    }
+
+    #[test]
+    fn raw_text_foreign_breakout_at_depth_cap_never_panics() {
+        let handle = std::thread::Builder::new()
+            .name("pigeon-512kb-raw-text-test".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let exact_repros = [
+                    format!(
+                        "{}<math><textarea><div/><textarea>x</textarea><br>",
+                        "<div>".repeat(251)
+                    ),
+                    format!(
+                        "{}<svg><style><div/><style>x</style><br>",
+                        "<div>".repeat(251)
+                    ),
+                ];
+
+                for payload in &exact_repros {
+                    for scripting_enabled in [false, true] {
+                        let dom = ArenaDom::parse_with_scripting(payload, scripting_enabled);
+                        assert!(!dom.nodes.is_empty());
+                    }
+                    let page = OriginalHtml::read(payload);
+                    assert!(is_clean_html5_body(&page.body, true));
+                    let parsed_tags = collect_html5_element_names(&page.body);
+                    assert!(!parsed_tags.iter().any(|t| t == "textarea" || t == "style"));
+                }
+
+                let raw_tags = [
+                    "style",
+                    "script",
+                    "textarea",
+                    "title",
+                    "xmp",
+                    "iframe",
+                    "noembed",
+                    "noframes",
+                    "noscript",
+                    "plaintext",
+                ];
+                for depth in 250..=260 {
+                    let prefix = "<div>".repeat(depth);
+                    for foreign in ["math", "svg"] {
+                        for raw_tag in raw_tags {
+                            let payload = format!(
+                                "{prefix}<{foreign}><{raw_tag}><div/><{raw_tag}>x</{raw_tag}><br>"
+                            );
+                            let dom_no_script = ArenaDom::parse_with_scripting(&payload, false);
+                            let dom_script = ArenaDom::parse_with_scripting(&payload, true);
+                            assert!(!dom_no_script.nodes.is_empty());
+                            assert!(!dom_script.nodes.is_empty());
+                        }
+                    }
+                }
+            })
+            .expect("spawn 512 KB raw-text worker thread");
+
+        handle
+            .join()
+            .expect("raw-text foreign breakout cases must not panic");
+    }
+
+    #[test]
+    fn plain_text_deep_quote_and_attribution_chains_complete_on_512kb_stack() {
+        let handle = std::thread::Builder::new()
+            .name("pigeon-512kb-plain-quote-test".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let empty_cids = std::collections::BTreeSet::new();
+
+                let deep_chevrons = format!("{} leaf", ">".repeat(5_000));
+                let start_chevrons = std::time::Instant::now();
+                let chevron_ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                    html: None,
+                    plain_text: Some(&deep_chevrons),
+                    known_cids: &empty_cids,
+                    calendar_banner: None,
+                });
+                assert!(
+                    start_chevrons.elapsed() < std::time::Duration::from_secs(1),
+                    "deep chevron quote parsing took too long: {:?}",
+                    start_chevrons.elapsed()
+                );
+                assert!(chevron_ast.plain_search_text.contains("leaf"));
+
+                let deep_attributions = format!("{}quoted-tail", "On a wrote:\n".repeat(5_000));
+                let start_attr = std::time::Instant::now();
+                let attr_ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                    html: None,
+                    plain_text: Some(&deep_attributions),
+                    known_cids: &empty_cids,
+                    calendar_banner: None,
+                });
+                assert!(
+                    start_attr.elapsed() < std::time::Duration::from_secs(1),
+                    "deep attribution quote parsing took too long: {:?}",
+                    start_attr.elapsed()
+                );
+                assert!(attr_ast.plain_search_text.contains("quoted-tail"));
+            })
+            .expect("spawn 512 KB plain-quote worker thread");
+
+        handle
+            .join()
+            .expect("deep plain-text quote chains must not overflow 512 KB stack");
+    }
+
+    #[test]
+    fn pre_ammonia_depth_bypass_foster_parent_and_active_formatting_stay_bounded() {
+        let handle = std::thread::Builder::new()
+            .name("pigeon-512kb-amplification-test".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let empty_cids = std::collections::BTreeSet::new();
+
+                let bypass_inputs = [
+                    (
+                        "bogus_end_div",
+                        format!("{}ok", "<div></x>".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "quoted_close_attr",
+                        format!("{}ok", "<div title=\"</\">".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "bogus_end_b",
+                        format!("{}ok", "<b></x>".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "svg_breakout_self_close",
+                        format!("<svg>{}ok", "<div/>".repeat(20_000)),
+                        false,
+                    ),
+                ];
+                for (label, payload, expect_in_ast) in &bypass_inputs {
+                    let start_page = std::time::Instant::now();
+                    let page = OriginalHtml::read(payload);
+                    assert!(
+                        start_page.elapsed() < std::time::Duration::from_secs(1),
+                        "[{label}] OriginalHtml::read took too long: {:?}",
+                        start_page.elapsed()
+                    );
+                    assert!(
+                        page.body.contains("ok"),
+                        "[{label}] OriginalHtml::read lost leaf text"
+                    );
+                    assert!(is_clean_html5_body(&page.body, true));
+
+                    let start_ast = std::time::Instant::now();
+                    let ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                        html: Some(payload),
+                        plain_text: None,
+                        known_cids: &empty_cids,
+                        calendar_banner: None,
+                    });
+                    assert!(
+                        start_ast.elapsed() < std::time::Duration::from_secs(1),
+                        "[{label}] build_email_ast took too long: {:?}",
+                        start_ast.elapsed()
+                    );
+                    if *expect_in_ast {
+                        assert!(
+                            ast.plain_search_text.contains("ok"),
+                            "[{label}] build_email_ast lost leaf text"
+                        );
+                    }
+                }
+
+                for prefix in ["<br>".repeat(300), "<div>".repeat(300)] {
+                    let xmp_html = format!("{prefix}<xmp>a < b</xmp>");
+                    let ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                        html: Some(&xmp_html),
+                        plain_text: None,
+                        known_cids: &empty_cids,
+                        calendar_banner: None,
+                    });
+                    let sanitized = ast.sanitized_html.as_deref().unwrap_or("");
+                    assert!(sanitized.contains("a &lt; b"), "sanitized={sanitized:?}");
+                    assert!(
+                        !sanitized.contains("&amp;lt;"),
+                        "double-escaped: {sanitized:?}"
+                    );
+                }
+
+                let foster_html = format!("<table>{}", "<p>x".repeat(20_000));
+                let start_foster = std::time::Instant::now();
+                let foster_page = OriginalHtml::read(&foster_html);
+                assert!(
+                    start_foster.elapsed() < std::time::Duration::from_secs(1),
+                    "foster-parent spam took too long: {:?}",
+                    start_foster.elapsed()
+                );
+                assert!(is_clean_html5_body(&foster_page.body, true));
+
+                let mut amp_html = String::from("<p>");
+                for i in 0..250 {
+                    amp_html.push_str(&format!("<b a={i}>"));
+                }
+                for _ in 0..16_000 {
+                    amp_html.push_str("</p><p>x");
+                }
+
+                let start_amp_dom = std::time::Instant::now();
+                let amp_dom = ArenaDom::parse_with_scripting(&amp_html, false);
+                assert!(
+                    start_amp_dom.elapsed() < std::time::Duration::from_secs(1),
+                    "active-formatting DOM parse took too long: {:?}",
+                    start_amp_dom.elapsed()
+                );
+                assert!(
+                    amp_dom.nodes.len() <= super::super::dom::MAX_DOM_NODES,
+                    "DOM node budget exceeded: {} > {}",
+                    amp_dom.nodes.len(),
+                    super::super::dom::MAX_DOM_NODES
+                );
+                assert!(amp_dom.truncated);
+
+                let start_amp_page = std::time::Instant::now();
+                let amp_page = OriginalHtml::read(&amp_html);
+                assert!(
+                    start_amp_page.elapsed() < std::time::Duration::from_secs(1),
+                    "OriginalHtml::read active-formatting amplification took too long: {:?}",
+                    start_amp_page.elapsed()
+                );
+                assert!(amp_page.body.len() < 4 * 1024 * 1024);
+                assert!(is_clean_html5_body(&amp_page.body, true));
+
+                let start_amp_ast = std::time::Instant::now();
+                let amp_ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                    html: Some(&amp_html),
+                    plain_text: None,
+                    known_cids: &empty_cids,
+                    calendar_banner: None,
+                });
+                assert!(
+                    start_amp_ast.elapsed() < std::time::Duration::from_secs(1),
+                    "build_email_ast active-formatting amplification took too long: {:?}",
+                    start_amp_ast.elapsed()
+                );
+                assert!(
+                    amp_ast
+                        .sanitized_html
+                        .as_deref()
+                        .is_some_and(|html| html.len() < 4 * 1024 * 1024)
+                );
+            })
+            .expect("spawn 512 KB amplification worker thread");
+
+        handle
+            .join()
+            .expect("amplification and bypass cases must finish bounded on 512 KB stack");
+    }
+
+    #[test]
+    fn uncapped_post_serialization_check_detects_forbidden_elements_past_depth_cap() {
+        let deep_script = format!(
+            "{}<script>alert(1)</script>{}",
+            "<div>".repeat(400),
+            "</div>".repeat(400)
+        );
+        assert!(!is_clean_html5_body(&deep_script, true));
+
+        let deep_link = format!(
+            "{}<link rel=\"preconnect\" href=\"https://evil.example\">{}",
+            "<div>".repeat(400),
+            "</div>".repeat(400)
+        );
+        assert!(!is_clean_html5_body(&deep_link, true));
     }
 }

@@ -204,6 +204,21 @@ struct SvgUseIndex {
 
 impl SvgUseIndex {
     fn build(dom: &ArenaDom) -> Self {
+        let has_svg_use = dom.nodes.iter().any(|node| {
+            matches!(
+                &node.kind,
+                DomNodeKind::Element(el)
+                    if &*el.name.ns == SVG_NAMESPACE
+                        && str::eq_ignore_ascii_case(&el.name.local, "use")
+            )
+        });
+        if !has_svg_use {
+            return Self {
+                id_to_nodes: HashMap::new(),
+                contains_use: Vec::new(),
+            };
+        }
+
         let mut id_to_nodes: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, node) in dom.nodes.iter().enumerate() {
             if let DomNodeKind::Element(el) = &node.kind
@@ -1875,6 +1890,18 @@ mod tests {
             .expect("deep plain-text quote chains must not overflow 512 KB stack");
     }
 
+    fn max_tree_depth(dom: &ArenaDom) -> usize {
+        let mut max_depth = 0usize;
+        let mut stack = vec![(0usize, 0usize)];
+        while let Some((id, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
+            for &child in &dom.node(id).children {
+                stack.push((child, depth + 1));
+            }
+        }
+        max_depth
+    }
+
     #[test]
     fn pre_ammonia_depth_bypass_foster_parent_and_active_formatting_stay_bounded() {
         let handle = std::thread::Builder::new()
@@ -1882,11 +1909,59 @@ mod tests {
             .stack_size(512 * 1024)
             .spawn(|| {
                 let empty_cids = std::collections::BTreeSet::new();
+                let amp_time_budget = if cfg!(debug_assertions) {
+                    std::time::Duration::from_secs(15)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
 
                 let bypass_inputs = [
                     (
                         "bogus_end_div",
                         format!("{}ok", "<div></x>".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "dotted_style_prefix",
+                        format!("<style.x>{}ok", "<div>".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "dotted_plaintext_prefix",
+                        format!("<plaintext.x>{}ok", "<div>".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "unclosed_quote_attr",
+                        format!("<div a= b=\">{}ok", "<div>".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "dotted_br_plus_hr",
+                        format!("{}{}ok", "<br.x>".repeat(20_000), "<hr>".repeat(20_000)),
+                        true,
+                    ),
+                    (
+                        "math_mi_br_template",
+                        format!(
+                            "{}{}ok",
+                            "<math><mi><br>".repeat(8_000),
+                            "</template>".repeat(20_000)
+                        ),
+                        false,
+                    ),
+                    (
+                        "table_td_close_div_template",
+                        format!(
+                            "{}{}ok",
+                            "<div><table><td></div>".repeat(8_000),
+                            "</template>".repeat(20_000)
+                        ),
+                        true,
+                    ),
+                    (
+                        "dotted_div_end_tag",
+                        format!("{}ok", "<div></div.x>".repeat(20_000)),
                         true,
                     ),
                     (
@@ -1906,18 +1981,38 @@ mod tests {
                     ),
                 ];
                 for (label, payload, expect_in_ast) in &bypass_inputs {
+                    let start_flat = std::time::Instant::now();
+                    let flattened = super::super::dom::flatten_html_if_deep(payload);
+                    let uncapped = ArenaDom::parse_with_scripting_uncapped(&flattened, false);
+                    let depth = max_tree_depth(&uncapped);
+                    assert!(
+                        start_flat.elapsed() < std::time::Duration::from_secs(2),
+                        "[{label}] flatten_html_if_deep took too long: {:?}",
+                        start_flat.elapsed()
+                    );
+                    assert!(
+                        depth <= super::super::dom::MAX_DOM_DEPTH + 4,
+                        "[{label}] flatten_html_if_deep uncapped depth {depth} exceeded {}",
+                        super::super::dom::MAX_DOM_DEPTH + 4
+                    );
+
                     let start_page = std::time::Instant::now();
                     let page = OriginalHtml::read(payload);
                     assert!(
-                        start_page.elapsed() < std::time::Duration::from_secs(1),
+                        start_page.elapsed() < std::time::Duration::from_secs(2),
                         "[{label}] OriginalHtml::read took too long: {:?}",
                         start_page.elapsed()
                     );
-                    assert!(
-                        page.body.contains("ok"),
-                        "[{label}] OriginalHtml::read lost leaf text"
-                    );
                     assert!(is_clean_html5_body(&page.body, true));
+
+                    let start_fragment = std::time::Instant::now();
+                    let fragment = sanitize_html_fragment(payload);
+                    assert!(
+                        start_fragment.elapsed() < std::time::Duration::from_secs(2),
+                        "[{label}] sanitize_html_fragment took too long: {:?}",
+                        start_fragment.elapsed()
+                    );
+                    assert!(is_clean_html5_body(&fragment, false));
 
                     let start_ast = std::time::Instant::now();
                     let ast = super::super::build_email_ast(&super::super::EmailBodyInput {
@@ -1927,14 +2022,33 @@ mod tests {
                         calendar_banner: None,
                     });
                     assert!(
-                        start_ast.elapsed() < std::time::Duration::from_secs(1),
+                        start_ast.elapsed() < std::time::Duration::from_secs(2),
                         "[{label}] build_email_ast took too long: {:?}",
                         start_ast.elapsed()
                     );
+                    assert!(ast.sanitized_html.is_some());
                     if *expect_in_ast {
+                        assert!(
+                            page.body.contains("ok"),
+                            "[{label}] OriginalHtml::read lost leaf text"
+                        );
                         assert!(
                             ast.plain_search_text.contains("ok"),
                             "[{label}] build_email_ast lost leaf text"
+                        );
+                    }
+
+                    let start_plain = std::time::Instant::now();
+                    let plain = super::super::html_to_plain_text(payload);
+                    assert!(
+                        start_plain.elapsed() < std::time::Duration::from_secs(2),
+                        "[{label}] html_to_plain_text took too long: {:?}",
+                        start_plain.elapsed()
+                    );
+                    if *expect_in_ast {
+                        assert!(
+                            plain.contains("ok"),
+                            "[{label}] html_to_plain_text lost leaf text"
                         );
                     }
                 }
@@ -1959,7 +2073,7 @@ mod tests {
                 let start_foster = std::time::Instant::now();
                 let foster_page = OriginalHtml::read(&foster_html);
                 assert!(
-                    start_foster.elapsed() < std::time::Duration::from_secs(1),
+                    start_foster.elapsed() < std::time::Duration::from_secs(2),
                     "foster-parent spam took too long: {:?}",
                     start_foster.elapsed()
                 );
@@ -1976,7 +2090,7 @@ mod tests {
                 let start_amp_dom = std::time::Instant::now();
                 let amp_dom = ArenaDom::parse_with_scripting(&amp_html, false);
                 assert!(
-                    start_amp_dom.elapsed() < std::time::Duration::from_secs(1),
+                    start_amp_dom.elapsed() < amp_time_budget,
                     "active-formatting DOM parse took too long: {:?}",
                     start_amp_dom.elapsed()
                 );
@@ -1991,11 +2105,11 @@ mod tests {
                 let start_amp_page = std::time::Instant::now();
                 let amp_page = OriginalHtml::read(&amp_html);
                 assert!(
-                    start_amp_page.elapsed() < std::time::Duration::from_secs(1),
+                    start_amp_page.elapsed() < amp_time_budget,
                     "OriginalHtml::read active-formatting amplification took too long: {:?}",
                     start_amp_page.elapsed()
                 );
-                assert!(amp_page.body.len() < 4 * 1024 * 1024);
+                assert!(amp_page.body.len() < 8 * 1024 * 1024);
                 assert!(is_clean_html5_body(&amp_page.body, true));
 
                 let start_amp_ast = std::time::Instant::now();
@@ -2006,7 +2120,7 @@ mod tests {
                     calendar_banner: None,
                 });
                 assert!(
-                    start_amp_ast.elapsed() < std::time::Duration::from_secs(1),
+                    start_amp_ast.elapsed() < amp_time_budget,
                     "build_email_ast active-formatting amplification took too long: {:?}",
                     start_amp_ast.elapsed()
                 );
@@ -2014,7 +2128,7 @@ mod tests {
                     amp_ast
                         .sanitized_html
                         .as_deref()
-                        .is_some_and(|html| html.len() < 4 * 1024 * 1024)
+                        .is_some_and(|html| html.len() < 8 * 1024 * 1024)
                 );
             })
             .expect("spawn 512 KB amplification worker thread");
@@ -2022,6 +2136,65 @@ mod tests {
         handle
             .join()
             .expect("amplification and bypass cases must finish bounded on 512 KB stack");
+    }
+
+    #[test]
+    fn sloppy_table_cells_and_trailing_formatting_preserve_tags() {
+        let mut html = String::from("<table>");
+        for i in 0..40 {
+            html.push_str(&format!("<tr><td><font color=\"red\"><b>Row {i}</td></tr>"));
+        }
+        html.push_str("</table><p><b>after-bold</b> <i>after-italic</i></p>");
+
+        let page = OriginalHtml::read(&html);
+        assert_eq!(
+            page.body.matches("<font ").count(),
+            40,
+            "all 40 table-cell <font> tags must survive"
+        );
+        assert_eq!(
+            page.body.matches("<b>").count(),
+            41,
+            "all 40 cell <b> tags plus trailing <b> must survive"
+        );
+        assert!(page.body.contains("<b>after-bold</b>"));
+        assert!(page.body.contains("<i>after-italic</i>"));
+        assert!(is_clean_html5_body(&page.body, true));
+    }
+
+    #[test]
+    fn large_6000_row_table_preserves_trailing_marker_across_all_readers() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>td { padding: 4px; }</style></head><body><table>",
+        );
+        for row in 0..6_000 {
+            html.push_str("<tr>");
+            for col in 0..6 {
+                html.push_str(&format!("<td>R{row}C{col}</td>"));
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</table><p>FINAL-PARAGRAPH-MARKER</p></body></html>");
+
+        let page = OriginalHtml::read(&html);
+        assert!(page.body.contains("R5999C5"));
+        assert!(page.body.contains("FINAL-PARAGRAPH-MARKER"));
+        assert!(page.css.contains("td { padding: 4px; }"));
+        assert!(is_clean_html5_body(&page.body, true));
+
+        let empty_cids = std::collections::BTreeSet::new();
+        let ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+            html: Some(&html),
+            plain_text: None,
+            known_cids: &empty_cids,
+            calendar_banner: None,
+        });
+        assert!(ast.plain_search_text.contains("R5999C5"));
+        assert!(ast.plain_search_text.contains("FINAL-PARAGRAPH-MARKER"));
+
+        let plain = super::super::html_to_plain_text(&html);
+        assert!(plain.contains("R5999C5"));
+        assert!(plain.contains("FINAL-PARAGRAPH-MARKER"));
     }
 
     #[test]

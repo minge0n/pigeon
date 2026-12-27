@@ -9,11 +9,11 @@ use html5ever::tree_builder::{Tracer, TreeBuilder, TreeBuilderOpts};
 use html5ever::{Attribute, LocalName, QualName, TokenizerResult};
 
 pub(crate) const MAX_DOM_DEPTH: usize = 256;
-pub(crate) const MAX_DOM_NODES: usize = 65_536;
+pub(crate) const MAX_DOM_NODES: usize = 524_288;
 const UNCAPPED_VERIFY_MAX_DOM_NODES: usize = MAX_DOM_NODES * 2;
 const TOKEN_DEPTH_CAP: usize = MAX_DOM_DEPTH - 2;
 const MAX_SVG_TEXT_PASSTHROUGH: usize = 2;
-const MAX_ACTIVE_FORMATTING: usize = 16;
+const MAX_ACTIVE_FORMATTING: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ElementData {
@@ -291,328 +291,13 @@ pub(crate) fn flatten_html_if_deep(html: &str) -> Cow<'_, str> {
 }
 
 fn may_exceed_nesting_limit(html: &str, limit: usize) -> bool {
-    let bytes = html.as_bytes();
-    let mut stack: Vec<&[u8]> = Vec::new();
-    let mut foreign_depth = 0usize;
-    let mut total_tags = 0usize;
-    let mut unclosed_formatting = 0usize;
-    let mut peak_formatting = 0usize;
-    let mut idx = 0usize;
-
-    while idx < bytes.len() {
-        if bytes[idx] != b'<' {
-            idx += 1;
-            continue;
-        }
-
-        if bytes[idx..].starts_with(b"<!--") {
-            match find_subslice(bytes, idx + 4, b"-->") {
-                Some(end) => {
-                    idx = end + 3;
-                    continue;
-                }
-                None => break,
-            }
-        }
-
-        if bytes[idx..].starts_with(b"<![CDATA[") {
-            match find_subslice(bytes, idx + 9, b"]]>") {
-                Some(end) => {
-                    idx = end + 3;
-                    continue;
-                }
-                None => break,
-            }
-        }
-
-        let Some(&next) = bytes.get(idx + 1) else {
-            break;
-        };
-
-        if matches!(next, b'!' | b'?') {
-            match bytes[idx + 2..].iter().position(|&b| b == b'>') {
-                Some(rel) => {
-                    idx += 2 + rel + 1;
-                    continue;
-                }
-                None => break,
-            }
-        }
-
-        if next == b'/' {
-            let name_start = idx + 2;
-            if bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
-                let mut name_end = name_start + 1;
-                while bytes
-                    .get(name_end)
-                    .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
-                {
-                    name_end += 1;
-                }
-                let name = &bytes[name_start..name_end];
-                let Some((after_tag, _)) = scan_tag_end(bytes, name_end) else {
-                    break;
-                };
-                idx = after_tag;
-
-                total_tags += 1;
-                if is_html_formatting_tag_bytes(name) {
-                    unclosed_formatting = unclosed_formatting.saturating_sub(1);
-                }
-
-                let search_start = stack.len().saturating_sub(8);
-                if let Some(rel) = stack[search_start..]
-                    .iter()
-                    .rposition(|t| t.eq_ignore_ascii_case(name))
-                {
-                    let cut = search_start + rel;
-                    for popped in stack.drain(cut..) {
-                        if popped.eq_ignore_ascii_case(b"svg")
-                            || popped.eq_ignore_ascii_case(b"math")
-                        {
-                            foreign_depth = foreign_depth.saturating_sub(1);
-                        }
-                    }
-                }
-
-                if total_tags > MAX_DOM_NODES
-                    || peak_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
-                    || unclosed_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
-                {
-                    return true;
-                }
-                continue;
-            }
-            idx += 2;
-            continue;
-        }
-
-        if !next.is_ascii_alphabetic() {
-            idx += 1;
-            continue;
-        }
-
-        let name_start = idx + 1;
-        let mut name_end = name_start + 1;
-        while bytes
-            .get(name_end)
-            .is_some_and(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
-        {
-            name_end += 1;
-        }
-        let name = &bytes[name_start..name_end];
-
-        let Some((after_tag, last_non_ws)) = scan_tag_end(bytes, name_end) else {
-            break;
-        };
-        idx = after_tag;
-
-        let self_closing = last_non_ws == b'/';
-        if foreign_depth > 0 && is_foreign_html_breakout_tag_bytes(name) {
-            while let Some(popped) = stack.pop() {
-                if popped.eq_ignore_ascii_case(b"svg") || popped.eq_ignore_ascii_case(b"math") {
-                    foreign_depth = foreign_depth.saturating_sub(1);
-                    if foreign_depth == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let is_foreign_root =
-            name.eq_ignore_ascii_case(b"svg") || name.eq_ignore_ascii_case(b"math");
-        if foreign_depth == 0 && is_html_void_tag_bytes(name) {
-            continue;
-        }
-        if (foreign_depth > 0 || is_foreign_root) && self_closing {
-            continue;
-        }
-
-        if foreign_depth == 0 && name.eq_ignore_ascii_case(b"plaintext") {
-            break;
-        }
-        if foreign_depth == 0 && is_html_raw_text_or_rcdata_tag_bytes(name) {
-            match find_raw_text_end_tag(bytes, idx, name) {
-                Some(after_end) => {
-                    idx = after_end;
-                    continue;
-                }
-                None => break,
-            }
-        }
-
-        total_tags += 1;
-        if is_foreign_root {
-            foreign_depth += 1;
-        }
-        if foreign_depth == 0 && is_html_formatting_tag_bytes(name) {
-            unclosed_formatting += 1;
-            peak_formatting = peak_formatting.max(unclosed_formatting);
-        }
-        stack.push(name);
-
-        if stack.len() >= limit
-            || total_tags > MAX_DOM_NODES
-            || peak_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
-            || unclosed_formatting.saturating_mul(total_tags) >= MAX_DOM_NODES
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn scan_tag_end(bytes: &[u8], mut scan: usize) -> Option<(usize, u8)> {
-    let mut quote: Option<u8> = None;
-    let mut expect_attr_value = false;
-    let mut last_non_ws = 0u8;
-
-    while scan < bytes.len() {
-        let b = bytes[scan];
-        scan += 1;
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-                last_non_ws = b;
-            }
-            continue;
-        }
-        match b {
-            b'>' => return Some((scan, last_non_ws)),
-            b'=' => {
-                expect_attr_value = true;
-                last_non_ws = b;
-            }
-            b'"' | b'\'' if expect_attr_value => {
-                quote = Some(b);
-                expect_attr_value = false;
-                last_non_ws = b;
-            }
-            b if b.is_ascii_whitespace() => {}
-            _ => {
-                expect_attr_value = false;
-                last_non_ws = b;
-            }
-        }
-    }
-    None
-}
-
-fn find_subslice(haystack: &[u8], start: usize, needle: &[u8]) -> Option<usize> {
-    haystack
-        .get(start..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|rel| start + rel)
-}
-
-fn find_raw_text_end_tag(bytes: &[u8], mut idx: usize, tag: &[u8]) -> Option<usize> {
-    while idx + 2 + tag.len() < bytes.len() {
-        let rel = bytes[idx..].iter().position(|&b| b == b'<')?;
-        let pos = idx + rel;
-        let name_start = pos + 2;
-        let name_end = name_start + tag.len();
-        if bytes.get(pos + 1) == Some(&b'/')
-            && bytes
-                .get(name_start..name_end)
-                .is_some_and(|slice| slice.eq_ignore_ascii_case(tag))
-            && bytes
-                .get(name_end)
-                .is_some_and(|&b| b == b'>' || b == b'/' || b.is_ascii_whitespace())
-        {
-            let close_rel = bytes[name_end..].iter().position(|&b| b == b'>')?;
-            return Some(name_end + close_rel + 1);
-        }
-        idx = pos + 1;
-    }
-    None
-}
-
-fn is_html_void_tag_bytes(name: &[u8]) -> bool {
-    std::str::from_utf8(name)
-        .ok()
-        .is_some_and(|s| is_html_void_tag(&s.to_ascii_lowercase()))
-}
-
-fn is_html_raw_text_or_rcdata_tag_bytes(name: &[u8]) -> bool {
-    std::str::from_utf8(name)
-        .ok()
-        .is_some_and(|s| is_html_raw_text_or_rcdata_tag(&s.to_ascii_lowercase()))
-}
-
-fn is_html_formatting_tag_bytes(name: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(name) else {
-        return false;
-    };
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "a" | "b"
-            | "big"
-            | "code"
-            | "em"
-            | "font"
-            | "i"
-            | "nobr"
-            | "s"
-            | "small"
-            | "strike"
-            | "strong"
-            | "tt"
-            | "u"
-    )
-}
-
-fn is_foreign_html_breakout_tag_bytes(name: &[u8]) -> bool {
-    let Ok(s) = std::str::from_utf8(name) else {
-        return false;
-    };
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "b" | "big"
-            | "blockquote"
-            | "body"
-            | "br"
-            | "center"
-            | "code"
-            | "dd"
-            | "div"
-            | "dl"
-            | "dt"
-            | "em"
-            | "embed"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "head"
-            | "hr"
-            | "i"
-            | "img"
-            | "li"
-            | "listing"
-            | "menu"
-            | "meta"
-            | "nobr"
-            | "ol"
-            | "p"
-            | "pre"
-            | "ruby"
-            | "s"
-            | "small"
-            | "span"
-            | "strong"
-            | "strike"
-            | "sub"
-            | "sup"
-            | "table"
-            | "tt"
-            | "u"
-            | "ul"
-            | "var"
-    )
+    let threshold = limit.saturating_sub(8);
+    html.as_bytes()
+        .windows(2)
+        .filter(|w| w[0] == b'<' && w[1].is_ascii_alphabetic())
+        .take(threshold + 1)
+        .count()
+        > threshold
 }
 
 fn serialize_html_children(dom: &ArenaDom, root: usize, out: &mut String) {
@@ -1168,12 +853,18 @@ impl TreeSink for ArenaTreeSink {
     }
 }
 
+enum FormattingEntry {
+    Tag(LocalName),
+    Marker(LocalName),
+    Table,
+}
+
 struct DepthCappedTokenSink {
     inner: TreeBuilder<usize, ArenaTreeSink>,
     depth_cap: Option<usize>,
     scripting_enabled: bool,
     in_tree_builder_text_mode: Cell<bool>,
-    unclosed_formatting_tags: Cell<usize>,
+    active_formatting: RefCell<Vec<FormattingEntry>>,
     estimated_depth: Cell<usize>,
     needs_depth_refresh: Cell<bool>,
     suppressed_tags: RefCell<Vec<LocalName>>,
@@ -1192,12 +883,129 @@ impl DepthCappedTokenSink {
             depth_cap,
             scripting_enabled,
             in_tree_builder_text_mode: Cell::new(false),
-            unclosed_formatting_tags: Cell::new(0),
+            active_formatting: RefCell::new(Vec::new()),
             estimated_depth: Cell::new(0),
             needs_depth_refresh: Cell::new(false),
             suppressed_tags: RefCell::new(Vec::new()),
             suppressed_svg_count: Cell::new(0),
             passthrough_tags: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn active_formatting_tag_count(&self) -> usize {
+        self.active_formatting
+            .borrow()
+            .iter()
+            .filter(|entry| matches!(entry, FormattingEntry::Tag(_)))
+            .count()
+    }
+
+    fn pop_formatting_tag(&self, name: &LocalName) {
+        let mut active = self.active_formatting.borrow_mut();
+        for idx in (0..active.len()).rev() {
+            match &active[idx] {
+                FormattingEntry::Tag(tag) if tag == name => {
+                    active.remove(idx);
+                    return;
+                }
+                FormattingEntry::Marker(_) | FormattingEntry::Table => return,
+                FormattingEntry::Tag(_) => {}
+            }
+        }
+    }
+
+    fn clear_formatting_to_marker(&self, target: &str) {
+        let mut active = self.active_formatting.borrow_mut();
+        let stop_at_table = matches!(target, "td" | "th" | "caption");
+        for idx in (0..active.len()).rev() {
+            match &active[idx] {
+                FormattingEntry::Marker(marker) if &**marker == target => {
+                    active.truncate(idx);
+                    return;
+                }
+                FormattingEntry::Table if stop_at_table => return,
+                _ => {}
+            }
+        }
+    }
+
+    fn clear_table_cell_markers(&self) {
+        let mut active = self.active_formatting.borrow_mut();
+        let Some(table_idx) = active
+            .iter()
+            .rposition(|entry| matches!(entry, FormattingEntry::Table))
+        else {
+            return;
+        };
+        let table_start = table_idx + 1;
+        if let Some(rel) = active[table_start..].iter().position(|entry| {
+            matches!(
+                entry,
+                FormattingEntry::Marker(m) if matches!(&**m, "td" | "th" | "caption")
+            )
+        }) {
+            active.truncate(table_start + rel);
+        }
+    }
+
+    fn close_table_scope(&self) {
+        self.clear_table_cell_markers();
+        let mut active = self.active_formatting.borrow_mut();
+        if let Some(idx) = active
+            .iter()
+            .rposition(|entry| matches!(entry, FormattingEntry::Table))
+        {
+            active.remove(idx);
+        }
+    }
+
+    fn record_inserted_formatting_state(&self, name: &LocalName) {
+        match &**name {
+            "table" => {
+                let mut active = self.active_formatting.borrow_mut();
+                if let Some(prev_table) = active
+                    .iter()
+                    .rposition(|entry| matches!(entry, FormattingEntry::Table))
+                    && !active[prev_table + 1..]
+                        .iter()
+                        .any(|entry| matches!(entry, FormattingEntry::Marker(_)))
+                {
+                    active.remove(prev_table);
+                }
+                active.push(FormattingEntry::Table);
+            }
+            "td" | "th" | "caption" => {
+                self.clear_table_cell_markers();
+                self.active_formatting
+                    .borrow_mut()
+                    .push(FormattingEntry::Marker(name.clone()));
+            }
+            "tr" | "tbody" | "thead" | "tfoot" => {
+                self.clear_table_cell_markers();
+            }
+            "applet" | "marquee" | "object" | "template" => {
+                self.active_formatting
+                    .borrow_mut()
+                    .push(FormattingEntry::Marker(name.clone()));
+            }
+            _ if is_stackable_html_formatting_tag(name) => {
+                self.active_formatting
+                    .borrow_mut()
+                    .push(FormattingEntry::Tag(name.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn update_formatting_state_for_end_tag(&self, name: &LocalName) {
+        match &**name {
+            "table" => self.close_table_scope(),
+            "tr" | "tbody" | "thead" | "tfoot" => self.clear_table_cell_markers(),
+            "td" | "th" | "caption" | "applet" | "marquee" | "object" | "template" => {
+                self.clear_formatting_to_marker(name);
+            }
+            _ if is_stackable_html_formatting_tag(name) => self.pop_formatting_tag(name),
+            _ => {}
         }
     }
 
@@ -1365,9 +1173,8 @@ impl TokenSink for DepthCappedTokenSink {
                 if self.pop_suppressed_for_end_tag(&tag.name, in_foreign) {
                     return TokenSinkResult::Continue;
                 }
-                if !in_foreign && is_stackable_html_formatting_tag(&tag.name) {
-                    self.unclosed_formatting_tags
-                        .set(self.unclosed_formatting_tags.get().saturating_sub(1));
+                if !in_foreign {
+                    self.update_formatting_state_for_end_tag(&tag.name);
                 }
                 if self.estimated_depth.get() >= depth_cap {
                     self.needs_depth_refresh.set(true);
@@ -1407,18 +1214,22 @@ impl TokenSink for DepthCappedTokenSink {
                     return TokenSinkResult::Continue;
                 }
 
-                if !in_foreign && is_stackable_html_formatting_tag(&tag.name) {
-                    if self.unclosed_formatting_tags.get() >= MAX_ACTIVE_FORMATTING {
-                        return TokenSinkResult::Continue;
-                    }
-                    self.unclosed_formatting_tags
-                        .set(self.unclosed_formatting_tags.get() + 1);
+                let checks_formatting_cap = is_stackable_html_formatting_tag(&tag.name)
+                    && (!in_foreign || is_foreign_formatting_breakout(tag));
+                if checks_formatting_cap
+                    && self.active_formatting_tag_count() >= MAX_ACTIVE_FORMATTING
+                {
+                    return TokenSinkResult::Continue;
                 }
 
+                let tag_name = tag.name.clone();
                 self.inner.sink.clear_last_inserted_depth();
                 let res = self.forward_to_inner(token, line_number);
                 if let Some(depth) = self.inner.sink.take_last_inserted_depth() {
                     self.estimated_depth.set(depth as usize);
+                    if !self.adjusted_current_node_present_but_not_in_html_namespace() {
+                        self.record_inserted_formatting_state(&tag_name);
+                    }
                 }
                 res
             }
@@ -1456,6 +1267,16 @@ fn is_html_void_tag(name: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+fn is_foreign_formatting_breakout(tag: &html5ever::tokenizer::Tag) -> bool {
+    if &*tag.name == "font" {
+        tag.attrs
+            .iter()
+            .any(|attr| matches!(&*attr.name.local, "color" | "face" | "size"))
+    } else {
+        true
+    }
 }
 
 fn is_stackable_html_formatting_tag(name: &str) -> bool {

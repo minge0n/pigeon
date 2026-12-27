@@ -27,7 +27,7 @@ const CLEAR_CACHE_WARNING: &str = "Deletes downloaded mail, unsent messages, and
 
 /// What the Developer tab asks before it deletes something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeveloperQuestion {
+pub(crate) enum DeveloperQuestion {
     ClearCache,
     Reset,
 }
@@ -53,7 +53,7 @@ pub(crate) struct DeveloperPanel {
     reading: Option<Task<()>>,
     running: Option<Job>,
     outcome: Option<JobOutcome>,
-    question: Option<DeveloperQuestion>,
+    pub(crate) question: Option<DeveloperQuestion>,
     question_focus: FocusHandle,
 }
 
@@ -229,18 +229,10 @@ impl SettingsWindow {
         }
     }
 
-    /// Returns whether the question was open.
-    pub(crate) fn cancel_developer_question(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let was_asking = self.developer.question.take().is_some();
-        if was_asking {
-            self.root_focus.focus(window, cx);
-            cx.notify();
-        }
-        was_asking
+    fn cancel_developer_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.developer.question = None;
+        self.root_focus.focus(window, cx);
+        cx.notify();
     }
 
     /// Erases everything on this Mac. The main window can close Settings before the end, because

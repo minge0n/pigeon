@@ -267,13 +267,24 @@ impl SettingsWindow {
     pub fn select_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
         self.form = None;
-        self.confirming = None;
+        self.cancel_question();
         self.account_menu = None;
         if tab == SettingsTab::Developer {
             self.refresh_diagnostics(window, cx);
         }
         self.focus_tab(window, cx);
         cx.notify();
+    }
+
+    /// Takes back whatever a tab asks before it removes something. Returns whether one did.
+    fn cancel_question(&mut self) -> bool {
+        let was_asking = [
+            self.confirming.take().is_some(),
+            self.developer.question.take().is_some(),
+            std::mem::take(&mut self.trusted_senders.is_clearing),
+            self.signatures.stop_deleting(),
+        ];
+        was_asking.contains(&true)
     }
 
     /// The tabs of this build, in order.
@@ -645,7 +656,10 @@ impl Render for SettingsWindow {
             .text_color(colors.text_1)
             .text_size(px(TypeScale::SM))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if !this.cancel_developer_question(window, cx) {
+                if this.cancel_question() {
+                    this.root_focus.focus(window, cx);
+                    cx.notify();
+                } else {
                     window.remove_window();
                 }
             }))

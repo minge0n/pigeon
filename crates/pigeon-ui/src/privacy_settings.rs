@@ -21,7 +21,7 @@ pub(crate) struct TrustedSenders {
     addresses: Vec<String>,
     field: Entity<TextInput>,
     problem: Option<SharedString>,
-    is_clearing: bool,
+    pub(crate) is_clearing: bool,
     _typing: Subscription,
 }
 

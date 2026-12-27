@@ -50,6 +50,14 @@ pub(crate) struct SignatureManager {
     defaults: HashMap<AccountId, DefaultFields>,
 }
 
+impl SignatureManager {
+    /// Takes back the question before a signature is deleted. Returns whether it was open.
+    pub(crate) fn stop_deleting(&mut self) -> bool {
+        let editor = self.editor.as_mut();
+        editor.is_some_and(|editor| std::mem::take(&mut editor.is_deleting))
+    }
+}
+
 fn has_markup(text: &str) -> bool {
     text.contains('<') && text.contains('>')
 }

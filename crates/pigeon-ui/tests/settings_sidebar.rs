@@ -5,9 +5,10 @@ mod support;
 use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-use pigeon_ui::{InMemoryDemoBackend, SettingsTab, SettingsWindow, WorkspaceMode};
+use pigeon_core::model::{SenderPreference, SignatureTemplate};
+use pigeon_ui::{InMemoryDemoBackend, MailUiBackend, SettingsTab, SettingsWindow, WorkspaceMode};
 use pigeon_updater::UpdateChannel;
-use support::{click, open_demo, open_settings, prefer, shows};
+use support::{click, open_demo, open_settings, prefer, shows, windows_of};
 
 const EVERY_TAB: [(&str, SettingsTab); 9] = [
     ("General", SettingsTab::General),
@@ -65,6 +66,45 @@ fn arrows_in_a_text_field_stay_there(cx: &mut TestAppContext) {
     cx.update(|window, cx| gpui::Focusable::focus_handle(&field, cx).focus(window, cx));
     cx.simulate_keystrokes("down");
     assert_eq!(tab(&settings, &mut cx), SettingsTab::Privacy);
+}
+
+/// Escape closes Settings, but not while it asks whether to remove something.
+#[gpui::test]
+fn escape_takes_back_a_question_first(cx: &mut TestAppContext) {
+    let backend = InMemoryDemoBackend::seeded();
+    let (_, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
+    prefer(cx, |it| it.update_channel = Some(UpdateChannel::Alpha));
+    let trusted = SenderPreference {
+        allow_remote_images: true,
+        ..backend.sender_preference("news@example.com")
+    };
+    backend.set_sender_preference(trusted).expect("trust");
+    let signature = SignatureTemplate::new("Work", "Best, Min", false);
+    backend.upsert_signature_template(signature).expect("save");
+
+    for (tab, ask, asked) in [
+        ("Accounts", "account-menu-0", "account-confirm-0"),
+        ("Signatures", "signature-delete", "signature-delete-confirm"),
+        (
+            "Privacy",
+            "trusted-senders-clear",
+            "trusted-senders-confirm",
+        ),
+        ("Developer", "developer-clear-cache", "clear-cache-question"),
+    ] {
+        let backend = Arc::new(backend.clone());
+        let (_, mut window) = open_settings(backend, SettingsTab::General, cx);
+        click(&mut window, &format!("tab-{tab}"));
+        click(&mut window, ask);
+        if tab == "Accounts" {
+            window.simulate_keystrokes("up enter");
+        }
+        assert!(shows(&mut window, asked), "{tab}");
+        window.simulate_keystrokes("escape");
+        assert!(!shows(&mut window, asked), "{tab}");
+        window.simulate_keystrokes("escape");
+        assert!(windows_of::<SettingsWindow>(cx).is_empty(), "{tab}");
+    }
 }
 
 #[gpui::test]

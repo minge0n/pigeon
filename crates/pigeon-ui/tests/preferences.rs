@@ -437,7 +437,7 @@ fn unread_threads(backend: &InMemoryDemoBackend) -> Vec<ThreadId> {
 async fn the_dock_badge_counts_unread_threads_until_it_is_turned_off(cx: &mut TestAppContext) {
     let (backend, desktop) = start_notifications(cx);
     let unread = unread_threads(&backend);
-    assert_eq!(desktop.badge(), Some(unread.len().to_string()));
+    desktop.wait_for_badge(Some(&unread.len().to_string()), cx);
 
     backend
         .set_thread_unread(unread[0], false)
@@ -445,12 +445,10 @@ async fn the_dock_badge_counts_unread_threads_until_it_is_turned_off(cx: &mut Te
     backend.emit_dirty_event(pigeon_core::model::DirtyEvent::CollectionsChanged {
         account_id: backend.accounts()[0].id,
     });
-    cx.run_until_parked();
-    assert_eq!(desktop.badge(), Some((unread.len() - 1).to_string()));
+    desktop.wait_for_badge(Some(&(unread.len() - 1).to_string()), cx);
 
     cx.update(|cx| Preferences::update(cx, |preferences| preferences.show_dock_badge = false));
-    cx.run_until_parked();
-    assert_eq!(desktop.badge(), None);
+    desktop.wait_for_badge(None, cx);
 }
 
 fn schedule_meeting(backend: &InMemoryDemoBackend, summary: &str) {
@@ -491,12 +489,7 @@ async fn upcoming_events_notify_once_and_only_while_enabled(cx: &mut TestAppCont
     cx.run_until_parked();
     cx.executor().advance_clock(StdDuration::from_secs(60));
     cx.run_until_parked();
-    let titles: Vec<String> = desktop
-        .take_delivered()
-        .iter()
-        .map(|alert| alert.title().to_string())
-        .collect();
-    assert_eq!(titles, ["Standup"]);
+    assert_eq!(desktop.wait_for_titles(1, cx), ["Standup"]);
 
     cx.update(|cx| {
         Preferences::update(cx, |preferences| {
@@ -547,9 +540,10 @@ async fn the_reminder_chosen_for_one_event_replaces_the_default(cx: &mut TestApp
     cx.run_until_parked();
     cx.executor().advance_clock(StdDuration::from_secs(60));
     cx.run_until_parked();
-    let mut titles = desktop.take_titles();
-    titles.sort();
-    assert_eq!(titles, ["Later, with a head start", "Soon"]);
+    assert_eq!(
+        desktop.wait_for_titles(2, cx),
+        ["Later, with a head start", "Soon"]
+    );
 }
 
 #[gpui::test]
@@ -683,15 +677,11 @@ async fn mail_and_calendar_notifications_are_independent(cx: &mut TestAppContext
             sent_at: Utc::now() + Duration::seconds(1),
             ..Letter::default()
         });
-        cx.run_until_parked();
+        // It has a switch of its own, so it always tells when the app is done with the new mail.
+        desktop.wait_for_badge(Some("1"), cx);
         let mut titles = desktop.take_titles();
         titles.sort();
         assert_eq!(titles, expected, "mail {mail}, calendar {calendar}");
-        assert_eq!(
-            desktop.badge().as_deref(),
-            Some("1"),
-            "the badge has a switch of its own"
-        );
     }
 }
 
@@ -701,15 +691,14 @@ async fn the_default_reminder_only_speaks_for_events_without_an_alarm(cx: &mut T
     let backend = mailbox.backend(cx);
     cx.update(|cx| Preferences::update(cx, |preferences| preferences.default_reminder_mins = None));
     let desktop = support::start_notifications(backend, cx);
-    assert_eq!(desktop.take_titles(), ["Review"]);
+    assert_eq!(desktop.wait_for_titles(1, cx), ["Review"]);
 
     cx.update(|cx| {
         Preferences::update(cx, |preferences| {
             preferences.default_reminder_mins = Some(15)
         })
     });
-    cx.run_until_parked();
-    let delivered = desktop.take_delivered();
+    let delivered = desktop.wait_for(1, cx);
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].title(), "Standup");
     assert!(delivered[0].subtitle().starts_with("Starts in 5m · "));
@@ -720,6 +709,7 @@ async fn the_sound_switch_covers_every_notification(cx: &mut TestAppContext) {
     let mailbox = mailbox_with_news();
     let backend = mailbox.backend(cx);
     let desktop = support::start_notifications(backend, cx);
+    desktop.wait_for(2, cx);
     assert_eq!(desktop.take_sounds(), [true, true]);
 
     cx.update(|cx| {
@@ -732,7 +722,7 @@ async fn the_sound_switch_covers_every_notification(cx: &mut TestAppContext) {
         sent_at: Utc::now() + Duration::seconds(1),
         ..Letter::default()
     });
-    cx.run_until_parked();
+    desktop.wait_for(1, cx);
     assert_eq!(desktop.take_sounds(), [false]);
 }
 
@@ -741,9 +731,14 @@ async fn a_restart_does_not_repeat_reminders(cx: &mut TestAppContext) {
     let mailbox = mailbox_with_news();
     let backend = mailbox.backend(cx);
     let first_run = support::start_notifications(backend.clone(), cx);
-    assert_eq!(first_run.take_titles().len(), 2);
+    assert_eq!(first_run.wait_for_titles(2, cx), ["Review", "Standup"]);
     let second_run = support::start_notifications(backend, cx);
-    assert!(second_run.take_titles().is_empty());
+    mailbox.deliver(Letter {
+        is_unread: true,
+        sent_at: Utc::now() + Duration::seconds(1),
+        ..Letter::default()
+    });
+    assert_eq!(second_run.wait_for_titles(1, cx), ["Alice"]);
 }
 
 /// A focused control answers when the key goes up again.

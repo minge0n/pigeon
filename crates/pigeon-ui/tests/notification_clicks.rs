@@ -110,8 +110,7 @@ fn a_new_mail_banner_opens_its_thread_where_it_is_now(cx: &mut TestAppContext) {
         sent_at: Utc::now() + Duration::seconds(1),
         ..Letter::default()
     });
-    cx.run_until_parked();
-    let banner = app.desktop.take_delivered().remove(0);
+    let banner = app.desktop.wait_for(1, cx).remove(0);
     app.backend.set_thread_done(news, true).expect("mark done");
     keys("cmd-2", cx);
     click(banner.tag(), cx);
@@ -169,7 +168,7 @@ fn a_reminder_opens_exactly_that_occurrence(cx: &mut TestAppContext) {
     let today = Utc::now() + Duration::minutes(5);
     let standup = mailbox.add_event(calendar, "Standup", &half_hour(today, true));
     let app = App::start(mailbox, cx);
-    let banner = app.desktop.take_delivered().remove(0);
+    let banner = app.desktop.wait_for(1, cx).remove(0);
     let DesktopNotification::UpcomingMeeting { start_utc, .. } = banner else {
         panic!("a reminder, not {banner:?}");
     };
@@ -239,7 +238,7 @@ fn turning_mail_notifications_on_does_not_announce_old_mail(cx: &mut TestAppCont
         sent_at: Utc::now() + Duration::seconds(1),
         ..Letter::default()
     });
-    cx.run_until_parked();
+    app.desktop.wait_for_badge(Some("1"), cx);
     switch(true, cx);
     assert!(app.desktop.take_delivered().is_empty());
 }

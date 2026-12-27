@@ -404,6 +404,29 @@ impl DesktopRecorder {
         delivered.iter().map(|it| it.title().to_string()).collect()
     }
 
+    /// Waits until at least `count` notifications came, and takes all of them. The app hands over
+    /// the badge and the notifications of one change together, so nothing of it is still on its way.
+    pub fn wait_for(&self, count: usize, cx: &mut TestAppContext) -> Vec<DesktopNotification> {
+        wait_until(cx, &format!("{count} notifications"), || {
+            self.delivered.lock().expect("delivered").len() >= count
+        });
+        self.take_delivered()
+    }
+
+    /// The titles of [`Self::wait_for`], sorted.
+    pub fn wait_for_titles(&self, count: usize, cx: &mut TestAppContext) -> Vec<String> {
+        let delivered = self.wait_for(count, cx);
+        let mut titles: Vec<String> = delivered.iter().map(|it| it.title().to_string()).collect();
+        titles.sort();
+        titles
+    }
+
+    pub fn wait_for_badge(&self, label: Option<&str>, cx: &mut TestAppContext) {
+        wait_until(cx, &format!("the badge {label:?}"), || {
+            self.badge().as_deref() == label
+        });
+    }
+
     /// Whether each notification so far came with a sound.
     pub fn take_sounds(&self) -> Vec<bool> {
         std::mem::take(&mut *self.with_sound.lock().expect("sound"))

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{Entity, TestAppContext, VisualTestContext, px};
+use pigeon_core::model::ThreadId;
 use pigeon_ui::notifications::DesktopNotification;
 use pigeon_ui::{
     BackgroundQa, EventViewerWindow, InMemoryDemoBackend, LaunchOptions, NotificationClick,
@@ -15,7 +16,7 @@ use pigeon_ui::{
     WorkspaceMode, open_launch_window,
 };
 use support::{
-    DesktopRecorder, Letter, Mailbox, click, ics_time, only_window, open_demo, prefer,
+    DesktopRecorder, Letter, Mailbox, click, eventually, ics_time, only_window, open_demo, prefer,
     start_notifications, windows_of,
 };
 
@@ -44,19 +45,20 @@ fn start(mailbox: Mailbox, cx: &mut TestAppContext) -> App {
 }
 
 impl App {
-    fn receive(&self, subject: &str, cx: &mut TestAppContext) -> pigeon_core::model::ThreadId {
-        let thread = self.mailbox.deliver(Letter {
+    fn receive(&self, subject: &str) -> ThreadId {
+        self.mailbox.deliver(Letter {
             subject,
             is_unread: true,
             sent_at: Utc::now() + chrono::Duration::seconds(1),
             ..Letter::default()
-        });
-        cx.run_until_parked();
-        thread
+        })
     }
 }
 
 fn toast(cx: &mut TestAppContext) -> (Entity<NotificationToast>, VisualTestContext) {
+    eventually(cx, "a toast", |cx| {
+        windows_of::<NotificationToast>(cx).pop()
+    });
     only_window::<NotificationToast>(cx)
 }
 
@@ -64,7 +66,7 @@ fn toast(cx: &mut TestAppContext) -> (Entity<NotificationToast>, VisualTestConte
 fn new_mail_opens_a_toast_that_leads_to_the_conversation(cx: &mut TestAppContext) {
     let app = start(Mailbox::open(), cx);
     let active = cx.update(|cx| cx.active_window());
-    let thread = app.receive("News", cx);
+    let thread = app.receive("News");
     let (view, mut window) = toast(cx);
     assert!(
         app.desktop.take_delivered().is_empty(),
@@ -86,7 +88,7 @@ fn new_mail_opens_a_toast_that_leads_to_the_conversation(cx: &mut TestAppContext
     prefer(cx, |it| {
         it.notification_click = NotificationClick::MainWindow
     });
-    let second = app.receive("More news", cx);
+    let second = app.receive("More news");
     let (_, mut window) = toast(cx);
     click(&mut window, "notification-toast");
     assert_eq!(windows_of::<ThreadViewerWindow>(cx).len(), 1);
@@ -109,7 +111,6 @@ fn a_reminder_leads_to_its_event(cx: &mut TestAppContext) {
         ),
     ];
     let event = _app.mailbox.add_event(calendar, "Standup", &lines);
-    cx.run_until_parked();
     let (view, mut window) = toast(cx);
     let is_reminder = view.read_with(cx, |it, _| {
         matches!(
@@ -127,7 +128,8 @@ fn a_reminder_leads_to_its_event(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_toast_leaves_on_its_own_unless_the_pointer_rests_on_it(cx: &mut TestAppContext) {
     let app = start(Mailbox::open(), cx);
-    app.receive("First", cx);
+    app.receive("First");
+    toast(cx);
     let wait = |seconds: u64, cx: &mut TestAppContext| {
         cx.executor().advance_clock(Duration::from_secs(seconds));
         cx.run_until_parked();
@@ -144,7 +146,7 @@ fn a_toast_leaves_on_its_own_unless_the_pointer_rests_on_it(cx: &mut TestAppCont
     wait(3, cx);
     assert!(!is_open(cx));
 
-    app.receive("Second", cx);
+    app.receive("Second");
     let (_, mut window) = toast(cx);
     click(&mut window, "notification-toast-close");
     assert!(!is_open(cx));
@@ -160,10 +162,16 @@ fn the_style_decides_who_shows_a_notification(cx: &mut TestAppContext) {
         (NotificationStyle::Toast, 1, 0),
     ] {
         prefer(cx, |it| it.notification_style = style);
-        app.receive("News", cx);
-        let open = windows_of::<NotificationToast>(cx);
+        app.receive("News");
+        let (open, delivered) = eventually(cx, "a notification", |cx| {
+            let shown = (
+                windows_of::<NotificationToast>(cx),
+                app.desktop.take_delivered(),
+            );
+            (!shown.0.is_empty() || !shown.1.is_empty()).then_some(shown)
+        });
         assert_eq!(open.len(), toasts, "{style:?}");
-        assert_eq!(app.desktop.take_delivered().len(), banners, "{style:?}");
+        assert_eq!(delivered.len(), banners, "{style:?}");
         for toast in open {
             toast
                 .update(cx, |_, window, _| window.remove_window())

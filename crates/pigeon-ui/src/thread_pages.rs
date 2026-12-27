@@ -159,6 +159,7 @@ impl PigeonWorkspace {
         let ThreadListPage { items, next_cursor } = page;
         let is_same_list = self.mail.pages.listing == listing;
         let open_row = is_same_list.then(|| self.open_row()).flatten();
+        self.drop_kept_row();
         let mut threads: Vec<ThreadSummary> = items
             .into_iter()
             .filter(|thread| listing.shows(thread))
@@ -278,8 +279,10 @@ impl PigeonWorkspace {
         }));
     }
 
+    /// The rows that belong to the list, so without the one that only stays while it is open.
     fn listed_ids(&self) -> HashSet<ThreadId> {
-        self.mail.threads.iter().map(|thread| thread.id).collect()
+        let rows = self.mail.threads.iter().map(|thread| thread.id);
+        rows.filter(|id| self.mail.kept_row != Some(*id)).collect()
     }
 
     fn show_later_pages(
@@ -337,6 +340,9 @@ impl PigeonWorkspace {
     /// Opens a thread of the current list, also when it is further down than the list is loaded.
     pub(crate) fn reveal_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         self.mail.selected = Some(thread_id);
+        if self.mail.kept_row != Some(thread_id) {
+            self.drop_kept_row();
+        }
         let is_listed = self
             .mail
             .threads

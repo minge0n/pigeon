@@ -3,7 +3,9 @@
 mod support;
 
 use chrono::{Duration, Utc};
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+};
 use pigeon_core::model::ThreadId;
 use pigeon_ui::{MailUiBackend, PigeonWorkspace};
 use support::{Letter, Mailbox, click, eventually, open_workspace, shows};
@@ -108,4 +110,43 @@ fn a_conversation_that_is_filed_elsewhere_stays_until_another_opens(cx: &mut Tes
     assert_eq!(listed(&workspace, cx), [first, third]);
     let open = workspace.read_with(cx, |it, _| it.selected_thread_id());
     assert_eq!(open, Some(third));
+}
+
+#[gpui::test]
+fn a_filed_conversation_also_leaves_after_the_list_grew(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    // Opening unread mail would read the list again.
+    let letters = (0..700).map(|minutes_ago| Letter {
+        is_unread: false,
+        ..letter("Mail", minutes_ago)
+    });
+    let ids = mailbox.deliver_all(mailbox.inbox, letters.collect());
+    let filed = ids[1];
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend.clone(), cx);
+    click(cx, &format!("thread-row-{filed}"));
+    backend.set_thread_done(filed, true).expect("archive");
+    eventually(cx, "the change to arrive", |cx| {
+        workspace.read_with(cx, |it, _| {
+            let mut rows = it.threads().iter();
+            rows.any(|it| it.id == filed && it.is_done_archived)
+                .then_some(())
+        })
+    });
+
+    let list = cx.debug_bounds("thread-list-pane").expect("the list");
+    cx.simulate_event(ScrollEvent {
+        position: list.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-1_000_000.0))),
+        ..ScrollEvent::default()
+    });
+    cx.update(|window, _| window.refresh());
+    let rows = listed(&workspace, cx);
+    assert_eq!(rows.len(), ids.len(), "the next page is there");
+    assert!(rows.contains(&filed), "it is still open");
+
+    cx.simulate_click(list.center(), Modifiers::none());
+    let open = workspace.read_with(cx, |it, _| it.selected_thread_id());
+    assert_ne!(open, Some(filed));
+    assert!(!listed(&workspace, cx).contains(&filed));
 }

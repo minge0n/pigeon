@@ -123,6 +123,25 @@ fn wcag_aa_contrast_passes_for_text_semantic_and_project_hues() {
 }
 
 #[test]
+fn the_open_row_stands_out_in_every_theme_and_stays_readable() {
+    for scheme in ThemeScheme::ALL {
+        let colors = NoonColors::for_scheme(scheme);
+        let row = composite_over(colors.row_open, colors.bg);
+        for text in [colors.text_1, colors.text_2] {
+            let ratio = srgb_contrast_ratio(text, row);
+            assert!(ratio >= 4.5, "{scheme:?}: text is only {ratio:.2}");
+        }
+        let hovered = composite_over(colors.tint, colors.bg);
+        let (open, hover) = (
+            srgb_contrast_ratio(row, colors.bg),
+            srgb_contrast_ratio(hovered, colors.bg),
+        );
+        assert!(open >= 1.2, "{scheme:?}: the row is only {open:.2}");
+        assert!(open - 1.0 >= 3.0 * (hover - 1.0), "{scheme:?}: {hover:.2}");
+    }
+}
+
+#[test]
 fn scales_concentric_radii_and_tabular_nums_match_spec() {
     assert_eq!(
         TypeScale::ALL,

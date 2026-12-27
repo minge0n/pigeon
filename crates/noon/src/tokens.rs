@@ -170,6 +170,9 @@ pub struct NoonColors {
     pub card_bg: Hsla,
     pub surface_2: Hsla,
     pub surface_3: Hsla,
+    /// The row of a list whose content is open next to it. Text of [`Self::text_2`] stays readable
+    /// on it, and [`Self::text_3`] does not.
+    pub row_open: Hsla,
     pub tint: Hsla,
     pub callout: Hsla,
     pub overlay: Hsla,
@@ -355,6 +358,7 @@ impl NoonColors {
             card_bg: hex(0xffffff),
             surface_2: srgb(0, 0, 0, 0.045),
             surface_3: srgb(0, 0, 0, 0.075),
+            row_open: srgb(0, 0, 0, 0.10),
             tint,
             callout: tint,
             overlay: srgb(0, 0, 0, 0.36),
@@ -499,6 +503,7 @@ impl NoonColors {
             card_bg: hex(0x202027),
             surface_2: mist(0.12),
             surface_3: mist(0.15),
+            row_open: mist(0.19),
             tint,
             callout: hex(0x1c1c22),
             overlay: srgb(8, 8, 12, 0.60),
@@ -581,6 +586,7 @@ impl NoonColors {
             card_bg: hex(0x080808),
             surface_2: srgb(255, 255, 255, 0.075),
             surface_3: srgb(255, 255, 255, 0.12),
+            row_open: srgb(255, 255, 255, 0.16),
             tint,
             callout: tint,
             overlay: srgb(0, 0, 0, 0.70),

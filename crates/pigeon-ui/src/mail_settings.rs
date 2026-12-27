@@ -1,8 +1,7 @@
-use chrono::Utc;
 use gpui::{
     AnyElement, App, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px,
 };
-use noon::{NoonAppExt, SettingRow, TypeScale, tabular_nums};
+use noon::SettingRow;
 use pigeon_core::model::{AccountId, AccountSettings};
 
 use crate::account_identity::mailbox_text;
@@ -12,7 +11,6 @@ use crate::preferences::{
 };
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::settings::{SettingsWindow, choice_control, setting_switch};
-use crate::snooze::{SnoozePreset, compute_snooze_wake_time};
 
 const SENDER_FIELD_WIDTH: f32 = 300.0;
 
@@ -189,48 +187,16 @@ impl SettingsWindow {
         self.render_card(rows, cx)
     }
 
-    /// When mail comes back, if it is snoozed now.
-    fn render_snooze_presets(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let (tz, now) = (self.backend.display_timezone(), Utc::now());
-        let rows = SnoozePreset::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(index, preset)| {
-                let wake = compute_snooze_wake_time(preset, now, tz).with_timezone(&tz);
-                div()
-                    .min_h(px(40.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .when(index > 0, |el| el.border_t_1().border_color(colors.border))
-                    .text_size(px(TypeScale::SM))
-                    .child(preset.label())
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(colors.text_2)
-                            .font_features(tabular_nums())
-                            .child(wake.format("%a, %b %-d · %H:%M").to_string()),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-        self.render_card(rows, cx)
-    }
-
     pub(crate) fn render_mail(&self, cx: &mut Context<Self>) -> AnyElement {
         let preferences = Preferences::get(cx);
         let reading = self.render_reading(&preferences, cx);
         let sending = self.render_sending(&preferences, cx);
-        let snooze = self.render_snooze_presets(cx);
         div()
             .flex()
             .flex_col()
             .gap(px(24.0))
             .child(self.render_section("Reading", reading, cx))
             .child(self.render_section("Composing", sending, cx))
-            .child(self.render_section("Snoozed mail returns", snooze, cx))
             .into_any_element()
     }
 }

@@ -674,7 +674,7 @@ impl NotificationCoordinator {
             emitted.push(DesktopNotification::NewActiveMail {
                 tag: format!("mail-msg:{}", candidate.message_id),
                 title: candidate.sender_display.clone(),
-                subtitle: candidate.subject.clone(),
+                subtitle: subject_or_placeholder(&candidate.subject),
                 body: candidate.snippet.clone(),
                 thread_id: candidate.thread_id,
                 message_id: candidate.message_id,
@@ -719,7 +719,7 @@ impl NotificationCoordinator {
                 .participants_preview
                 .first()
                 .map(|p| p.display_label().to_string())
-                .unwrap_or_else(|| "New Message".to_string());
+                .unwrap_or_else(|| "New message".to_string());
 
             emitted.push(DesktopNotification::NewActiveMail {
                 tag: format!(
@@ -728,7 +728,7 @@ impl NotificationCoordinator {
                     thread.last_message_at.timestamp_millis()
                 ),
                 title: sender_display,
-                subtitle: thread.subject.clone(),
+                subtitle: subject_or_placeholder(&thread.subject),
                 body: thread.snippet.clone(),
                 thread_id: thread.id,
                 message_id: MessageId::from_uuid(thread.id.as_uuid()),

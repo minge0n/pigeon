@@ -232,6 +232,7 @@ impl Render for NotificationToast {
                 IconButton::new("notification-toast-close", IconName::X)
                     .size(22.0)
                     .icon_size(12.0)
+                    .tooltip("Dismiss")
                     .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         window.remove_window();

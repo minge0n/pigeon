@@ -189,7 +189,7 @@ impl SettingsWindow {
         let clear = TokioBridge::spawn(cx, self.backend.clear_local_sync_cache());
         cx.spawn_in(window, async move |this, cx| {
             let outcome = match clear.await {
-                Ok(Ok(())) => Ok("Cleared the local cache. Pigeon is syncing again".to_string()),
+                Ok(Ok(())) => Ok("Cleared the local cache. Pigeon is syncing again.".to_string()),
                 Ok(Err(err)) => Err(format!("Couldn't clear the cache: {err}")),
                 Err(err) => Err(format!("Couldn't clear the cache: {err}")),
             };
@@ -578,8 +578,7 @@ impl SettingsWindow {
             .flex()
             .justify_center()
             .child(
-                ConfirmModal::new("Reset App Data?", RESET_WARNING)
-                    .confirm_label("Reset App Data")
+                ConfirmModal::new("Reset App Data?", RESET_WARNING, "Reset App Data")
                     .destructive(true)
                     .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.reset_app_data(window, cx)

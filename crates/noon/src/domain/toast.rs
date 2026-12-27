@@ -167,7 +167,7 @@ impl RenderOnce for Toast {
         }
 
         if let Some(action) = self.action {
-            let mut btn = Button::primary(action.id, action.label).size(ButtonSize::Xs);
+            let mut btn = Button::ghost(action.id, action.label).size(ButtonSize::Xs);
             if let Some(handler) = action.on_click {
                 btn = btn.on_click(move |event, window, cx| handler(event, window, cx));
             }
@@ -177,7 +177,8 @@ impl RenderOnce for Toast {
         if let Some(dismiss_id) = self.dismiss_id {
             let mut close = IconButton::new(dismiss_id, IconName::X)
                 .size(24.0)
-                .icon_size(14.0);
+                .icon_size(14.0)
+                .tooltip("Dismiss");
             if let Some(handler) = self.on_dismiss {
                 close = close.on_click(move |event, window, cx| handler(event, window, cx));
             }

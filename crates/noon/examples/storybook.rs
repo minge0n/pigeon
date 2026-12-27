@@ -522,7 +522,10 @@ impl StorybookView {
                         .footer(Button::primary("sb-mok", "Continue")),
                 ),
             )
-            .child(ConfirmModal::new("Delete draft", "This cannot be undone.").destructive(true))
+            .child(
+                ConfirmModal::new("Delete this draft?", "You can't undo this.", "Delete Draft")
+                    .destructive(true),
+            )
     }
 
     fn render_domain_section(&self, cx: &mut Context<Self>) -> impl IntoElement {

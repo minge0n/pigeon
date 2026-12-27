@@ -297,7 +297,12 @@ impl RenderOnce for Button {
         if is_disabled {
             el = el.opacity(0.5).cursor(CursorStyle::OperationNotAllowed);
         } else {
-            el = el.cursor_pointer().hover(move |style| style.bg(hover_bg));
+            // One step past the hover fill, so a press shows before its result does.
+            let pressed_bg = mix_srgb(fg, 0.12, hover_bg);
+            el = el
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .active(move |style| style.bg(pressed_bg));
             if let Some(handler) = self.on_click {
                 el = el.on_click(move |event, window, cx| handler(event, window, cx));
             }

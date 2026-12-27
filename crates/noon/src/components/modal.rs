@@ -275,6 +275,7 @@ impl RenderOnce for Modal {
         if let Some(on_close) = self.on_close {
             header = header.child(
                 IconButton::new("modal-close", IconName::X)
+                    .tooltip("Close")
                     .on_click(move |event, window, cx| on_close(event, window, cx)),
             );
         }
@@ -334,21 +335,21 @@ pub struct ConfirmModal {
 }
 
 impl ConfirmModal {
-    pub fn new(title: impl Into<SharedString>, message: impl Into<SharedString>) -> Self {
+    /// `confirm_label` names what happens, like "Delete Forever".
+    pub fn new(
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        confirm_label: impl Into<SharedString>,
+    ) -> Self {
         Self {
             title: title.into(),
             message: message.into(),
-            confirm_label: "Confirm".into(),
+            confirm_label: confirm_label.into(),
             cancel_label: "Cancel".into(),
             destructive: false,
             on_confirm: None,
             on_cancel: None,
         }
-    }
-
-    pub fn confirm_label(mut self, label: impl Into<SharedString>) -> Self {
-        self.confirm_label = label.into();
-        self
     }
 
     pub fn cancel_label(mut self, label: impl Into<SharedString>) -> Self {

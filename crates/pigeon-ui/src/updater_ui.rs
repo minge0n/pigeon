@@ -1065,7 +1065,7 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
                     IconButton::new("update-banner-hide", IconName::X)
                         .size(24.0)
                         .icon_size(14.0)
-                        .tooltip("Hide")
+                        .tooltip("Dismiss")
                         .on_click(on_controller(&controller, UpdaterController::hide_banner)),
                 ),
         )

@@ -332,7 +332,7 @@ impl PigeonWorkspace {
         }
         let Some(account_id) = common_account(&targets) else {
             self.push_toast(
-                "Folders belong to one account. Select conversations from a single account",
+                "Folders belong to one account. Select conversations from a single account.",
                 ToastTone::Default,
                 false,
                 cx,
@@ -414,15 +414,18 @@ impl PigeonWorkspace {
             .justify_center()
             .on_action(cx.listener(|this, _: &ConfirmItem, window, cx| this.confirm(window, cx)))
             .child(
-                ConfirmModal::new(prompt.title.clone(), prompt.message.clone())
-                    .confirm_label(prompt.confirm_label.clone())
-                    .destructive(true)
-                    .on_confirm(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.confirm(window, cx)),
-                    )
-                    .on_cancel(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.close_overlay(window, cx)
-                    })),
+                ConfirmModal::new(
+                    prompt.title.clone(),
+                    prompt.message.clone(),
+                    prompt.confirm_label.clone(),
+                )
+                .destructive(true)
+                .on_confirm(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.confirm(window, cx)),
+                )
+                .on_cancel(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.close_overlay(window, cx)),
+                ),
             )
             .into_any_element()
     }

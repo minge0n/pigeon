@@ -223,9 +223,9 @@ pub fn show_store_failure(
         StoreError::UnsupportedSchemaVersion { .. } => AlertContent {
             title: "This mailbox needs a newer Pigeon".into(),
             message: "A newer version of Pigeon has already upgraded your mailbox, and this \
-                      version cannot read it. Your mail is safe. Install the newer version to go \
-                      on."
-            .into(),
+                      version cannot read it. Your mail is safe. Install the newer version to \
+                      continue."
+                .into(),
             detail: Some(err.to_string().into()),
             is_busy: false,
             buttons: vec![

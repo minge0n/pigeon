@@ -181,9 +181,11 @@ impl Render for ComponentGalleryView {
                     ),
                 ),
             )
-            .child(
-                ConfirmModal::new("Delete draft", "This cannot be undone.").confirm_label("Delete"),
-            )
+            .child(ConfirmModal::new(
+                "Delete draft",
+                "This cannot be undone.",
+                "Delete",
+            ))
     }
 }
 

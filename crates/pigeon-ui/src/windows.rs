@@ -27,7 +27,7 @@ use crate::workspace::PigeonWorkspace;
 const MAIN_WINDOW_SIZE: Size<Pixels> = size(px(1440.0), px(900.0));
 const MAIN_WINDOW_MIN_SIZE: Size<Pixels> = size(px(1040.0), px(600.0));
 const ONBOARDING_WINDOW_SIZE: Size<Pixels> = size(px(540.0), px(640.0));
-const SETTINGS_WINDOW_SIZE: Size<Pixels> = size(px(860.0), px(660.0));
+const SETTINGS_WINDOW_SIZE: Size<Pixels> = size(px(920.0), px(680.0));
 const ALERT_WINDOW_SIZE: Size<Pixels> = size(px(460.0), px(268.0));
 /// How far a new window sits from the one before it, so that none hides another.
 const CASCADE_STEP: f32 = 24.0;

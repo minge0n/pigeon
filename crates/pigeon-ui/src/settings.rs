@@ -2,13 +2,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, Render, SharedString,
-    Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, App, Context, FocusHandle, Focusable, Render, SharedString, Subscription, Task,
+    Window, div, prelude::*, px,
 };
 use noon::{
-    DarkStyle, FontTokens, FontWeight, Kbd, MotionDuration, MotionExt, NoonAppExt, Radius,
-    SETTLE_RISE_PX, Segment, SegmentedControl, SegmentedSize, SettingRow, Switch, ThemePreference,
-    TypeScale,
+    Button, ButtonSize, DarkStyle, FontWeight, Kbd, NoonAppExt, Radius, Segment, SegmentedControl,
+    SegmentedSize, SettingRow, Switch, ThemePreference, TypeScale,
 };
 use pigeon_core::model::{Account, AccountId, Collection, InboxFilterMode, SyncState};
 
@@ -18,11 +17,10 @@ use crate::account_settings::{
 };
 use crate::actions::{
     AddAccount, CTX_SETTINGS, CloseWindow, Dismiss, NextControl, NextSettingsTab, OpenSettings,
-    PrevControl, PrevSettingsTab, SyncNow, ToggleTheme,
+    PrevControl, PrevSettingsTab, ShowSettingsTab, SyncNow, ToggleTheme,
 };
 use crate::bridge::{AccountSyncDetails, MailUiBackend};
 use crate::calendar_settings::CalendarField;
-use crate::chrome::{toolbar, toolbar_group};
 use crate::developer_settings::DeveloperPanel;
 use crate::env_file::PigeonEnv;
 use crate::lifecycle::follow_activation;
@@ -34,40 +32,45 @@ use crate::signatures;
 use crate::theme::toggle_appearance;
 use crate::thread_list::{ThreadListDensity, inbox_filter_label};
 use crate::updater_ui::render_software_update_section;
+use crate::windows::reveal_in_finder;
 use crate::work_schedule_settings::WorkHourFields;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
     #[default]
     General,
+    Accounts,
     Mail,
     Calendar,
-    Privacy,
-    Accounts,
+    Notifications,
     Signatures,
+    Privacy,
     Shortcuts,
     /// Only for alpha testers.
     Developer,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 8] = [
+    /// From top to bottom.
+    const ALL: [Self; 9] = [
         Self::General,
+        Self::Accounts,
         Self::Mail,
         Self::Calendar,
-        Self::Privacy,
-        Self::Accounts,
+        Self::Notifications,
         Self::Signatures,
+        Self::Privacy,
         Self::Shortcuts,
         Self::Developer,
     ];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Mail => "Mail",
             Self::Calendar => "Calendar",
-            Self::Privacy => "Privacy & Security",
+            Self::Notifications => "Notifications",
+            Self::Privacy => "Privacy",
             Self::Accounts => "Accounts",
             Self::Signatures => "Signatures",
             Self::Shortcuts => "Shortcuts",
@@ -88,11 +91,11 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
             &[
                 ("Mail", &["⌘1"]),
                 ("Calendar", &["⌘2"]),
-                ("Command Palette", &["⌘K"]),
-                ("Find in Mail", &["⌘F", "/"]),
+                ("Command palette", &["⌘K"]),
+                ("Find in mail", &["⌘F", "/"]),
                 ("Show or hide sidebar", &["⌘\\"]),
                 ("Show or hide My Day", &["⇧⌘D"]),
-                ("Compact or ultra-dense list", &["⇧⌘L"]),
+                ("Compact or dense list", &["⇧⌘L"]),
                 ("Light or dark appearance", &["⇧⌘T"]),
                 ("Sync all accounts", &["⌘R"]),
                 ("Open in new window", &["⌘O"]),
@@ -124,25 +127,25 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
     ],
     &[
         (
-            "Mail Triage",
+            "Mail",
             &[
-                ("Next or previous thread", &["J", "K"]),
-                ("Select several threads", &["⇧J", "⇧K"]),
+                ("Next or previous conversation", &["J", "K"]),
+                ("Select several conversations", &["⇧J", "⇧K"]),
                 ("Mark done or reopen", &["E"]),
                 ("Snooze", &["H"]),
-                ("Active, Done, Inline, All", &["D"]),
+                ("Next inbox filter", &["D"]),
                 ("Pin", &["P"]),
                 ("Star", &["S"]),
                 ("Mute", &["M"]),
                 ("Read or unread", &["U"]),
-                ("Move to Folder", &["V"]),
-                ("Spam or Not Spam", &["!"]),
+                ("Move to folder", &["V"]),
+                ("Spam or not spam", &["!"]),
                 ("Move to Trash", &["#", "⌘⌫"]),
                 ("Delete forever", &["⌥⌘⌫"]),
                 ("Quick Look attachment", &["space"]),
                 ("Show or hide quoted text", &["X"]),
                 ("Copy selected text", &["⌘C"]),
-                ("Original HTML", &["⇧⌘O"]),
+                ("Original or simplified view", &["⇧⌘O"]),
                 ("Undo mail or calendar action", &["⌘Z"]),
             ],
         ),
@@ -161,7 +164,8 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
     ],
 ];
 
-pub(crate) const SETTINGS_GUTTER: f32 = 36.0;
+pub(crate) const SETTINGS_GUTTER: f32 = 46.0;
+const COLUMN_MAX_WIDTH: f32 = 620.0;
 
 pub struct SettingsWindow {
     pub(crate) backend: Arc<dyn MailUiBackend>,
@@ -354,7 +358,7 @@ impl SettingsWindow {
             "density",
             [
                 (ThreadListDensity::Compact, "Compact"),
-                (ThreadListDensity::UltraDense, "Ultra-Dense"),
+                (ThreadListDensity::UltraDense, "Dense"),
             ],
             preferences.density,
             |preferences, density| preferences.density = density,
@@ -375,8 +379,7 @@ impl SettingsWindow {
             div()
                 .debug_selector(|| "dark-style-row".to_string())
                 .child(
-                    SettingRow::new("Dark style")
-                        .description("Used while macOS is dark.")
+                    SettingRow::new("When macOS is dark")
                         .control(choice_control(
                             "dark-style",
                             [
@@ -398,7 +401,7 @@ impl SettingsWindow {
         ];
         display.extend(dark_style);
         display.extend([
-            SettingRow::new("Thread list")
+            SettingRow::new("List density")
                 .control(density)
                 .hairline_top(true)
                 .into_any_element(),
@@ -408,66 +411,114 @@ impl SettingsWindow {
                 .into_any_element(),
         ]);
         let display = self.render_card(display, cx);
-        let notifications = self.render_card(notification_rows(&preferences), cx);
         div()
             .flex()
             .flex_col()
             .gap(px(24.0))
             .children(render_software_update_section(cx))
             .child(self.render_section("Display", display, cx))
-            .child(self.render_section("Notifications", notifications, cx))
-            .child(self.render_section("Storage", self.render_storage(cx), cx))
+            .children(
+                self.render_storage(cx)
+                    .map(|storage| self.render_section("Storage", storage, cx)),
+            )
             .into_any_element()
     }
 
-    fn render_storage(&self, cx: &App) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let env = cx.try_global::<PigeonEnv>();
-        let (folder, passwords) = match env {
-            Some(env) => (
-                env.display_path(&env.data_dir()),
-                if env.keeps_secrets_in_memory() {
-                    "In memory until you quit"
-                } else {
-                    "macOS Keychain"
-                },
-            ),
-            None => ("Demo data. Nothing is saved".to_string(), "Not used"),
-        };
-        let row = |label: &'static str, value: String, is_path: bool, is_first: bool| {
-            div()
-                .min_h(px(44.0))
-                .py(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(16.0))
-                .when(!is_first, |el| el.border_t_1().border_color(colors.border))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(TypeScale::SM))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .justify_end()
-                        .text_size(px(TypeScale::XS))
-                        .text_color(colors.text_3)
-                        .when(is_path, |el| el.font_family(FontTokens::MONO_FAMILY))
-                        .child(div().min_w_0().truncate().child(value)),
-                )
-                .into_any_element()
-        };
-        self.render_card(
+    fn render_notifications(&self, cx: &mut Context<Self>) -> AnyElement {
+        let preferences = Preferences::get(cx);
+        let has_reminders = preferences.enable_calendar_notifications;
+        let is_quiet = !has_reminders && !preferences.enable_mail_notifications;
+        let sound = Switch::new("setting-notification-sound")
+            .checked(preferences.play_notification_sound)
+            .disabled(is_quiet)
+            .tab_stop(true)
+            .on_click(|_, _, cx| {
+                Preferences::update(cx, |preferences| {
+                    preferences.play_notification_sound = !preferences.play_notification_sound
+                })
+            });
+        let sources = self.render_card(
             vec![
-                row("Mail and calendar data", folder, env.is_some(), true),
-                row("Passwords", passwords.to_string(), false, false),
+                SettingRow::new("Mail notifications")
+                    .control(setting_switch(
+                        "setting-mail-notifications",
+                        preferences.enable_mail_notifications,
+                        |preferences, is_on| preferences.enable_mail_notifications = is_on,
+                    ))
+                    .into_any_element(),
+                SettingRow::new("Calendar reminders")
+                    .control(setting_switch(
+                        "setting-calendar-reminders",
+                        has_reminders,
+                        |preferences, is_on| preferences.enable_calendar_notifications = is_on,
+                    ))
+                    .hairline_top(true)
+                    .into_any_element(),
+                SettingRow::new("Show unread count in Dock")
+                    .control(setting_switch(
+                        "setting-dock-badge",
+                        preferences.show_dock_badge,
+                        |preferences, is_on| preferences.show_dock_badge = is_on,
+                    ))
+                    .hairline_top(true)
+                    .into_any_element(),
             ],
             cx,
-        )
+        );
+        let delivery = self.render_card(
+            vec![
+                SettingRow::new("Show notifications in")
+                    .control(choice_control(
+                        "notification-style",
+                        [
+                            (NotificationStyle::Toast, "Pigeon"),
+                            (NotificationStyle::NotificationCenter, "Notification Center"),
+                            (NotificationStyle::Both, "Both"),
+                        ],
+                        preferences.notification_style,
+                        |preferences, style| preferences.notification_style = style,
+                    ))
+                    .into_any_element(),
+                SettingRow::new("Notifications open in")
+                    .control(choice_control(
+                        "notification-click",
+                        [
+                            (NotificationClick::ViewerWindow, "New window"),
+                            (NotificationClick::MainWindow, "Main window"),
+                        ],
+                        preferences.notification_click,
+                        |preferences, click| preferences.notification_click = click,
+                    ))
+                    .hairline_top(true)
+                    .into_any_element(),
+                SettingRow::new("Play sound")
+                    .control(sound)
+                    .hairline_top(true)
+                    .into_any_element(),
+            ],
+            cx,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(24.0))
+            .child(self.render_section("Alerts", sources, cx))
+            .child(self.render_section("Delivery", delivery, cx))
+            .into_any_element()
+    }
+
+    fn render_storage(&self, cx: &App) -> Option<gpui::Div> {
+        let folder = cx.try_global::<PigeonEnv>()?.data_dir();
+        let reveal = div()
+            .debug_selector(|| "show-data-folder".to_string())
+            .child(
+                Button::outline("show-data-folder", "Show in Finder")
+                    .size(ButtonSize::Xs)
+                    .tab_stop(true)
+                    .on_click(move |_, _, cx| reveal_in_finder(&folder, cx)),
+            );
+        let row = SettingRow::new("Data folder").control(reveal);
+        Some(self.render_card(vec![row.into_any_element()], cx))
     }
 
     fn render_shortcuts(&self, cx: &App) -> AnyElement {
@@ -548,77 +599,6 @@ pub(crate) fn setting_switch(
     )
 }
 
-fn notification_rows(preferences: &Preferences) -> Vec<AnyElement> {
-    let has_reminders = preferences.enable_calendar_notifications;
-    let is_quiet = !has_reminders && !preferences.enable_mail_notifications;
-    let sound = Switch::new("setting-notification-sound")
-        .checked(preferences.play_notification_sound)
-        .disabled(is_quiet)
-        .tab_stop(true)
-        .on_click(|_, _, cx| {
-            Preferences::update(cx, |preferences| {
-                preferences.play_notification_sound = !preferences.play_notification_sound
-            })
-        });
-    vec![
-        SettingRow::new("Mail Notifications")
-            .description("New mail, and snoozed mail when it returns.")
-            .control(setting_switch(
-                "setting-mail-notifications",
-                preferences.enable_mail_notifications,
-                |preferences, is_on| preferences.enable_mail_notifications = is_on,
-            ))
-            .into_any_element(),
-        SettingRow::new("Calendar Reminders")
-            .description("Includes alarms that are part of an event.")
-            .control(setting_switch(
-                "setting-calendar-reminders",
-                has_reminders,
-                |preferences, is_on| preferences.enable_calendar_notifications = is_on,
-            ))
-            .hairline_top(true)
-            .into_any_element(),
-        SettingRow::new("Notification style")
-            .description("macOS shows its own banners in the top right corner.")
-            .control(choice_control(
-                "notification-style",
-                [
-                    (NotificationStyle::Toast, "Bottom-right toast"),
-                    (NotificationStyle::NotificationCenter, "Notification Center"),
-                    (NotificationStyle::Both, "Both"),
-                ],
-                preferences.notification_style,
-                |preferences, style| preferences.notification_style = style,
-            ))
-            .hairline_top(true)
-            .into_any_element(),
-        SettingRow::new("Click a notification to")
-            .control(choice_control(
-                "notification-click",
-                [
-                    (NotificationClick::ViewerWindow, "Open in new window"),
-                    (NotificationClick::MainWindow, "Open in main window"),
-                ],
-                preferences.notification_click,
-                |preferences, click| preferences.notification_click = click,
-            ))
-            .hairline_top(true)
-            .into_any_element(),
-        SettingRow::new("Notification Sound")
-            .control(sound)
-            .hairline_top(true)
-            .into_any_element(),
-        SettingRow::new("Unread count on the Dock icon")
-            .control(setting_switch(
-                "setting-dock-badge",
-                preferences.show_dock_badge,
-                |preferences, is_on| preferences.show_dock_badge = is_on,
-            ))
-            .hairline_top(true)
-            .into_any_element(),
-    ]
-}
-
 impl Focusable for SettingsWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.root_focus.clone()
@@ -637,24 +617,11 @@ impl Render for SettingsWindow {
             });
         }
         let current = self.tab;
-        let tabs: Vec<Segment> = self
-            .tabs(cx)
-            .into_iter()
-            .map(|tab| {
-                Segment::new(
-                    SharedString::from(format!("tab-{}", tab.label())),
-                    tab.label(),
-                )
-                .active(tab == current)
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.select_tab(tab, window, cx)
-                }))
-            })
-            .collect();
         let content = match current {
             SettingsTab::General => self.render_general(cx),
             SettingsTab::Mail => self.render_mail(cx),
             SettingsTab::Calendar => self.render_calendar(cx),
+            SettingsTab::Notifications => self.render_notifications(cx),
             SettingsTab::Privacy => self.render_privacy(cx),
             SettingsTab::Accounts => self.render_accounts(cx),
             SettingsTab::Signatures => self.render_signatures(window, cx),
@@ -669,7 +636,6 @@ impl Render for SettingsWindow {
             .track_focus(&self.root_focus)
             .size_full()
             .flex()
-            .flex_col()
             .bg(colors.bg)
             .text_color(colors.text_1)
             .text_size(px(TypeScale::SM))
@@ -688,6 +654,11 @@ impl Render for SettingsWindow {
                 this.select_tab(SettingsTab::Accounts, window, cx);
                 this.start_adding_account(window, cx);
             }))
+            .on_action(cx.listener(|this, chosen: &ShowSettingsTab, window, cx| {
+                if let Some(tab) = this.tabs(cx).get(chosen.0) {
+                    this.select_tab(*tab, window, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &NextSettingsTab, window, cx| this.step_tab(1, window, cx)),
             )
@@ -696,38 +667,32 @@ impl Render for SettingsWindow {
             .on_action(
                 cx.listener(|this, _: &PrevSettingsTab, window, cx| this.step_tab(-1, window, cx)),
             )
+            .child(self.render_sidebar(cx))
             .child(
-                toolbar("settings-toolbar", colors).justify_center().child(
-                    toolbar_group().child(
-                        SegmentedControl::new("settings-tabs")
-                            .size(SegmentedSize::Sm)
-                            .segments(tabs),
-                    ),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_pane_title(cx))
+                    .child(match self.setup() {
+                        Some(setup) => self.render_account_form(setup, cx),
+                        None => div()
+                            .id(SharedString::from(format!(
+                                "settings-body-{}",
+                                current.label()
+                            )))
+                            .debug_selector(|| "settings-body".to_string())
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(SETTINGS_GUTTER))
+                            .py(px(20.0))
+                            .child(div().w_full().max_w(px(COLUMN_MAX_WIDTH)).child(content))
+                            .into_any_element(),
+                    }),
             )
-            .child(match &self.form {
-                Some(form) => div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_account_form(form, cx))
-                    .into_any_element(),
-                None => div()
-                    .id(SharedString::from(format!(
-                        "settings-body-{}",
-                        current.label()
-                    )))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(SETTINGS_GUTTER))
-                    .py(px(24.0))
-                    .child(div().child(content).rise_in(
-                        SharedString::from(format!("settings-{}", current.label())),
-                        SETTLE_RISE_PX,
-                        MotionDuration::SETTLE,
-                    ))
-                    .into_any_element(),
-            })
             .children(reset_question)
     }
 }

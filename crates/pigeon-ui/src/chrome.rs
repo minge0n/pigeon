@@ -443,12 +443,12 @@ impl PigeonWorkspace {
                     .on_click(|_, _, cx| toggle_appearance(cx)),
             )
             .child(
-                toolbar_button("open-accounts", IconName::Settings)
+                toolbar_button("open-settings", IconName::Settings)
                     .icon_size(14.0)
-                    .tooltip("Accounts & Settings")
+                    .tooltip("Settings")
                     .shortcut("⌘,")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        show_settings(this.backend.clone(), SettingsTab::Accounts, cx)
+                        show_settings(this.backend.clone(), SettingsTab::General, cx)
                     })),
             )
     }

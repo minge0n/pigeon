@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Focusable, SharedString, Subscription, Window,
-    div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Entity, Focusable, Subscription, Window, div, prelude::*,
+    px,
 };
 use noon::{
     Badge, BadgeTone, Button, ButtonSize, ButtonVariant, ControlHeight, Dot, DotKind, FontWeight,
@@ -13,7 +13,7 @@ use pigeon_core::model::{Account, AccountId, GoogleSignInServices, SyncState};
 
 use crate::account_setup::{AccountSetup, AccountSetupEvent, SetupStep};
 use crate::bridge::{AccountServers, AccountServiceStatus, AccountSyncDetails, BackendError};
-use crate::chrome::{folder_label, sync_progress_label, toolbar_button};
+use crate::chrome::{folder_label, sync_progress_label};
 use crate::google_sign_in::{GoogleMethod, GoogleService, signs_in_only_with_google};
 use crate::mail_provider::MailProvider;
 use crate::microsoft_sign_in::{
@@ -1036,58 +1036,20 @@ impl SettingsWindow {
 
     pub(crate) fn render_account_form(
         &self,
-        form: &AccountForm,
+        setup: &Entity<AccountSetup>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let setup = form.setup.read(cx);
-        let is_first_step = setup.step() == SetupStep::Email;
-        let title = setup
-            .title(cx)
-            .unwrap_or_else(|| SharedString::from("Add an Account"));
+        let is_first_step = setup.read(cx).step() == SetupStep::Email;
         div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(SETTINGS_GUTTER - 8.0))
-                    .pt(px(12.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        toolbar_button("setup-back", IconName::ChevronLeft)
-                            .tooltip("Back")
-                            .shortcut("esc")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                if let Some(form) = &this.form {
-                                    form.setup.update(cx, |setup, cx| setup.go_back(window, cx));
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(TypeScale::MD))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .when(is_first_step, |el| {
-                        el.w_full()
-                            .max_w(px(EMAIL_STEP_WIDTH))
-                            .mx_auto()
-                            .pt(px(56.0))
-                    })
-                    .child(form.setup.clone()),
-            )
+            .flex_1()
+            .min_h_0()
+            .when(is_first_step, |el| {
+                el.w_full()
+                    .max_w(px(EMAIL_STEP_WIDTH))
+                    .mx_auto()
+                    .pt(px(56.0))
+            })
+            .child(setup.clone())
             .into_any_element()
     }
 }

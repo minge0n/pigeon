@@ -46,7 +46,7 @@ impl ReminderChoice {
 /// "10 minutes before", with the largest unit that fits.
 pub(crate) fn describe_lead(minutes: i64) -> String {
     if minutes == 0 {
-        return "At time of event".to_string();
+        return "At start".to_string();
     }
     let (count, unit) = match minutes {
         _ if minutes % (7 * 24 * 60) == 0 => (minutes / (7 * 24 * 60), "week"),
@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "At time of event",
+                "At start",
                 "5 minutes before",
                 "10 minutes before",
                 "15 minutes before",

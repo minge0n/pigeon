@@ -6,10 +6,10 @@ use gpui::{
 use noon::{Button, ButtonSize, Icon, IconName, NoonAppExt, SettingRow, TypeScale};
 use pigeon_core::model::{EmailAddress, SenderPreference};
 
-use crate::preferences::{MessageView, Preferences};
+use crate::preferences::Preferences;
 use crate::recipient_field::is_deliverable;
 use crate::secondary_windows::update_readers;
-use crate::settings::{SettingsWindow, choice_control, setting_switch};
+use crate::settings::{SettingsWindow, setting_switch};
 use crate::text_input::{TextInput, TextInputEvent};
 
 const SENDER_LIST_MAX_HEIGHT: f32 = 220.0;
@@ -183,7 +183,7 @@ impl SettingsWindow {
             .pb(px(12.0))
             .child(
                 SettingRow::new("Trusted senders")
-                    .description("Images in their messages always load.")
+                    .description("Their images always load")
                     .control(add),
             )
             .children(senders.problem.clone().map(|problem| {
@@ -226,47 +226,25 @@ impl SettingsWindow {
         let preferences = Preferences::get(cx);
         let images = self.render_card(
             vec![
-                SettingRow::new("Remote images")
-                    .description("Senders can see when their images load.")
-                    .control(choice_control(
-                        "remote-images",
-                        [(false, "Block and ask"), (true, "Always load")],
-                        preferences.always_load_remote_images,
-                        |preferences, always| preferences.always_load_remote_images = always,
+                SettingRow::new("Block remote images")
+                    .control(setting_switch(
+                        "setting-block-images",
+                        !preferences.always_load_remote_images,
+                        |preferences, is_on| preferences.always_load_remote_images = !is_on,
                     ))
                     .into_any_element(),
                 self.render_trusted_senders(cx),
             ],
             cx,
         );
-        let messages = self.render_card(
+        let links = self.render_card(
             vec![
-                SettingRow::new("Strip tracking parameters from links")
-                    .description(
-                        "Removes utm_source, fbclid, gclid and similar parameters when you open a \
-                         link in a message.",
-                    )
+                SettingRow::new("Remove tracking from links")
                     .control(setting_switch(
                         "setting-strip-tracking",
                         preferences.strip_link_tracking,
                         |preferences, is_on| preferences.strip_link_tracking = is_on,
                     ))
-                    .into_any_element(),
-                SettingRow::new("Open messages as")
-                    .description(
-                        "Original HTML keeps the design of the sender. Simplified text shows only \
-                         the words and pictures.",
-                    )
-                    .control(choice_control(
-                        "message-view",
-                        [
-                            (MessageView::OriginalHtml, "Original HTML"),
-                            (MessageView::Clean, "Simplified text"),
-                        ],
-                        preferences.message_view,
-                        |preferences, view| preferences.message_view = view,
-                    ))
-                    .hairline_top(true)
                     .into_any_element(),
             ],
             cx,
@@ -276,7 +254,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(24.0))
             .child(self.render_section("Images", images, cx))
-            .child(self.render_section("Links and Messages", messages, cx))
+            .child(self.render_section("Links", links, cx))
             .into_any_element()
     }
 }

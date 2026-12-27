@@ -18,6 +18,11 @@ pub const CTX_EVENT_EDITOR: &str = "EventEditor";
 pub const CTX_MULTILINE_INPUT: &str = "MultilineInput";
 pub const CTX_RECIPIENT_FIELD: &str = "RecipientField";
 
+/// Opens the tab at this place in the sidebar of Settings, counted from zero.
+#[derive(Debug, Clone, PartialEq, Eq, gpui::Action)]
+#[action(namespace = pigeon, no_json)]
+pub struct ShowSettingsTab(pub usize);
+
 /// Unmodified keys only fire while no text field, palette, modal, composer, or popover owns focus,
 /// so typing (including Hangul IME composition) never triggers a shortcut.
 pub const SINGLE_KEY_CONTEXT: &str =
@@ -312,13 +317,23 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     let tabs = Some(SETTINGS_TABS_CONTEXT);
     cx.bind_keys([
-        KeyBinding::new("left", PrevSettingsTab, tabs),
-        KeyBinding::new("right", NextSettingsTab, tabs),
+        KeyBinding::new("up", PrevSettingsTab, tabs),
+        KeyBinding::new("down", NextSettingsTab, tabs),
         KeyBinding::new("shift-tab", PrevControl, tabs),
         KeyBinding::new("tab", NextControl, tabs),
         KeyBinding::new("ctrl-shift-tab", PrevSettingsTab, Some(CTX_SETTINGS)),
         KeyBinding::new("ctrl-tab", NextSettingsTab, Some(CTX_SETTINGS)),
     ]);
+
+    let tab_keys = [
+        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+    ];
+    cx.bind_keys(
+        tab_keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, keys)| KeyBinding::new(keys, ShowSettingsTab(index), Some(CTX_SETTINGS))),
+    );
 
     bind_text_editing_keys(cx);
     bind_composer_keys(cx);

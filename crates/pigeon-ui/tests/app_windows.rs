@@ -761,8 +761,8 @@ async fn settings_is_one_window_that_drives_the_workspace(cx: &mut TestAppContex
         .read_with(cx, |settings, _| settings.setup().is_some())
         .expect("Settings is open");
     assert!(adds_account, "Add Account goes straight to the form");
-    keys(cx, settings, "escape right");
-    assert_eq!(tab(cx), SettingsTab::Signatures);
+    keys(cx, settings, "escape down");
+    assert_eq!(tab(cx), SettingsTab::Mail);
 
     cx.update(|cx| {
         Preferences::update(cx, |preferences| {

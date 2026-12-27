@@ -7,7 +7,7 @@ use pigeon_core::model::{AccountId, AccountSettings};
 use crate::account_identity::mailbox_text;
 use crate::bridge::MailUiBackend;
 use crate::preferences::{
-    AfterFiling, MarkAsRead, Preferences, RECENT_BODY_COUNTS, UNDO_SEND_DELAYS_SECS,
+    AfterFiling, MarkAsRead, MessageView, Preferences, RECENT_BODY_COUNTS, UNDO_SEND_DELAYS_SECS,
 };
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::settings::{SettingsWindow, choice_control, setting_switch};
@@ -24,8 +24,14 @@ pub(crate) struct SenderField {
 impl SenderField {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Self {
         let picker = cx.new(|cx| {
-            Select::new("default-sender", "Default From account", Vec::new(), 0, cx)
-                .width(SENDER_FIELD_WIDTH)
+            Select::new(
+                "default-sender",
+                "Send new messages from",
+                Vec::new(),
+                0,
+                cx,
+            )
+            .width(SENDER_FIELD_WIDTH)
         });
         let picked = cx.subscribe_in(&picker, window, |settings, _, event, _, cx| {
             let SelectEvent::Picked(index) = *event;
@@ -106,28 +112,33 @@ impl SettingsWindow {
             }));
         self.render_card(
             vec![
-                SettingRow::new("Messages downloaded ahead")
-                    .description(
-                        "The newest messages of each account are ready to read offline. Older ones \
-                         list fast and download when you open them. Attachments download only when \
-                         you ask for them.",
-                    )
-                    .control(bodies)
+                SettingRow::new("Simplified view")
+                    .control(setting_switch(
+                        "setting-simplified-text",
+                        preferences.message_view == MessageView::Clean,
+                        |preferences, is_on| {
+                            preferences.message_view = if is_on {
+                                MessageView::Clean
+                            } else {
+                                MessageView::OriginalHtml
+                            }
+                        },
+                    ))
                     .into_any_element(),
-                SettingRow::new("Mark conversations as read")
+                SettingRow::new("Mark as read")
                     .control(choice_control(
                         "mark-read",
                         [
                             (MarkAsRead::WhenOpened, "When opened"),
                             (MarkAsRead::AfterTwoSeconds, "After 2 seconds"),
-                            (MarkAsRead::Manually, "Manually only"),
+                            (MarkAsRead::Manually, "Manually"),
                         ],
                         preferences.mark_as_read,
                         |preferences, choice| preferences.mark_as_read = choice,
                     ))
                     .hairline_top(true)
                     .into_any_element(),
-                SettingRow::new("After archiving or deleting")
+                SettingRow::new("After archiving")
                     .control(choice_control(
                         "after-filing",
                         [
@@ -138,6 +149,10 @@ impl SettingsWindow {
                         preferences.after_filing,
                         |preferences, choice| preferences.after_filing = choice,
                     ))
+                    .hairline_top(true)
+                    .into_any_element(),
+                SettingRow::new("Messages kept offline per account")
+                    .control(bodies)
                     .hairline_top(true)
                     .into_any_element(),
             ],
@@ -159,22 +174,19 @@ impl SettingsWindow {
             |preferences, seconds| preferences.undo_send_delay_secs = seconds,
         );
         let mut rows = vec![
-            SettingRow::new("Undo Send")
-                .description("How long you can take back a sent message.")
+            SettingRow::new("Undo send")
                 .control(undo_send)
                 .into_any_element(),
         ];
         if self.sender.choices.len() > 1 {
             rows.push(
-                SettingRow::new("Default From account")
-                    .description("New messages come from this account.")
+                SettingRow::new("Send new messages from")
                     .control(self.sender.picker.clone())
                     .hairline_top(true)
                     .into_any_element(),
             );
             rows.push(
-                SettingRow::new("Reply from the address that received the message")
-                    .description("When this is off, replies come from the default account.")
+                SettingRow::new("Reply from the address that got the message")
                     .control(setting_switch(
                         "setting-reply-from-receiver",
                         preferences.reply_from_receiving_account,

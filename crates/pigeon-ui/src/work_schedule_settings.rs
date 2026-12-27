@@ -100,18 +100,11 @@ impl SettingsWindow {
                 })
         });
         vec![
-            div()
-                .pb(px(14.0))
-                .flex()
-                .flex_col()
-                .child(
-                    SettingRow::new("Work days")
-                        .description("Work Week shows these days. The other days are shaded."),
-                )
-                .child(div().flex().flex_wrap().gap(px(6.0)).children(days))
+            SettingRow::new("Work days")
+                .control(div().flex().gap(px(4.0)).children(days))
+                .hairline_top(true)
                 .into_any_element(),
-            SettingRow::new("Working hours")
-                .description("Hours before and after are shaded.")
+            SettingRow::new("Work hours")
                 .control(
                     div()
                         .flex()

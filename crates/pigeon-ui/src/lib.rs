@@ -76,6 +76,7 @@ mod rsvp;
 mod secondary_windows;
 pub mod select;
 pub mod settings;
+mod settings_sidebar;
 mod sidebar;
 mod signature_settings;
 mod signatures;

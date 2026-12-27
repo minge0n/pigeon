@@ -1,0 +1,86 @@
+//! The sidebar of Settings, by mouse and by keyboard.
+
+mod support;
+
+use std::sync::Arc;
+
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use pigeon_ui::{InMemoryDemoBackend, SettingsTab, SettingsWindow, WorkspaceMode};
+use pigeon_updater::UpdateChannel;
+use support::{click, open_demo, open_settings, prefer, shows};
+
+const EVERY_TAB: [(&str, SettingsTab); 9] = [
+    ("General", SettingsTab::General),
+    ("Accounts", SettingsTab::Accounts),
+    ("Mail", SettingsTab::Mail),
+    ("Calendar", SettingsTab::Calendar),
+    ("Notifications", SettingsTab::Notifications),
+    ("Signatures", SettingsTab::Signatures),
+    ("Privacy", SettingsTab::Privacy),
+    ("Shortcuts", SettingsTab::Shortcuts),
+    ("Developer", SettingsTab::Developer),
+];
+
+fn open(cx: &mut TestAppContext) -> (Entity<SettingsWindow>, VisualTestContext) {
+    let backend = InMemoryDemoBackend::seeded();
+    let (_, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
+    prefer(cx, |it| it.update_channel = Some(UpdateChannel::Alpha));
+    open_settings(Arc::new(backend), SettingsTab::General, cx)
+}
+
+fn tab(settings: &Entity<SettingsWindow>, cx: &mut VisualTestContext) -> SettingsTab {
+    settings.read_with(cx, |settings, _| settings.tab())
+}
+
+#[gpui::test]
+fn every_tab_opens_by_click_by_arrow_and_by_number(cx: &mut TestAppContext) {
+    let (settings, mut cx) = open(cx);
+    for (label, expected) in EVERY_TAB.into_iter().rev() {
+        click(&mut cx, &format!("tab-{label}"));
+        assert_eq!(tab(&settings, &mut cx), expected);
+    }
+    for (label, expected) in EVERY_TAB {
+        assert_eq!(tab(&settings, &mut cx), expected, "{label}");
+        cx.simulate_keystrokes("down");
+    }
+    assert_eq!(
+        tab(&settings, &mut cx),
+        SettingsTab::General,
+        "it goes round"
+    );
+    cx.simulate_keystrokes("up up");
+    assert_eq!(tab(&settings, &mut cx), SettingsTab::Shortcuts);
+    for (index, (_, expected)) in EVERY_TAB.into_iter().enumerate() {
+        cx.simulate_keystrokes(&format!("cmd-{}", index + 1));
+        assert_eq!(tab(&settings, &mut cx), expected);
+    }
+}
+
+/// Arrow keys belong to a text field while someone types in it.
+#[gpui::test]
+fn arrows_in_a_text_field_stay_there(cx: &mut TestAppContext) {
+    let (settings, mut cx) = open(cx);
+    click(&mut cx, "tab-Privacy");
+    let field = settings.read_with(&cx, |it, _| it.trusted_sender_field().clone());
+    cx.update(|window, cx| gpui::Focusable::focus_handle(&field, cx).focus(window, cx));
+    cx.simulate_keystrokes("down");
+    assert_eq!(tab(&settings, &mut cx), SettingsTab::Privacy);
+}
+
+#[gpui::test]
+fn the_content_sits_beside_the_sidebar_and_fits(cx: &mut TestAppContext) {
+    let (_, mut cx) = open(cx);
+    let window_size = size(px(920.0), px(680.0));
+    cx.simulate_resize(window_size);
+    for (label, _) in EVERY_TAB {
+        click(&mut cx, &format!("tab-{label}"));
+        let sidebar = cx.debug_bounds("settings-sidebar").expect("the sidebar");
+        let body = cx.debug_bounds("settings-body").expect("the content");
+        assert_eq!(sidebar.left(), px(0.0));
+        assert_eq!(body.left(), sidebar.right(), "{label}");
+        assert_eq!(body.right(), window_size.width, "{label}");
+        let last_tab = cx.debug_bounds("tab-Developer").expect("the last tab");
+        assert!(last_tab.bottom() < sidebar.bottom());
+    }
+    assert!(shows(&mut cx, "developer-tab"));
+}

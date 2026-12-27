@@ -46,16 +46,52 @@ fn onboarding_starts_with_the_words_of_the_owner(cx: &mut TestAppContext) {
     );
 }
 
+/// A title that says it all needs no sentence below it.
 #[gpui::test]
-fn the_thread_list_setting_has_no_description(cx: &mut TestAppContext) {
+fn settings_describe_only_what_their_title_leaves_open(cx: &mut TestAppContext) {
     cx.update(|cx| pigeon_ui::register_ui(cx).expect("register UI"));
     let backend: Arc<dyn MailUiBackend> = Arc::new(InMemoryDemoBackend::seeded());
-    cx.update(|cx| show_settings(backend, SettingsTab::General, cx));
+    cx.update(|cx| show_settings(backend, SettingsTab::Mail, cx));
     let settings = window::<SettingsWindow>(cx);
     let mut cx = VisualTestContext::from_window(settings.into(), cx);
-    assert!(cx.debug_bounds("density-Compact").is_some());
-    assert!(cx.debug_bounds("Thread list-description").is_none());
-    assert!(cx.debug_bounds("Mail Notifications-description").is_some());
+    let mut describes = |tab: SettingsTab, control: &'static str, row: &str| {
+        settings
+            .update(&mut cx, |settings, window, cx| {
+                settings.select_tab(tab, window, cx)
+            })
+            .expect("Settings is open");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(control).is_some(), "{control}");
+        let description: &'static str = Box::leak(format!("{row}-description").into_boxed_str());
+        cx.debug_bounds(description).is_some()
+    };
+
+    use SettingsTab::{Calendar, General, Mail, Notifications, Privacy};
+    for (tab, control, row) in [
+        (General, "density-Compact", "List density"),
+        (
+            Notifications,
+            "setting-mail-notifications",
+            "Mail notifications",
+        ),
+        (Mail, "setting-simplified-text", "Simplified view"),
+        (Mail, "undo-send-5s", "Undo send"),
+        (
+            Mail,
+            "recent-bodies-50",
+            "Messages kept offline per account",
+        ),
+        (Calendar, "work-starts", "Work hours"),
+        (Privacy, "setting-block-images", "Block remote images"),
+        (
+            Privacy,
+            "setting-strip-tracking",
+            "Remove tracking from links",
+        ),
+    ] {
+        assert!(!describes(tab, control, row), "{row}");
+    }
+    assert!(describes(Calendar, "reminder-None", "Default reminder"));
 }
 
 #[test]

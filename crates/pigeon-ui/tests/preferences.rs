@@ -208,7 +208,7 @@ async fn a_signature_made_in_settings_reaches_new_messages(cx: &mut TestAppConte
     cx.update(|cx| show_settings(backend.clone(), SettingsTab::Signatures, cx));
     let settings = settings_window(cx);
     let mut settings_cx = VisualTestContext::from_window(settings.into(), cx);
-    settings_cx.simulate_resize(size(px(680.0), px(900.0)));
+    settings_cx.simulate_resize(size(px(920.0), px(900.0)));
 
     click(&mut settings_cx, "signature-add");
     settings_cx.simulate_keystrokes("cmd-a");
@@ -759,7 +759,7 @@ fn the_new_settings_work_from_the_keyboard(cx: &mut TestAppContext) {
     let dir = TempDir::new().expect("tempdir");
     register(cx, dir.path());
     let backend = Arc::new(InMemoryDemoBackend::seeded());
-    cx.update(|cx| show_settings(backend, SettingsTab::General, cx));
+    cx.update(|cx| show_settings(backend, SettingsTab::Notifications, cx));
     cx.run_until_parked();
     let settings = cx.update(|cx| cx.windows()[0]);
     let mut settings = VisualTestContext::from_window(settings, cx);
@@ -774,8 +774,8 @@ fn the_new_settings_work_from_the_keyboard(cx: &mut TestAppContext) {
         }
         panic!("Tab and Space never reached {what}");
     };
-    choose_until("Mail Notifications", |it| !it.enable_mail_notifications);
-    choose_until("Calendar Reminders", |it| !it.enable_calendar_notifications);
+    choose_until("Mail notifications", |it| !it.enable_mail_notifications);
+    choose_until("Calendar reminders", |it| !it.enable_calendar_notifications);
     choose_until("the Dock badge", |it| !it.show_dock_badge);
     let saved = reload(cx, dir.path());
     assert!(!saved.enable_mail_notifications);

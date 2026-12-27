@@ -47,10 +47,10 @@ fn images_always_load_once_the_user_says_so_for_all_mail(cx: &mut TestAppContext
     assert!(shows(cx, "remote-images-banner"));
 
     let (_, mut settings) = open_settings(Arc::new(backend), SettingsTab::Privacy, cx);
-    click(&mut settings, "remote-images-Always load");
+    click(&mut settings, "setting-block-images");
     assert!(allows(cx), "the open message follows at once");
     assert!(!shows(cx, "remote-images-banner"));
-    click(&mut settings, "remote-images-Block and ask");
+    click(&mut settings, "setting-block-images");
     assert!(!allows(cx));
 }
 
@@ -115,14 +115,14 @@ fn mail_opens_the_way_that_settings_say(cx: &mut TestAppContext) {
         |cx: &mut VisualTestContext| workspace.read_with(cx, |it, _| it.reader().html_view);
     assert!(is_original(cx), "nobody has to ask for the original design");
 
-    let (_, mut settings) = open_settings(Arc::new(backend), SettingsTab::Privacy, cx);
-    click(&mut settings, "message-view-Simplified text");
+    let (_, mut settings) = open_settings(Arc::new(backend), SettingsTab::Mail, cx);
+    click(&mut settings, "setting-simplified-text");
     assert!(!is_original(cx), "the open conversation follows at once");
     cx.simulate_keystrokes("cmd-shift-o");
     assert!(is_original(cx), "one conversation can still differ");
     cx.simulate_keystrokes("j");
     assert!(!is_original(cx));
-    click(&mut settings, "message-view-Original HTML");
+    click(&mut settings, "setting-simplified-text");
     assert!(is_original(cx));
 
     cx.simulate_keystrokes("cmd-o");

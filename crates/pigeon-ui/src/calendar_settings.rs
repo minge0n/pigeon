@@ -99,7 +99,7 @@ impl SettingsWindow {
         );
         rows.push(
             SettingRow::new("Default reminder")
-                .description("New events start with it, and events without an alarm use it.")
+                .description("Also used for events without their own reminder.")
                 .control(choice_control(
                     "reminder",
                     DEFAULT_REMINDER_CHOICES_MINS.map(|minutes| (minutes, reminder_label(minutes))),
@@ -132,7 +132,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(24.0))
             .child(self.render_section("Week", week, cx))
-            .child(self.render_section("New Events", new_events, cx))
+            .child(self.render_section("New events", new_events, cx))
             .into_any_element()
     }
 }

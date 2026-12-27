@@ -11,6 +11,8 @@ use crate::webview::{InlineCidResource, MessageCanvas, escape_html_text, page_ht
 
 /// Every message of a conversation on one page, one below the other. `webview_conversation.js`
 /// gives each of them a shadow tree, so the styles of one sender never reach the mail of another.
+/// A `:host` rule still reaches the element that holds the shadow tree and beats the styles of
+/// Pigeon there, so `.gpui-frame` outside of it is what keeps a message in its place.
 #[derive(Debug, Clone)]
 pub struct SandboxedConversation {
     pub messages: Vec<ConversationMessage>,
@@ -37,7 +39,7 @@ body { padding: 0 0 20px; }
 .gpui-heading { display: flex; align-items: baseline; gap: 12px; padding: 16px 20px 0; line-height: 20px; }
 .gpui-sender { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .gpui-time { flex: none; color: var(--gpui-note); font-size: 12px; font-variant-numeric: tabular-nums; }
-.gpui-letter { contain: layout paint style; overflow-x: auto; }
+.gpui-frame { position: relative; isolation: isolate; contain: layout paint style; overflow-x: auto; }
 "#;
 
 /// Follows the styles that every page starts with, inside the shadow tree of a message.
@@ -100,10 +102,10 @@ impl ConversationMessage {
             "<section class=\"gpui-message\">\
 <header class=\"gpui-heading\"><span class=\"gpui-sender\">{sender}</span> \
 <time class=\"gpui-time\">{sent_at}</time></header>\
-<div class=\"gpui-letter\"><template>\
+<div class=\"gpui-frame\"><div class=\"gpui-letter\"><template>\
 <i data-gpui-images=\"{images}\"{html_attributes}></i><i{body_attributes}></i>\
 <style>{LETTER_STYLES}</style><style>{css}</style>{body}\
-</template></div></section>"
+</template></div></div></section>"
         )
     }
 }

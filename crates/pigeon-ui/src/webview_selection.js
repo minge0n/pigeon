@@ -33,7 +33,7 @@
     if (last) around.setEndAfter(last);
     else around.setEnd(endContainer, endOffset);
 
-    const parts = hosts.flatMap((host) => [host.previousElementSibling, host]);
+    const parts = [...document.querySelectorAll(".gpui-heading, .gpui-letter")];
     return parts.filter((part) => around.intersectsNode(part)).map((part) => {
       const range = rangeOver(part.shadowRoot?.querySelector("body") ?? part);
       const holds = (node) => (part === hostOf(node)) || (!part.shadowRoot && part.contains(node));

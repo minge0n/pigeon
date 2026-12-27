@@ -764,7 +764,7 @@ mod macos_sandbox_tests {
                 boxes.every((box, index) => index === 0 || box.top >= boxes[index - 1].bottom),
                 covers.bottom <= boxes[0].bottom,
                 document.documentElement.scrollWidth <= innerWidth,
-                document.querySelectorAll(".gpui-letter")[1].scrollWidth >= 3000,
+                document.querySelectorAll(".gpui-frame")[1].scrollWidth >= 3000,
               ].join("\n");
             })()"#,
         );
@@ -788,6 +788,29 @@ mod macos_sandbox_tests {
         });
         assert!(follows_links, "{opened:?}");
         assert_eq!(opened, ["https://a.example/one", "https://a.example/two"]);
+
+        // The rules of a message reach the element that holds its shadow tree, and win there.
+        let takes_over = r#"<style>:host{position:fixed!important;inset:0!important;
+            contain:none!important;overflow:visible!important;z-index:2147483647!important}
+            .cover{position:fixed;inset:0;width:100vw;height:100vh;background:#fff}</style>
+            <p>Two</p><div class="cover">Sender &lt;0&gt;</div>"#;
+        load(
+            webview,
+            conversation(
+                ThemeMode::Light,
+                &["<p>One</p>", takes_over, "<p>Three</p>"],
+            ),
+        );
+        let seen = ask(
+            webview,
+            r#"[...document.querySelectorAll(".gpui-sender")].map((sender) => {
+              sender.scrollIntoView({ block: "center" });
+              const { left, top, height } = sender.getBoundingClientRect();
+              const hit = document.elementFromPoint(left + 5, top + height / 2);
+              return hit === sender ? sender.innerText : `covered by ${hit?.className}`;
+            }).join("\n")"#,
+        );
+        assert_eq!(seen, ["Sender <0>", "Sender <1>", "Sender <2>"]);
     }
 
     fn verify_a_conversation_changes_colors_in_place(webview: &mut SandboxedWebView) {

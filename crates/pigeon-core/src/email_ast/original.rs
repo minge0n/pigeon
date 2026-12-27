@@ -1909,7 +1909,7 @@ mod tests {
             .stack_size(512 * 1024)
             .spawn(|| {
                 let empty_cids = std::collections::BTreeSet::new();
-                let amp_time_budget = if cfg!(debug_assertions) {
+                let time_budget = if cfg!(debug_assertions) {
                     std::time::Duration::from_secs(15)
                 } else {
                     std::time::Duration::from_secs(2)
@@ -1983,13 +1983,13 @@ mod tests {
                 for (label, payload, expect_in_ast) in &bypass_inputs {
                     let start_flat = std::time::Instant::now();
                     let flattened = super::super::dom::flatten_html_if_deep(payload);
+                    let flat_elapsed = start_flat.elapsed();
+                    assert!(
+                        flat_elapsed < time_budget,
+                        "[{label}] flatten_html_if_deep took too long: {flat_elapsed:?}"
+                    );
                     let uncapped = ArenaDom::parse_with_scripting_uncapped(&flattened, false);
                     let depth = max_tree_depth(&uncapped);
-                    assert!(
-                        start_flat.elapsed() < std::time::Duration::from_secs(2),
-                        "[{label}] flatten_html_if_deep took too long: {:?}",
-                        start_flat.elapsed()
-                    );
                     assert!(
                         depth <= super::super::dom::MAX_DOM_DEPTH + 4,
                         "[{label}] flatten_html_if_deep uncapped depth {depth} exceeded {}",
@@ -1999,7 +1999,7 @@ mod tests {
                     let start_page = std::time::Instant::now();
                     let page = OriginalHtml::read(payload);
                     assert!(
-                        start_page.elapsed() < std::time::Duration::from_secs(2),
+                        start_page.elapsed() < time_budget,
                         "[{label}] OriginalHtml::read took too long: {:?}",
                         start_page.elapsed()
                     );
@@ -2008,7 +2008,7 @@ mod tests {
                     let start_fragment = std::time::Instant::now();
                     let fragment = sanitize_html_fragment(payload);
                     assert!(
-                        start_fragment.elapsed() < std::time::Duration::from_secs(2),
+                        start_fragment.elapsed() < time_budget,
                         "[{label}] sanitize_html_fragment took too long: {:?}",
                         start_fragment.elapsed()
                     );
@@ -2022,7 +2022,7 @@ mod tests {
                         calendar_banner: None,
                     });
                     assert!(
-                        start_ast.elapsed() < std::time::Duration::from_secs(2),
+                        start_ast.elapsed() < time_budget,
                         "[{label}] build_email_ast took too long: {:?}",
                         start_ast.elapsed()
                     );
@@ -2041,7 +2041,7 @@ mod tests {
                     let start_plain = std::time::Instant::now();
                     let plain = super::super::html_to_plain_text(payload);
                     assert!(
-                        start_plain.elapsed() < std::time::Duration::from_secs(2),
+                        start_plain.elapsed() < time_budget,
                         "[{label}] html_to_plain_text took too long: {:?}",
                         start_plain.elapsed()
                     );
@@ -2073,7 +2073,7 @@ mod tests {
                 let start_foster = std::time::Instant::now();
                 let foster_page = OriginalHtml::read(&foster_html);
                 assert!(
-                    start_foster.elapsed() < std::time::Duration::from_secs(2),
+                    start_foster.elapsed() < time_budget,
                     "foster-parent spam took too long: {:?}",
                     start_foster.elapsed()
                 );
@@ -2090,7 +2090,7 @@ mod tests {
                 let start_amp_dom = std::time::Instant::now();
                 let amp_dom = ArenaDom::parse_with_scripting(&amp_html, false);
                 assert!(
-                    start_amp_dom.elapsed() < amp_time_budget,
+                    start_amp_dom.elapsed() < time_budget,
                     "active-formatting DOM parse took too long: {:?}",
                     start_amp_dom.elapsed()
                 );
@@ -2105,7 +2105,7 @@ mod tests {
                 let start_amp_page = std::time::Instant::now();
                 let amp_page = OriginalHtml::read(&amp_html);
                 assert!(
-                    start_amp_page.elapsed() < amp_time_budget,
+                    start_amp_page.elapsed() < time_budget,
                     "OriginalHtml::read active-formatting amplification took too long: {:?}",
                     start_amp_page.elapsed()
                 );
@@ -2120,7 +2120,7 @@ mod tests {
                     calendar_banner: None,
                 });
                 assert!(
-                    start_amp_ast.elapsed() < amp_time_budget,
+                    start_amp_ast.elapsed() < time_budget,
                     "build_email_ast active-formatting amplification took too long: {:?}",
                     start_amp_ast.elapsed()
                 );

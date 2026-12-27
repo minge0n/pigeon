@@ -3,6 +3,7 @@ use std::cell::RefCell;
 
 use html5ever::interface::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{Attribute, LocalName, Namespace, ParseOpts, QualName, parse_document};
 
 #[derive(Debug, Clone)]
@@ -34,8 +35,19 @@ pub(crate) struct ArenaDom {
 
 impl ArenaDom {
     pub(crate) fn parse(html: &str) -> Self {
+        Self::parse_with_scripting(html, true)
+    }
+
+    pub(crate) fn parse_with_scripting(html: &str, scripting_enabled: bool) -> Self {
         let sink = ArenaTreeSink::new();
-        parse_document(sink, ParseOpts::default()).one(html)
+        let opts = ParseOpts {
+            tree_builder: TreeBuilderOpts {
+                scripting_enabled,
+                ..TreeBuilderOpts::default()
+            },
+            ..ParseOpts::default()
+        };
+        parse_document(sink, opts).one(html)
     }
 
     pub(crate) fn node(&self, id: usize) -> &DomNode {
@@ -396,7 +408,7 @@ impl TreeSink for ArenaTreeSink {
         };
         let converted_attrs = attrs
             .into_iter()
-            .map(|a| (a.name.local.to_string(), a.value.to_string()))
+            .map(|a| (format_attr_name(&a.name), a.value.to_string()))
             .collect();
         self.alloc(
             DomNodeKind::Element(ElementData {
@@ -520,7 +532,7 @@ impl TreeSink for ArenaTreeSink {
         let mut nodes = self.nodes.borrow_mut();
         if let DomNodeKind::Element(el) = &mut nodes[*target].kind {
             for attr in attrs {
-                let name = attr.name.local.to_string();
+                let name = format_attr_name(&attr.name);
                 if !el.attrs.iter().any(|(k, _)| k == &name) {
                     el.attrs.push((name, attr.value.to_string()));
                 }
@@ -540,5 +552,12 @@ impl TreeSink for ArenaTreeSink {
             nodes[child].parent = Some(*new_parent);
             nodes[*new_parent].children.push(child);
         }
+    }
+}
+
+fn format_attr_name(name: &QualName) -> String {
+    match &name.prefix {
+        Some(prefix) => format!("{prefix}:{}", name.local),
+        None => name.local.to_string(),
     }
 }

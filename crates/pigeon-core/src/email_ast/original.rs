@@ -1,15 +1,14 @@
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::HashMap;
 
-use lol_html::html_content::Element;
-use lol_html::{RewriteStrSettings, doc_comments, element, rewrite_str, text};
-
+use super::dom::{ArenaDom, DomNodeKind};
 use super::sanitize::{is_tracking_pixel, sanitize_email_html};
 
+const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 const DARK_COLOR_SCHEME_CSS: &str = ":root { color-scheme: light dark; }\n";
-const ALLOWED_SVG_ELEMENTS: [&str; 31] = [
-    "svg",
+const MAX_SVG_USE_ELEMENTS: usize = 32;
+
+const ALLOWED_SVG_CHILD_ELEMENTS: [&str; 30] = [
     "path",
     "rect",
     "circle",
@@ -40,6 +39,53 @@ const ALLOWED_SVG_ELEMENTS: [&str; 31] = [
     "femerge",
     "femergenode",
     "feoffset",
+];
+
+const SVG_DEFINITION_CONTAINERS: [&str; 5] = ["defs", "symbol", "pattern", "mask", "clippath"];
+
+const STRIPPED_HTML_ELEMENTS: [&str; 37] = [
+    "script",
+    "noscript",
+    "iframe",
+    "frame",
+    "frameset",
+    "object",
+    "embed",
+    "applet",
+    "math",
+    "template",
+    "portal",
+    "style",
+    "link",
+    "base",
+    "basefont",
+    "meta",
+    "title",
+    "input",
+    "button",
+    "select",
+    "textarea",
+    "option",
+    "optgroup",
+    "datalist",
+    "audio",
+    "video",
+    "canvas",
+    "xml",
+    "xmp",
+    "noembed",
+    "noframes",
+    "plaintext",
+    "listing",
+    "bgsound",
+    "keygen",
+    "foreignobject",
+    "set",
+];
+
+const HTML_VOID_ELEMENTS: [&str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
 ];
 
 /// The attributes of `<html>` and `<body>` that change how a message looks.
@@ -92,114 +138,23 @@ pub struct OriginalHtml {
 
 impl OriginalHtml {
     pub fn read(raw_html: &str) -> Self {
-        Self::rewrite(raw_html).unwrap_or_else(|_| Self {
-            body: sanitize_email_html(raw_html).html,
-            ..Self::default()
-        })
-    }
+        let dom = ArenaDom::parse_with_scripting(raw_html, false);
+        let use_index = SvgUseIndex::build(&dom);
+        let mut sanitizer = DomSanitizer {
+            dom: &dom,
+            use_index: &use_index,
+            allow_svg: true,
+            strip_trackers: true,
+            collect_metadata: true,
+            page: Self::default(),
+            dark_color_scheme_meta: false,
+            kept_use_count: 0,
+        };
+        sanitizer.walk_document();
 
-    fn rewrite(raw_html: &str) -> Result<Self, lol_html::errors::RewritingError> {
-        let page = Rc::new(RefCell::new(Self::default()));
-        let dark_color_scheme_meta = Rc::new(Cell::new(false));
-        let capturing_title = Rc::new(Cell::new(false));
-        let (
-            titled,
-            styled,
-            framed,
-            colored,
-            dark_meta,
-            title_flag_text,
-            title_flag_html,
-            title_flag_svg,
-        ) = (
-            Rc::clone(&page),
-            Rc::clone(&page),
-            Rc::clone(&page),
-            Rc::clone(&page),
-            Rc::clone(&dark_color_scheme_meta),
-            Rc::clone(&capturing_title),
-            Rc::clone(&capturing_title),
-            Rc::clone(&capturing_title),
-        );
-
-        let settings = RewriteStrSettings::new()
-            .append_document_content_handler(doc_comments!(|comment| {
-                comment.remove();
-                Ok(())
-            }))
-            .append_element_content_handler(element!("title", move |_| {
-                title_flag_html.set(true);
-                Ok(())
-            }))
-            .append_element_content_handler(element!("svg title", move |_| {
-                title_flag_svg.set(false);
-                Ok(())
-            }))
-            .append_element_content_handler(text!("title", move |chunk| {
-                if title_flag_text.get() {
-                    titled
-                        .borrow_mut()
-                        .title
-                        .get_or_insert_default()
-                        .push_str(chunk.as_str());
-                }
-                Ok(())
-            }))
-            .append_element_content_handler(text!("style", move |chunk| {
-                let css = &mut styled.borrow_mut().css;
-                css.push_str(chunk.as_str());
-                if chunk.last_in_text_node() {
-                    css.push('\n');
-                }
-                Ok(())
-            }))
-            .append_element_content_handler(element!("svg desc", |el| {
-                el.remove();
-                Ok(())
-            }))
-            .append_element_content_handler(element!("*", move |el| {
-                colored.borrow_mut().styles_colors |= chooses_colors(el);
-                let tag = el.tag_name();
-                if tag == "title" {
-                    el.remove();
-                    return Ok(());
-                }
-                if el.namespace_uri() == SVG_NAMESPACE {
-                    sanitize_svg_element(el);
-                    return Ok(());
-                }
-                match tag.as_str() {
-                    "script" | "noscript" | "iframe" | "frame" | "frameset" | "object"
-                    | "embed" | "applet" | "math" | "template" | "style" | "link" | "base"
-                    | "input" | "select" | "textarea" | "audio" | "video" | "xml"
-                    | "foreignobject" | "animate" | "animatemotion" | "animatetransform"
-                    | "set" => el.remove(),
-                    "meta" => {
-                        if meta_declares_dark_color_scheme(el) {
-                            dark_meta.set(true);
-                        }
-                        el.remove();
-                    }
-                    "head" | "form" => el.remove_and_keep_content(),
-                    "html" => {
-                        framed.borrow_mut().html_attributes = page_attributes(el);
-                        el.remove_and_keep_content();
-                    }
-                    "body" => {
-                        framed.borrow_mut().body_attributes = page_attributes(el);
-                        el.remove_and_keep_content();
-                    }
-                    "img" if is_tracking_image(el) => el.remove(),
-                    _ => drop_active_attributes(el),
-                }
-                Ok(())
-            }));
-        let body = rewrite_str(raw_html, settings)?;
-
-        let mut page = Rc::try_unwrap(page)
-            .map(RefCell::into_inner)
-            .unwrap_or_else(|page| page.borrow().clone());
-        if dark_color_scheme_meta.get() {
+        let mut page = sanitizer.page;
+        page.css = neutralize_css_tag_breakout(&page.css);
+        if sanitizer.dark_color_scheme_meta {
             page.css.insert_str(0, DARK_COLOR_SCHEME_CSS);
         }
         page.styles_colors |= declares_colors(&page.css);
@@ -207,8 +162,12 @@ impl OriginalHtml {
             .title
             .map(|title| title.trim().to_string())
             .filter(|title| !title.is_empty());
-        page.body = body;
-        Ok(page)
+
+        if !is_clean_html5_body(&page.body, true) || page.css.contains("</") {
+            page.body = sanitize_email_html(&page.body).html;
+            page.css = neutralize_css_tag_breakout(&page.css);
+        }
+        page
     }
 }
 
@@ -216,46 +175,670 @@ impl OriginalHtml {
 /// formatting, tables, links, colors, and images. Strips scripts, event handlers, active URIs,
 /// and outer document wrappers.
 pub fn sanitize_html_fragment(raw_html: &str) -> String {
-    let settings = RewriteStrSettings::new()
-        .append_document_content_handler(doc_comments!(|comment| {
-            comment.remove();
-            Ok(())
-        }))
-        .append_element_content_handler(element!("*", |el| {
-            match el.tag_name().as_str() {
-                "script" | "noscript" | "iframe" | "frame" | "frameset" | "object" | "embed"
-                | "applet" | "svg" | "math" | "template" | "title" | "style" | "meta" | "link"
-                | "base" | "input" | "select" | "textarea" | "audio" | "video" | "xml" => {
-                    el.remove()
-                }
-                "html" | "head" | "body" | "form" => el.remove_and_keep_content(),
-                _ => drop_active_attributes(el),
+    let dom = ArenaDom::parse_with_scripting(raw_html, false);
+    let use_index = SvgUseIndex::build(&dom);
+    let mut sanitizer = DomSanitizer {
+        dom: &dom,
+        use_index: &use_index,
+        allow_svg: false,
+        strip_trackers: false,
+        collect_metadata: false,
+        page: OriginalHtml::default(),
+        dark_color_scheme_meta: false,
+        kept_use_count: 0,
+    };
+    sanitizer.walk_document();
+
+    let body = sanitizer.page.body;
+    if is_clean_html5_body(&body, false) {
+        body.trim().to_string()
+    } else {
+        sanitize_email_html(raw_html).html.trim().to_string()
+    }
+}
+
+struct SvgUseIndex {
+    id_to_nodes: HashMap<String, Vec<usize>>,
+    contains_use: Vec<bool>,
+}
+
+impl SvgUseIndex {
+    fn build(dom: &ArenaDom) -> Self {
+        let mut id_to_nodes: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, node) in dom.nodes.iter().enumerate() {
+            if let DomNodeKind::Element(el) = &node.kind
+                && let Some(id) = attr_value(&el.attrs, "id")
+                && !id.is_empty()
+            {
+                id_to_nodes.entry(id.to_string()).or_default().push(idx);
             }
-            Ok(())
-        }));
-    rewrite_str(raw_html, settings)
-        .unwrap_or_else(|_| sanitize_email_html(raw_html).html)
-        .trim()
-        .to_string()
+        }
+
+        let mut contains_use = vec![false; dom.nodes.len()];
+        let mut visited = vec![false; dom.nodes.len()];
+        for idx in 0..dom.nodes.len() {
+            Self::compute_contains_use(dom, idx, &mut visited, &mut contains_use);
+        }
+
+        Self {
+            id_to_nodes,
+            contains_use,
+        }
+    }
+
+    fn compute_contains_use(
+        dom: &ArenaDom,
+        id: usize,
+        visited: &mut [bool],
+        contains_use: &mut [bool],
+    ) -> bool {
+        if visited[id] {
+            return contains_use[id];
+        }
+        visited[id] = true;
+
+        let mut has_use = match &dom.node(id).kind {
+            DomNodeKind::Element(el) => {
+                &*el.name.ns == SVG_NAMESPACE && str::eq_ignore_ascii_case(&el.name.local, "use")
+            }
+            _ => false,
+        };
+        for &child in &dom.node(id).children {
+            if Self::compute_contains_use(dom, child, visited, contains_use) {
+                has_use = true;
+            }
+        }
+        contains_use[id] = has_use;
+        has_use
+    }
+
+    fn targets_are_safe(
+        &self,
+        dom: &ArenaDom,
+        use_node: usize,
+        attrs: &[(String, String)],
+    ) -> bool {
+        let mut saw_local_target = false;
+        for (name, value) in attrs {
+            if !name.eq_ignore_ascii_case("href") && !name.eq_ignore_ascii_case("xlink:href") {
+                continue;
+            }
+            if !is_local_svg_fragment(value) {
+                continue;
+            }
+            saw_local_target = true;
+            let target_id = &value.trim()[1..];
+            if let Some(target_nodes) = self.id_to_nodes.get(target_id) {
+                for &target in target_nodes {
+                    if self.contains_use[target] || is_ancestor(dom, target, use_node) {
+                        return false;
+                    }
+                }
+            }
+        }
+        saw_local_target
+    }
 }
 
-fn page_attributes(el: &Element<'_, '_>) -> String {
-    el.attributes()
+fn is_ancestor(dom: &ArenaDom, candidate: usize, mut node: usize) -> bool {
+    let mut steps = 0;
+    while steps <= dom.nodes.len() {
+        if node == candidate {
+            return true;
+        }
+        let Some(parent) = dom.node(node).parent else {
+            return false;
+        };
+        node = parent;
+        steps += 1;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct WalkScope {
+    emit_body: bool,
+    in_svg: bool,
+    in_svg_definition: bool,
+    in_svg_text: bool,
+}
+
+struct DomSanitizer<'a> {
+    dom: &'a ArenaDom,
+    use_index: &'a SvgUseIndex,
+    allow_svg: bool,
+    strip_trackers: bool,
+    collect_metadata: bool,
+    page: OriginalHtml,
+    dark_color_scheme_meta: bool,
+    kept_use_count: usize,
+}
+
+impl<'a> DomSanitizer<'a> {
+    fn walk_document(&mut self) {
+        let root_scope = WalkScope {
+            emit_body: false,
+            in_svg: false,
+            in_svg_definition: false,
+            in_svg_text: false,
+        };
+        self.walk_children(0, root_scope);
+    }
+
+    fn walk_children(&mut self, parent: usize, scope: WalkScope) {
+        for &child in &self.dom.node(parent).children {
+            self.walk_node(child, scope);
+        }
+    }
+
+    fn walk_node(&mut self, id: usize, scope: WalkScope) {
+        match &self.dom.node(id).kind {
+            DomNodeKind::Document => self.walk_children(id, scope),
+            DomNodeKind::Comment => {}
+            DomNodeKind::Text(text) => {
+                if !scope.emit_body {
+                    return;
+                }
+                if scope.in_svg && !scope.in_svg_text {
+                    return;
+                }
+                push_escaped_text(&mut self.page.body, text);
+            }
+            DomNodeKind::Element(el) => {
+                let ns: &str = &el.name.ns;
+                if ns == HTML_NAMESPACE {
+                    self.walk_html_element(id, &el.name.local, &el.attrs, scope);
+                } else if ns == SVG_NAMESPACE {
+                    self.walk_svg_element(id, &el.name.local, &el.attrs, scope);
+                }
+            }
+        }
+    }
+
+    fn walk_html_element(
+        &mut self,
+        id: usize,
+        tag: &str,
+        attrs: &[(String, String)],
+        scope: WalkScope,
+    ) {
+        if scope.in_svg {
+            return;
+        }
+
+        match tag {
+            "html" => {
+                if self.collect_metadata {
+                    self.page.styles_colors |= chooses_colors(attrs);
+                    self.page.html_attributes = page_attributes(attrs);
+                }
+                self.walk_children(id, scope);
+                return;
+            }
+            "head" => {
+                self.walk_children(
+                    id,
+                    WalkScope {
+                        emit_body: false,
+                        ..scope
+                    },
+                );
+                return;
+            }
+            "body" => {
+                if self.collect_metadata {
+                    self.page.styles_colors |= chooses_colors(attrs);
+                    self.page.body_attributes = page_attributes(attrs);
+                }
+                self.walk_children(
+                    id,
+                    WalkScope {
+                        emit_body: true,
+                        ..scope
+                    },
+                );
+                return;
+            }
+            "title" => {
+                if self.collect_metadata {
+                    let mut text = String::new();
+                    collect_direct_text(self.dom, id, &mut text);
+                    self.page.title.get_or_insert_default().push_str(&text);
+                }
+                return;
+            }
+            "style" => {
+                if self.collect_metadata {
+                    let before = self.page.css.len();
+                    collect_direct_text(self.dom, id, &mut self.page.css);
+                    if self.page.css.len() > before {
+                        self.page.css.push('\n');
+                    }
+                }
+                return;
+            }
+            "meta" => {
+                if self.collect_metadata && meta_declares_dark_color_scheme(attrs) {
+                    self.dark_color_scheme_meta = true;
+                }
+                return;
+            }
+            "form" => {
+                if scope.emit_body {
+                    self.walk_children(id, scope);
+                }
+                return;
+            }
+            _ if is_stripped_html_element(tag) => return,
+            _ => {}
+        }
+
+        if !scope.emit_body {
+            return;
+        }
+
+        let normalized_tag = if tag == "image" { "img" } else { tag };
+        if !is_valid_tag_name(normalized_tag) {
+            return;
+        }
+
+        if normalized_tag == "img" && self.strip_trackers && is_tracking_image(attrs) {
+            return;
+        }
+
+        let sanitized_attrs = sanitize_html_attributes(normalized_tag, attrs);
+        if self.collect_metadata {
+            self.page.styles_colors |= chooses_colors(&sanitized_attrs);
+        }
+
+        self.page.body.push('<');
+        self.page.body.push_str(normalized_tag);
+        write_attributes(&mut self.page.body, &sanitized_attrs);
+        self.page.body.push('>');
+
+        if HTML_VOID_ELEMENTS.contains(&normalized_tag) {
+            return;
+        }
+
+        self.walk_children(id, scope);
+        self.page.body.push_str("</");
+        self.page.body.push_str(normalized_tag);
+        self.page.body.push('>');
+    }
+
+    fn walk_svg_element(
+        &mut self,
+        id: usize,
+        tag_local: &str,
+        attrs: &[(String, String)],
+        scope: WalkScope,
+    ) {
+        if !self.allow_svg || !scope.emit_body || !is_valid_tag_name(tag_local) {
+            return;
+        }
+
+        let tag_lower = tag_local.to_ascii_lowercase();
+        if scope.in_svg {
+            if !ALLOWED_SVG_CHILD_ELEMENTS.contains(&tag_lower.as_str()) {
+                return;
+            }
+        } else if tag_lower != "svg" {
+            return;
+        }
+
+        if tag_lower == "use"
+            && (scope.in_svg_definition
+                || self.kept_use_count >= MAX_SVG_USE_ELEMENTS
+                || !self.use_index.targets_are_safe(self.dom, id, attrs))
+        {
+            return;
+        }
+
+        let Some(sanitized_attrs) = sanitize_svg_attributes(&tag_lower, attrs) else {
+            return;
+        };
+
+        if tag_lower == "use" {
+            self.kept_use_count += 1;
+        }
+        if self.collect_metadata {
+            self.page.styles_colors |= chooses_colors(&sanitized_attrs);
+        }
+
+        let is_empty_child =
+            tag_lower == "use" || (tag_lower != "svg" && self.dom.node(id).children.is_empty());
+        self.page.body.push('<');
+        self.page.body.push_str(tag_local);
+        write_attributes(&mut self.page.body, &sanitized_attrs);
+
+        if is_empty_child {
+            self.page.body.push_str("/>");
+            return;
+        }
+
+        self.page.body.push('>');
+        let child_scope = WalkScope {
+            emit_body: true,
+            in_svg: true,
+            in_svg_definition: scope.in_svg_definition
+                || SVG_DEFINITION_CONTAINERS.contains(&tag_lower.as_str()),
+            in_svg_text: scope.in_svg_text || matches!(tag_lower.as_str(), "text" | "tspan"),
+        };
+        self.walk_children(id, child_scope);
+        self.page.body.push_str("</");
+        self.page.body.push_str(tag_local);
+        self.page.body.push('>');
+    }
+}
+
+fn is_clean_html5_body(body_html: &str, allow_svg: bool) -> bool {
+    for scripting_enabled in [false, true] {
+        let dom = ArenaDom::parse_with_scripting(body_html, scripting_enabled);
+        if !verify_dom_invariants(&dom, allow_svg) {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_dom_invariants(dom: &ArenaDom, allow_svg: bool) -> bool {
+    let use_index = SvgUseIndex::build(dom);
+    let mut use_count = 0usize;
+
+    for &html_id in &dom.node(0).children {
+        let DomNodeKind::Element(html_el) = &dom.node(html_id).kind else {
+            return false;
+        };
+        if &*html_el.name.ns != HTML_NAMESPACE
+            || &*html_el.name.local != "html"
+            || !html_el.attrs.is_empty()
+        {
+            return false;
+        }
+        for &section_id in &dom.node(html_id).children {
+            let DomNodeKind::Element(section_el) = &dom.node(section_id).kind else {
+                return false;
+            };
+            if &*section_el.name.ns != HTML_NAMESPACE || !section_el.attrs.is_empty() {
+                return false;
+            }
+            match &*section_el.name.local {
+                "head" => {
+                    if !dom.node(section_id).children.is_empty() {
+                        return false;
+                    }
+                }
+                "body" => {
+                    for &child in &dom.node(section_id).children {
+                        if !verify_subtree(
+                            dom,
+                            child,
+                            &use_index,
+                            allow_svg,
+                            false,
+                            false,
+                            &mut use_count,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn verify_subtree(
+    dom: &ArenaDom,
+    id: usize,
+    use_index: &SvgUseIndex,
+    allow_svg: bool,
+    in_svg: bool,
+    in_svg_definition: bool,
+    use_count: &mut usize,
+) -> bool {
+    let node = dom.node(id);
+    if node.template_contents.is_some() {
+        return false;
+    }
+
+    match &node.kind {
+        DomNodeKind::Text(_) => true,
+        DomNodeKind::Comment | DomNodeKind::Document => false,
+        DomNodeKind::Element(el) => {
+            let ns: &str = &el.name.ns;
+            let local: &str = &el.name.local;
+            if ns == HTML_NAMESPACE {
+                if in_svg
+                    || matches!(local, "html" | "head" | "body" | "form")
+                    || is_stripped_html_element(local)
+                    || !html_attrs_are_clean(local, &el.attrs)
+                {
+                    return false;
+                }
+                node.children.iter().all(|&child| {
+                    verify_subtree(dom, child, use_index, allow_svg, false, false, use_count)
+                })
+            } else if ns == SVG_NAMESPACE {
+                if !allow_svg {
+                    return false;
+                }
+                let lower = local.to_ascii_lowercase();
+                if in_svg {
+                    if !ALLOWED_SVG_CHILD_ELEMENTS.contains(&lower.as_str()) {
+                        return false;
+                    }
+                } else if lower != "svg" {
+                    return false;
+                }
+                if !svg_attrs_are_clean(&lower, &el.attrs) {
+                    return false;
+                }
+                if lower == "use" {
+                    if in_svg_definition
+                        || *use_count >= MAX_SVG_USE_ELEMENTS
+                        || !use_index.targets_are_safe(dom, id, &el.attrs)
+                    {
+                        return false;
+                    }
+                    *use_count += 1;
+                }
+                let next_def =
+                    in_svg_definition || SVG_DEFINITION_CONTAINERS.contains(&lower.as_str());
+                node.children.iter().all(|&child| {
+                    verify_subtree(dom, child, use_index, allow_svg, true, next_def, use_count)
+                })
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn html_attrs_are_clean(tag: &str, attrs: &[(String, String)]) -> bool {
+    let allows_srcset = matches!(tag, "img" | "source");
+    for (name, value) in attrs {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("on")
+            || matches!(
+                lower.as_str(),
+                "ping" | "autofocus" | "formaction" | "srcdoc" | "dynsrc" | "lowsrc"
+            )
+        {
+            return false;
+        }
+        if lower == "srcset" {
+            if !allows_srcset {
+                return false;
+            }
+            if sanitize_srcset(value).as_deref() != Some(value.as_str()) {
+                return false;
+            }
+        }
+        if is_url_attribute(&lower) && is_active_url(value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn svg_attrs_are_clean(tag_lower: &str, attrs: &[(String, String)]) -> bool {
+    let mut has_local_href = false;
+    for (name, value) in attrs {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("on")
+            || matches!(
+                lower.as_str(),
+                "ping" | "autofocus" | "formaction" | "srcdoc"
+            )
+        {
+            return false;
+        }
+        if matches!(lower.as_str(), "href" | "xlink:href") {
+            if !is_local_svg_fragment(value) {
+                return false;
+            }
+            has_local_href = true;
+        }
+        if is_svg_paint_or_style_attr(&lower) && has_non_local_url_reference(value) {
+            return false;
+        }
+        if is_url_attribute(&lower) && is_active_url(value) {
+            return false;
+        }
+    }
+    !(tag_lower == "use" && !has_local_href)
+}
+
+fn is_stripped_html_element(tag: &str) -> bool {
+    tag.starts_with("animate") || STRIPPED_HTML_ELEMENTS.contains(&tag)
+}
+
+fn is_valid_tag_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+}
+
+fn is_valid_attr_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'"' | b'\'' | b'>' | b'<' | b'/' | b'=')
+        })
+}
+
+fn is_url_attribute(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "href"
+            | "src"
+            | "action"
+            | "xlink:href"
+            | "background"
+            | "poster"
+            | "cite"
+            | "data"
+            | "codebase"
+            | "longdesc"
+    )
+}
+
+fn is_svg_paint_or_style_attr(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "fill"
+            | "stroke"
+            | "clip-path"
+            | "mask"
+            | "filter"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "style"
+    )
+}
+
+fn collect_direct_text(dom: &ArenaDom, id: usize, out: &mut String) {
+    for &child in &dom.node(id).children {
+        if let DomNodeKind::Text(text) = &dom.node(child).kind {
+            out.push_str(text);
+        }
+    }
+}
+
+fn neutralize_css_tag_breakout(css: &str) -> String {
+    // Prevent any raw-text `</style>` or `</script>` breakout when interpolated into `<style>`.
+    css.replace("</", "<\\/")
+}
+
+fn push_escaped_text(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_escaped_attr_value(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn write_attributes(out: &mut String, attrs: &[(String, String)]) {
+    for (name, value) in attrs {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        push_escaped_attr_value(out, value);
+        out.push('"');
+    }
+}
+
+fn attr_value<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
         .iter()
-        .filter(|attribute| {
-            let name = attribute.name();
-            PAGE_ATTRIBUTES.contains(&name.as_str())
-                && !(name == "background" && is_active_url(&attribute.value()))
-        })
-        .map(|attribute| {
-            let value = attribute.value().replace('"', "&quot;");
-            format!(" {}=\"{value}\"", attribute.name())
-        })
-        .collect()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
-fn meta_declares_dark_color_scheme(el: &Element<'_, '_>) -> bool {
-    let Some(name) = el.get_attribute("name") else {
+fn page_attributes(attrs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (name, value) in attrs {
+        let lower = name.to_ascii_lowercase();
+        if !PAGE_ATTRIBUTES.contains(&lower.as_str()) {
+            continue;
+        }
+        if lower == "background" && is_active_url(value) {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(&lower);
+        out.push_str("=\"");
+        push_escaped_attr_value(&mut out, value);
+        out.push('"');
+    }
+    out
+}
+
+fn meta_declares_dark_color_scheme(attrs: &[(String, String)]) -> bool {
+    let Some(name) = attr_value(attrs, "name") else {
         return false;
     };
     let name = name.trim();
@@ -266,67 +849,88 @@ fn meta_declares_dark_color_scheme(el: &Element<'_, '_>) -> bool {
     if !is_color_scheme {
         return false;
     }
-    el.get_attribute("content").is_some_and(|content| {
+    attr_value(attrs, "content").is_some_and(|content| {
         content
             .split_ascii_whitespace()
             .any(|token| token.eq_ignore_ascii_case("dark"))
     })
 }
 
-fn sanitize_svg_element(el: &mut Element<'_, '_>) {
-    let tag = el.tag_name();
-    if !ALLOWED_SVG_ELEMENTS.contains(&tag.as_str()) {
-        el.remove();
-        return;
-    }
+fn sanitize_html_attributes(tag: &str, attrs: &[(String, String)]) -> Vec<(String, String)> {
+    let allows_srcset = matches!(tag, "img" | "source");
+    let mut kept = Vec::with_capacity(attrs.len());
 
+    for (name, value) in attrs {
+        if !is_valid_attr_name(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("on")
+            || matches!(
+                lower.as_str(),
+                "ping" | "autofocus" | "formaction" | "srcdoc" | "dynsrc" | "lowsrc"
+            )
+        {
+            continue;
+        }
+        if lower == "srcset" {
+            if allows_srcset && let Some(clean) = sanitize_srcset(value) {
+                kept.push((name.clone(), clean));
+            }
+            continue;
+        }
+        if is_url_attribute(&lower) && is_active_url(value) {
+            continue;
+        }
+        kept.push((name.clone(), value.clone()));
+    }
+    kept
+}
+
+fn sanitize_svg_attributes(
+    tag_lower: &str,
+    attrs: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
     let mut has_local_href = false;
     let mut has_non_local_href = false;
-    let to_remove: Vec<String> = el
-        .attributes()
-        .iter()
-        .filter_map(|attribute| {
-            let name = attribute.name();
-            let value = attribute.value();
-            if name.starts_with("on") || matches!(name.as_str(), "ping" | "autofocus") {
-                return Some(name);
-            }
-            if matches!(name.as_str(), "href" | "xlink:href") {
-                if is_local_svg_fragment(&value) {
-                    has_local_href = true;
-                    return None;
-                }
+    let mut kept = Vec::with_capacity(attrs.len());
+
+    for (name, value) in attrs {
+        if !is_valid_attr_name(name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("on")
+            || matches!(
+                lower.as_str(),
+                "ping" | "autofocus" | "formaction" | "srcdoc"
+            )
+        {
+            continue;
+        }
+        if matches!(lower.as_str(), "href" | "xlink:href") {
+            if is_local_svg_fragment(value) {
+                has_local_href = true;
+                kept.push((name.clone(), value.clone()));
+            } else {
                 has_non_local_href = true;
-                return Some(name);
             }
-            if matches!(
-                name.as_str(),
-                "fill"
-                    | "stroke"
-                    | "clip-path"
-                    | "mask"
-                    | "filter"
-                    | "marker-start"
-                    | "marker-mid"
-                    | "marker-end"
-            ) && has_non_local_url_reference(&value)
-            {
-                return Some(name);
-            }
-            None
-        })
-        .collect();
-
-    if (tag == "feimage" && has_non_local_href)
-        || (tag == "use" && has_non_local_href && !has_local_href)
-    {
-        el.remove();
-        return;
+            continue;
+        }
+        if is_svg_paint_or_style_attr(&lower) && has_non_local_url_reference(value) {
+            continue;
+        }
+        if is_url_attribute(&lower) && is_active_url(value) {
+            continue;
+        }
+        kept.push((name.clone(), value.clone()));
     }
 
-    for name in to_remove {
-        el.remove_attribute(&name);
+    if (tag_lower == "feimage" && has_non_local_href) || (tag_lower == "use" && !has_local_href) {
+        return None;
     }
+
+    Some(kept)
 }
 
 fn is_local_svg_fragment(value: &str) -> bool {
@@ -355,12 +959,12 @@ fn has_non_local_url_reference(value: &str) -> bool {
     false
 }
 
-fn is_tracking_image(el: &Element<'_, '_>) -> bool {
+fn is_tracking_image(attrs: &[(String, String)]) -> bool {
     is_tracking_pixel(
-        &el.get_attribute("src").unwrap_or_default(),
-        el.get_attribute("width").as_deref(),
-        el.get_attribute("height").as_deref(),
-        el.get_attribute("style").as_deref(),
+        attr_value(attrs, "src").unwrap_or_default(),
+        attr_value(attrs, "width"),
+        attr_value(attrs, "height"),
+        attr_value(attrs, "style"),
     )
 }
 
@@ -434,63 +1038,17 @@ fn sanitize_srcset(raw: &str) -> Option<String> {
     }
 }
 
-fn drop_active_attributes(el: &mut Element<'_, '_>) {
-    let allows_srcset = matches!(el.tag_name().as_str(), "img" | "source");
-    let mut updated_srcset: Option<Option<String>> = None;
-
-    let active: Vec<String> = el
-        .attributes()
-        .iter()
-        .filter(|attribute| {
-            let name = attribute.name();
-            if name == "srcset" {
-                if !allows_srcset {
-                    return true;
-                }
-                let raw = attribute.value();
-                match sanitize_srcset(&raw) {
-                    Some(clean) if clean != raw => updated_srcset = Some(Some(clean)),
-                    Some(_) => {}
-                    None => updated_srcset = Some(None),
-                }
-                return false;
-            }
-            let runs_script = matches!(
-                name.as_str(),
-                "href" | "src" | "action" | "xlink:href" | "background"
-            ) && is_active_url(&attribute.value());
-            name.starts_with("on") || matches!(name.as_str(), "ping" | "autofocus") || runs_script
-        })
-        .map(|attribute| attribute.name())
-        .collect();
-
-    for name in active {
-        el.remove_attribute(&name);
-    }
-
-    match updated_srcset {
-        Some(Some(clean)) => {
-            let _ = el.set_attribute("srcset", &clean);
-        }
-        Some(None) => el.remove_attribute("srcset"),
-        None => {}
-    }
-}
-
-fn chooses_colors(el: &Element<'_, '_>) -> bool {
+fn chooses_colors(attrs: &[(String, String)]) -> bool {
     let is_chosen = |value: &str| {
         let value = value.trim().to_ascii_lowercase();
         !value.is_empty() && !NEUTRAL_COLORS.contains(&value.as_str())
     };
-    COLOR_ATTRIBUTES.iter().any(|name| {
-        el.get_attribute(name)
-            .is_some_and(|value| is_chosen(&value))
-    }) || el
-        .get_attribute("style")
-        .is_some_and(|style| declares_colors(&style))
+    COLOR_ATTRIBUTES
+        .iter()
+        .any(|name| attr_value(attrs, name).is_some_and(is_chosen))
+        || attr_value(attrs, "style").is_some_and(declares_colors)
 }
 
-/// Whether CSS, a whole style sheet or one `style` attribute, sets a text color or a background.
 fn declares_colors(css: &str) -> bool {
     css.split(['{', '}', ';']).any(|declaration| {
         let Some((property, value)) = declaration.split_once(':') else {
@@ -508,6 +1066,17 @@ fn declares_colors(css: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect_html5_element_names(html: &str) -> Vec<String> {
+        let dom = ArenaDom::parse_with_scripting(html, false);
+        let mut names = Vec::new();
+        for node in &dom.nodes {
+            if let DomNodeKind::Element(el) = &node.kind {
+                names.push(str::to_ascii_lowercase(&el.name.local));
+            }
+        }
+        names
+    }
 
     #[test]
     fn the_design_of_a_message_survives_and_everything_active_goes() {
@@ -747,5 +1316,236 @@ mod tests {
         ] {
             assert!(!OriginalHtml::read(plain).styles_colors, "{plain}");
         }
+    }
+
+    #[test]
+    fn foreign_content_mxss_and_css_breakout_payloads_produce_zero_forbidden_elements() {
+        let payloads = [
+            (
+                "foreign_svg_style_cdata_breakout",
+                r#"<svg><style><![CDATA[</style><link rel=preconnect href="https://tracker.example">]]></style></svg>"#,
+            ),
+            (
+                "self_closing_svg_cdata",
+                r#"<svg/><![CDATA[ > <link rel=preconnect href="https://tracker.example"> ]]>"#,
+            ),
+            (
+                "self_closing_math_cdata",
+                r#"<math/><![CDATA[ > <link rel=preconnect href="https://tracker.example"> ]]>"#,
+            ),
+            (
+                "svg_closed_by_html_end_tag_cdata",
+                r#"<div><svg><circle/></div><![CDATA[ > <link rel=preconnect href="https://tracker.example"> ]]>"#,
+            ),
+            (
+                "nested_svg_xmp_namespace_drift",
+                r#"<svg><svg><p></p><xmp><p><link rel=preconnect href="https://tracker.example"></xmp>"#,
+            ),
+            (
+                "nested_svg_stripped",
+                r#"<svg><svg><circle cx="1" cy="1" r="1"/></svg></svg>"#,
+            ),
+            (
+                "mathml_mtext_integration_point",
+                r#"<math><mtext><link rel=preconnect href="https://tracker.example"></mtext></math>"#,
+            ),
+            (
+                "raw_text_noembed",
+                r#"<noembed><link rel=preconnect href="https://tracker.example"></noembed>"#,
+            ),
+            (
+                "raw_text_noframes",
+                r#"<noframes><link rel=preconnect href="https://tracker.example"></noframes>"#,
+            ),
+            (
+                "raw_text_plaintext",
+                r#"<plaintext><link rel=preconnect href="https://tracker.example">"#,
+            ),
+            (
+                "raw_text_listing",
+                r#"<listing><link rel=preconnect href="https://tracker.example"></listing>"#,
+            ),
+            (
+                "noscript_attribute_breakout",
+                r#"<noscript><p title="</noscript><link rel=preconnect href=https://tracker.example>">"#,
+            ),
+            (
+                "html_style_closing_sequence",
+                r#"<style>/* </style */ body { content: "</script>"; }</style><p>Safe</p>"#,
+            ),
+            (
+                "interactive_and_embedded_controls",
+                r#"<button onclick="x()">Go</button><select><option>A</option></select><canvas></canvas><portal src="https://tracker.example"></portal><template><link rel=preconnect href="https://tracker.example"></template><bgsound src="https://tracker.example"><keygen>"#,
+            ),
+        ];
+
+        let forbidden = [
+            "link",
+            "script",
+            "style",
+            "meta",
+            "base",
+            "form",
+            "input",
+            "button",
+            "select",
+            "textarea",
+            "option",
+            "object",
+            "embed",
+            "applet",
+            "iframe",
+            "frame",
+            "frameset",
+            "video",
+            "audio",
+            "canvas",
+            "portal",
+            "template",
+            "noscript",
+            "xmp",
+            "noembed",
+            "noframes",
+            "plaintext",
+            "listing",
+            "math",
+            "foreignobject",
+            "animate",
+            "set",
+        ];
+
+        for (case, payload) in payloads {
+            let page = OriginalHtml::read(payload);
+            assert!(
+                !page.css.to_ascii_lowercase().contains("</style")
+                    && !page.css.to_ascii_lowercase().contains("</script")
+                    && !page.css.contains("</"),
+                "[{case}] CSS breakout sequence survived: css={:?}",
+                page.css
+            );
+            assert!(
+                !page.css.contains("tracker.example"),
+                "[{case}] foreign CSS payload leaked into page.css: {:?}",
+                page.css
+            );
+
+            let full_doc = format!(
+                "<!doctype html><html{}>
+                <head><style>{}</style></head>
+                <body{}>{}</body></html>",
+                page.html_attributes, page.css, page.body_attributes, page.body
+            );
+            let parsed_body_tags = collect_html5_element_names(&page.body);
+            for tag in forbidden {
+                assert!(
+                    !parsed_body_tags.iter().any(|t| t == tag),
+                    "[{case}] forbidden <{tag}> survived HTML5 parse of body: {:?}",
+                    page.body
+                );
+            }
+            let full_dom = ArenaDom::parse_with_scripting(&full_doc, false);
+            for node in &full_dom.nodes {
+                if let DomNodeKind::Element(el) = &node.kind {
+                    let local = str::to_ascii_lowercase(&el.name.local);
+                    assert_ne!(
+                        local, "link",
+                        "[{case}] <link> escaped into rendered document: doc={full_doc:?}"
+                    );
+                    assert_ne!(
+                        local, "script",
+                        "[{case}] <script> escaped into rendered document: doc={full_doc:?}"
+                    );
+                }
+            }
+            assert!(
+                is_clean_html5_body(&page.body, true),
+                "[{case}] HTML5 invariant check failed: body={:?}",
+                page.body
+            );
+            let fragment = sanitize_html_fragment(payload);
+            let fragment_tags = collect_html5_element_names(&fragment);
+            for tag in forbidden {
+                assert!(
+                    !fragment_tags.iter().any(|t| t == tag),
+                    "[{case}] forbidden <{tag}> survived sanitize_html_fragment: {fragment:?}"
+                );
+            }
+            assert!(
+                is_clean_html5_body(&fragment, false),
+                "[{case}] HTML5 invariant check failed for fragment: {fragment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn svg_use_billion_laughs_chains_and_excess_use_elements_are_blocked() {
+        let chained_defs = r##"<svg width="100" height="100">
+            <defs>
+                <symbol id="s0"><rect width="1" height="1"/></symbol>
+                <symbol id="s1"><use href="#s0"/><use href="#s0"/><use href="#s0"/></symbol>
+                <symbol id="s2"><use href="#s1"/><use href="#s1"/><use href="#s1"/></symbol>
+            </defs>
+            <use href="#s2"/>
+            <use href="#s0"/>
+        </svg>"##;
+        let page = OriginalHtml::read(chained_defs);
+        assert!(
+            page.body.contains("<use href=\"#s0\"/>"),
+            "direct leaf <use> should survive:\n{}",
+            page.body
+        );
+        assert!(
+            !page.body.contains("#s1") && !page.body.contains("#s2"),
+            "chained <use> expansion bomb must be stripped:\n{}",
+            page.body
+        );
+
+        let chained_groups = r##"<svg>
+            <g id="g0"><circle r="2"/></g>
+            <g id="g1"><use href="#g0"/><use href="#g0"/></g>
+            <g id="g2"><use href="#g1"/><use href="#g1"/></g>
+            <g id="self"><use href="#self"/></g>
+            <use href="#g2"/>
+        </svg>"##;
+        let page_groups = OriginalHtml::read(chained_groups);
+        assert!(
+            !page_groups.body.contains("#g1")
+                && !page_groups.body.contains("#g2")
+                && !page_groups.body.contains("#self"),
+            "group-based or cyclic <use> chaining must be stripped:\n{}",
+            page_groups.body
+        );
+
+        let mut flat_bomb = String::from(r##"<svg><defs><path id="dot" d="M0 0h1v1z"/></defs>"##);
+        for _ in 0..80 {
+            flat_bomb.push_str(r##"<use href="#dot"/>"##);
+        }
+        flat_bomb.push_str("</svg>");
+        let flat_page = OriginalHtml::read(&flat_bomb);
+        assert_eq!(
+            flat_page.body.matches("<use ").count(),
+            MAX_SVG_USE_ELEMENTS,
+            "excess <use> elements must be capped at {MAX_SVG_USE_ELEMENTS}"
+        );
+    }
+
+    #[test]
+    fn html_image_tag_is_treated_as_img_for_tracking_pixel_removal() {
+        let page = OriginalHtml::read(
+            r##"<image width="1" height="1" src="https://tracker.example/open.gif">
+            <image src="https://cdn.example/photo.png" width="400" height="300" alt="Photo">"##,
+        );
+
+        assert!(
+            !page.body.contains("tracker.example"),
+            "1x1 <image> tracking pixel must be stripped:\n{}",
+            page.body
+        );
+        assert!(
+            page.body
+                .contains("<img src=\"https://cdn.example/photo.png\""),
+            "legitimate <image> should normalize to <img>:\n{}",
+            page.body
+        );
     }
 }

@@ -277,7 +277,7 @@ impl StoreReadPool {
     }
 }
 
-type WriteTask = Box<dyn FnOnce(&mut Connection) -> StoreResult<Vec<DirtyEvent>> + Send + 'static>;
+type WriteTask = Box<dyn FnOnce(&mut Connection, &DirtyHub) -> bool + Send + 'static>;
 
 enum WriterCommand {
     Execute(WriteTask),
@@ -331,15 +331,11 @@ impl StoreWriter {
                         Duration::ZERO
                     };
                     match cmd_rx.recv_timeout(idle_after) {
-                        Ok(WriterCommand::Execute(task)) => match task(&mut conn) {
-                            Ok(events) => {
+                        Ok(WriterCommand::Execute(task)) => {
+                            if task(&mut conn, &dirty_hub) {
                                 dirty_since_checkpoint = true;
-                                dirty_hub.publish(events);
                             }
-                            Err(err) => {
-                                warn!(error = %err, "store writer task failed");
-                            }
-                        },
+                        }
                         Ok(WriterCommand::CheckpointPassive(reply)) => {
                             let res = run_wal_checkpoint(&conn, "PASSIVE");
                             if res.is_ok() {
@@ -396,30 +392,31 @@ impl StoreWriter {
         F: FnOnce(&Transaction<'_>) -> StoreResult<(T, Vec<DirtyEvent>)> + Send + 'static,
     {
         let (reply_tx, reply_rx) = mpsc::channel::<StoreResult<T>>();
-        let task: WriteTask = Box::new(move |conn: &mut Connection| {
+        let task: WriteTask = Box::new(move |conn: &mut Connection, dirty_hub: &DirtyHub| {
             let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
                 Ok(tx) => tx,
                 Err(err) => {
                     let store_err = StoreError::Sqlite(err);
                     let _ = reply_tx.send(Err(store_err));
-                    return Ok(Vec::new());
+                    return false;
                 }
             };
             match op(&tx) {
                 Ok((val, events)) => match tx.commit() {
                     Ok(()) => {
+                        dirty_hub.publish(events);
                         let _ = reply_tx.send(Ok(val));
-                        Ok(events)
+                        true
                     }
                     Err(err) => {
                         let _ = reply_tx.send(Err(StoreError::Sqlite(err)));
-                        Ok(Vec::new())
+                        false
                     }
                 },
                 Err(err) => {
                     let _ = tx.rollback();
                     let _ = reply_tx.send(Err(err));
-                    Ok(Vec::new())
+                    false
                 }
             }
         });

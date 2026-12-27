@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::{TimeZone, Utc};
 use pigeon_core::model::{
     Account, AccountId, AccountSettings, BodyCacheState, CalendarCapabilities, Collection,
-    CollectionId, CollectionKind, EmailAddress, InboxFilterMode, Message, MessageId,
+    CollectionId, CollectionKind, DirtyEvent, EmailAddress, InboxFilterMode, Message, MessageId,
     ProviderCapabilities, ProviderKind, SystemRole, ThreadId,
 };
 use pigeon_store::cal_queries::{CalendarRangeQuery, explain_calendar_range_plan};
@@ -676,6 +676,42 @@ fn search_over_fifty_thousand_threads_of_mail_stays_interactive() {
         assert!(
             elapsed_us < first_letters_budget_us,
             "{input:?} took {elapsed_us}us (limit {first_letters_budget_us}us)"
+        );
+    }
+}
+
+#[test]
+fn transact_publishes_dirty_events_before_replying_to_caller() {
+    let dir = tempdir().expect("tempdir");
+    let config = StoreConfig::new(dir.path().join("dirty.sqlite"), dir.path().join("blobs"));
+    let store = PimStore::open(config, Arc::new(MemoryCredentialVault::new())).expect("open");
+    let rx = store.subscribe_dirty();
+    let account_id = AccountId::new_v7();
+
+    for i in 0..200 {
+        let tid = ThreadId::new_v7();
+        store
+            .writer()
+            .transact(move |_tx| {
+                Ok((
+                    i,
+                    vec![DirtyEvent::ThreadsChanged {
+                        account_id,
+                        thread_ids: vec![tid],
+                    }],
+                ))
+            })
+            .expect("transact");
+
+        let event = rx.try_recv().unwrap_or_else(|err| {
+            panic!("iteration {i}: dirty event must be published before transact returns ({err})")
+        });
+        assert_eq!(
+            event,
+            DirtyEvent::ThreadsChanged {
+                account_id,
+                thread_ids: vec![tid],
+            }
         );
     }
 }

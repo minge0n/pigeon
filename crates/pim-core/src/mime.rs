@@ -787,6 +787,10 @@ pub fn sniff_html_meta_charset(bytes: &[u8]) -> Option<String> {
     None
 }
 
+pub fn extract_charset_from_content_type(content_type: &str) -> Option<String> {
+    extract_charset_param_bytes(content_type.as_bytes())
+}
+
 fn extract_charset_param_bytes(slice: &[u8]) -> Option<String> {
     let needle = b"charset";
     let mut i = 0;

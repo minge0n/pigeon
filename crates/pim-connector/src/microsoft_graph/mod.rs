@@ -29,7 +29,8 @@ pub use oauth::{
     resolve_microsoft_oauth_client_with_dotenv, start_microsoft_loopback_flow,
 };
 
-const GRAPH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const GRAPH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const GRAPH_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_MAX_INLINE_RETRY_WAIT: Duration = Duration::from_secs(2);
 const DEFAULT_RATE_LIMIT_RETRY_MS: u64 = 5_000;
 
@@ -70,7 +71,8 @@ impl GraphHttpClient {
             parsed.port_or_known_default(),
         ));
         let http = reqwest::Client::builder()
-            .timeout(GRAPH_HTTP_TIMEOUT)
+            .connect_timeout(GRAPH_CONNECT_TIMEOUT)
+            .read_timeout(GRAPH_READ_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {

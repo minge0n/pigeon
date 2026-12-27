@@ -2013,3 +2013,570 @@ async fn coordinator_reconfigures_between_mail_only_calendar_only_and_both() {
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;
 }
+
+#[tokio::test]
+async fn gmail_send_does_not_retry_post_500_and_dedups_via_rfc822msgid_on_retry() {
+    use pim_connector::driver::{AccountSyncDriver, RemoteMutation};
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.send-dedup".to_string()));
+    let send_hits = Arc::new(AtomicUsize::new(0));
+    let send_hits_bg = Arc::clone(&send_hits);
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(move |_req: &Request| {
+            send_hits_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(500).set_body_json(json!({
+                "error": { "code": 500, "message": "Internal backend timeout after accept" }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let dedup_query_hits = Arc::new(AtomicUsize::new(0));
+    let dedup_query_hits_bg = Arc::clone(&dedup_query_hits);
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .and(query_param("q", "rfc822msgid:dedup-123@pigeon.test"))
+        .and(query_param("labelIds", "SENT"))
+        .respond_with(move |_req: &Request| {
+            dedup_query_hits_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "messages": [{ "id": "sent-already-99", "threadId": "thr-already-99" }]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let mut driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+
+    let mutation = RemoteMutation::SendMessage {
+        associated_remote_draft_id: None,
+        remote_thread_id: None,
+        rfc_message_id: "<dedup-123@pigeon.test>".to_string(),
+        raw_rfc5322: b"From: alice@example.test\r\nTo: bob@example.test\r\nMessage-ID: <dedup-123@pigeon.test>\r\nSubject: Hi\r\n\r\nBody".to_vec(),
+        smtp_transmitted: false,
+    };
+
+    let first_err = driver
+        .apply_mutation(&mutation)
+        .await
+        .expect_err("first POST 500 must fail immediately without HTTP auto-retry");
+    assert!(first_err.is_transient(), "err={first_err:?}");
+    assert_eq!(
+        send_hits.load(Ordering::SeqCst),
+        1,
+        "non-idempotent POST /messages/send must never auto-retry on 500"
+    );
+    assert_eq!(dedup_query_hits.load(Ordering::SeqCst), 0);
+
+    let receipt = driver
+        .apply_mutation(&mutation)
+        .await
+        .expect("retry finds existing SENT message via rfc822msgid");
+    assert_eq!(receipt.remote_id.as_deref(), Some("sent-already-99"));
+    assert_eq!(receipt.remote_thread_id.as_deref(), Some("thr-already-99"));
+    assert_eq!(
+        send_hits.load(Ordering::SeqCst),
+        1,
+        "retry must not call POST /messages/send a second time when already in SENT"
+    );
+    assert_eq!(dedup_query_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn gmail_format_full_decodes_euc_kr_and_html_meta_charsets() {
+    use pim_connector::driver::AccountSyncDriver;
+    use pim_core::model::{HydrationMode, RemoteMessageRef};
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.kr".to_string()));
+
+    let mut euc_kr_plain = Vec::new();
+    euc_kr_plain.extend_from_slice(&[0xBE, 0xC8, 0xB3, 0xE7]);
+    euc_kr_plain.extend_from_slice(b" Gmail ");
+    euc_kr_plain.extend_from_slice(&[0xC7, 0xD1, 0xB1, 0xDB]);
+
+    let mut html_meta_cp949 = Vec::new();
+    html_meta_cp949.extend_from_slice(b"<html><head><meta charset=\"euc-kr\"></head><body>");
+    html_meta_cp949.extend_from_slice(&[0x94, 0xEE, b' ', 0xC7, 0xD1, 0xB1, 0xDB]);
+    html_meta_cp949.extend_from_slice(b"</body></html>");
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-kr"))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "m-kr",
+            "threadId": "t-kr",
+            "labelIds": ["INBOX"],
+            "payload": {
+                "mimeType": "multipart/alternative",
+                "headers": [
+                    { "name": "From", "value": "sender@example.test" },
+                    { "name": "To", "value": "alice@example.test" },
+                    { "name": "Subject", "value": "Korean Gmail" },
+                    { "name": "Message-ID", "value": "<m-kr@example.test>" }
+                ],
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "text/plain",
+                        "headers": [
+                            { "name": "Content-Type", "value": "text/plain; charset=\"EUC-KR\"" }
+                        ],
+                        "body": { "size": euc_kr_plain.len(), "data": URL_SAFE_NO_PAD.encode(&euc_kr_plain) }
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "text/html",
+                        "headers": [
+                            { "name": "Content-Type", "value": "text/html; charset=iso-8859-1" }
+                        ],
+                        "body": { "size": html_meta_cp949.len(), "data": URL_SAFE_NO_PAD.encode(&html_meta_cp949) }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let mut driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+
+    let payload = driver
+        .hydrate_message(
+            &RemoteMessageRef {
+                remote_id: "m-kr".to_string(),
+                remote_thread_id: None,
+                collection_remote_id: None,
+                imap_uid: None,
+            },
+            HydrationMode::FullRawMime,
+        )
+        .await
+        .expect("hydrate");
+    let parsed = pim_core::mime::parse_mime_message(payload.raw_rfc5322.as_deref().expect("eml"))
+        .expect("parse");
+    assert_eq!(parsed.text_plain.as_deref(), Some("안녕 Gmail 한글"));
+    assert!(
+        parsed
+            .text_html
+            .as_deref()
+            .is_some_and(|h| h.contains("뷁 한글")),
+        "html={:?}",
+        parsed.text_html
+    );
+}
+
+#[tokio::test]
+async fn gmail_history_delta_uses_format_minimal_when_label_ids_omitted() {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.min".to_string()));
+    let minimal_calls = Arc::new(AtomicUsize::new(0));
+    let minimal_calls_bg = Arc::clone(&minimal_calls);
+    let raw_calls = Arc::new(AtomicUsize::new(0));
+    let raw_calls_bg = Arc::clone(&raw_calls);
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "STARRED", "name": "STARRED", "type": "system" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "alice@example.test",
+            "historyId": "3000"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [{ "id": "m-min", "threadId": "t-min" }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-min"))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "m-min",
+            "threadId": "t-min",
+            "labelIds": ["INBOX", "UNREAD"],
+            "payload": {
+                "mimeType": "text/plain",
+                "headers": [
+                    { "name": "From", "value": "a@example.test" },
+                    { "name": "To", "value": "alice@example.test" },
+                    { "name": "Subject", "value": "Minimal test" },
+                    { "name": "Message-ID", "value": "<m-min@example.test>" }
+                ],
+                "body": { "size": 5, "data": URL_SAFE_NO_PAD.encode(b"hello") }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-min"))
+        .and(query_param("format", "minimal"))
+        .respond_with(move |_req: &Request| {
+            minimal_calls_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "m-min",
+                "threadId": "t-min",
+                "labelIds": ["INBOX", "STARRED"]
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-min"))
+        .and(query_param("format", "raw"))
+        .respond_with(move |_req: &Request| {
+            raw_calls_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(500)
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .and(query_param("startHistoryId", "3000"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "history": [{
+                "id": "3005",
+                "labelsAdded": [{
+                    "message": { "id": "m-min", "threadId": "t-min" },
+                    "labelIds": ["STARRED"]
+                }],
+                "labelsRemoved": [{
+                    "message": { "id": "m-min", "threadId": "t-min" },
+                    "labelIds": ["UNREAD"]
+                }]
+            }],
+            "historyId": "3005"
+        })))
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    handle.sync_now().await.expect("delta sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    assert_eq!(minimal_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(raw_calls.load(Ordering::SeqCst), 0);
+
+    let threads = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 10,
+            cursor: None,
+        })
+        .expect("threads");
+    assert_eq!(threads.items.len(), 1);
+    assert_eq!(threads.items[0].unread_count, 0);
+    assert!(threads.items[0].is_starred);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn gmail_initial_sync_paginates_up_to_recent_full_body_count_250() {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.p250".to_string()));
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [{ "id": "INBOX", "name": "INBOX", "type": "system" }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "alice@example.test",
+            "historyId": "7000"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(|req: &Request| {
+            let page_token = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "pageToken")
+                .map(|(_, v)| v.into_owned());
+            let (range, next_token): (std::ops::Range<usize>, Option<&str>) =
+                match page_token.as_deref() {
+                    None => (1..101, Some("p2")),
+                    Some("p2") => (101..201, Some("p3")),
+                    Some("p3") => (201..251, Some("p4")),
+                    Some("p4") => (251..253, None),
+                    _ => (0..0, None),
+                };
+            let messages: Vec<Value> = range
+                .map(|i| json!({ "id": format!("m-{i}"), "threadId": format!("t-{i}") }))
+                .collect();
+            let mut body = json!({ "messages": messages });
+            if let Some(tok) = next_token {
+                body["nextPageToken"] = json!(tok);
+            }
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+
+    let full_count = Arc::new(AtomicUsize::new(0));
+    let full_count_bg = Arc::clone(&full_count);
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(
+            r"^/gmail/v1/users/me/messages/m-\d+$",
+        ))
+        .respond_with(move |req: &Request| {
+            let id = req.url.path().rsplit('/').next().unwrap_or("m-0");
+            let format = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "format")
+                .map(|(_, v)| v.into_owned());
+            if format.as_deref() == Some("full") {
+                full_count_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": id,
+                "threadId": format!("t-{}", id.trim_start_matches("m-")),
+                "labelIds": ["INBOX"],
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [
+                        { "name": "From", "value": "sender@example.test" },
+                        { "name": "To", "value": "alice@example.test" },
+                        { "name": "Subject", "value": format!("Subj {id}") },
+                        { "name": "Message-ID", "value": format!("<{id}@example.test>") }
+                    ],
+                    "body": { "size": 2, "data": URL_SAFE_NO_PAD.encode(b"ok") }
+                }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(256);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config())
+            .with_recent_full_body_count(250),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig {
+            backfill_pause: Duration::from_secs(60),
+            ..fast_coordinator_config()
+        },
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    assert_eq!(
+        full_count.load(Ordering::SeqCst),
+        250,
+        "initial sync must paginate and hydrate all 250 recent_full_body_count messages"
+    );
+    assert_eq!(
+        store
+            .get_account(account.id)
+            .unwrap()
+            .unwrap()
+            .mail_sync_cursor,
+        SyncCursor::Gmail {
+            history_id: Some("7000".to_string()),
+            backfill_page_token: Some("p4".to_string()),
+        }
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn gmail_fetch_attachment_refreshes_stale_attachment_id_on_404() {
+    use pim_connector::driver::{AccountSyncDriver, RemoteAttachmentRef};
+    use pim_core::model::{HydrationMode, RemoteMessageRef};
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.att".to_string()));
+    let pdf_bytes = b"%PDF-1.7 refreshed attachment bytes".to_vec();
+    let full_calls = Arc::new(AtomicUsize::new(0));
+    let full_calls_bg = Arc::clone(&full_calls);
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-att"))
+        .and(query_param("format", "full"))
+        .respond_with(move |_req: &Request| {
+            let n = full_calls_bg.fetch_add(1, Ordering::SeqCst);
+            let att_id = if n == 0 {
+                "ANGjdJ-stale-v1"
+            } else {
+                "ANGjdJ-fresh-v2"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "m-att",
+                "threadId": "t-att",
+                "labelIds": ["INBOX"],
+                "payload": {
+                    "mimeType": "multipart/mixed",
+                    "headers": [
+                        { "name": "From", "value": "a@example.test" },
+                        { "name": "To", "value": "alice@example.test" },
+                        { "name": "Subject", "value": "Volatile Att" },
+                        { "name": "Message-ID", "value": "<m-att@example.test>" }
+                    ],
+                    "parts": [
+                        {
+                            "partId": "0",
+                            "mimeType": "text/plain",
+                            "body": { "size": 4, "data": URL_SAFE_NO_PAD.encode(b"body") }
+                        },
+                        {
+                            "partId": "1",
+                            "mimeType": "application/pdf",
+                            "filename": "invoice.pdf",
+                            "body": { "size": 35, "attachmentId": att_id }
+                        }
+                    ]
+                }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/gmail/v1/users/me/messages/m-att/attachments/ANGjdJ-stale-v1",
+        ))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": { "code": 404, "message": "Attachment not found" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/gmail/v1/users/me/messages/m-att/attachments/ANGjdJ-fresh-v2",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "size": pdf_bytes.len(),
+            "data": URL_SAFE_NO_PAD.encode(&pdf_bytes)
+        })))
+        .mount(&server)
+        .await;
+
+    let mut driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+
+    let payload = driver
+        .hydrate_message(
+            &RemoteMessageRef {
+                remote_id: "m-att".to_string(),
+                remote_thread_id: None,
+                collection_remote_id: None,
+                imap_uid: None,
+            },
+            HydrationMode::FullRawMime,
+        )
+        .await
+        .expect("initial hydrate");
+    assert_eq!(payload.deferred_attachments.len(), 1);
+    let stale_meta = &payload.deferred_attachments[0];
+
+    let fetched = driver
+        .fetch_attachment(
+            &RemoteMessageRef {
+                remote_id: "m-att".to_string(),
+                remote_thread_id: None,
+                collection_remote_id: None,
+                imap_uid: None,
+            },
+            &RemoteAttachmentRef {
+                part_id: stale_meta.remote_part_id.clone(),
+                filename: stale_meta.filename.clone(),
+            },
+        )
+        .await
+        .expect("fetch attachment refreshes stale token on 404");
+
+    assert_eq!(fetched.bytes, pdf_bytes);
+    assert!(fetched.remote_attachment_id.contains("ANGjdJ-fresh-v2"));
+    assert_eq!(full_calls.load(Ordering::SeqCst), 2);
+}

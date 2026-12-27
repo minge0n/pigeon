@@ -16,7 +16,8 @@ use zeroize::Zeroizing;
 use crate::driver::ConnectorError;
 use crate::google_cal_oauth::BearerTokenProvider;
 
-const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const DEFAULT_MAX_RETRIES: usize = 3;
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_SLEEP: Duration = Duration::from_secs(30);
@@ -31,7 +32,7 @@ pub struct GoogleHttpConfig {
 impl Default for GoogleHttpConfig {
     fn default() -> Self {
         Self {
-            timeout: DEFAULT_HTTP_TIMEOUT,
+            timeout: DEFAULT_READ_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         }
@@ -136,8 +137,10 @@ impl GoogleHttpClient {
         token_source: Arc<dyn BearerTokenProvider>,
         config: GoogleHttpConfig,
     ) -> Result<Self, ConnectorError> {
+        let connect_timeout = config.timeout.min(DEFAULT_CONNECT_TIMEOUT);
         let http = reqwest::Client::builder()
-            .timeout(config.timeout)
+            .connect_timeout(connect_timeout)
+            .read_timeout(config.timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
@@ -228,6 +231,11 @@ impl GoogleHttpClient {
             parsed.to_string()
         };
 
+        let is_idempotent = matches!(
+            method,
+            Method::GET | Method::HEAD | Method::PUT | Method::DELETE
+        );
+
         loop {
             let token = self.current_token().await?;
             let mut req = self.http.request(method.clone(), &request_url);
@@ -251,7 +259,7 @@ impl GoogleHttpClient {
             let response = match req.send().await {
                 Ok(resp) => resp,
                 Err(err) => {
-                    if attempt < self.config.max_retries {
+                    if is_idempotent && attempt < self.config.max_retries {
                         attempt += 1;
                         tokio::time::sleep(self.backoff_delay(attempt, None)).await;
                         continue;
@@ -267,7 +275,7 @@ impl GoogleHttpClient {
             let bytes = match response.bytes().await {
                 Ok(b) => b.to_vec(),
                 Err(err) => {
-                    if attempt < self.config.max_retries {
+                    if is_idempotent && attempt < self.config.max_retries {
                         attempt += 1;
                         tokio::time::sleep(self.backoff_delay(attempt, None)).await;
                         continue;
@@ -307,7 +315,8 @@ impl GoogleHttpClient {
 
             if is_rate_limited || status.is_server_error() {
                 let retry_after = parse_retry_after(&headers);
-                if attempt < self.config.max_retries {
+                let can_retry = is_rate_limited || is_idempotent;
+                if can_retry && attempt < self.config.max_retries {
                     attempt += 1;
                     tokio::time::sleep(self.backoff_delay(attempt, retry_after)).await;
                     continue;

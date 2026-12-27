@@ -6,12 +6,12 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::DateTime;
-use pim_core::mime::parse_mime_message;
+use pim_core::mime::{decode_text_bytes, extract_charset_from_content_type, parse_mime_message};
 use pim_core::model::{
     AccountIdentity, BackfillOutcome, BackfillRequest, CollectionKind,
     DEFAULT_RECENT_FULL_BODY_COUNT, DeferredAttachmentMeta, FolderPath, HydratedPayload,
-    HydrationMode, MutationReceipt, ProviderCapabilities, RemoteCollection, RemoteMessageRef,
-    SyncCursor, SyncDeltaItem, SyncProgress, SystemRole,
+    HydrationMode, MutationId, MutationReceipt, ProviderCapabilities, RemoteCollection,
+    RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress, SystemRole, normalize_filename_nfc,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::{
-    AccountSyncDriver, ConnectorError, PullOutcome, PullScope, RealtimeWakeReason,
+    AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
     RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
     build_rfc5322_header_bytes, synthesize_body_only_rfc5322,
 };
@@ -365,6 +365,18 @@ impl GmailApiClient {
         resp.json().map_err(GoogleApiError::Connector)
     }
 
+    pub async fn get_message_minimal(&self, id: &str) -> Result<GmailMessageStub, GoogleApiError> {
+        let encoded = percent_encode_segment(id);
+        let resp = self
+            .http
+            .get(
+                &self.url(&format!("/messages/{encoded}")),
+                &[("format", "minimal".to_string())],
+            )
+            .await?;
+        resp.json().map_err(GoogleApiError::Connector)
+    }
+
     pub async fn get_message_raw(&self, id: &str) -> Result<GmailRawMessage, GoogleApiError> {
         let encoded = percent_encode_segment(id);
         let resp = self
@@ -651,6 +663,7 @@ pub struct GmailApiDriver {
     recent_full_body_count: usize,
     known_collection_ids: HashSet<String>,
     idle_watcher: Option<ImapIdleWatcher>,
+    attempted_send_message_ids: HashSet<String>,
 }
 
 impl GmailApiDriver {
@@ -679,6 +692,7 @@ impl GmailApiDriver {
             recent_full_body_count,
             known_collection_ids: default_system_collection_ids(),
             idle_watcher,
+            attempted_send_message_ids: HashSet::new(),
         })
     }
 
@@ -794,7 +808,8 @@ impl GmailApiDriver {
             })
             .unwrap_or_default();
         if let Some(root) = &msg.payload {
-            walk_gmail_parts(&msg.id, root, &mut extracted);
+            let body_charset_hint = find_gmail_body_charset_hint(root);
+            walk_gmail_parts(&msg.id, root, body_charset_hint.as_deref(), &mut extracted);
         }
         let body_only_eml = synthesize_body_only_rfc5322(
             &top_headers,
@@ -898,13 +913,52 @@ impl GmailApiDriver {
             .get_profile()
             .await
             .map_err(GoogleApiError::into_connector_error)?;
-        let list = self
-            .client
-            .list_messages(None, &[], self.initial_sync_page_size, None, false)
-            .await
-            .map_err(GoogleApiError::into_connector_error)?;
+        let page_size = self.initial_sync_page_size.clamp(1, 500);
+        let mut ids: Vec<String> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut page_token: Option<String> = None;
+        let next_backfill_token: Option<String>;
 
-        let ids: Vec<String> = list.messages.into_iter().map(|m| m.id).collect();
+        if self.recent_full_body_count <= page_size as usize {
+            let list = self
+                .client
+                .list_messages(None, &[], page_size, None, false)
+                .await
+                .map_err(GoogleApiError::into_connector_error)?;
+            for stub in list.messages {
+                if seen_ids.insert(stub.id.clone()) {
+                    ids.push(stub.id);
+                }
+            }
+            next_backfill_token = list.next_page_token.filter(|t| !t.is_empty());
+        } else {
+            let target_count = self.recent_full_body_count;
+            loop {
+                let remaining = target_count.saturating_sub(ids.len());
+                if remaining == 0 {
+                    next_backfill_token = page_token;
+                    break;
+                }
+                let req_limit = u32::try_from(remaining).unwrap_or(500).clamp(1, 500);
+                let list = self
+                    .client
+                    .list_messages(None, &[], req_limit, page_token.as_deref(), false)
+                    .await
+                    .map_err(GoogleApiError::into_connector_error)?;
+                let returned = list.messages.len();
+                for stub in list.messages {
+                    if seen_ids.insert(stub.id.clone()) {
+                        ids.push(stub.id);
+                    }
+                }
+                page_token = list.next_page_token.filter(|t| !t.is_empty());
+                if page_token.is_none() || returned == 0 || ids.len() >= target_count {
+                    next_backfill_token = page_token;
+                    break;
+                }
+            }
+        }
+
         let total = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         context
             .report_progress(SyncProgress {
@@ -956,7 +1010,7 @@ impl GmailApiDriver {
         Ok(PullOutcome {
             cursor: SyncCursor::Gmail {
                 history_id: (!profile.history_id.is_empty()).then_some(profile.history_id),
-                backfill_page_token: list.next_page_token,
+                backfill_page_token: next_backfill_token,
             },
             is_complete: true,
         })
@@ -1119,17 +1173,17 @@ impl GmailApiDriver {
                     delta.added.contains("UNREAD") || delta.removed.contains("UNREAD");
                 let starred_changed =
                     delta.added.contains("STARRED") || delta.removed.contains("STARRED");
-                if unread_changed || starred_changed {
-                    // Fetch current raw metadata to get authoritative combined flag state.
-                    if let Ok(raw) = self.client.get_message_raw(&remote_id).await {
-                        let is_unread = raw.label_ids.iter().any(|l| l == "UNREAD");
-                        let is_starred = raw.label_ids.iter().any(|l| l == "STARRED");
-                        delta_items.push(SyncDeltaItem::MessageFlagsChanged {
-                            remote_id,
-                            is_unread,
-                            is_starred,
-                        });
-                    }
+                if (unread_changed || starred_changed)
+                    && let Ok(minimal) = self.client.get_message_minimal(&remote_id).await
+                {
+                    let labels = minimal.label_ids.unwrap_or_default();
+                    let is_unread = labels.iter().any(|l| l == "UNREAD");
+                    let is_starred = labels.iter().any(|l| l == "STARRED");
+                    delta_items.push(SyncDeltaItem::MessageFlagsChanged {
+                        remote_id,
+                        is_unread,
+                        is_starred,
+                    });
                 }
             }
         }
@@ -1373,17 +1427,67 @@ impl AccountSyncDriver for GmailApiDriver {
         target: &RemoteMessageRef,
         attachment: &RemoteAttachmentRef,
     ) -> Result<RemoteAttachmentPayload, ConnectorError> {
-        if let Some((msg_id, att_id)) = parse_gmail_attachment_locator(&attachment.part_id) {
-            let bytes = self
+        if let Some(locator) = parse_gmail_attachment_locator(&attachment.part_id) {
+            match self
                 .client
-                .get_attachment(msg_id, att_id)
+                .get_attachment(locator.msg_id, locator.att_id)
                 .await
-                .map_err(GoogleApiError::into_connector_error)?;
-            return Ok(RemoteAttachmentPayload {
-                remote_message_id: msg_id.to_string(),
-                remote_attachment_id: attachment.part_id.clone(),
-                bytes,
-            });
+            {
+                Ok(bytes) => {
+                    return Ok(RemoteAttachmentPayload {
+                        remote_message_id: locator.msg_id.to_string(),
+                        remote_attachment_id: attachment.part_id.clone(),
+                        bytes,
+                    });
+                }
+                Err(err) if matches!(err.status(), Some(400 | 404)) => {
+                    let full = self
+                        .client
+                        .get_message_full(locator.msg_id)
+                        .await
+                        .map_err(GoogleApiError::into_connector_error)?;
+                    let mut parts = Vec::new();
+                    if let Some(root) = &full.payload {
+                        collect_gmail_attachment_parts(root, &mut parts);
+                    }
+                    let matched =
+                        match_refreshed_gmail_attachment(&parts, &locator, &attachment.filename)
+                            .ok_or_else(|| err.into_connector_error())?;
+                    if let Some(fresh_att_id) = matched.attachment_id {
+                        let bytes = self
+                            .client
+                            .get_attachment(locator.msg_id, fresh_att_id)
+                            .await
+                            .map_err(GoogleApiError::into_connector_error)?;
+                        return Ok(RemoteAttachmentPayload {
+                            remote_message_id: locator.msg_id.to_string(),
+                            remote_attachment_id: format_gmail_attachment_locator(
+                                locator.msg_id,
+                                fresh_att_id,
+                                matched.mime_part_id,
+                                matched.ordinal,
+                                matched.byte_size,
+                                &matched.mime_type,
+                                matched.content_id.as_deref(),
+                            ),
+                            bytes,
+                        });
+                    }
+                    if let Some(inline_data) = matched.inline_data {
+                        let bytes = decode_gmail_base64url(inline_data)?;
+                        return Ok(RemoteAttachmentPayload {
+                            remote_message_id: locator.msg_id.to_string(),
+                            remote_attachment_id: attachment.part_id.clone(),
+                            bytes,
+                        });
+                    }
+                    return Err(ConnectorError::Refused(format!(
+                        "attachment {} no longer has downloadable payload in message {}",
+                        attachment.filename, locator.msg_id
+                    )));
+                }
+                Err(err) => return Err(err.into_connector_error()),
+            }
         }
 
         let raw = self
@@ -1455,6 +1559,50 @@ impl AccountSyncDriver for GmailApiDriver {
     async fn apply_mutation(
         &mut self,
         mutation: &RemoteMutation,
+    ) -> Result<MutationReceipt, ConnectorError> {
+        self.apply_mutation_inner(None, mutation, None).await
+    }
+
+    async fn apply_mutation_for_store(
+        &mut self,
+        mutation_id: MutationId,
+        mutation: &RemoteMutation,
+        store: &dyn MailStorePort,
+    ) -> Result<MutationReceipt, ConnectorError> {
+        self.apply_mutation_inner(Some(mutation_id), mutation, Some(store))
+            .await
+    }
+
+    async fn wait_for_realtime_wake(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<RealtimeWakeReason, ConnectorError> {
+        match &mut self.idle_watcher {
+            Some(watcher) => watcher.wait_for_wake(cancel).await,
+            None => {
+                cancel.cancelled().await;
+                Ok(RealtimeWakeReason::Cancelled)
+            }
+        }
+    }
+
+    fn is_opportunistic_push(&self) -> bool {
+        self.idle_watcher.is_some()
+    }
+
+    fn attach_push_mode_sink(&mut self, sink: Arc<AtomicU8>) {
+        if let Some(watcher) = &mut self.idle_watcher {
+            watcher.attach_push_mode_sink(sink);
+        }
+    }
+}
+
+impl GmailApiDriver {
+    async fn apply_mutation_inner(
+        &mut self,
+        mutation_id: Option<MutationId>,
+        mutation: &RemoteMutation,
+        store: Option<&dyn MailStorePort>,
     ) -> Result<MutationReceipt, ConnectorError> {
         match mutation {
             RemoteMutation::SetThreadsDone {
@@ -1699,14 +1847,68 @@ impl AccountSyncDriver for GmailApiDriver {
             RemoteMutation::SendMessage {
                 associated_remote_draft_id,
                 remote_thread_id,
+                rfc_message_id,
                 raw_rfc5322,
-                ..
+                smtp_transmitted,
             } => {
-                let (sent_id, sent_thread_id) = self
+                let bare_msg_id = resolve_outbound_rfc_message_id(rfc_message_id, raw_rfc5322);
+                let previously_attempted = *smtp_transmitted
+                    || bare_msg_id
+                        .as_deref()
+                        .is_some_and(|id| self.attempted_send_message_ids.contains(id));
+
+                if previously_attempted
+                    && let Some(msg_id) = bare_msg_id.as_deref()
+                    && let Ok(list) = self
+                        .client
+                        .list_messages(
+                            Some(&format!("rfc822msgid:{msg_id}")),
+                            &["SENT"],
+                            5,
+                            None,
+                            false,
+                        )
+                        .await
+                    && let Some(existing) = list.messages.into_iter().next()
+                {
+                    self.attempted_send_message_ids.remove(msg_id);
+                    if let Some(draft_id) = associated_remote_draft_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = self.client.delete_draft(draft_id).await;
+                    }
+                    return Ok(MutationReceipt {
+                        remote_id: Some(existing.id),
+                        remote_thread_id: existing.thread_id,
+                        ..MutationReceipt::default()
+                    });
+                }
+
+                if let Some(msg_id) = &bare_msg_id {
+                    self.attempted_send_message_ids.insert(msg_id.clone());
+                }
+
+                let send_result = self
                     .client
                     .send_message(raw_rfc5322, remote_thread_id.as_deref())
-                    .await
-                    .map_err(GoogleApiError::into_connector_error)?;
+                    .await;
+                let (sent_id, sent_thread_id) = match send_result {
+                    Ok(sent) => sent,
+                    Err(err) => {
+                        let connector_err = err.into_connector_error();
+                        if matches!(connector_err, ConnectorError::Transient(_))
+                            && let (Some(mid), Some(store)) = (mutation_id, store)
+                        {
+                            let _ = store.mark_send_smtp_transmitted(mid).await;
+                        }
+                        return Err(connector_err);
+                    }
+                };
+
+                if let Some(msg_id) = bare_msg_id.as_deref() {
+                    self.attempted_send_message_ids.remove(msg_id);
+                }
                 if let Some(draft_id) = associated_remote_draft_id
                     .as_deref()
                     .filter(|s| !s.is_empty())
@@ -1721,29 +1923,6 @@ impl AccountSyncDriver for GmailApiDriver {
             }
         }
     }
-
-    async fn wait_for_realtime_wake(
-        &mut self,
-        cancel: CancellationToken,
-    ) -> Result<RealtimeWakeReason, ConnectorError> {
-        match &mut self.idle_watcher {
-            Some(watcher) => watcher.wait_for_wake(cancel).await,
-            None => {
-                cancel.cancelled().await;
-                Ok(RealtimeWakeReason::Cancelled)
-            }
-        }
-    }
-
-    fn is_opportunistic_push(&self) -> bool {
-        self.idle_watcher.is_some()
-    }
-
-    fn attach_push_mode_sink(&mut self, sink: Arc<AtomicU8>) {
-        if let Some(watcher) = &mut self.idle_watcher {
-            watcher.attach_push_mode_sink(sink);
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1754,13 +1933,231 @@ struct ExtractedGmailParts {
     deferred_attachments: Vec<DeferredAttachmentMeta>,
 }
 
-fn parse_gmail_attachment_locator(part_id: &str) -> Option<(&str, &str)> {
+struct GmailAttachmentLocator<'a> {
+    msg_id: &'a str,
+    att_id: &'a str,
+    mime_part_id: Option<&'a str>,
+    ordinal: Option<usize>,
+    byte_size: Option<u64>,
+    mime_type: Option<&'a str>,
+    content_id: Option<&'a str>,
+}
+
+struct GmailAttachmentPart<'a> {
+    mime_part_id: &'a str,
+    ordinal: usize,
+    attachment_id: Option<&'a str>,
+    inline_data: Option<&'a str>,
+    filename: String,
+    mime_type: String,
+    byte_size: u64,
+    content_id: Option<String>,
+}
+
+fn format_gmail_attachment_locator(
+    msg_id: &str,
+    att_id: &str,
+    mime_part_id: &str,
+    ordinal: usize,
+    byte_size: u64,
+    mime_type: &str,
+    content_id: Option<&str>,
+) -> String {
+    let cid = content_id.unwrap_or("");
+    format!("gmail:{msg_id}:{att_id}#{mime_part_id}|{ordinal}|{byte_size}|{mime_type}|{cid}")
+}
+
+fn parse_gmail_attachment_locator(part_id: &str) -> Option<GmailAttachmentLocator<'_>> {
     let rest = part_id.strip_prefix("gmail:")?;
-    let (msg_id, att_id) = rest.split_once(':')?;
+    let (core, meta) = match rest.split_once('#') {
+        Some((core, meta)) => (core, Some(meta)),
+        None => (rest, None),
+    };
+    let (msg_id, att_id) = core.split_once(':')?;
     if msg_id.is_empty() || att_id.is_empty() {
         return None;
     }
-    Some((msg_id, att_id))
+    let (mime_part_id, ordinal, byte_size, mime_type, content_id) = if let Some(meta) = meta {
+        let mut fields = meta.splitn(5, '|');
+        let mp = fields.next().filter(|s| !s.is_empty());
+        let ord = fields.next().and_then(|s| s.parse::<usize>().ok());
+        let size = fields.next().and_then(|s| s.parse::<u64>().ok());
+        let mt = fields.next().filter(|s| !s.is_empty());
+        let cid = fields.next().filter(|s| !s.is_empty());
+        (mp, ord, size, mt, cid)
+    } else {
+        (None, None, None, None, None)
+    };
+    Some(GmailAttachmentLocator {
+        msg_id,
+        att_id,
+        mime_part_id,
+        ordinal,
+        byte_size,
+        mime_type,
+        content_id,
+    })
+}
+
+fn collect_gmail_attachment_parts<'a>(
+    part: &'a GmailMessagePart,
+    out: &mut Vec<GmailAttachmentPart<'a>>,
+) {
+    if !part.parts.is_empty() {
+        for child in &part.parts {
+            collect_gmail_attachment_parts(child, out);
+        }
+        return;
+    }
+
+    let mime_lower = part.mime_type.trim().to_ascii_lowercase();
+    let content_id = gmail_part_header(part, "Content-ID")
+        .map(|v| v.trim().trim_matches(|c| c == '<' || c == '>').to_string())
+        .filter(|v| !v.is_empty());
+    let is_calendar = mime_lower == "text/calendar" || mime_lower == "application/ics";
+    let attachment_id = part
+        .body
+        .as_ref()
+        .and_then(|b| b.attachment_id.as_deref())
+        .filter(|id| !id.is_empty());
+    let inline_data = part
+        .body
+        .as_ref()
+        .and_then(|b| b.data.as_deref())
+        .filter(|d| !d.is_empty());
+
+    let disposition = gmail_part_header(part, "Content-Disposition")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_attachment_like = attachment_id.is_some()
+        || disposition.starts_with("attachment")
+        || !part.filename.trim().is_empty()
+        || content_id.is_some();
+    if !is_attachment_like {
+        return;
+    }
+
+    let filename = if !part.filename.trim().is_empty() {
+        normalize_filename_nfc(part.filename.trim())
+    } else if is_calendar {
+        "invite.ics".to_string()
+    } else {
+        format!("attachment-{}", part.part_id)
+    };
+    let mime_type = if part.mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        part.mime_type.trim().to_string()
+    };
+    let byte_size = part.body.as_ref().map_or(0, |b| b.size);
+    let ordinal = out.len();
+    out.push(GmailAttachmentPart {
+        mime_part_id: part.part_id.as_str(),
+        ordinal,
+        attachment_id,
+        inline_data,
+        filename,
+        mime_type,
+        byte_size,
+        content_id,
+    });
+}
+
+fn match_refreshed_gmail_attachment<'a>(
+    parts: &'a [GmailAttachmentPart<'a>],
+    locator: &GmailAttachmentLocator<'_>,
+    requested_filename: &str,
+) -> Option<&'a GmailAttachmentPart<'a>> {
+    if let Some(cid) = locator.content_id
+        && let Some(found) = parts.iter().find(|p| {
+            p.content_id
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(cid))
+        })
+    {
+        return Some(found);
+    }
+
+    if let Some(mp) = locator.mime_part_id
+        && let Some(found) = parts.iter().find(|p| p.mime_part_id == mp)
+    {
+        return Some(found);
+    }
+
+    let wanted_name = normalize_filename_nfc(requested_filename.trim());
+    if !wanted_name.is_empty() {
+        if let (Some(size), Some(mt)) = (locator.byte_size, locator.mime_type)
+            && let Some(found) = parts.iter().find(|p| {
+                p.filename == wanted_name
+                    && p.byte_size == size
+                    && p.mime_type.eq_ignore_ascii_case(mt)
+            })
+        {
+            return Some(found);
+        }
+        if let Some(found) = parts.iter().find(|p| p.filename == wanted_name) {
+            return Some(found);
+        }
+        if let Some(found) = parts
+            .iter()
+            .find(|p| p.filename.eq_ignore_ascii_case(&wanted_name))
+        {
+            return Some(found);
+        }
+    }
+
+    if let Some(ord) = locator.ordinal
+        && let Some(found) = parts.get(ord)
+    {
+        return Some(found);
+    }
+
+    if parts.len() == 1 {
+        return parts.first();
+    }
+
+    None
+}
+
+fn resolve_outbound_rfc_message_id(rfc_message_id: &str, raw_rfc5322: &[u8]) -> Option<String> {
+    let direct = rfc_message_id
+        .trim()
+        .trim_matches(|c| c == '<' || c == '>')
+        .trim();
+    if !direct.is_empty() {
+        return Some(direct.to_string());
+    }
+    parse_mime_message(raw_rfc5322)
+        .ok()
+        .and_then(|parsed| parsed.rfc_message_id)
+        .map(|id| {
+            id.trim()
+                .trim_matches(|c| c == '<' || c == '>')
+                .trim()
+                .to_string()
+        })
+        .filter(|id| !id.is_empty())
+}
+
+fn is_ascii_or_utf8_charset(label: &str) -> bool {
+    let trimmed = label.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "ansi_x3.4-1968"
+    )
+}
+
+fn find_gmail_body_charset_hint(part: &GmailMessagePart) -> Option<String> {
+    if !part.parts.is_empty() {
+        return part.parts.iter().find_map(find_gmail_body_charset_hint);
+    }
+    let mime_lower = part.mime_type.trim().to_ascii_lowercase();
+    if mime_lower.starts_with("text/") {
+        return gmail_part_header(part, "Content-Type")
+            .and_then(extract_charset_from_content_type)
+            .filter(|cs| !is_ascii_or_utf8_charset(cs));
+    }
+    None
 }
 
 fn gmail_part_header<'a>(part: &'a GmailMessagePart, name: &str) -> Option<&'a str> {
@@ -1770,10 +2167,15 @@ fn gmail_part_header<'a>(part: &'a GmailMessagePart, name: &str) -> Option<&'a s
         .map(|h| h.value.as_str())
 }
 
-fn walk_gmail_parts(msg_id: &str, part: &GmailMessagePart, out: &mut ExtractedGmailParts) {
+fn walk_gmail_parts(
+    msg_id: &str,
+    part: &GmailMessagePart,
+    body_charset_hint: Option<&str>,
+    out: &mut ExtractedGmailParts,
+) {
     if !part.parts.is_empty() {
         for child in &part.parts {
-            walk_gmail_parts(msg_id, child, out);
+            walk_gmail_parts(msg_id, child, body_charset_hint, out);
         }
         return;
     }
@@ -1796,21 +2198,31 @@ fn walk_gmail_parts(msg_id: &str, part: &GmailMessagePart, out: &mut ExtractedGm
 
     if let Some(att_id) = attachment_id {
         let filename = if !part.filename.trim().is_empty() {
-            part.filename.trim().to_string()
+            normalize_filename_nfc(part.filename.trim())
         } else if is_calendar {
             "invite.ics".to_string()
         } else {
             format!("attachment-{}", part.part_id)
         };
+        let mime_type = if part.mime_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            part.mime_type.trim().to_string()
+        };
         let byte_size = part.body.as_ref().map_or(0, |b| b.size);
+        let ordinal = out.deferred_attachments.len();
         out.deferred_attachments.push(DeferredAttachmentMeta {
-            remote_part_id: format!("gmail:{msg_id}:{att_id}"),
+            remote_part_id: format_gmail_attachment_locator(
+                msg_id,
+                att_id,
+                &part.part_id,
+                ordinal,
+                byte_size,
+                &mime_type,
+                content_id.as_deref(),
+            ),
             filename,
-            mime_type: if part.mime_type.trim().is_empty() {
-                "application/octet-stream".to_string()
-            } else {
-                part.mime_type.trim().to_string()
-            },
+            mime_type,
             byte_size,
             content_id,
             is_inline,
@@ -1819,6 +2231,8 @@ fn walk_gmail_parts(msg_id: &str, part: &GmailMessagePart, out: &mut ExtractedGm
         return;
     }
 
+    let declared_charset =
+        gmail_part_header(part, "Content-Type").and_then(extract_charset_from_content_type);
     let inline_bytes = part
         .body
         .as_ref()
@@ -1828,8 +2242,12 @@ fn walk_gmail_parts(msg_id: &str, part: &GmailMessagePart, out: &mut ExtractedGm
 
     if is_calendar {
         if let Some(bytes) = inline_bytes {
-            out.calendar_ics
-                .push(String::from_utf8_lossy(&bytes).into_owned());
+            out.calendar_ics.push(decode_text_bytes(
+                &bytes,
+                declared_charset.as_deref(),
+                false,
+                body_charset_hint,
+            ));
         }
         return;
     }
@@ -1837,7 +2255,12 @@ fn walk_gmail_parts(msg_id: &str, part: &GmailMessagePart, out: &mut ExtractedGm
     if !is_attachment_disp && part.filename.trim().is_empty() {
         if mime_lower == "text/plain" && out.text_plain.is_none() {
             if let Some(bytes) = inline_bytes {
-                out.text_plain = Some(String::from_utf8_lossy(&bytes).into_owned());
+                out.text_plain = Some(decode_text_bytes(
+                    &bytes,
+                    declared_charset.as_deref(),
+                    false,
+                    body_charset_hint,
+                ));
             }
             return;
         }
@@ -1845,7 +2268,12 @@ fn walk_gmail_parts(msg_id: &str, part: &GmailMessagePart, out: &mut ExtractedGm
             && out.text_html.is_none()
             && let Some(bytes) = inline_bytes
         {
-            out.text_html = Some(String::from_utf8_lossy(&bytes).into_owned());
+            out.text_html = Some(decode_text_bytes(
+                &bytes,
+                declared_charset.as_deref(),
+                true,
+                body_charset_hint,
+            ));
         }
     }
 }

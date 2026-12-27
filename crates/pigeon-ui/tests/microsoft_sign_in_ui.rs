@@ -643,9 +643,9 @@ fn an_expired_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestAppConte
     wait_until(cx, "the new sign-in", || {
         app.refresh_token(&account) == "refresh-2"
     });
+    wait_to_see(settings, "account-card-0", cx);
     let states = app.backend.sync_states();
     assert_eq!(states.get(&account.id), Some(&SyncState::Idle));
-    wait_to_see(settings, "account-card-0", cx);
     assert!(!shows(settings, "account-problem-0", cx));
 }
 

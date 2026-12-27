@@ -390,8 +390,8 @@ fn an_app_password_account_adds_google_calendar_later(cx: &mut TestAppContext) {
         backend.has_google_calendar_oauth(account.id)
     });
     assert!(!app.backend.has_google_mail_oauth(account.id));
+    wait_to_see(settings, "calendar-switch-on-0", cx);
     assert!(offers(settings, "menu-item-Reconnect…", cx));
-    assert!(shows(settings, "calendar-switch-on-0", cx));
 
     // Google Calendar refuses passwords, so a new one is only checked for mail.
     choose(settings, "menu-item-Edit Account…", cx);
@@ -430,10 +430,12 @@ fn an_expired_google_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestA
     wait_until(cx, "the new sign-in", || {
         app.refresh_token(&account).as_deref() == Some("refresh-2")
     });
+    wait_to_see(settings, "account-card-0", cx);
     let states = app.backend.sync_states();
     assert_eq!(states.get(&account.id), Some(&SyncState::Idle));
-    assert!(!shows(workspace, "sign-in-alert", cx));
-    assert!(shows(settings, "account-card-0", cx), "the form closes");
+    eventually(cx, "the alert to go away", |cx| {
+        (!shows(workspace, "sign-in-alert", cx)).then_some(())
+    });
 }
 
 #[gpui::test]

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+PIGEON_QA_BACKGROUND=1 "$REPO_ROOT/scripts/check.sh"
+
+if command -v shellcheck >/dev/null 2>&1; then
+    echo "==> shellcheck"
+    shellcheck scripts/*.sh .githooks/*
+elif command -v uvx >/dev/null 2>&1; then
+    echo "==> shellcheck (via uvx)"
+    uvx --from shellcheck-py shellcheck scripts/*.sh .githooks/*
+else
+    echo "==> shellcheck and uvx not found; skipping shellcheck"
+fi
+
+if command -v actionlint >/dev/null 2>&1; then
+    echo "==> actionlint"
+    actionlint .github/workflows/*.yml
+elif command -v uvx >/dev/null 2>&1; then
+    echo "==> actionlint (via uvx)"
+    uvx --from actionlint-py actionlint .github/workflows/*.yml
+else
+    echo "==> actionlint and uvx not found; skipping actionlint"
+fi

@@ -17,7 +17,7 @@ Runs Pigeon workspace verification gates.
   --pre-commit  Fast gate: rustfmt, storybook check, clippy -D warnings,
                 Noon house-rules lint tests, commit message lint, and
                 spec-graph validation.
-  (default)     Full gate: all --pre-commit checks plus `cargo test --workspace`.
+  (default)     Full gate: all --pre-commit checks plus `cargo test --workspace --locked`.
 EOF
             exit 0
             ;;
@@ -33,6 +33,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
+if [[ -d "$REPO_ROOT/.githooks" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    CURRENT_HOOKS_PATH="$(git config --get core.hooksPath 2>/dev/null || true)"
+    if [[ -z "$CURRENT_HOOKS_PATH" ]]; then
+        git config core.hooksPath .githooks
+        echo "==> Configured git core.hooksPath=.githooks"
+    fi
+fi
+
 run_step() {
     local label="$1"
     shift
@@ -41,10 +49,10 @@ run_step() {
 }
 
 run_step "rustfmt" cargo fmt --all -- --check
-run_step "noon storybook check" cargo check --example storybook -p noon
-run_step "workspace clippy" cargo clippy --workspace --all-targets -- -D warnings
-run_step "noon house-rules lint" cargo test -p noon --test house_rules_lint
-run_step "pigeon-ui noon house-rules gate" cargo test -p pigeon-ui --test noon_house_rules_gate
+run_step "noon storybook check" cargo check --example storybook -p noon --locked
+run_step "workspace clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
+run_step "noon house-rules lint" cargo test -p noon --test house_rules_lint --locked
+run_step "pigeon-ui noon house-rules gate" cargo test -p pigeon-ui --test noon_house_rules_gate --locked
 run_step "commit message lint" "$SCRIPT_DIR/check-commit-msg.sh" --since-baseline
 
 SPEC_GRAPH_BIN=""
@@ -62,7 +70,7 @@ elif [[ -d ".spec-graph" ]]; then
 fi
 
 if [[ "$MODE" == "full" ]]; then
-    run_step "workspace tests" cargo test --workspace
+    run_step "workspace tests" cargo test --workspace --locked
 fi
 
 echo "All checks passed ($MODE)."

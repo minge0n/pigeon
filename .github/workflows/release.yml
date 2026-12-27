@@ -66,6 +66,7 @@ jobs:
           shared-key: "check-macos"
           cache-all-crates: false
           cache-workspace-crates: false
+          cache-on-failure: true
 
       - name: Check
         run: ./scripts/check.sh
@@ -177,6 +178,7 @@ jobs:
           shared-key: "release-prod-macos"
           cache-all-crates: false
           cache-workspace-crates: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check that the tag matches the version in Cargo.toml

@@ -39,6 +39,7 @@ jobs:
           shared-key: "check-macos"
           cache-all-crates: false
           cache-workspace-crates: false
+          cache-on-failure: true
 
       - name: Check
         run: ./scripts/check.sh

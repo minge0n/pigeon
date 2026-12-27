@@ -38,7 +38,7 @@ Run the workspace gate before completing work:
 - No phase, milestone, or release may be marked complete or shipped until `./scripts/check.sh` passes **AND** an independent read-only **Claude Opus 5.6 (`claude-opus-5-6`, `effort: "high"` or `"xhigh"` — do not use `claude-fable-5-2`)** verification audit returns `CLEAN_PASS`.
 - Any findings from the Opus verification audit must be planned in `.spec-graph/`, fixed by the appropriate Frontend (Claude) or Non-Frontend (Gemini) builder, and re-audited by a fresh Claude Opus 5.6 verifier run.
 
-One-time local git hook setup (wires `.githooks/pre-commit` to `./scripts/check.sh --pre-commit` and `.githooks/commit-msg` to `./scripts/check-commit-msg.sh --file`):
+One-time local git hook setup (wires `.githooks/pre-commit` to `./scripts/check.sh --pre-commit`, `.githooks/commit-msg` to `./scripts/check-commit-msg.sh --file`, and `.githooks/pre-push` to the full locked `./scripts/check.sh` plus `shellcheck` and `actionlint`). Never pass `--no-verify` to `git commit` or `git push`:
 
 ```bash
 ./scripts/install-git-hooks.sh

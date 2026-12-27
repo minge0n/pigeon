@@ -156,6 +156,7 @@ impl Mailbox {
                 },
             )
             .expect("deliver mail");
+        self.announce_changes();
         let thread_of = |id| self.store.get_message_thread_id(id).expect("read");
         ids.into_iter()
             .map(|id| thread_of(id).expect("a thread"))
@@ -348,6 +349,13 @@ impl Mailbox {
         self.store
             .apply_calendar_sync_batch(self.account_id, batch)
             .expect("sync the calendar");
+        self.announce_changes();
+    }
+
+    /// The writer thread answers a caller before it tells the subscribers what changed. It answers
+    /// a checkpoint only after both, so the app has heard of every earlier change by then.
+    fn announce_changes(&self) {
+        self.store.checkpoint_passive().expect("reach the writer");
     }
 }
 

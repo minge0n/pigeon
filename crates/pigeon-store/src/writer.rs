@@ -728,6 +728,23 @@ impl PimStore {
     pub fn clear_local_sync_cache(&self) -> StoreResult<Vec<AccountId>> {
         let empty_cursor = serde_json::to_string(&SyncCursor::None)?;
         let account_ids = self.inner.writer.transact(move |tx| {
+            let pending_mail: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM outbox_mutations WHERE status != ?1",
+                [OutboxStatus::FailedPermanent.as_str()],
+                |r| r.get(0),
+            )?;
+            let pending_calendar: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM calendar_outbox WHERE status != ?1",
+                [OutboxStatus::FailedPermanent.as_str()],
+                |r| r.get(0),
+            )?;
+            if pending_mail > 0 || pending_calendar > 0 {
+                return Err(StoreError::InvalidState(
+                    "Finish sending or syncing pending changes before clearing the local cache."
+                        .to_string(),
+                ));
+            }
+
             let account_ids: Vec<AccountId> = tx
                 .prepare("SELECT id FROM accounts")?
                 .query_map([], |r| r.get::<_, String>(0))?

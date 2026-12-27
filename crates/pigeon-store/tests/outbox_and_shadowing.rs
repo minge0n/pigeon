@@ -730,3 +730,191 @@ fn star_unread_trash_mute_and_retry_backoff_respect_schedule() {
     assert_eq!(scheduled.len(), 1);
     assert_eq!(scheduled[0].thread_id, thread_id);
 }
+
+#[test]
+fn clear_local_sync_cache_refuses_when_mail_or_calendar_outbox_has_pending_changes() {
+    use pigeon_core::model::SyncCursor;
+
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let thread_id = ThreadId::new_v7();
+    let now = Utc.timestamp_millis_opt(1_700_003_000_000).unwrap();
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![make_ingest_message(
+                    account_id,
+                    thread_id,
+                    "gm-cache-guard",
+                    "Pending Guard",
+                    "Keep me",
+                    now.timestamp_millis(),
+                    vec![inbox_id],
+                )],
+                updated_cursor: Some(SyncCursor::Gmail {
+                    history_id: Some("42".to_string()),
+                    backfill_page_token: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("ingest");
+
+    let blob_ref = store
+        .blobs()
+        .write_raw_eml(account_id, b"Subject: Pending Guard\r\n\r\nKeep me")
+        .expect("write raw eml");
+    assert!(store.blobs().read_raw_eml(&blob_ref.relpath, None).is_ok());
+
+    let send_receipt = store
+        .enqueue_send_with_hold(SendHoldRequest {
+            account_id,
+            thread_id: None,
+            from: EmailAddress::new(Some("Me"), "a@example.com"),
+            to: vec![EmailAddress::new(None::<String>, "b@example.com")],
+            subject: "Unsent".to_string(),
+            snippet: "Body".to_string(),
+            rfc_message_id: "<guard-1@pigeon.test>".to_string(),
+            raw_eml_relpath: blob_ref.relpath.clone(),
+            associated_remote_draft_id: None,
+            hold_duration_secs: 10,
+            now,
+        })
+        .expect("enqueue send hold");
+
+    let err = store
+        .clear_local_sync_cache()
+        .expect_err("must refuse cache clear while mail send is pending");
+    assert!(
+        matches!(err, pigeon_store::StoreError::InvalidState(ref msg) if msg.contains("pending changes")),
+        "unexpected error: {err:?}"
+    );
+    assert!(store.get_thread_summary(thread_id).unwrap().is_some());
+    assert!(store.blobs().read_raw_eml(&blob_ref.relpath, None).is_ok());
+    assert_eq!(
+        store
+            .get_account(account_id)
+            .unwrap()
+            .unwrap()
+            .mail_sync_cursor,
+        SyncCursor::Gmail {
+            history_id: Some("42".to_string()),
+            backfill_page_token: None,
+        }
+    );
+
+    store
+        .cancel_undo_send(send_receipt.mutation_id)
+        .expect("cancel held send");
+
+    let calendar_id = CalendarId::new_v7();
+    let event_id = EventId::new_v7();
+    let cal = Calendar {
+        id: calendar_id,
+        account_id,
+        remote_id_or_href: "/cal/work/".to_string(),
+        display_name: "Work".to_string(),
+        color_hex: 0x2563EB,
+        timezone_iana: "UTC".to_string(),
+        is_primary: true,
+        is_writable: true,
+        is_visible: true,
+        sync_token_or_ctag: None,
+    };
+    let event = CalendarEvent {
+        id: event_id,
+        calendar_id,
+        account_id,
+        remote_id_or_href: "/cal/work/ev-guard.ics".to_string(),
+        remote_etag: Some("\"e1\"".to_string()),
+        ical_uid: "uid-guard@example.com".to_string(),
+        recurrence_id_utc: None,
+        sequence: 0,
+        summary: "Guard Sync".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: now,
+        end_utc: now + Duration::hours(1),
+        timezone_iana: "UTC".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: None,
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: Some(EmailAddress::new(None::<String>, "org@example.com")),
+        organizer_dtstamp_utc: Some(now),
+        self_rsvp: Some(RsvpStatus::NeedsAction),
+        raw_ics_relpath: None,
+    };
+    let occ = CalendarOccurrence {
+        event_id,
+        calendar_id,
+        account_id,
+        ical_uid: event.ical_uid.clone(),
+        occurrence_start: now,
+        occurrence_end: now + Duration::hours(1),
+        is_all_day: false,
+        self_rsvp_status: Some(RsvpStatus::NeedsAction),
+    };
+    store
+        .apply_calendar_sync_batch(
+            account_id,
+            CalendarSyncBatch {
+                calendars: vec![cal],
+                upserted_events: vec![IngestCalendarEvent {
+                    event: event.clone(),
+                    attendees: vec![],
+                    occurrences: vec![occ],
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("seed calendar");
+
+    let rsvp = store
+        .enqueue_calendar_rsvp(CalendarRsvpRequest {
+            account_id,
+            calendar_id,
+            event_id,
+            ical_uid: event.ical_uid.clone(),
+            sequence: 0,
+            scope: RecurrenceScope::EntireSeries,
+            response: RsvpStatus::Accepted,
+            comment: None,
+            source_message_id: None,
+        })
+        .expect("enqueue calendar rsvp");
+
+    let err = store
+        .clear_local_sync_cache()
+        .expect_err("must refuse cache clear while calendar outbox has pending changes");
+    assert!(
+        matches!(err, pigeon_store::StoreError::InvalidState(ref msg) if msg.contains("pending changes")),
+        "unexpected error: {err:?}"
+    );
+    assert!(store.get_calendar_event(event_id).unwrap().is_some());
+    assert_eq!(
+        store
+            .list_pending_calendar_outbox(account_id)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    store
+        .rollback_calendar_mutation(rsvp.mutation_id, "412 Precondition Failed")
+        .expect("mark calendar mutation failed_permanent");
+
+    let cleared_accounts = store
+        .clear_local_sync_cache()
+        .expect("cache clear succeeds once no pending changes remain");
+    assert_eq!(cleared_accounts, vec![account_id]);
+    assert!(store.get_thread_summary(thread_id).unwrap().is_none());
+    assert!(store.get_calendar_event(event_id).unwrap().is_none());
+    assert_eq!(store.blobs().total_bytes(), 0);
+}

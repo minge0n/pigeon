@@ -154,14 +154,29 @@ pub fn parse_calendar_collections(
             .children()
             .any(|node| node.tag_name() == names::PROPSTAT);
         if !has_propstat {
-            if let Some(status) = direct_status_code(response)
-                && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-                && response_href(response)
-                    .is_some_and(|href| comparable_href(&href) == normalized_requested)
+            if let Some(status) = direct_status_code(response) {
+                if is_transient_discovery_status(status) {
+                    return Err(ParseResponseError::BadStatusCode(status));
+                }
+                if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                    && response_href(response)
+                        .is_some_and(|href| comparable_href(&href) == normalized_requested)
+                {
+                    return Err(ParseResponseError::BadStatusCode(status));
+                }
+            }
+            continue;
+        }
+
+        for propstat in response
+            .children()
+            .filter(|node| node.tag_name() == names::PROPSTAT)
+        {
+            if let Some(status) = direct_status_code(propstat)
+                && is_transient_discovery_status(status)
             {
                 return Err(ParseResponseError::BadStatusCode(status));
             }
-            continue;
         }
 
         if !is_calendar_response(response) {
@@ -256,6 +271,10 @@ fn direct_status_code(node: roxmltree::Node<'_, '_>) -> Option<StatusCode> {
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .and_then(|code| StatusCode::from_u16(code).ok())
+}
+
+fn is_transient_discovery_status(status: StatusCode) -> bool {
+    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
 fn ok_propstats<'a, 'input>(
@@ -360,4 +379,113 @@ pub fn parse_apple_color_hex(raw: &str) -> Option<u32> {
 
 fn xml_write_err(err: std::io::Error) -> ConnectorError {
     ConnectorError::Permanent(format!("failed to construct CalDAV XML request: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+    use libdav::names;
+    use libdav::requests::ParseResponseError;
+
+    use super::parse_calendar_collections;
+
+    #[test]
+    fn partial_server_error_or_rate_limit_propstat_rejects_calendar_discovery() {
+        for (status_line, expected) in [
+            (
+                "HTTP/1.1 500 Internal Server Error",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                "HTTP/1.1 503 Service Unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                "HTTP/1.1 429 Too Many Requests",
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/cal/personal/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+        <D:displayname>Personal</D:displayname>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/cal/work/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype/></D:prop>
+      <D:status>{status_line}</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#
+            );
+            let doc = roxmltree::Document::parse(&xml).expect("parse xml");
+            let err = parse_calendar_collections(&doc, "/cal/", &[&names::DISPLAY_NAME])
+                .expect_err("transient propstat failure must not return partial calendar list");
+            assert!(
+                matches!(err, ParseResponseError::BadStatusCode(code) if code == expected),
+                "expected {expected}, got {err:?}"
+            );
+        }
+
+        let direct_503 = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/cal/personal/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/cal/work/</D:href>
+    <D:status>HTTP/1.1 503 Service Unavailable</D:status>
+  </D:response>
+</D:multistatus>"#;
+        let doc = roxmltree::Document::parse(direct_503).expect("parse xml");
+        let err = parse_calendar_collections(&doc, "/cal/", &[&names::DISPLAY_NAME])
+            .expect_err("direct 503 response must not return partial calendar list");
+        assert!(matches!(
+            err,
+            ParseResponseError::BadStatusCode(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+    }
+
+    #[test]
+    fn missing_optional_property_404_propstat_still_parses_calendar() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:A="http://apple.com/ns/ical/">
+  <D:response>
+    <D:href>/cal/personal/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+        <D:displayname>Personal</D:displayname>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+    <D:propstat>
+      <D:prop><A:calendar-color/></D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+        let doc = roxmltree::Document::parse(xml).expect("parse xml");
+        let found = parse_calendar_collections(
+            &doc,
+            "/cal/",
+            &[&names::DISPLAY_NAME, &names::CALENDAR_COLOUR],
+        )
+        .expect("404 on optional property must not fail discovery");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.href, "/cal/personal/");
+    }
 }

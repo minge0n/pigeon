@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Utc};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, ScrollHandle,
-    SharedString, Window, div, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, FocusHandle, Hsla, MouseButton, MouseDownEvent,
+    ScrollHandle, SharedString, Window, div, prelude::*, px, relative,
 };
 use noon::{
     Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconName, Kbd,
@@ -58,6 +58,8 @@ pub struct ReaderState {
     /// Whether every message of the conversation is open, one below the other.
     pub(crate) expands_all: bool,
     pub(crate) message_list: ScrollHandle,
+    /// The rows of the list, which Tab goes through. They keep the keyboard when one is opened.
+    pub(crate) message_rows: Vec<(MessageId, FocusHandle)>,
     /// The message that the list was scrolled to last.
     pub(crate) listed_message: Option<MessageId>,
     pub(crate) failed_reply: Option<FailedReply>,

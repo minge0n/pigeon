@@ -127,6 +127,29 @@ fn the_list_has_every_message_and_marks_the_open_one(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_keyboard_goes_through_the_list_and_stays_there(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    long_conversation(&mailbox);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    let all = messages(&workspace, cx);
+
+    cx.simulate_keystrokes("tab enter");
+    assert_eq!(on_the_page(cx), Some(all[0]));
+    cx.simulate_keystrokes("tab tab space");
+    assert_eq!(on_the_page(cx), Some(all[2]), "the row kept the keyboard");
+    let list = cx.debug_bounds("reader-message-list").expect("the list");
+    let row = cx.debug_bounds("message-row-2").expect("a row");
+    assert!(list.contains(&row.center()), "it scrolls into view");
+    cx.simulate_keystrokes("shift-tab enter");
+    assert_eq!(on_the_page(cx), Some(all[1]));
+
+    cx.simulate_keystrokes("escape enter");
+    assert_eq!(on_the_page(cx), Some(all[1]), "Enter is for the list again");
+}
+
+#[gpui::test]
 fn a_conversation_expands_onto_one_page_and_collapses_to_the_open_message(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();
     long_conversation(&mailbox);

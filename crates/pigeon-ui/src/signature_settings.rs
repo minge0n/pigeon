@@ -420,6 +420,7 @@ impl SettingsWindow {
                     .child(
                         Button::ghost("signature-add", "New Signature")
                             .size(ButtonSize::Xs)
+                            .tab_stop(true)
                             .leading_icon(IconName::Plus)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.add_signature(window, cx)
@@ -488,6 +489,7 @@ impl SettingsWindow {
                 .child(
                     Button::outline("signature-keep", "Keep")
                         .size(ButtonSize::Xs)
+                        .tab_stop(true)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ask_to_delete_signature(false, cx)
                         })),
@@ -498,6 +500,7 @@ impl SettingsWindow {
                         .child(
                             Button::danger("signature-delete-confirm", "Delete Signature")
                                 .size(ButtonSize::Xs)
+                                .tab_stop(true)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.delete_signature(window, cx)
                                 })),
@@ -510,6 +513,7 @@ impl SettingsWindow {
                     .child(
                         Button::danger_ghost("signature-delete", "Delete…")
                             .size(ButtonSize::Xs)
+                            .tab_stop(true)
                             .leading_icon(IconName::Trash)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.ask_to_delete_signature(true, cx)
@@ -625,6 +629,7 @@ impl SettingsWindow {
         let Some(editor) = &self.signatures.editor else {
             let add = Button::primary("signature-add", "New Signature")
                 .size(ButtonSize::Sm)
+                .tab_stop(true)
                 .leading_icon(IconName::Plus)
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.add_signature(window, cx)),

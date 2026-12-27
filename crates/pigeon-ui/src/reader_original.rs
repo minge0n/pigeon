@@ -5,8 +5,8 @@ use std::time::Duration;
 use chrono::Utc;
 use futures::future::{Either, join_all, select};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Task, Window,
-    div, prelude::*, px, relative,
+    AnyElement, App, BoxShadow, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString,
+    Task, Window, div, prelude::*, px, relative,
 };
 use noon::{
     FontWeight, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner, ToastTone,
@@ -14,6 +14,7 @@ use noon::{
 use pigeon_core::email_ast::OriginalHtml;
 use pigeon_core::model::MessageId;
 
+use crate::actions::{OpenThread, QuickLookAttachment};
 use crate::bridge::{MailUiBackend, MessageDetail, ThreadDetail};
 use crate::chrome::{toolbar_button, toolbar_group};
 use crate::conversation_page::{ConversationMessage, SandboxedConversation, html_from_blocks};
@@ -406,64 +407,81 @@ impl PigeonWorkspace {
         }
         let last = messages.len() - 1;
         let corner = px(Radius::MD - 1.0);
-        let rows = messages.into_iter().enumerate().map(|(index, message)| {
-            let message_id = message.message.id;
-            let is_open = message_id == open_message;
-            let note = if is_open {
-                colors.text_2
-            } else {
-                colors.text_3
-            };
-            div()
-                .id(SharedString::from(format!("message-row-{message_id}")))
-                .debug_selector(move || format!("message-row-{index}"))
-                .role(gpui::Role::Button)
-                .aria_label(format!("Open the message from {}", sender_name(message)))
-                .aria_selected(is_open)
-                .h(px(MESSAGE_ROW_HEIGHT))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .min_w_0()
-                .px(px(10.0))
-                .cursor_pointer()
-                .when(index == 0, |row| row.rounded_t(corner))
-                .when(index == last, |row| row.rounded_b(corner))
-                .when(index > 0, |row| {
-                    row.border_t_1().border_color(colors.border)
-                })
-                .map(|row| {
-                    if is_open {
-                        row.bg(colors.row_open).font_weight(FontWeight::MEDIUM)
-                    } else {
-                        row.hover(|style| style.bg(colors.tint))
-                    }
-                })
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        this.open_message_menu(message_id, event.position, window, cx)
-                    }),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.reader.focused_message = Some(message_id);
-                    this.reader.text.clear();
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.render_closed_header(message, note, None, cx)),
-                )
-                .when(is_open, |row| {
-                    row.child(
-                        div()
-                            .debug_selector(move || format!("open-message-row-{index}"))
-                            .size_0(),
+        // The list clips what is outside of a row, and the ring with it.
+        let focus_ring = BoxShadow::new(px(0.0), px(0.0), colors.ring_color)
+            .spread_radius(px(2.0))
+            .inset();
+        let rows =
+            messages.into_iter().enumerate().map(|(index, message)| {
+                let message_id = message.message.id;
+                let is_open = message_id == open_message;
+                let note = if is_open {
+                    colors.text_2
+                } else {
+                    colors.text_3
+                };
+                div()
+                    .id(SharedString::from(format!("message-row-{message_id}")))
+                    .debug_selector(move || format!("message-row-{index}"))
+                    .when_some(self.reader.message_rows.get(index), |row, (_, focus)| {
+                        row.track_focus(focus)
+                    })
+                    .focus_visible({
+                        let focus_ring = focus_ring.clone();
+                        move |style| style.shadow(vec![focus_ring])
+                    })
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Open the message from {}", sender_name(message)))
+                    .aria_selected(is_open)
+                    .h(px(MESSAGE_ROW_HEIGHT))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .px(px(10.0))
+                    .cursor_pointer()
+                    .when(index == 0, |row| row.rounded_t(corner))
+                    .when(index == last, |row| row.rounded_b(corner))
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(colors.border)
+                    })
+                    .map(|row| {
+                        if is_open {
+                            row.bg(colors.row_open).font_weight(FontWeight::MEDIUM)
+                        } else {
+                            row.hover(|style| style.bg(colors.tint))
+                        }
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.open_message_menu(message_id, event.position, window, cx)
+                        }),
                     )
-                })
-        });
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.put_on_page(message_id, cx)
+                    }))
+                    // Enter and Space mean something else in the rest of the window.
+                    .on_action(cx.listener(move |this, _: &OpenThread, _, cx| {
+                        this.put_on_page(message_id, cx)
+                    }))
+                    .on_action(cx.listener(move |this, _: &QuickLookAttachment, _, cx| {
+                        this.put_on_page(message_id, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_closed_header(message, note, None, cx)),
+                    )
+                    .when(is_open, |row| {
+                        row.child(
+                            div()
+                                .debug_selector(move || format!("open-message-row-{index}"))
+                                .size_0(),
+                        )
+                    })
+            });
         // The border is not part of what scrolls, or the last row would not scroll into view.
         Some(
             div()
@@ -487,11 +505,32 @@ impl PigeonWorkspace {
         )
     }
 
+    pub(crate) fn show_focused_message_row(&self, window: &Window) {
+        let mut rows = self.reader.message_rows.iter();
+        if let Some(index) = rows.position(|(_, focus)| focus.is_focused(window)) {
+            self.reader.message_list.scroll_to_item(index);
+        }
+    }
+
+    fn put_on_page(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+        self.reader.focused_message = Some(message_id);
+        self.reader.text.clear();
+        cx.notify();
+    }
+
     /// Brings the row of the open message into view when another message was opened.
     pub(crate) fn follow_open_message(&mut self, cx: &App) {
         let Some(detail) = self.mail.detail.as_ref() else {
             return;
         };
+        let known = &self.reader.message_rows;
+        let rows = self.shown_messages(detail, cx).into_iter().map(|message| {
+            let id = message.message.id;
+            let row = known.iter().find(|(known, _)| *known == id);
+            row.cloned()
+                .unwrap_or_else(|| (id, cx.focus_handle().tab_stop(true)))
+        });
+        self.reader.message_rows = rows.collect();
         let open = self
             .page_message(detail, cx)
             .map(|message| message.message.id);

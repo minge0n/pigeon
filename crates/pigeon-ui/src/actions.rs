@@ -38,6 +38,8 @@ const SETTINGS_KEY_CONTEXT: &str =
 const WORKSPACE_OR_SETTINGS_CONTEXT: &str = "PigeonRoot || SettingsRoot";
 const PROVIDER_LIST_CONTEXT: &str = "AccountSetup && !TextInput";
 const EVENT_EDITOR_CONTROL_CONTEXT: &str = "EventEditor && !TextInput";
+const MAIL_CONTROL_CONTEXT: &str =
+    "MailView && !TextInput && !CommandPalette && !Composer && !Popover";
 const SETTINGS_TABS_CONTEXT: &str = "SettingsRoot && !TextInput";
 
 actions!(
@@ -303,6 +305,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", PrevControl, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("cmd-enter", SendMessage, Some(CTX_COMPOSER)),
         KeyBinding::new("cmd-enter", SaveEvent, Some(CTX_EVENT_EDITOR)),
+        KeyBinding::new("tab", NextControl, Some(MAIL_CONTROL_CONTEXT)),
+        KeyBinding::new("shift-tab", PrevControl, Some(MAIL_CONTROL_CONTEXT)),
         KeyBinding::new("tab", NextControl, Some(EVENT_EDITOR_CONTROL_CONTEXT)),
         KeyBinding::new("shift-tab", PrevControl, Some(EVENT_EDITOR_CONTROL_CONTEXT)),
     ]);

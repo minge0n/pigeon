@@ -579,7 +579,7 @@ impl SettingsWindow {
         Some(
             div()
                 .debug_selector(move || format!("account-sign-in-{index}"))
-                .child(button.size(ButtonSize::Xs))
+                .child(button.size(ButtonSize::Xs).tab_stop(true))
                 .into_any_element(),
         )
     }

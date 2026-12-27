@@ -229,6 +229,7 @@ impl SettingsWindow {
                 .child(
                     Button::ghost(("identity-revert", index), "Revert")
                         .size(ButtonSize::Xs)
+                        .tab_stop(true)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.revert_identity(account_id, window, cx)
                         })),
@@ -239,6 +240,7 @@ impl SettingsWindow {
                         .child(
                             Button::primary(("identity-save", index), "Save")
                                 .size(ButtonSize::Xs)
+                                .tab_stop(true)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.save_identity(account_id, window, cx)
                                 })),

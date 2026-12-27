@@ -1112,6 +1112,14 @@ impl PigeonWorkspace {
                 }))
             }};
         }
+        let root = message_action!(root, NextControl, |this, window, cx| {
+            window.focus_next(cx);
+            this.show_focused_message_row(window);
+        });
+        let root = message_action!(root, PrevControl, |this, window, cx| {
+            window.focus_prev(cx);
+            this.show_focused_message_row(window);
+        });
         let root = message_action!(root, ToggleDone, Self::toggle_done);
         let root = message_action!(root, CycleInboxFilter, Self::cycle_inbox_filter);
         let root = message_action!(root, SnoozeThread, Self::open_snooze_picker);

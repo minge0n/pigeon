@@ -212,8 +212,12 @@ impl PigeonWorkspace {
             .keys("M"),
             MenuSpec::Separator,
             MenuSpec::item(
-                label(self.reader.html_view, "Original HTML", "Simplified Text"),
-                IconName::Layout,
+                label(
+                    self.reader.html_view,
+                    "Show Original Design",
+                    "Show Simplified Text",
+                ),
+                IconName::FileText,
                 Self::toggle_html_view,
             )
             .keys("⇧⌘O")

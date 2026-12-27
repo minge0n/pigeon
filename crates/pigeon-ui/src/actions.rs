@@ -476,7 +476,7 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle My Day", ToggleMyDayDrawer),
             MenuItem::action("Toggle Ultra-Dense List", ToggleThreadListDensity),
-            MenuItem::action("Toggle Original HTML", ToggleOriginalHtml),
+            MenuItem::action("Toggle Simplified Text", ToggleOriginalHtml),
             MenuItem::action("Toggle Appearance", ToggleTheme),
         ]),
         Menu::new("Message").items([

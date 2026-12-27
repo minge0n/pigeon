@@ -1,6 +1,6 @@
 use gpui::{
     App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement, ParentElement,
-    RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use crate::components::kbd::Kbd;
@@ -423,6 +423,7 @@ impl RenderOnce for IconButton {
 
         if let Some(tip_text) = self.tooltip {
             let shortcut = self.shortcut;
+            el = el.role(Role::Button).aria_label(tip_text.clone());
             el = el.tooltip(move |_window, cx| {
                 crate::components::tooltip::tooltip_view(tip_text.clone(), shortcut.clone(), cx)
             });

@@ -169,9 +169,9 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             ToggleQuotes,
         ),
         C::new(
-            "Original HTML",
-            "source design webview 원본 보기",
-            IconName::Layout,
+            "Toggle simplified text",
+            "original html source design webview 원본 보기",
+            IconName::FileText,
             Some("⇧⌘O"),
             ToggleOriginalHtml,
         ),

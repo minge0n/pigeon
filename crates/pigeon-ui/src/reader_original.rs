@@ -9,8 +9,7 @@ use gpui::{
     div, prelude::*, px, relative,
 };
 use noon::{
-    Button, ButtonSize, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, Radius,
-    Spinner, ToastTone,
+    IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner, ToastTone,
 };
 use pigeon_core::email_ast::OriginalHtml;
 use pigeon_core::model::MessageId;
@@ -33,11 +32,19 @@ use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 /// The room that a message without a margin of its own gets on the page, so both line up.
 const PAGE_INSET: f32 = 20.0;
 const HEADER_MAX_SHARE: f32 = 0.6;
+const VIEW_BUTTON_SIZE: f32 = 26.0;
+const VIEW_ICON_SIZE: f32 = 14.0;
 const MESSAGE_ROW_HEIGHT: f32 = 36.0;
 /// Half of the last row shows, so that a longer list looks like one that scrolls.
 const MESSAGE_LIST_MAX_HEIGHT: f32 = MESSAGE_ROW_HEIGHT * 5.5;
 /// Inline images can still be on the server. The text does not wait longer than this for them.
 const INLINE_IMAGE_PATIENCE: Duration = Duration::from_millis(300);
+
+fn view_button(id: &'static str, icon: IconName) -> IconButton {
+    IconButton::new(id, icon)
+        .size(VIEW_BUTTON_SIZE)
+        .icon_size(VIEW_ICON_SIZE)
+}
 
 /// Which copy of a message a document came from. The download of a body makes a better one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -541,8 +548,8 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    /// The switch between the two designs, and between light and dark colors in a dark theme.
-    /// `None` for a conversation without HTML.
+    /// The switches between light and dark colors in a dark theme, and between the design of the
+    /// sender and plain text. `None` for a conversation without HTML.
     pub(crate) fn render_view_controls(
         &self,
         detail: &ThreadDetail,
@@ -554,33 +561,32 @@ impl PigeonWorkspace {
         let shows_page = self.reader.html_view;
         let has_two_pages = shows_page
             && ThemeMode::current(cx).is_dark()
-            && self.page_message(detail, cx).is_some_and(has_html);
-        let (label, hint) = if shows_page {
-            ("Simplified", "Show simplified text")
+            && (self.reader.expands_all || self.page_message(detail, cx).is_some_and(has_html));
+        let hint = if shows_page {
+            "Show simplified text"
         } else {
-            ("HTML", "Show original HTML")
+            "Show original design"
         };
+        let view_toggle = view_button("reader-view", IconName::FileText)
+            .active(!shows_page)
+            .tooltip(hint)
+            .shortcut("⇧⌘O")
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_html_view(window, cx)),
+            );
         Some(
             div()
                 .flex()
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(2.0))
-                // The label ends where the text below it does.
-                .mr(px(-ButtonSize::Xs.padding_x_px()))
+                // The icon ends where the text below it does.
+                .mr(px(-(VIEW_BUTTON_SIZE - VIEW_ICON_SIZE) / 2.0))
                 .children(has_two_pages.then(|| self.render_page_toggle(cx)))
                 .child(
                     div()
-                        .id("reader-view-tip")
                         .debug_selector(|| "reader-view".to_string())
-                        .tooltip(move |_, cx| noon::tooltip_view(hint, Some("⇧⌘O".into()), cx))
-                        .child(
-                            Button::ghost("reader-view", label)
-                                .size(ButtonSize::Xs)
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.toggle_html_view(window, cx)
-                                })),
-                        ),
+                        .child(view_toggle),
                 )
                 .into_any_element(),
         )
@@ -588,20 +594,14 @@ impl PigeonWorkspace {
 
     fn render_page_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let (selector, icon, hint) = if self.reader.shows_light_page {
-            ("reader-page-light", IconName::Moon, "Adapt to dark mode")
+            ("reader-page-light", IconName::Moon, "Dark background")
         } else {
-            (
-                "reader-page-dark",
-                IconName::Sun,
-                "Show original light colors",
-            )
+            ("reader-page-dark", IconName::Sun, "Light background")
         };
         div()
             .debug_selector(move || selector.to_string())
             .child(
-                IconButton::new("reader-page-toggle", icon)
-                    .size(24.0)
-                    .icon_size(14.0)
+                view_button("reader-page-toggle", icon)
                     .tooltip(hint)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.reader.shows_light_page = !this.reader.shows_light_page;
@@ -617,7 +617,7 @@ impl PigeonWorkspace {
         }
         if !self.mail.detail.as_ref().is_some_and(has_html_message) {
             self.push_toast(
-                "This conversation has no original HTML",
+                "This conversation has no design to show",
                 ToastTone::Default,
                 false,
                 cx,

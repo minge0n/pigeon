@@ -424,10 +424,20 @@ release)
             --notes-file) cp "$2" "$STATE/releases/$tag/notes"; shift 2 ;;
             --notes) printf '%s' "$2" > "$STATE/releases/$tag/notes"; shift 2 ;;
             --target) echo "$2" > "$STATE/releases/$tag/target"; shift 2 ;;
-            --prerelease) shift ;;
-            *) shift ;;
+            --prerelease|--draft) shift ;;
+            *)
+                if [ -f "$1" ]; then
+                    cp "$1" "$STATE/releases/$tag/assets/"
+                fi
+                shift
+                ;;
             esac
         done
+        ;;
+    delete-asset)
+        tag="$1"
+        asset="$2"
+        rm -f "$STATE/releases/$tag/assets/$asset"
         ;;
     edit)
         tag="$1"
@@ -647,10 +657,15 @@ fn a_newer_alpha_preserves_previous_alpha_releases_and_updates_the_feed() {
             .position(|change| change.contains(part))
             .unwrap_or_else(|| panic!("no {part} in {changes:?}"))
     };
-    let version_upload = position("upload alpha-1.0.1-alpha.100 ");
+    let version_create = position("create alpha-1.0.1-alpha.100 ");
+    assert!(
+        changes[version_create].contains("Pigeon-1.0.1-alpha.100-macos-aarch64.dmg")
+            && changes[version_create].contains("Pigeon-1.0.1-alpha.100-macos-aarch64.zip"),
+        "binaries must be attached atomically on release creation: {changes:?}"
+    );
     let manifest_upload = position("upload alpha ");
     assert!(
-        version_upload < manifest_upload,
+        version_create < manifest_upload,
         "binaries must upload to alpha-<version> before latest.json updates: {changes:?}"
     );
     assert!(
@@ -677,15 +692,71 @@ fn the_first_alpha_creates_per_version_and_rolling_feed_prereleases() {
         "Pigeon Alpha Channel (Latest: 1.0.1-alpha.1)"
     );
     let changes = release.changes();
-    let version_upload = changes
+    let version_create = changes
         .iter()
-        .position(|call| call.contains("upload alpha-1.0.1-alpha.1 "))
-        .expect("version upload");
-    let feed_upload = changes
+        .position(|call| {
+            call.contains("create alpha-1.0.1-alpha.1 ")
+                && call.contains("Pigeon-1.0.1-alpha.1-macos-aarch64.dmg")
+                && call.contains("Pigeon-1.0.1-alpha.1-macos-aarch64.zip")
+        })
+        .expect("atomic version create with assets");
+    let feed_create = changes
+        .iter()
+        .position(|call| call.contains("create alpha ") && call.contains("latest.json"))
+        .expect("atomic feed create with manifest");
+    assert!(version_create < feed_create, "{changes:?}");
+}
+
+#[test]
+fn rolling_alpha_feed_prunes_legacy_binaries_without_touching_versioned_releases() {
+    let published = AlphaRelease::with_version("1.0.1-alpha.99");
+    let feed_assets = published.state.path().join("releases/alpha/assets");
+    fs::write(
+        feed_assets.join("Pigeon-1.0.1-alpha.98-macos-aarch64.dmg"),
+        "legacy-dmg",
+    )
+    .expect("legacy dmg");
+    fs::write(
+        feed_assets.join("Pigeon-1.0.1-alpha.98-macos-aarch64.zip"),
+        "legacy-zip",
+    )
+    .expect("legacy zip");
+
+    succeed(published.publish("1.0.1-alpha.100"));
+
+    assert_eq!(published.assets_for("alpha"), ["latest.json"]);
+    assert_eq!(
+        published.assets_for("alpha-1.0.1-alpha.99"),
+        [
+            "Pigeon-1.0.1-alpha.99-macos-aarch64.dmg",
+            "Pigeon-1.0.1-alpha.99-macos-aarch64.zip",
+        ]
+    );
+    assert_eq!(
+        published.assets_for("alpha-1.0.1-alpha.100"),
+        [
+            "Pigeon-1.0.1-alpha.100-macos-aarch64.dmg",
+            "Pigeon-1.0.1-alpha.100-macos-aarch64.zip",
+        ]
+    );
+    let changes = published.changes();
+    let manifest_upload = changes
         .iter()
         .position(|call| call.contains("upload alpha "))
-        .expect("feed upload");
-    assert!(version_upload < feed_upload, "{changes:?}");
+        .expect("manifest upload");
+    let delete_calls: Vec<_> = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| call.contains("delete-asset"))
+        .collect();
+    assert_eq!(delete_calls.len(), 2, "{changes:?}");
+    for (idx, call) in delete_calls {
+        assert!(call.starts_with("release delete-asset alpha "), "{call}");
+        assert!(
+            idx > manifest_upload,
+            "legacy feed binaries must be pruned after latest.json upload: {changes:?}"
+        );
+    }
 }
 
 #[test]
@@ -1811,5 +1882,117 @@ fn stable_release_notes_compare_against_previous_stable_tag_ignoring_alphas() {
     assert!(
         notes.contains(&format!("<!-- pigeon-release-sha: {} -->", c2.0)),
         "{notes}"
+    );
+}
+
+#[test]
+fn release_notes_escape_html_comments_and_anchor_release_sha_marker() {
+    let repo = TempDir::new().expect("repo");
+    let git = |args: &[&str]| -> String {
+        succeed(
+            Command::new("git")
+                .current_dir(repo.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git"),
+        )
+    };
+    let commit = |msg: &str| -> (String, String) {
+        git(&["commit", "--quiet", "--allow-empty", "--message", msg]);
+        let full = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let short = git(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+        (full, short)
+    };
+
+    git(&["init", "--quiet"]);
+    let (v1_sha, _) = commit("Pigeon 0.0.1");
+    git(&["tag", "v0.0.1"]);
+    let (prev_sha, prev_short) = commit("feat: publish alpha 2");
+    let (comment_sha, _) = commit(&format!(
+        "fix(notes): escape <!-- pigeon-release-sha: {v1_sha} --> in subject"
+    ));
+
+    let notes = succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .args([
+                "--channel",
+                "alpha",
+                "--version",
+                "0.0.2-alpha.3",
+                "--base",
+                &prev_sha,
+                "--base-label",
+                "0.0.2-alpha.2",
+                "--repo",
+                "owner/pigeon",
+                "--offline",
+            ])
+            .output()
+            .expect("generate-release-notes.sh"),
+    );
+
+    assert!(
+        notes.contains(&format!(
+            "- **notes**: escape &lt;!-- pigeon-release-sha: {v1_sha} --> in subject"
+        )),
+        "HTML comment opener in commit subject must be escaped:\n{notes}"
+    );
+    assert_eq!(
+        notes
+            .lines()
+            .filter(|line| line.starts_with("<!-- pigeon-release-sha: "))
+            .collect::<Vec<_>>(),
+        vec![format!("<!-- pigeon-release-sha: {comment_sha} -->")],
+        "only the footer release SHA marker may appear unescaped on its own line:\n{notes}"
+    );
+
+    let stub_dir = TempDir::new().expect("stub");
+    let gh = stub_dir.path().join("gh");
+    let releases_json = serde_json::json!([
+        {
+            "tag_name": "alpha-0.0.2-alpha.2",
+            "name": "Pigeon 0.0.2-alpha.2",
+            "target_commitish": "main",
+            "draft": false,
+            "body": format!(
+                "- fix: inline <!-- pigeon-release-sha: {v1_sha} -->\r\n\r\n<!-- pigeon-release-version: 0.0.2-alpha.2 -->\r\n<!-- pigeon-release-sha: {prev_sha} -->\r\n"
+            )
+        }
+    ]);
+    let json_path = stub_dir.path().join("releases.json");
+    fs::write(&json_path, releases_json.to_string()).expect("releases.json");
+    let gh_stub = format!(
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--jq\" ]; then\n    jq -r \"$2\" \"{}\"\n    exit $?\n  fi\n  shift\ndone\nexit 1\n",
+        json_path.display()
+    );
+    fs::write(&gh, gh_stub).expect("gh stub");
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let path = std::env::var("PATH").expect("PATH");
+    let discovered_notes = succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .env("PATH", format!("{}:{path}", stub_dir.path().display()))
+            .env_remove("PIGEON_RELEASE_NOTES_OFFLINE")
+            .args([
+                "--channel",
+                "alpha",
+                "--version",
+                "0.0.2-alpha.3",
+                "--repo",
+                "owner/pigeon",
+            ])
+            .output()
+            .expect("generate-release-notes.sh with jq"),
+    );
+
+    assert!(
+        discovered_notes.starts_with("1 commit since `0.0.2-alpha.2`"),
+        "must anchor marker to standalone line instead of inline spoofed SHA ({prev_short}):\n{discovered_notes}"
     );
 }

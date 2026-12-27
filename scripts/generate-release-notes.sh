@@ -175,8 +175,8 @@ discover_from_github_releases() {
       .tag_name,
       (.name // ""),
       (.target_commitish // ""),
-      ((.body // "") | if test("<!-- pigeon-release-sha: [0-9a-f]{40} -->") then capture("<!-- pigeon-release-sha: (?<v>[0-9a-f]{40}) -->").v elif test("Built from commit [0-9a-f]{40}\\.") then capture("Built from commit (?<v>[0-9a-f]{40})\\.").v else "" end),
-      ((.body // "") | if test("<!-- pigeon-release-version: [^\\s]+ -->") then capture("<!-- pigeon-release-version: (?<v>[^\\s]+) -->").v else "" end)
+      ((.body // "") | ((split("\n") | map(sub("\r$"; "")) | map(select(test("^<!-- pigeon-release-sha: [0-9a-f]{40} -->$")) | capture("^<!-- pigeon-release-sha: (?<v>[0-9a-f]{40}) -->$").v) | last) // (if test("Built from commit [0-9a-f]{40}\\.") then capture("Built from commit (?<v>[0-9a-f]{40})\\.").v else "" end))),
+      ((.body // "") | split("\n") | map(sub("\r$"; "")) | map(select(test("^<!-- pigeon-release-version: [^ \\t]+ -->$")) | capture("^<!-- pigeon-release-version: (?<v>[^ \\t]+) -->$").v) | last // "")
     ] | join("\u001f")'
 
     local releases_tsv=""
@@ -299,13 +299,22 @@ re_conventional='^([a-zA-Z]+)(\(([^)]+)\))?(!)?:[[:space:]]+(.+)$'
 re_breaking_footer='^BREAKING[ -]CHANGE:[[:space:]]*(.*)$'
 us=$'\x1f'
 
+escape_markdown_comments() {
+    local text="$1"
+    if [[ "$text" == *'<!--'* ]]; then
+        printf '%s' "$text" | sed 's/<!--/\&lt;!--/g'
+    else
+        printf '%s' "$text"
+    fi
+}
+
 while IFS= read -r -d '' record; do
     [[ -n "$record" ]] || continue
     full_sha="${record%%"$us"*}"
     rest="${record#*"$us"}"
     short_sha="${rest%%"$us"*}"
     rest="${rest#*"$us"}"
-    subject="${rest%%"$us"*}"
+    subject="$(escape_markdown_comments "${rest%%"$us"*}")"
     body="${rest#*"$us"}"
 
     commit_count=$((commit_count + 1))
@@ -319,7 +328,7 @@ while IFS= read -r -d '' record; do
         if [[ "$body_line" =~ $re_breaking_footer ]]; then
             is_breaking=1
             if [[ -z "$breaking_detail" && -n "${BASH_REMATCH[1]}" ]]; then
-                breaking_detail="${BASH_REMATCH[1]}"
+                breaking_detail="$(escape_markdown_comments "${BASH_REMATCH[1]}")"
             fi
         fi
     done <<< "$body"

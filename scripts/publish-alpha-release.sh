@@ -89,8 +89,8 @@ if gh api "repos/$GH_REPO/releases/tags/$VERSION_TAG" --jq .id > /dev/null 2> "$
     gh release edit "$VERSION_TAG" --prerelease --title "Pigeon $VERSION" --notes-file "$VERSION_NOTES"
 elif grep -qF "HTTP 404" "$WORK_DIR/version-error"; then
     gh release create "$VERSION_TAG" --prerelease --target "$PIGEON_RELEASE_COMMIT" \
-        --title "Pigeon $VERSION" --notes-file "$VERSION_NOTES"
-    gh release upload "$VERSION_TAG" "${INSTALLERS[@]}" "${ARCHIVES[@]}" --clobber
+        --title "Pigeon $VERSION" --notes-file "$VERSION_NOTES" \
+        "${INSTALLERS[@]}" "${ARCHIVES[@]}"
 else
     cat "$WORK_DIR/version-error" >&2
     fail "Could not inspect per-version alpha release $VERSION_TAG."
@@ -107,15 +107,19 @@ FEED_NOTES="$WORK_DIR/feed-notes.md"
 FEED_TITLE="Pigeon Alpha Channel (Latest: $VERSION)"
 if [[ "$FEED_EXISTS" != true ]]; then
     gh release create "$FEED_TAG" --prerelease --target "$PIGEON_RELEASE_COMMIT" \
-        --title "$FEED_TITLE" --notes-file "$FEED_NOTES"
-fi
-
-gh release upload "$FEED_TAG" "$MANIFEST" --clobber
-
-if [[ "$FEED_EXISTS" == true ]]; then
+        --title "$FEED_TITLE" --notes-file "$FEED_NOTES" "$MANIFEST"
+else
+    gh release upload "$FEED_TAG" "$MANIFEST" --clobber
     gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$FEED_TAG" \
         -f sha="$PIGEON_RELEASE_COMMIT" -F force=true > /dev/null
     gh release edit "$FEED_TAG" --prerelease --title "$FEED_TITLE" --notes-file "$FEED_NOTES"
+    while IFS= read -r asset; do
+        case "$asset" in
+            Pigeon-*.dmg|Pigeon-*.zip)
+                gh release delete-asset "$FEED_TAG" "$asset" --yes
+                ;;
+        esac
+    done <<< "$PUBLISHED_ASSETS"
 fi
 
 echo "==> Published Pigeon $VERSION to $VERSION_TAG and updated the $FEED_TAG feed."

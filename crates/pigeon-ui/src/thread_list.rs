@@ -398,7 +398,6 @@ impl PigeonWorkspace {
             self.reader_thread_changed(cx);
         }
         self.load_reader_images(cx);
-        self.load_original(cx);
     }
 
     fn folder_title(&self) -> SharedString {

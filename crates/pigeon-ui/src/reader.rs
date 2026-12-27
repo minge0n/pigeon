@@ -26,12 +26,11 @@ use crate::reader_images::{ReaderImages, sender_of};
 use crate::reader_original::OriginalView;
 use crate::reader_selection::ReaderText;
 use crate::secondary_windows::is_being_written;
-use crate::theme::ThemeMode;
 use crate::webview::WebViewClearElement;
 use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::MenuPlacement;
 
-const READING_COLUMN_MAX_WIDTH_PX: f32 = 760.0;
+pub(crate) const READING_COLUMN_MAX_WIDTH_PX: f32 = 760.0;
 const COMPACT_READER_BELOW_PX: f32 = 520.0;
 const LABELED_ACTIONS_MIN_WIDTH_PX: f32 = 660.0;
 const TOOLBAR_INSET_PX: f32 = 8.0;
@@ -45,15 +44,15 @@ pub struct ReaderState {
     initially_expanded: HashSet<MessageId>,
     message_overrides: HashMap<MessageId, bool>,
     fully_listed_recipients: HashSet<MessageId>,
-    /// The message the user last opened, which message shortcuts act on.
+    /// The message the user last opened, which message shortcuts act on and the page shows.
     pub(crate) focused_message: Option<MessageId>,
     pub(crate) open_quotes: HashSet<QuoteKey>,
     pub(crate) text: ReaderText,
     pub(crate) images: ReaderImages,
     pub(crate) original: OriginalView,
-    /// The page that the Original HTML view of this conversation is drawn on, when the user picked
-    /// one.
-    pub(crate) chosen_page: Option<ThemeMode>,
+    /// Whether the user wants the colors of the sender in a dark theme.
+    pub(crate) shows_light_page: bool,
+    pub(crate) lists_every_message: bool,
     pub(crate) failed_reply: Option<FailedReply>,
     pub(crate) downloads: AttachmentDownloads,
 }
@@ -165,15 +164,13 @@ pub(crate) fn newest_message_id(detail: &ThreadDetail) -> Option<MessageId> {
         .map(|message| message.message.id)
 }
 
-pub(crate) fn newest_html_message(detail: &ThreadDetail) -> Option<&MessageDetail> {
-    detail
-        .messages
-        .iter()
-        .filter(|message| {
-            let html = message.ast.sanitized_html.as_deref();
-            html.is_some_and(|html| !html.trim().is_empty())
-        })
-        .max_by_key(|message| message.message.sent_at)
+pub(crate) fn has_html(message: &MessageDetail) -> bool {
+    let html = message.ast.sanitized_html.as_deref();
+    html.is_some_and(|html| !html.trim().is_empty())
+}
+
+pub(crate) fn has_html_message(detail: &ThreadDetail) -> bool {
+    detail.messages.iter().any(has_html)
 }
 
 pub(crate) fn previewable_attachments(
@@ -187,6 +184,7 @@ pub(crate) fn previewable_attachments(
 
 impl PigeonWorkspace {
     pub(crate) fn render_reader(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.load_original(cx);
         let colors = cx.noon().colors;
         let compact = width < COMPACT_READER_BELOW_PX;
 
@@ -221,18 +219,16 @@ impl PigeonWorkspace {
                 .into_any_element();
         };
 
-        let html_message = if self.reader.html_view {
-            newest_html_message(detail)
+        let action_bar = self.render_reader_toolbar(detail, width, cx);
+        let shows_page = self.reader.html_view && has_html_message(detail);
+        let shows_document = shows_page
+            && self
+                .page_message(detail, cx)
+                .is_some_and(|message| self.reader.original.document(message.message.id).is_some());
+        let body = if shows_page {
+            self.render_reader_page(detail, cx)
         } else {
-            None
-        };
-        let shows_document = html_message
-            .is_some_and(|message| self.reader.original.document(message.message.id).is_some());
-        let has_html = newest_html_message(detail).is_some();
-        let action_bar = self.render_reader_toolbar(detail, has_html, width, cx);
-        let body = match html_message {
-            Some(message) => self.render_reader_html(message, compact, cx),
-            None => self.render_reader_column(detail, compact, cx),
+            self.render_reader_column(detail, compact, cx)
         };
 
         root.child(action_bar)
@@ -319,7 +315,6 @@ impl PigeonWorkspace {
     fn render_reader_toolbar(
         &self,
         detail: &ThreadDetail,
-        has_html: bool,
         width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -415,21 +410,6 @@ impl PigeonWorkspace {
                 active: false,
                 disabled: false,
                 run: Self::trash_selected,
-            },
-            BarAction {
-                id: "reader-html",
-                icon: IconName::Layout,
-                label: if !has_html {
-                    "No original HTML"
-                } else if self.reader.html_view {
-                    "Back to reader"
-                } else {
-                    "Original HTML"
-                },
-                keys: "⇧⌘O",
-                active: self.reader.html_view && has_html,
-                disabled: !has_html,
-                run: |this, window, cx| this.toggle_html_view(window, cx),
             },
         ];
 
@@ -595,18 +575,56 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    fn render_thread_header(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
+    /// What the conversation is about, and the ways to look at it. `compact` leaves more room for
+    /// the page below.
+    pub(crate) fn render_subject(
+        &self,
+        detail: &ThreadDetail,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.noon().colors;
+        let subject = detail.summary.subject.trim();
+        let subject = if subject.is_empty() {
+            "(no subject)"
+        } else {
+            subject
+        };
+        div()
+            .debug_selector(|| "reader-subject".to_string())
+            .flex()
+            .items_start()
+            .gap(px(12.0))
+            .min_w_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(if compact {
+                        TypeScale::XL
+                    } else {
+                        TypeScale::XL2
+                    }))
+                    .when(compact, |el| el.line_clamp(2).text_ellipsis())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.3))
+                    .text_color(colors.text_1)
+                    .child(subject.to_string()),
+            )
+            .children(self.render_view_controls(detail, cx))
+            .into_any_element()
+    }
+
+    /// `None` when there is nothing to say about a single message.
+    pub(crate) fn render_thread_status(
+        &self,
+        detail: &ThreadDetail,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let colors = cx.noon().colors;
         let summary = &detail.summary;
         let tz = self.backend.display_timezone();
-        let subject = if summary.subject.trim().is_empty() {
-            "(no subject)".to_string()
-        } else {
-            summary.subject.clone()
-        };
         let message_count = self.shown_messages(detail, cx).len();
-        let people = participants(detail);
-
         let mut badges: Vec<AnyElement> = Vec::new();
         if summary.is_pinned {
             badges.push(Badge::new("Pinned").icon(IconName::Pin).into_any_element());
@@ -636,20 +654,41 @@ impl PigeonWorkspace {
         if summary.is_done_archived {
             badges.push(Badge::new("Done").icon(IconName::Check).into_any_element());
         }
+        if badges.is_empty() && message_count == 1 {
+            return None;
+        }
+        let count = if message_count == 1 {
+            "1 message".to_string()
+        } else {
+            format!("{message_count} messages")
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(badges)
+                .child(
+                    div()
+                        .text_size(px(TypeScale::XS))
+                        .text_color(colors.text_3)
+                        .font_features(tabular_nums())
+                        .child(count),
+                )
+                .into_any_element(),
+        )
+    }
 
+    fn render_thread_header(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let people = participants(detail);
         div()
             .flex()
             .flex_col()
             .gap(px(8.0))
             .min_w_0()
-            .child(
-                div()
-                    .text_size(px(TypeScale::XL2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .line_height(relative(1.3))
-                    .text_color(colors.text_1)
-                    .child(subject),
-            )
+            .child(self.render_subject(detail, false, cx))
             .child(
                 div()
                     .flex()
@@ -658,7 +697,7 @@ impl PigeonWorkspace {
                     .text_size(px(TypeScale::SM))
                     .text_color(colors.text_2)
                     .child(self.render_people(
-                        format!("participants-{}", summary.id),
+                        format!("participants-{}", detail.summary.id),
                         "",
                         &people[..people.len().min(PARTICIPANT_PREVIEW_LIMIT)],
                         cx,
@@ -667,30 +706,16 @@ impl PigeonWorkspace {
                         el.child(format!("+{}", people.len() - PARTICIPANT_PREVIEW_LIMIT))
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(badges)
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(colors.text_3)
-                            .font_features(tabular_nums())
-                            .child(if message_count == 1 {
-                                "1 message".to_string()
-                            } else {
-                                format!("{message_count} messages")
-                            }),
-                    ),
-            )
+            .children(self.render_thread_status(detail, cx))
             .into_any_element()
     }
 
     /// The drafts that are open in composers are not also listed as messages.
-    fn shown_messages<'a>(&self, detail: &'a ThreadDetail, cx: &App) -> Vec<&'a MessageDetail> {
+    pub(crate) fn shown_messages<'a>(
+        &self,
+        detail: &'a ThreadDetail,
+        cx: &App,
+    ) -> Vec<&'a MessageDetail> {
         detail
             .messages
             .iter()
@@ -1165,11 +1190,13 @@ impl PigeonWorkspace {
                         .flex_wrap()
                         .gap(px(4.0))
                         .child(
-                            Button::outline("load-images", "Load Images")
-                                .size(ButtonSize::Xs)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.allow_images_once(message_id, cx)
-                                })),
+                            div().debug_selector(|| "load-images".to_string()).child(
+                                Button::outline("load-images", "Load Images")
+                                    .size(ButtonSize::Xs)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.allow_images_once(message_id, cx)
+                                    })),
+                            ),
                         )
                         .when_some(sender, |el, sender| {
                             let label = format!("Always Allow from {sender}");
@@ -1230,7 +1257,8 @@ impl PigeonWorkspace {
         self.reader.failed_reply = None;
         self.reader.text.start_over();
         self.reader.images.clear(cx);
-        self.reader.chosen_page = None;
+        self.reader.shows_light_page = false;
+        self.reader.lists_every_message = false;
         self.reader.html_view = Preferences::global(cx).message_view == MessageView::OriginalHtml;
         cx.notify();
     }

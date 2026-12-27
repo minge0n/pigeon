@@ -47,6 +47,8 @@ pub struct Letter<'a> {
     pub subject: &'a str,
     pub from: &'a str,
     pub html: &'a str,
+    /// A letter with this has no HTML.
+    pub plain_text: Option<&'a str>,
     pub sent_at: DateTime<Utc>,
     pub is_unread: bool,
 }
@@ -57,6 +59,7 @@ impl Default for Letter<'_> {
             subject: "Hello",
             from: "Alice",
             html: "<p>Hello</p>",
+            plain_text: None,
             sent_at: Utc::now(),
             is_unread: false,
         }
@@ -141,11 +144,30 @@ impl Mailbox {
         self.deliver_all(folder, vec![letter]).remove(0)
     }
 
+    /// One conversation, in which each letter answers the one before it.
+    pub fn deliver_conversation(&self, letters: Vec<Letter<'_>>) -> ThreadId {
+        let mut messages: Vec<IngestMessage> = Vec::new();
+        for letter in letters {
+            let mut reply = self.ingested(self.inbox, letter);
+            let parent = messages.last().map(|it| &it.message);
+            let parent = parent.and_then(|message| message.rfc_message_id.clone());
+            reply.message.references = parent.iter().cloned().collect();
+            reply.message.in_reply_to = parent;
+            messages.push(reply);
+        }
+        self.store_messages(messages)[0]
+    }
+
     pub fn deliver_all(&self, folder: CollectionId, letters: Vec<Letter<'_>>) -> Vec<ThreadId> {
-        let messages: Vec<IngestMessage> = letters
-            .into_iter()
-            .map(|letter| self.ingested(folder, letter))
-            .collect();
+        let letters = letters.into_iter();
+        self.store_messages(
+            letters
+                .map(|letter| self.ingested(folder, letter))
+                .collect(),
+        )
+    }
+
+    fn store_messages(&self, messages: Vec<IngestMessage>) -> Vec<ThreadId> {
         let ids: Vec<MessageId> = messages.iter().map(|it| it.message.id).collect();
         self.store
             .apply_mail_sync_batch(
@@ -167,9 +189,10 @@ impl Mailbox {
         let message_id = MessageId::new_v7();
         let rfc_message_id = format!("<{message_id}@example.com>");
         let from = EmailAddress::new(Some(letter.from), "sender@example.com");
+        let html = letter.plain_text.is_none().then_some(letter.html);
         let ast = build_email_ast(&EmailBodyInput {
-            html: Some(letter.html),
-            plain_text: None,
+            html,
+            plain_text: letter.plain_text,
             known_cids: &BTreeSet::new(),
             calendar_banner: None,
         });
@@ -185,7 +208,7 @@ impl Mailbox {
             subject: letter.subject.to_string(),
             date: Some(letter.sent_at),
             text_plain: ast.plain_search_text.clone(),
-            text_html: Some(letter.html.to_string()),
+            text_html: html.map(str::to_string),
             inline_resources: Vec::new(),
             attachments: Vec::new(),
             calendar_part: None,

@@ -359,7 +359,6 @@ impl PigeonWorkspace {
         }
         if options.open_html_view {
             self.reader.html_view = true;
-            self.load_original(cx);
         }
         if options.show_toast {
             self.push_toast("Marked done", ToastTone::Default, true, cx);
@@ -531,7 +530,6 @@ impl PigeonWorkspace {
         }
         if choices.message_view != previous.message_view {
             self.reader.html_view = choices.message_view == MessageView::OriginalHtml;
-            self.load_original(cx);
         }
         self.load_reader_images(cx);
         cx.notify();

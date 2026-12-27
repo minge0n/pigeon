@@ -5,12 +5,226 @@ mod support;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui::TestAppContext;
+use chrono::{Duration, Utc};
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use noon::ThemePreference;
 use pigeon_core::email_ast::OriginalHtml;
-use pigeon_core::model::MessageId;
-use pigeon_ui::webview::{InlineCidResource, SandboxedMessageDocument, WindowWebViewRegistry};
-use pigeon_ui::{InMemoryDemoBackend, ThemeMode, WorkspaceMode};
-use support::open_demo;
+use pigeon_core::model::{MessageId, RsvpStatus};
+use pigeon_ui::webview::{
+    InlineCidResource, SandboxedMessageDocument, WebViewSlot, WindowWebViewRegistry,
+};
+use pigeon_ui::{
+    InMemoryDemoBackend, MailUiBackend, MessageView, PigeonWorkspace, ThemeMode, ThreadListQuery,
+    ThreadViewerWindow, WorkspaceMode,
+};
+use support::{Letter, Mailbox, click, only_window, open_demo, open_workspace, prefer, shows};
+
+fn slot(cx: &mut VisualTestContext) -> Option<Entity<WebViewSlot>> {
+    cx.run_until_parked();
+    cx.update(|window, cx| WindowWebViewRegistry::slot_for_window(window.window_handle(), cx))
+}
+
+/// The message in the web view of a window.
+fn on_the_page(cx: &mut VisualTestContext) -> Option<MessageId> {
+    slot(cx)?.read_with(cx, |slot, _| slot.loaded_message_id())
+}
+
+/// Every message of the open conversation, oldest first.
+fn messages(workspace: &Entity<PigeonWorkspace>, cx: &mut VisualTestContext) -> Vec<MessageId> {
+    workspace.read_with(cx, |it, _| {
+        let detail = it.selected_detail().expect("an open conversation");
+        detail.messages.iter().map(|it| it.message.id).collect()
+    })
+}
+
+fn open_original(
+    backend: InMemoryDemoBackend,
+    cx: &mut TestAppContext,
+) -> (Entity<PigeonWorkspace>, &mut VisualTestContext) {
+    let (workspace, cx) = open_demo(backend, WorkspaceMode::Mail, cx);
+    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
+    (workspace, cx)
+}
+
+fn letter(html: &str, minutes_ago: i64) -> Letter<'_> {
+    Letter {
+        html,
+        sent_at: Utc::now() - Duration::minutes(minutes_ago),
+        ..Letter::default()
+    }
+}
+
+#[gpui::test]
+fn any_message_of_a_conversation_opens_in_its_own_design(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let pages: Vec<String> = (0..7)
+        .map(|index| format!("<p>Reply {index}</p>"))
+        .collect();
+    let mut letters: Vec<Letter<'_>> = pages
+        .iter()
+        .zip((10..=70).rev().step_by(10))
+        .map(|(html, minutes_ago)| letter(html, minutes_ago))
+        .collect();
+    letters[5].plain_text = Some("Only words");
+    mailbox.deliver_conversation(letters);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    let all = messages(&workspace, cx);
+    assert_eq!(all.len(), 7);
+    assert_eq!(
+        on_the_page(cx),
+        Some(all[6]),
+        "the newest message comes first"
+    );
+    for part in ["reader-subject", "message-header", "message-row-5"] {
+        assert!(shows(cx, part), "{part}");
+    }
+
+    assert!(!shows(cx, "message-row-0"));
+    click(cx, "earlier-messages");
+    click(cx, "message-row-0");
+    assert_eq!(on_the_page(cx), Some(all[0]));
+
+    click(cx, "message-row-4");
+    assert_eq!(
+        on_the_page(cx),
+        None,
+        "a message without HTML needs no web view"
+    );
+    assert!(shows(cx, "body-text-0"), "its text is still there");
+    click(cx, "message-row-5");
+    assert_eq!(on_the_page(cx), Some(all[6]), "and there is a way back");
+}
+
+#[gpui::test]
+fn a_conversation_without_html_opens_in_the_reader(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    mailbox.deliver(Letter {
+        plain_text: Some("Lunch at noon?"),
+        ..Letter::default()
+    });
+    let backend = mailbox.backend(cx);
+    let (_, cx) = open_workspace(backend, cx);
+    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
+    assert!(shows(cx, "body-text-0"));
+    assert!(!shows(cx, "reader-page-header"));
+    assert!(!shows(cx, "reader-view"), "there is nothing to switch to");
+    assert_eq!(on_the_page(cx), None);
+}
+
+#[gpui::test]
+fn the_page_keeps_the_invitation_the_images_and_the_files(cx: &mut TestAppContext) {
+    let backend = InMemoryDemoBackend::seeded();
+    let (workspace, cx) = open_original(backend.clone(), cx);
+    let threads = backend.list_threads(&ThreadListQuery::default());
+
+    let with_file = threads.iter().find(|it| it.has_attachments);
+    click(cx, &format!("thread-row-{}", with_file.expect("a file").id));
+    assert!(on_the_page(cx).is_some());
+    click(cx, "attachment-chip");
+    assert!(shows(cx, "attachment-on-this-mac"));
+
+    let invite = threads.iter().find(|it| it.has_calendar_invite);
+    click(
+        cx,
+        &format!("thread-row-{}", invite.expect("an invitation").id),
+    );
+    assert!(on_the_page(cx).is_some());
+    click(cx, "invite-accept");
+    let answer = workspace.read_with(cx, |it, _| {
+        let detail = it.selected_detail().expect("open");
+        detail
+            .correlated_invite
+            .as_ref()
+            .expect("an invitation")
+            .self_rsvp
+    });
+    assert_eq!(answer, Some(RsvpStatus::Accepted));
+
+    let news = threads.iter().find(|it| it.subject.starts_with("Linear"));
+    click(
+        cx,
+        &format!("thread-row-{}", news.expect("a newsletter").id),
+    );
+    let allows = |cx: &mut VisualTestContext| {
+        slot(cx).and_then(|slot| slot.read_with(cx, |it, _| it.loaded_remote_images_allowed()))
+    };
+    assert_eq!(allows(cx), Some(false));
+    click(cx, "load-images");
+    assert_eq!(allows(cx), Some(true));
+    assert!(!shows(cx, "remote-images-banner"));
+
+    cx.simulate_keystrokes("cmd-o");
+    let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
+    for part in [
+        "reader-page-header",
+        "message-header",
+        "remote-images-banner",
+        "reader-view",
+    ] {
+        assert!(shows(&mut viewer, part), "{part} in a window of its own");
+    }
+    assert!(on_the_page(&mut viewer).is_some());
+}
+
+#[gpui::test]
+fn a_dark_theme_offers_the_original_colors_for_one_conversation(cx: &mut TestAppContext) {
+    let (_, cx) = open_original(InMemoryDemoBackend::seeded(), cx);
+    prefer(cx, |it| it.choose_appearance(ThemePreference::Light));
+    assert!(on_the_page(cx).is_some());
+    assert!(!shows(cx, "reader-page-dark") && !shows(cx, "reader-page-light"));
+
+    let loads = |cx: &mut VisualTestContext| {
+        let slot = slot(cx).expect("a page");
+        slot.read_with(cx, |slot, _| slot.load_count())
+    };
+    let before = loads(cx);
+    prefer(cx, |it| it.choose_appearance(ThemePreference::Dark));
+    assert!(
+        shows(cx, "reader-page-dark"),
+        "mail follows the theme on its own"
+    );
+    assert_eq!(loads(cx), before + 1);
+    click(cx, "reader-page-dark");
+    assert!(shows(cx, "reader-page-light"));
+    assert_eq!(loads(cx), before + 2);
+    click(cx, "reader-page-light");
+    assert!(shows(cx, "reader-page-dark"));
+
+    click(cx, "reader-page-dark");
+    cx.simulate_keystrokes("j");
+    assert!(
+        shows(cx, "reader-page-dark"),
+        "the next conversation is dark again"
+    );
+}
+
+#[gpui::test]
+fn the_message_on_the_page_stays_open_in_the_simplified_view(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    mailbox.deliver_conversation(vec![
+        letter("<p>First</p>", 20),
+        letter("<p>Second</p>", 10),
+    ]);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
+    let all = messages(&workspace, cx);
+    click(cx, "message-row-0");
+    assert_eq!(on_the_page(cx), Some(all[0]));
+
+    click(cx, "reader-view");
+    assert_eq!(on_the_page(cx), None);
+    assert!(shows(cx, "body-text-0"));
+    cx.simulate_keystrokes("cmd-shift-o");
+    assert_eq!(
+        on_the_page(cx),
+        Some(all[0]),
+        "and it is still the one on the page"
+    );
+}
 
 #[gpui::test]
 fn a_page_loads_again_only_when_something_in_it_changed(cx: &mut TestAppContext) {

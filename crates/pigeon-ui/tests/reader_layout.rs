@@ -178,13 +178,10 @@ async fn a_complex_design_opens_in_the_reader_and_html_only_on_request(cx: &mut 
         "the message is one of those that used to switch"
     );
     assert!(reader.find("body-text-0").is_some(), "the reader shows it");
-    assert!(reader.find("reader-page-light").is_none());
+    assert!(reader.find("reader-page-header").is_none());
 
     reader.cx.simulate_keystrokes("cmd-shift-o");
     reader.cx.run_until_parked();
     assert!(reader.find("body-text-0").is_none());
-    let toggle = reader.bounds("reader-page-light");
-    reader.cx.simulate_click(toggle.center(), Modifiers::none());
-    reader.cx.run_until_parked();
-    assert!(reader.find("reader-page-dark").is_some());
+    assert!(reader.find("reader-page-header").is_some());
 }

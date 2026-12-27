@@ -6,7 +6,7 @@ use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
 use crate::bridge::MessageDetail;
 use crate::composer::{ComposeRequest, blocks_to_plain_text};
 use crate::link_tracking::open_message_link;
-use crate::reader::{newest_html_message, newest_message_id, previewable_attachments};
+use crate::reader::{has_html_message, newest_message_id, previewable_attachments};
 use crate::reader_body::{MessageBodyHost, QuoteKey, outer_quote_keys};
 use crate::reader_images::sender_of;
 use crate::webview::{MailtoTarget, parse_mailto_url};
@@ -167,7 +167,7 @@ impl PigeonWorkspace {
             return;
         };
         let summary = &detail.summary;
-        let has_html = newest_html_message(detail).is_some();
+        let has_html = has_html_message(detail);
         let focused = self.reader.focused_message.or(newest_message_id(detail));
         let has_quotes = focused
             .and_then(|id| self.message(id))
@@ -212,7 +212,7 @@ impl PigeonWorkspace {
             .keys("M"),
             MenuSpec::Separator,
             MenuSpec::item(
-                label(self.reader.html_view, "Original HTML", "Back to Reader"),
+                label(self.reader.html_view, "Original HTML", "Simplified Text"),
                 IconName::Layout,
                 Self::toggle_html_view,
             )

@@ -197,7 +197,7 @@ async fn loopback_pkce_s256_handshake_ignores_favicon_rejects_bad_state_and_exch
         .expect("valid callback request");
     assert_eq!(valid_resp.status(), 200);
     let html = valid_resp.text().await.expect("callback HTML body");
-    assert!(html.contains("Google Calendar connected"));
+    assert!(html.contains("Signed in to Google"));
     assert!(!html.contains("<script"));
     assert!(!html.contains("http://"));
     assert!(!html.contains("https://"));
@@ -738,7 +738,7 @@ async fn mail_and_calendar_scope_and_userinfo_endpoint() {
         .expect("callback request");
     assert_eq!(callback_resp.status(), 200);
     let html = callback_resp.text().await.expect("callback HTML body");
-    assert!(html.contains("Google account connected"));
+    assert!(html.contains("Signed in to Google"));
     let tokens = flow_task
         .await
         .expect("flow task join")

@@ -9,35 +9,44 @@ pub enum QuickLookOutcome {
     HeadlessSkipped,
 }
 
+const QUICKLOOK_USER_ERROR: &str = "Couldn't open the attachment. Try again.";
+
 pub fn prepare_quicklook_paths(items: &[StagedAttachmentPreview]) -> Result<Vec<PathBuf>, String> {
     if items.is_empty() {
-        return Err("no attachments staged for Quick Look".to_string());
+        tracing::warn!("no attachments staged for Quick Look");
+        return Err(QUICKLOOK_USER_ERROR.to_string());
     }
 
     let mut paths = Vec::with_capacity(items.len());
     for item in items {
         let normalized_name = normalize_filename_nfc(&item.nfc_filename);
         if normalized_name != item.nfc_filename {
-            return Err(format!(
-                "attachment filename is not NFC-normalized: {}",
-                item.nfc_filename
-            ));
+            tracing::warn!(
+                filename = %item.nfc_filename,
+                "attachment filename is not NFC-normalized"
+            );
+            return Err(QUICKLOOK_USER_ERROR.to_string());
         }
         if !item.local_path.exists() {
-            return Err(format!(
-                "staged attachment file does not exist: {}",
-                item.local_path.display()
-            ));
+            tracing::warn!(
+                path = %item.local_path.display(),
+                "staged attachment file does not exist"
+            );
+            return Err(QUICKLOOK_USER_ERROR.to_string());
         }
-        let disk_name = item
-            .local_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| "staged attachment path has non-UTF-8 filename".to_string())?;
+        let Some(disk_name) = item.local_path.file_name().and_then(|n| n.to_str()) else {
+            tracing::warn!(
+                path = %item.local_path.display(),
+                "staged attachment path has non-UTF-8 filename"
+            );
+            return Err(QUICKLOOK_USER_ERROR.to_string());
+        };
         if normalize_filename_nfc(disk_name) != disk_name {
-            return Err(format!(
-                "staged file path on disk is not NFC-normalized: {disk_name}"
-            ));
+            tracing::warn!(
+                filename = %disk_name,
+                "staged file path on disk is not NFC-normalized"
+            );
+            return Err(QUICKLOOK_USER_ERROR.to_string());
         }
         paths.push(item.local_path.clone());
     }
@@ -188,7 +197,8 @@ mod macos_panel {
         // `data_source` is retained in the main-thread `DATA_SOURCE` thread-local for the lifetime of the panel.
         unsafe {
             let Some(panel) = QLPreviewPanel::sharedPreviewPanel(mtm) else {
-                return Err("QLPreviewPanel::sharedPreviewPanel returned nil".to_string());
+                tracing::warn!("QLPreviewPanel::sharedPreviewPanel returned nil");
+                return Err(super::QUICKLOOK_USER_ERROR.to_string());
             };
             let ds_proto = ProtocolObject::from_ref(&*data_source);
             panel.setDataSource(Some(ds_proto));
@@ -251,7 +261,10 @@ mod tests {
             mime_type: "application/pdf".to_string(),
             local_path: dir.path().join("missing.pdf"),
         };
-        assert!(prepare_quicklook_paths(&[nfd_staged]).is_err());
+        assert_eq!(
+            prepare_quicklook_paths(&[nfd_staged]),
+            Err("Couldn't open the attachment. Try again.".to_string())
+        );
 
         let missing = StagedAttachmentPreview {
             attachment_id: AttachmentId::new_v7(),
@@ -259,6 +272,9 @@ mod tests {
             mime_type: "application/pdf".to_string(),
             local_path: dir.path().join("does-not-exist.pdf"),
         };
-        assert!(prepare_quicklook_paths(&[missing]).is_err());
+        assert_eq!(
+            prepare_quicklook_paths(&[missing]),
+            Err("Couldn't open the attachment. Try again.".to_string())
+        );
     }
 }

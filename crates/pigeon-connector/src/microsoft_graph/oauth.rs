@@ -461,10 +461,7 @@ impl MicrosoftPendingLoopbackFlow {
                     &mut stream,
                     "400 Bad Request",
                     "text/html; charset=utf-8",
-                    callback_html(
-                        "Invalid sign-in state",
-                        "This sign-in link does not match the active Pigeon request. Return to Pigeon and try again.",
-                    ),
+                    callback_html("Sign-in didn't finish", "Return to Pigeon and try again."),
                 )
                 .await;
                 continue;
@@ -500,26 +497,18 @@ impl MicrosoftPendingLoopbackFlow {
                     &mut stream,
                     "400 Bad Request",
                     "text/html; charset=utf-8",
-                    callback_html(
-                        "Missing authorization code",
-                        "Microsoft did not return an authorization code. Return to Pigeon and try again.",
-                    ),
+                    callback_html("Sign-in didn't finish", "Return to Pigeon and try again."),
                 )
                 .await;
                 continue;
             };
 
-            let connected_title = match self.scopes {
-                MicrosoftOAuthScopes::MailAndCalendar => "Microsoft account connected",
-                MicrosoftOAuthScopes::MailOnly => "Microsoft Mail connected",
-                MicrosoftOAuthScopes::CalendarOnly => "Microsoft Calendar connected",
-            };
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
                 callback_html(
-                    connected_title,
+                    "Signed in to Microsoft",
                     "You can close this tab and return to Pigeon.",
                 ),
             )

@@ -170,28 +170,32 @@ impl fmt::Display for ConnectionProbeError {
             (ProbeService::Imap, _) => self.write_connection_problem(f)?,
             (ProbeService::Smtp, ProbeFailure::SignInRejected { .. }) => write!(
                 f,
-                "IMAP succeeded, but SMTP sign-in failed on {endpoint}. Check that your {password} also allows sending."
+                "Pigeon can receive mail but can't send it. {endpoint} refused your {password}."
             )?,
             (ProbeService::Smtp, _) => {
-                f.write_str("IMAP succeeded, but SMTP failed. ")?;
+                f.write_str("Pigeon can receive mail but can't send it. ")?;
                 self.write_connection_problem(f)?;
             }
             (ProbeService::CalDav, failure) => {
                 match failure {
                     ProbeFailure::HttpStatus(status @ (401 | 403)) => write!(
                         f,
-                        "Mail servers verified, but CalDAV sign-in failed at {endpoint} (HTTP {status})."
+                        "Mail works, but {endpoint} refused your calendar sign-in (HTTP {status})."
                     )?,
                     ProbeFailure::HttpStatus(status) => write!(
                         f,
-                        "Mail servers verified, but CalDAV discovery failed at {endpoint} (HTTP {status})."
+                        "Mail works, but Pigeon couldn't open calendars at {endpoint} (HTTP {status})."
+                    )?,
+                    ProbeFailure::NoCalendarService => write!(
+                        f,
+                        "Mail works, but Pigeon couldn't open calendars at {endpoint}."
                     )?,
                     _ => {
-                        f.write_str("Mail servers verified, but CalDAV failed. ")?;
+                        f.write_str("Mail works, but Pigeon couldn't open calendars. ")?;
                         self.write_connection_problem(f)?;
                     }
                 }
-                f.write_str(" Fix the CalDAV address, or continue with mail only.")?;
+                f.write_str(" Check the CalDAV address, or connect mail only.")?;
             }
         }
         if let ProbeFailure::SignInRejected {

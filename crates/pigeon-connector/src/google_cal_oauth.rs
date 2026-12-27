@@ -386,10 +386,7 @@ impl PendingLoopbackFlow {
                     &mut stream,
                     "400 Bad Request",
                     "text/html; charset=utf-8",
-                    callback_html(
-                        "Invalid sign-in state",
-                        "This sign-in link does not match the active Pigeon request. Return to Pigeon and try again.",
-                    ),
+                    callback_html("Sign-in didn't finish", "Return to Pigeon and try again."),
                 )
                 .await;
                 continue;
@@ -425,26 +422,18 @@ impl PendingLoopbackFlow {
                     &mut stream,
                     "400 Bad Request",
                     "text/html; charset=utf-8",
-                    callback_html(
-                        "Missing authorization code",
-                        "Google did not return an authorization code. Return to Pigeon and try again.",
-                    ),
+                    callback_html("Sign-in didn't finish", "Return to Pigeon and try again."),
                 )
                 .await;
                 continue;
             };
 
-            let connected_title = match self.scopes {
-                GoogleOAuthScopes::MailAndCalendar => "Google account connected",
-                GoogleOAuthScopes::MailOnly => "Gmail connected",
-                GoogleOAuthScopes::CalendarOnly => "Google Calendar connected",
-            };
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "text/html; charset=utf-8",
                 callback_html(
-                    connected_title,
+                    "Signed in to Google",
                     "You can close this tab and return to Pigeon.",
                 ),
             )

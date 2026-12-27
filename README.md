@@ -2,7 +2,7 @@
 
 Pigeon is a native macOS mail and calendar client written in Rust. It renders its interface at 120 Hz on Metal with [GPUI](https://crates.io/crates/gpui) and stores local data in SQLite with WAL mode and FTS5 full-text search (including Hangul character-pair indexing).
 
-Pigeon runs on Apple Silicon (`aarch64`) Macs with macOS 14 or later. It connects directly from your Mac to your mail and calendar providers with no relay server in between. Each thread is either Active or Done, where Done moves the thread to your server's Archive folder so every mail client stays in sync.
+Pigeon runs on Apple Silicon (`aarch64`) Macs with macOS 14 or later. It connects directly from your Mac to your mail and calendar providers with no relay server in between. Each conversation is either Active or Done, where Done moves the conversation to your server's Archive folder so every mail client stays in sync.
 
 Pigeon is open source under the [MIT License](LICENSE). [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) lists the projects it builds on. Visit [pigeon.mingeon.me](https://pigeon.mingeon.me), download builds from [GitHub Releases](https://github.com/minge0n/pigeon/releases), or write to [pigeon@mingeon.me](mailto:pigeon@mingeon.me).
 
@@ -50,14 +50,14 @@ Pigeon connects to iCloud, Fastmail, Naver, Kakao/Daum, Yahoo, Zoho, Migadu, Pur
 | Proton Mail | Proton Mail Bridge (`127.0.0.1`, SSL mode on port `1143`) | Local Bridge IMAP/SMTP | None |
 | Custom server | Password or app password | Custom IMAP/SMTP (implicit TLS on all IMAP ports except `143` STARTTLS, and on SMTP `465` with STARTTLS on other ports) | Optional CalDAV URL |
 
-Press `Cmd+Shift+A` to add another account at any time. In Settings -> Accounts you can sync, reconnect OAuth, update passwords, toggle Mail or Calendar, edit HTML and plain-text signatures (`Account name` and `Sender name`), or remove an account.
+Press `Cmd+Shift+A` to add another account at any time. In Settings -> Accounts you can sync, reconnect OAuth, update passwords, toggle Mail or Calendar, edit `Account name` and `Sender name`, or remove an account. Signatures have their own page.
 
 ## Sync, push, and storage
 
-Each account runs an isolated background `AccountCoordinator`. Actions such as Mark Done, Archive, Move, or RSVP update SQLite immediately and queue in a persistent outbox so offline edits survive restarts and never get overwritten by stale sync deltas.
+Each account runs an isolated background `AccountCoordinator`. Actions such as Mark Done, Archive, Move, or RSVP update SQLite immediately and queue in a persistent outbox so offline changes survive a restart and older server data does not replace them.
 
-- Push wake-up: Pigeon opens an opportunistic IMAP `IDLE` listener for Gmail, Outlook/Microsoft 365, and IMAP accounts to wake sync as soon as new mail arrives, and falls back to REST delta sync or periodic polling automatically.
-- Two-tier mail sync: Pigeon downloads full bodies offline for the newest `N` messages per account. Older messages sync headers and snippets first, and Pigeon hydrates their full bodies when you open them.
+- Push wake-up: Pigeon keeps an IMAP `IDLE` connection open so new mail arrives right away. If that fails, it checks on a timer.
+- Two-tier mail sync: Pigeon downloads full bodies offline for the newest `N` messages per account. Older messages sync headers and snippets first, and Pigeon downloads the rest when you open them.
 - On-demand attachments: Attachments download when you preview or save them and cache as zstd-compressed files in `blobs/` indexed by SHA-256.
 - MIME charset decoding: Full `encoding_rs` decoding handles `UTF-8`, `EUC-KR`/`CP949`, other CJK charsets, and `Windows-1252` across headers and bodies.
 - Local storage and Keychain: Data lives in `~/Library/Application Support/me.mingeon.pigeon/` (`pim.sqlite3` in WAL mode, `blobs/`, `preferences.json`, `updates.json`, and optional `.env`). Passwords and OAuth tokens stay in the macOS Keychain under `me.mingeon.pigeon.credentials`.
@@ -66,22 +66,22 @@ Each account runs an isolated background `AccountCoordinator`. Actions such as M
 
 HTML mail opens in a sandboxed `WKWebView` by default. JavaScript stays disabled, a strict Content Security Policy blocks active content and navigation, and no web storage persists between messages. Inline `<svg>` illustrations remain intact while scripts, forms, and tracking pixels are stripped.
 
-Remote images (`src`, `srcset`, and CSS `url(...)`) stay blocked until you click Load Images for one message or Always Allow for a sender. Pigeon fetches allowed images through its own proxy without cookies or a referrer and blocks private-network targets. Clickable links strip `utm_*` and analytics tracking parameters automatically.
+Remote images (`src`, `srcset`, and CSS `url(...)`) stay blocked until you click Load Images for one message or Always Load for a sender. Pigeon fetches allowed images through its own proxy without cookies or a referrer and blocks private-network targets. Clickable links strip `utm_*` and analytics tracking parameters automatically.
 
-Plain-text messages and the optional Simplified view (`Cmd+Shift+O`) render natively in GPUI from `EmailAst`. Multi-message conversations scroll smoothly across the entire thread and include Expand All and Collapse All controls.
+Plain-text messages and the optional Simplified view (`Cmd+Shift+O`) render natively in GPUI from `EmailAst`. Multi-message conversations scroll smoothly from top to bottom and include Expand All and Collapse All controls. Expand All shows every message on one page.
 
-Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black` (`#000000`), and `System`. In `Dark` and `True Black`, messages with native dark CSS use their own styles. Light-only HTML emails adapt non-destructively in place without `filter: invert()`, preserving photographs, brand buttons, and multi-color or gradient SVGs. A quiet icon toggle in the reader header switches any message between dark and light colors in place without shifting layout.
+Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black` (`#000000`), and `System`. In `Dark` and `True Black`, messages with native dark CSS use their own styles. Pigeon recolors light-only mail for dark mode and leaves photos and brand colors alone. A button in the toolbar switches any message between dark and light colors in place without shifting layout.
 
 ## Workspace, windows, and calendar
 
-Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail Thread Viewer, and Calendar Event Viewer so you can reference threads and events side by side.
+Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail Conversation Viewer, and Calendar Event Viewer so you can reference conversations and events side by side.
 
-- Settings uses a two-pane layout with a left sidebar (`General`, `Mail`, `Calendar`, `Notifications`, `Privacy & Security`, `Accounts`, `Signatures`, `Shortcuts`, plus `Developer` on alpha builds).
+- Settings uses a two-pane layout with a left sidebar (`General`, `Accounts`, `Mail`, `Calendar`, `Notifications`, `Signatures`, `Privacy`, `Shortcuts`, plus `Developer` on alpha builds).
 - Command Palette (`Cmd+K`) matches English, Korean, and Hangul Choseong queries (such as `ㅋㄹㄷ`).
 - My Day (`Cmd+Shift+D`) opens an agenda drawer next to your inbox.
 - Desktop notifications appear as non-focusing bottom-right toasts and integrate with macOS Notification Center and the Dock unread badge.
 - Calendar offers `Day`, `Work Week`, `Week`, and `Month` views with continuous multi-day event spans, configurable work days and work hours, mini-calendar event dots, and Green/Amber/Red `RSVP` states.
-- Account signatures support both HTML and plain-text templates with separate `Account name` and `Sender name` fields.
+- Signatures (in Settings -> Signatures) support both HTML and plain-text templates per account.
 
 ## Keyboard shortcuts
 
@@ -99,8 +99,8 @@ Single-key shortcuts stay active only when no text input, modal, palette, or com
 | `Cmd+1` / `Cmd+2` | Switch to Mail / Calendar |
 | `Cmd+\` | Show or hide the sidebar |
 | `Cmd+Shift+D` | Show or hide My Day |
-| `Cmd+Shift+L` | Switch Compact or Ultra-Dense thread list |
-| `Cmd+Shift+T` | Cycle appearance theme |
+| `Cmd+Shift+L` | Switch between Compact and Dense conversation list |
+| `Cmd+Shift+T` | Switch between light and dark |
 | `Cmd+F` or `/` | Search mail (prefix, Hangul substring, and `from:`, `subject:`, `before:`, `after:`, `in:`, `is:done`, `is:unread`, `has:attachment`, `has:invite` operators) |
 | `Cmd+R` | Sync now |
 | `Cmd+Z` | Undo the last mail or calendar action, restore a discarded draft, or cancel a held send |
@@ -113,14 +113,14 @@ Single-key shortcuts stay active only when no text input, modal, palette, or com
 
 | Shortcut | Action |
 |---|---|
-| `j` / `Down`, `k` / `Up` | Next or previous thread |
-| `Shift+j` / `Shift+k`, `Cmd+Click`, `Shift+Click`, `Cmd+A` | Extend or toggle multi-thread selection |
-| `Enter` | Focus thread list or resume selected draft |
+| `j` / `Down`, `k` / `Up` | Next or previous conversation |
+| `Shift+j` / `Shift+k`, `Cmd+Click`, `Shift+Click`, `Cmd+A` | Extend or toggle multi-conversation selection |
+| `Enter` | Focus conversation list or resume selected draft |
 | `e` or `Cmd+Shift+E` | Mark Done (archive) or reopen |
-| `d` or `Cmd+Shift+I` | Cycle Active, Done, Inline, and All views |
-| `h` or `Cmd+Shift+H` | Snooze thread |
+| `d` or `Cmd+Shift+I` | Cycle Active, Done, Both, and All views |
+| `h` or `Cmd+Shift+H` | Snooze conversation |
 | `p` / `s` / `m` / `u` | Pin, star, mute, or toggle read/unread |
-| `v` or `Ctrl+Cmd+M` | Move thread to folder |
+| `v` or `Ctrl+Cmd+M` | Move conversation to folder |
 | `!` or `Cmd+Shift+J` | Mark as Spam or Not Spam |
 | `#`, `Backspace`, or `Cmd+Backspace` | Move to Trash |
 | `Option+Cmd+Backspace` | Delete permanently (in Trash and Spam) |
@@ -184,7 +184,7 @@ cargo run --bin pigeon -- --demo  # run with local sample data and no network
 
 ### Verification and git hooks
 
-Install the repository hooks once to enforce formatting, lints, Noon House-Rules, `spec-graph` validation, and Conventional Commits 1.0.0 headers (`.githooks/pre-commit` and `.githooks/commit-msg`):
+Install the repository hooks once to enforce formatting, lints, Noon House-Rules, `spec-graph` validation, Conventional Commits 1.0.0 headers, and full pre-push verification (`.githooks/pre-commit`, `.githooks/commit-msg`, and `.githooks/pre-push`):
 
 ```bash
 ./scripts/install-git-hooks.sh
@@ -193,7 +193,7 @@ Install the repository hooks once to enforce formatting, lints, Noon House-Rules
 cargo run --example storybook -p noon
 ```
 
-[`ci.yml`](.github/workflows/ci.yml) runs `./scripts/check.sh` on every pull request and push to `main` with read-only permissions and zero secrets. [`AGENTS.md`](AGENTS.md) documents workflow and verification rules for contributors and agents.
+[`ci.yml`](.github/workflows/ci.yml) runs `./scripts/check.sh` on every pull request and push to `main` with read-only permissions and no secrets. [`AGENTS.md`](AGENTS.md) documents workflow and verification rules for contributors and agents.
 
 ### Package `Pigeon.app` and `.dmg`
 
@@ -223,7 +223,7 @@ An update installs only after every check passes:
 5. When the running app carries an Apple certificate signature, the replacement carries an Apple-issued certificate too.
 6. The replacement supports the SQLite schema version on disk (`PigeonMaxSchemaVersion`).
 
-[`release.yml`](.github/workflows/release.yml) runs a zero-secret `verify` job first, then enters the protected `release` environment to build, sign with `Developer ID Application`, notarize with Apple `notarytool` (App Store Connect API Key), generate full-range categorized Conventional Commits release notes (`scripts/generate-release-notes.sh`), and publish.
+[`release.yml`](.github/workflows/release.yml) runs a `verify` job without secrets first, then enters the protected `release` environment to build, sign with `Developer ID Application`, notarize with Apple `notarytool` (App Store Connect API Key), generate full-range categorized Conventional Commits release notes (`scripts/generate-release-notes.sh`), and publish.
 
 To run the full release packaging pipeline locally, run `./scripts/package-update-release.sh` (set `PIGEON_RELEASE_CHANNEL=alpha` for an alpha build).
 

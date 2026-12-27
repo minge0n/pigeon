@@ -338,7 +338,7 @@ async fn a_password_that_only_smtp_rejects_names_the_smtp_server() {
     let endpoint = format!("localhost:{}", servers.smtp.port);
     assert!(
         message.starts_with(&format!(
-            "IMAP succeeded, but SMTP sign-in failed on {endpoint}."
+            "Pigeon can receive mail but can't send it. {endpoint} refused your app password."
         )),
         "{message}"
     );
@@ -454,7 +454,9 @@ async fn caldav_problems_say_that_mail_already_works() {
         assert_eq!(err.failure, failure);
         let message = err.to_string();
         assert!(
-            message.starts_with("Mail servers verified, but") && message.contains(&address),
+            message.starts_with("Mail works, but")
+                && message.contains(&address)
+                && message.ends_with("Check the CalDAV address, or connect mail only."),
             "{message}"
         );
     }

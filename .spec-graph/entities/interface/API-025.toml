@@ -2,13 +2,13 @@ schema = 1
 id = "API-025"
 type = "interface"
 title = "Per-(Message, Folder) UID Bindings & Two-Way Sync Delta Contract (MessageDeleted, Folder Removal, MessageFlagsChanged)"
-description = "pim-store::{schema, folder_copies} keep one row per server copy in message_copies (collection, uid -> message, unread, starred) under collections.imap_uid_validity; message_collections holds the folders a message is shown in, with the pending local moves applied. MailStorePort::known_copies gives the connector the known UIDs and flags of a folder; ImapSmtpConnector::pull_delta emits SyncDeltaItem::MessageLocated for a copy of a message that is already stored, MessageFlagsChanged for flag changes, and the vanished copies of a folder; pim-connector::store_adapter applies them under mutation_seq shadowing. A message whose last copy is gone is hidden at once and deleted after 7 days."
+description = "pigeon-store::{schema, folder_copies} keep one row per server copy in message_copies (collection, uid -> message, unread, starred) under collections.imap_uid_validity; message_collections holds the folders a message is shown in, with the pending local moves applied. MailStorePort::known_copies gives the connector the known UIDs and flags of a folder; ImapSmtpConnector::pull_delta emits SyncDeltaItem::MessageLocated for a copy of a message that is already stored, MessageFlagsChanged for flag changes, and the vanished copies of a folder; pigeon-connector::store_adapter applies them under mutation_seq shadowing. A message whose last copy is gone is hidden at once and deleted after 7 days."
 status = "active"
 created_at = 2026-12-24T17:15:43+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-paths = ["crates/pim-connector/src/imap_smtp/connector.rs", "crates/pim-connector/src/driver.rs", "crates/pim-connector/src/coordinator.rs", "crates/pim-connector/src/store_adapter.rs", "crates/pim-store/src/schema.rs", "crates/pim-store/src/writer.rs", "crates/pim-store/src/imap_reconcile.rs", "crates/pim-store/src/folder_copies.rs"]
+paths = ["crates/pigeon-connector/src/imap_smtp/connector.rs", "crates/pigeon-connector/src/driver.rs", "crates/pigeon-connector/src/coordinator.rs", "crates/pigeon-connector/src/store_adapter.rs", "crates/pigeon-store/src/schema.rs", "crates/pigeon-store/src/writer.rs", "crates/pigeon-store/src/imap_reconcile.rs", "crates/pigeon-store/src/folder_copies.rs"]
 
 [[relations]]
 to = "DEC-010"

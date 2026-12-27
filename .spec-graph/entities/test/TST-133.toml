@@ -8,9 +8,9 @@ created_at = 2026-12-25T21:55:00+09:00
 updated_at = 2026-12-25T21:55:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test developer_backend_actions"
+command = "cargo test -p pigeon-ui --test developer_backend_actions"
 paths = [
-  "crates/pim-ui/tests/developer_backend_actions.rs",
+  "crates/pigeon-ui/tests/developer_backend_actions.rs",
 ]
 
 [[relations]]

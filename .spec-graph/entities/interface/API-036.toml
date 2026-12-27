@@ -1,14 +1,14 @@
 schema = 1
 id = "API-036"
 type = "interface"
-title = "Selectable Reader Body Element With Selection Model, Hit-Testing & Copy Action (pim-ui::reader_body)"
-description = "pim-ui::reader_body replaces plain StyledText with a selectable element: a selection model over the rendered EmailAst blocks (UTF-16 safe offsets from pim-core::text_buffer), pointer hit-testing for drag, double and triple click, selection painting with Noon tokens, a Copy action bound to Cmd+C in the reader key context (pim-ui::actions), and a Copy item in reader_menus."
+title = "Selectable Reader Body Element With Selection Model, Hit-Testing & Copy Action (pigeon-ui::reader_body)"
+description = "pigeon-ui::reader_body replaces plain StyledText with a selectable element: a selection model over the rendered EmailAst blocks (UTF-16 safe offsets from pigeon-core::text_buffer), pointer hit-testing for drag, double and triple click, selection painting with Noon tokens, a Copy action bound to Cmd+C in the reader key context (pigeon-ui::actions), and a Copy item in reader_menus."
 status = "active"
 created_at = 2026-12-24T17:15:45+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/reader_body.rs", "crates/pim-ui/src/reader.rs", "crates/pim-ui/src/reader_menus.rs", "crates/pim-ui/src/actions.rs", "crates/pim-ui/src/reader_selection.rs", "crates/noon/src/domain/code_block.rs"]
+paths = ["crates/pigeon-ui/src/reader_body.rs", "crates/pigeon-ui/src/reader.rs", "crates/pigeon-ui/src/reader_menus.rs", "crates/pigeon-ui/src/actions.rs", "crates/pigeon-ui/src/reader_selection.rs", "crates/noon/src/domain/code_block.rs"]
 
 [[relations]]
 to = "XCT-001"

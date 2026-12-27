@@ -1,0 +1,1140 @@
+use std::collections::{HashMap, HashSet};
+
+use chrono::{DateTime, Datelike, Utc};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, div,
+    prelude::*, px, relative,
+};
+use noon::{
+    Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconName, Kbd,
+    MotionDuration, MotionExt, NoonAppExt, NoonColors, Radius, SETTLE_RISE_PX, ToastTone,
+    TypeScale, tabular_nums,
+};
+use pigeon_core::email_ast::ImageSource;
+use pigeon_core::ical::Tz;
+use pigeon_core::markdown_mime::ComposeMode;
+use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
+
+use crate::bridge::{MessageDetail, ThreadDetail};
+use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group};
+use crate::composer::{ComposeRequest, draft_from_saved_message};
+use crate::invite_card::FailedReply;
+use crate::preferences::{MessageView, Preferences};
+use crate::reader_attachments::AttachmentDownloads;
+use crate::reader_body::{BodyRenderer, QuoteKey};
+use crate::reader_images::{ReaderImages, sender_of};
+use crate::reader_original::OriginalView;
+use crate::reader_selection::ReaderText;
+use crate::secondary_windows::is_being_written;
+use crate::theme::ThemeMode;
+use crate::webview::WebViewClearElement;
+use crate::workspace::PigeonWorkspace;
+use crate::workspace_menu::MenuPlacement;
+
+const READING_COLUMN_MAX_WIDTH_PX: f32 = 760.0;
+const COMPACT_READER_BELOW_PX: f32 = 520.0;
+const LABELED_ACTIONS_MIN_WIDTH_PX: f32 = 660.0;
+const TOOLBAR_INSET_PX: f32 = 8.0;
+const ACTION_GAP_PX: f32 = 2.0;
+const PARTICIPANT_PREVIEW_LIMIT: usize = 6;
+const RECIPIENT_PREVIEW_LIMIT: usize = 12;
+
+#[derive(Debug, Default)]
+pub struct ReaderState {
+    pub html_view: bool,
+    initially_expanded: HashSet<MessageId>,
+    message_overrides: HashMap<MessageId, bool>,
+    fully_listed_recipients: HashSet<MessageId>,
+    /// The message the user last opened, which message shortcuts act on.
+    pub(crate) focused_message: Option<MessageId>,
+    pub(crate) open_quotes: HashSet<QuoteKey>,
+    pub(crate) text: ReaderText,
+    pub(crate) images: ReaderImages,
+    pub(crate) original: OriginalView,
+    /// The page that the Original HTML view of this conversation is drawn on, when the user picked
+    /// one.
+    pub(crate) chosen_page: Option<ThemeMode>,
+    pub(crate) failed_reply: Option<FailedReply>,
+    pub(crate) downloads: AttachmentDownloads,
+}
+
+impl ReaderState {
+    pub(crate) fn expand(&mut self, message_id: MessageId, newest: Option<MessageId>) {
+        if !self.is_expanded(message_id, newest) {
+            self.message_overrides.insert(message_id, true);
+        }
+    }
+
+    pub fn has_open_quotes(&self) -> bool {
+        !self.open_quotes.is_empty()
+    }
+
+    pub fn allows_remote_images(&self, message_id: MessageId) -> bool {
+        self.images.allows_remote(message_id)
+    }
+
+    pub fn loaded_image_count(&self) -> usize {
+        self.images.loaded_count()
+    }
+
+    fn is_expanded(&self, message_id: MessageId, newest: Option<MessageId>) -> bool {
+        self.message_overrides
+            .get(&message_id)
+            .copied()
+            .unwrap_or_else(|| {
+                newest == Some(message_id) || self.initially_expanded.contains(&message_id)
+            })
+    }
+}
+
+type WorkspaceCommand = fn(&mut PigeonWorkspace, &mut Window, &mut Context<PigeonWorkspace>);
+
+struct BarAction {
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    keys: &'static str,
+    active: bool,
+    disabled: bool,
+    run: WorkspaceCommand,
+}
+
+fn display_name(address: &EmailAddress) -> String {
+    address
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&address.email)
+        .to_string()
+}
+
+pub(crate) fn sender_name(detail: &MessageDetail) -> String {
+    detail
+        .message
+        .from
+        .first()
+        .map(display_name)
+        .unwrap_or_else(|| "Unknown sender".to_string())
+}
+
+pub(crate) fn format_message_time(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
+    let local = at.with_timezone(&tz);
+    let local_now = now.with_timezone(&tz);
+    if local.date_naive() == local_now.date_naive() {
+        local.format("Today · %H:%M").to_string()
+    } else if local.year() == local_now.year() {
+        local.format("%a, %b %-d · %H:%M").to_string()
+    } else {
+        local.format("%b %-d, %Y · %H:%M").to_string()
+    }
+}
+
+fn participants(detail: &ThreadDetail) -> Vec<&EmailAddress> {
+    let mut seen = HashSet::new();
+    detail
+        .messages
+        .iter()
+        .flat_map(|message| {
+            message
+                .message
+                .from
+                .iter()
+                .chain(&message.message.to)
+                .chain(&message.message.cc)
+        })
+        .chain(&detail.summary.participants_preview)
+        .filter(|address| seen.insert(address.normalized_email()))
+        .collect()
+}
+
+pub(crate) fn newest_message_id(detail: &ThreadDetail) -> Option<MessageId> {
+    detail
+        .messages
+        .iter()
+        .max_by_key(|message| message.message.sent_at)
+        .map(|message| message.message.id)
+}
+
+pub(crate) fn newest_html_message(detail: &ThreadDetail) -> Option<&MessageDetail> {
+    detail
+        .messages
+        .iter()
+        .filter(|message| {
+            let html = message.ast.sanitized_html.as_deref();
+            html.is_some_and(|html| !html.trim().is_empty())
+        })
+        .max_by_key(|message| message.message.sent_at)
+}
+
+pub(crate) fn previewable_attachments(
+    detail: &ThreadDetail,
+) -> impl Iterator<Item = &AttachmentMeta> {
+    detail
+        .attachments
+        .iter()
+        .filter(|attachment| !attachment.is_inline)
+}
+
+impl PigeonWorkspace {
+    pub(crate) fn render_reader(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let compact = width < COMPACT_READER_BELOW_PX;
+
+        let root = div()
+            .id("reader")
+            .relative()
+            .size_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .bg(colors.bg);
+
+        let picked = self
+            .is_multi_selecting()
+            .then(|| self.selected_threads().len());
+        let Some(detail) = self.mail.detail.as_ref().filter(|_| picked.is_none()) else {
+            let placeholder = match picked {
+                Some(count) => self.render_reader_selection(count, colors),
+                None => self.render_reader_empty(colors),
+            };
+            return root
+                .when(self.viewed_thread.is_none(), |el| {
+                    el.child(
+                        toolbar("reader-toolbar", colors)
+                            .justify_end()
+                            .px(px(8.0))
+                            .child(self.render_trailing_toolbar(width, cx)),
+                    )
+                })
+                .child(placeholder)
+                .child(WebViewClearElement)
+                .into_any_element();
+        };
+
+        let html_message = if self.reader.html_view {
+            newest_html_message(detail)
+        } else {
+            None
+        };
+        let shows_document = html_message
+            .is_some_and(|message| self.reader.original.document(message.message.id).is_some());
+        let has_html = newest_html_message(detail).is_some();
+        let action_bar = self.render_reader_toolbar(detail, has_html, width, cx);
+        let body = match html_message {
+            Some(message) => self.render_reader_html(message, compact, cx),
+            None => self.render_reader_column(detail, compact, cx),
+        };
+
+        root.child(action_bar)
+            .child(body)
+            .when(!shows_document, |el| el.child(WebViewClearElement))
+            .into_any_element()
+    }
+
+    fn render_reader_selection(&self, count: usize, colors: NoonColors) -> AnyElement {
+        div()
+            .debug_selector(|| "reader-selection".to_string())
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .child(
+                Icon::new(IconName::ListChecks)
+                    .size(20.0)
+                    .color(colors.text_4),
+            )
+            .child(
+                div()
+                    .text_size(px(TypeScale::SM))
+                    .text_color(colors.text_2)
+                    .child(format!("{count} conversations selected")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(TypeScale::XS))
+                    .text_color(colors.text_3)
+                    .child(Kbd::new("Esc"))
+                    .child("to clear"),
+            )
+            .into_any_element()
+    }
+
+    fn render_reader_empty(&self, colors: NoonColors) -> AnyElement {
+        let is_viewer = self.viewed_thread.is_some();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .px(px(16.0))
+            .child(Icon::new(IconName::Mail).size(20.0).color(colors.text_4))
+            .child(
+                div()
+                    .text_size(px(TypeScale::SM))
+                    .text_color(colors.text_2)
+                    .text_center()
+                    .child(if is_viewer {
+                        "This conversation is no longer here"
+                    } else {
+                        "No conversation selected"
+                    }),
+            )
+            .when(!is_viewer, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(TypeScale::XS))
+                        .text_color(colors.text_3)
+                        .child(Kbd::new("j"))
+                        .child("/")
+                        .child(Kbd::new("k"))
+                        .child("to move"),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_reader_toolbar(
+        &self,
+        detail: &ThreadDetail,
+        has_html: bool,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.noon().colors;
+        let summary = &detail.summary;
+        let done = summary.is_done_archived;
+        let primary = [
+            BarAction {
+                id: "reader-done",
+                icon: if done {
+                    IconName::Undo
+                } else {
+                    IconName::Check
+                },
+                label: if done { "Reopen" } else { "Done" },
+                keys: "E",
+                active: false,
+                disabled: false,
+                run: Self::toggle_done,
+            },
+            BarAction {
+                id: "reader-snooze",
+                icon: IconName::Clock,
+                label: "Snooze",
+                keys: "H",
+                active: summary.snoozed_until.is_some(),
+                disabled: false,
+                run: Self::open_snooze_picker,
+            },
+            BarAction {
+                id: "reader-reply",
+                icon: IconName::Reply,
+                label: "Reply",
+                keys: "R",
+                active: false,
+                disabled: false,
+                run: |this, _, cx| this.open_reply(ComposeMode::Reply, cx),
+            },
+        ];
+        let secondary = [
+            BarAction {
+                id: "reader-reply-all",
+                icon: IconName::ReplyAll,
+                label: "Reply all",
+                keys: "A",
+                active: false,
+                disabled: false,
+                run: |this, _, cx| this.open_reply(ComposeMode::ReplyAll, cx),
+            },
+            BarAction {
+                id: "reader-forward",
+                icon: IconName::Forward,
+                label: "Forward",
+                keys: "F",
+                active: false,
+                disabled: false,
+                run: |this, _, cx| this.open_reply(ComposeMode::Forward, cx),
+            },
+        ];
+        let toggles = [
+            BarAction {
+                id: "reader-pin",
+                icon: IconName::Pin,
+                label: if summary.is_pinned { "Unpin" } else { "Pin" },
+                keys: "",
+                active: summary.is_pinned,
+                disabled: false,
+                run: Self::toggle_pin,
+            },
+            BarAction {
+                id: "reader-star",
+                icon: IconName::Star,
+                label: if summary.is_starred { "Unstar" } else { "Star" },
+                keys: "",
+                active: summary.is_starred,
+                disabled: false,
+                run: Self::toggle_star,
+            },
+            BarAction {
+                id: "reader-mute",
+                icon: IconName::VolumeOff,
+                label: if summary.is_muted { "Unmute" } else { "Mute" },
+                keys: "",
+                active: summary.is_muted,
+                disabled: false,
+                run: Self::toggle_mute,
+            },
+            BarAction {
+                id: "reader-trash",
+                icon: IconName::Trash,
+                label: "Move to trash",
+                keys: "",
+                active: false,
+                disabled: false,
+                run: Self::trash_selected,
+            },
+            BarAction {
+                id: "reader-html",
+                icon: IconName::Layout,
+                label: if !has_html {
+                    "No original HTML"
+                } else if self.reader.html_view {
+                    "Back to reader"
+                } else {
+                    "Original HTML"
+                },
+                keys: "⇧⌘O",
+                active: self.reader.html_view && has_html,
+                disabled: !has_html,
+                run: |this, window, cx| this.toggle_html_view(window, cx),
+            },
+        ];
+
+        let overflow_entries = self.menu_entries(MenuPlacement::ReaderOverflow, cx);
+        let is_overflow_open = overflow_entries.is_some();
+        let shows_labels = width >= LABELED_ACTIONS_MIN_WIDTH_PX;
+        let icon_slots = if shows_labels {
+            usize::MAX
+        } else {
+            // Open in New Window, the palette and My Day, which has the last one while it is open.
+            let trailing_buttons = match (self.viewed_thread, self.my_day.open) {
+                (Some(_), _) => 0.0,
+                (None, true) => 2.0,
+                (None, false) => 3.0,
+            };
+            let slot = TOOLBAR_BUTTON_SIZE + ACTION_GAP_PX;
+            let room = width - TOOLBAR_INSET_PX * 2.0 - trailing_buttons * (slot + 4.0);
+            (room / slot).max(0.0) as usize
+        };
+        let labeled = |action: BarAction, cx: &mut Context<Self>| {
+            let run = action.run;
+            let label: SharedString = action.label.into();
+            let keys: SharedString = action.keys.into();
+            div()
+                .id(SharedString::from(format!("{}-tip", action.id)))
+                .flex_shrink_0()
+                .tooltip(move |_, cx| noon::tooltip_view(label.clone(), Some(keys.clone()), cx))
+                .child(
+                    Button::ghost(action.id, action.label)
+                        .size(ButtonSize::Xs)
+                        .leading_icon(action.icon)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            run(this, window, cx)
+                        })),
+                )
+                .into_any_element()
+        };
+        let icon_only = |action: BarAction, cx: &mut Context<Self>| {
+            let run = action.run;
+            toolbar_button(action.id, action.icon)
+                .icon_size(15.0)
+                .active(action.active)
+                .disabled(action.disabled)
+                .tooltip(action.label)
+                .when(!action.keys.is_empty(), |button| {
+                    button.shortcut(action.keys)
+                })
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx)),
+                )
+                .into_any_element()
+        };
+        let overflow = toolbar_button("reader-more", IconName::More)
+            .active(is_overflow_open)
+            .tooltip("More")
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.open_reader_overflow(window, cx)
+            }));
+        let overflow = DropdownMenu::new(overflow, overflow_entries.unwrap_or_default())
+            .open(is_overflow_open)
+            .dense(true);
+        let mut actions: Vec<AnyElement> = Vec::new();
+        for action in primary {
+            actions.push(if shows_labels {
+                labeled(action, cx)
+            } else {
+                icon_only(action, cx)
+            });
+        }
+        for action in secondary.into_iter().chain(toggles) {
+            actions.push(icon_only(action, cx));
+        }
+        actions.truncate(icon_slots.saturating_sub(1));
+        actions.push(
+            div()
+                .debug_selector(|| "reader-more".to_string())
+                .child(overflow)
+                .into_any_element(),
+        );
+
+        toolbar("reader-toolbar", colors)
+            .justify_between()
+            .px(px(TOOLBAR_INSET_PX))
+            .child(toolbar_group().gap(px(ACTION_GAP_PX)).children(actions))
+            .when(self.viewed_thread.is_none(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(self.render_open_window_button(cx))
+                        .child(self.render_trailing_toolbar(width, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_open_window_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        toolbar_group().child(
+            div()
+                .debug_selector(|| "reader-open-window".to_string())
+                .child(
+                    toolbar_button("reader-open-window", IconName::External)
+                        .icon_size(15.0)
+                        .tooltip("Open in New Window")
+                        .shortcut("⌘O")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(thread_id) = this.mail.selected {
+                                this.view_thread(thread_id, cx);
+                            }
+                        })),
+                ),
+        )
+    }
+
+    fn render_reader_column(
+        &self,
+        detail: &ThreadDetail,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let thread_id = detail.summary.id;
+        let mut column = div()
+            .max_w(px(READING_COLUMN_MAX_WIDTH_PX))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(self.render_thread_header(detail, cx));
+
+        if let Some(invite) = &detail.correlated_invite {
+            column = column.child(self.render_invite_card(invite, cx));
+        }
+        column = column.child(self.render_messages(detail, cx));
+
+        let message_area = div()
+            .id(SharedString::from(format!("reader-scroll-{thread_id}")))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.reader.text.scroll)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .px(px(if compact { 16.0 } else { 40.0 }))
+                    .pt(px(if compact { 16.0 } else { 28.0 }))
+                    .pb(px(48.0))
+                    .child(column.rise_in(
+                        SharedString::from(format!("reader-{thread_id}-{}", self.mode_generation)),
+                        SETTLE_RISE_PX,
+                        MotionDuration::SETTLE,
+                    )),
+            );
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(self.render_selection_layer(cx))
+            .child(message_area)
+            .into_any_element()
+    }
+
+    fn render_thread_header(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let summary = &detail.summary;
+        let tz = self.backend.display_timezone();
+        let subject = if summary.subject.trim().is_empty() {
+            "(no subject)".to_string()
+        } else {
+            summary.subject.clone()
+        };
+        let message_count = self.shown_messages(detail, cx).len();
+        let people = participants(detail);
+
+        let mut badges: Vec<AnyElement> = Vec::new();
+        if summary.is_pinned {
+            badges.push(Badge::new("Pinned").icon(IconName::Pin).into_any_element());
+        }
+        if summary.is_starred {
+            badges.push(
+                Badge::new("Starred")
+                    .icon(IconName::Star)
+                    .into_any_element(),
+            );
+        }
+        if summary.is_muted {
+            badges.push(
+                Badge::new("Muted")
+                    .icon(IconName::VolumeOff)
+                    .into_any_element(),
+            );
+        }
+        if let Some(until) = summary.snoozed_until {
+            let label = until.with_timezone(&tz).format("Snoozed · %a %H:%M");
+            badges.push(
+                Badge::new(label.to_string())
+                    .icon(IconName::Clock)
+                    .into_any_element(),
+            );
+        }
+        if summary.is_done_archived {
+            badges.push(Badge::new("Done").icon(IconName::Check).into_any_element());
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(TypeScale::XL2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(relative(1.3))
+                    .text_color(colors.text_1)
+                    .child(subject),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(4.0))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(colors.text_2)
+                    .child(self.render_people(
+                        format!("participants-{}", summary.id),
+                        "",
+                        &people[..people.len().min(PARTICIPANT_PREVIEW_LIMIT)],
+                        cx,
+                    ))
+                    .when(people.len() > PARTICIPANT_PREVIEW_LIMIT, |el| {
+                        el.child(format!("+{}", people.len() - PARTICIPANT_PREVIEW_LIMIT))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(badges)
+                    .child(
+                        div()
+                            .text_size(px(TypeScale::XS))
+                            .text_color(colors.text_3)
+                            .font_features(tabular_nums())
+                            .child(if message_count == 1 {
+                                "1 message".to_string()
+                            } else {
+                                format!("{message_count} messages")
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The drafts that are open in composers are not also listed as messages.
+    fn shown_messages<'a>(&self, detail: &'a ThreadDetail, cx: &App) -> Vec<&'a MessageDetail> {
+        detail
+            .messages
+            .iter()
+            .filter(|message| !is_being_written(message.message.id, cx))
+            .collect()
+    }
+
+    fn render_messages(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let shown = self.shown_messages(detail, cx);
+        let newest = shown
+            .iter()
+            .max_by_key(|message| message.message.sent_at)
+            .map(|message| message.message.id);
+        let toggleable = shown.len() > 1;
+        self.reader.text.texts.clear();
+        let mut list = div().flex().flex_col().min_w_0();
+        for (index, message) in shown.into_iter().enumerate() {
+            let expanded = !toggleable || self.reader.is_expanded(message.message.id, newest);
+            list = list.child(
+                div()
+                    .min_w_0()
+                    .when(index > 0, |el| el.border_t_1().border_color(colors.border))
+                    .child(self.render_message(detail, message, expanded, toggleable, cx)),
+            );
+        }
+        div()
+            .min_w_0()
+            .border_t_1()
+            .border_color(colors.border)
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_message(
+        &self,
+        detail: &ThreadDetail,
+        message: &MessageDetail,
+        expanded: bool,
+        toggleable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.noon().colors;
+        let tz = self.backend.display_timezone();
+        let message_id = message.message.id;
+        let sender = sender_name(message);
+        let time = format_message_time(message.message.sent_at, Utc::now(), tz);
+
+        let chevron = div()
+            .flex_shrink_0()
+            .size(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .spring_to(
+                SharedString::from(format!("message-chevron-{message_id}")),
+                if expanded { 90.0 } else { 0.0 },
+                move |el, degrees| {
+                    el.child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(14.0)
+                            .color(colors.text_3)
+                            .rotate(degrees),
+                    )
+                },
+            );
+
+        let time_label = div()
+            .flex_shrink_0()
+            .text_size(px(TypeScale::XS))
+            .text_color(colors.text_3)
+            .font_features(tabular_nums())
+            .child(time);
+
+        let header = if expanded {
+            let email = message
+                .message
+                .from
+                .first()
+                .map(|address| address.email.clone())
+                .unwrap_or_default();
+            let recipients: Vec<&EmailAddress> = message
+                .message
+                .to
+                .iter()
+                .chain(&message.message.cc)
+                .collect();
+            let lists_everyone = self.reader.fully_listed_recipients.contains(&message_id);
+            let listed = if lists_everyone {
+                recipients.len()
+            } else {
+                recipients.len().min(RECIPIENT_PREVIEW_LIMIT)
+            };
+            let hidden = recipients.len() - listed;
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .child(Avatar::new(sender.clone()).size(AvatarSize::Sm))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("message-sender-{message_id}")))
+                                .debug_selector(|| "message-sender".to_string())
+                                .flex()
+                                .flex_wrap()
+                                .items_baseline()
+                                .gap_x(px(6.0))
+                                .when_some(message.message.from.first().cloned(), |el, address| {
+                                    el.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |this, event: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_address_menu(
+                                                    &address,
+                                                    event.position,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(TypeScale::SM))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.text_1)
+                                        .child(sender),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(TypeScale::XS))
+                                        .text_color(colors.text_3)
+                                        .child(email),
+                                ),
+                        )
+                        .when(!recipients.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_x(px(4.0))
+                                    .text_size(px(TypeScale::XS))
+                                    .text_color(colors.text_3)
+                                    .child(self.render_people(
+                                        format!("recipients-{message_id}"),
+                                        "to ",
+                                        &recipients[..listed],
+                                        cx,
+                                    ))
+                                    .when(hidden > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "more-recipients-{message_id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .hover(|style| style.text_color(colors.text_1))
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.reader
+                                                            .fully_listed_recipients
+                                                            .insert(message_id);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(format!("and {hidden} more")),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+                .child(time_label)
+                .when(toggleable, |el| el.child(chevron))
+        } else {
+            let snippet = message
+                .message
+                .novel_snippet
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(Avatar::new(sender.clone()).size(AvatarSize::Sm))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(relative(0.4))
+                        .truncate()
+                        .text_size(px(TypeScale::SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.text_1)
+                        .child(sender),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(TypeScale::SM))
+                        .text_color(colors.text_3)
+                        .child(snippet),
+                )
+                .child(time_label)
+                .child(chevron)
+        };
+
+        let header = div()
+            .id(SharedString::from(format!("message-header-{message_id}")))
+            .debug_selector(|| "message-header".to_string())
+            .py(px(12.0))
+            .min_w_0()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_message_menu(message_id, event.position, window, cx)
+                }),
+            )
+            .when(toggleable, |el| {
+                el.cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_message(message_id, cx)
+                    }))
+            })
+            .child(header);
+
+        if !expanded {
+            return header.into_any_element();
+        }
+
+        let image_for = |source: &ImageSource| self.reader.images.resolve(message_id, source);
+        let mut body_renderer =
+            BodyRenderer::new(message_id, colors, &self.reader.open_quotes, &image_for).selectable(
+                self.reader.text.texts.clone(),
+                self.reader.text.selected_in(message_id),
+            );
+        let blocks = body_renderer.blocks(&message.ast.blocks, cx);
+        let attachments: Vec<AnyElement> = previewable_attachments(detail)
+            .filter(|attachment| attachment.message_id == message_id)
+            .map(|attachment| self.render_attachment_chip(attachment, cx))
+            .collect();
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .min_w_0()
+            .pb(px(20.0))
+            .pl(px(if toggleable { 34.0 } else { 0.0 }))
+            .text_size(px(TypeScale::MD))
+            .line_height(relative(1.6))
+            .text_color(colors.text_1)
+            .when(message.message.is_draft, |el| {
+                el.child(
+                    div().flex().child(
+                        Button::outline("reader-edit-draft", "Edit draft")
+                            .size(ButtonSize::Sm)
+                            .leading_icon(IconName::SquarePen)
+                            .kbd("↵")
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.resume_draft(cx)),
+                            ),
+                    ),
+                )
+            })
+            .children(self.render_image_banner(message, cx))
+            .children(blocks)
+            .when(!attachments.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .children(attachments),
+                )
+            });
+        let body = if self.reader.message_overrides.contains_key(&message_id) {
+            body.rise_in(
+                SharedString::from(format!("message-body-{message_id}")),
+                SETTLE_RISE_PX,
+                MotionDuration::SETTLE,
+            )
+            .into_any_element()
+        } else {
+            body.into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Names a right-click can copy or write to.
+    fn render_people(
+        &self,
+        id: String,
+        prefix: &'static str,
+        people: &[&EmailAddress],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let last = people.len().saturating_sub(1);
+        let names = people.iter().enumerate().map(|(index, address)| {
+            let person = (*address).clone();
+            let name = display_name(address);
+            let separator = if index < last { "," } else { "" };
+            let lead = if index == 0 { prefix } else { "" };
+            let email: SharedString = address.email.clone().into();
+            div()
+                .id(SharedString::from(format!("{id}-{index}")))
+                .tooltip(move |_, cx| noon::tooltip_view(email.clone(), None, cx))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_address_menu(&person, event.position, window, cx);
+                    }),
+                )
+                .child(format!("{lead}{name}{separator}"))
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(4.0))
+            .children(names)
+            .into_any_element()
+    }
+
+    pub(crate) fn render_image_banner(
+        &self,
+        message: &MessageDetail,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let colors = cx.noon().colors;
+        let message_id = message.message.id;
+        if message.ast.remote_image_urls.is_empty() || self.reader.images.allows_remote(message_id)
+        {
+            return None;
+        }
+        let sender = sender_of(message).map(|address| address.email.clone());
+        Some(
+            div()
+                .debug_selector(|| "remote-images-banner".to_string())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(10.0))
+                .gap_y(px(4.0))
+                .pl(px(12.0))
+                .pr(px(6.0))
+                .py(px(6.0))
+                .rounded(px(Radius::MD))
+                .bg(colors.callout)
+                .text_size(px(TypeScale::XS))
+                .line_height(relative(1.4))
+                .text_color(colors.text_2)
+                .child(Icon::new(IconName::EyeOff).size(14.0).color(colors.text_3))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .child("Remote images blocked to protect your privacy"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .child(
+                            Button::outline("load-images", "Load Images")
+                                .size(ButtonSize::Xs)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.allow_images_once(message_id, cx)
+                                })),
+                        )
+                        .when_some(sender, |el, sender| {
+                            let label = format!("Always Allow from {sender}");
+                            el.child(
+                                Button::ghost("always-allow-images", label)
+                                    .size(ButtonSize::Xs)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.set_sender_images_allowed(&sender, true, cx)
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn resume_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.mail.detail.as_ref() else {
+            return;
+        };
+        match draft_from_saved_message(detail, self.backend.as_ref()) {
+            Ok(Some(draft)) => self.open_composer(ComposeRequest::Restore(Box::new(draft)), cx),
+            Ok(None) => {}
+            Err(err) => self.push_toast(
+                format!("Couldn't open the draft: {err}"),
+                ToastTone::Error,
+                false,
+                cx,
+            ),
+        }
+    }
+
+    fn toggle_message(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+        let newest = self.mail.detail.as_ref().and_then(newest_message_id);
+        let expanded = self.reader.is_expanded(message_id, newest);
+        self.reader.message_overrides.insert(message_id, !expanded);
+        self.reader.focused_message = (!expanded).then_some(message_id);
+        self.reader.text.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn reader_thread_changed(&mut self, cx: &mut Context<Self>) {
+        let detail = self.mail.detail.as_ref();
+        self.reader.initially_expanded = detail
+            .map(|detail| {
+                detail
+                    .messages
+                    .iter()
+                    .filter(|message| message.message.is_unread)
+                    .map(|message| message.message.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.reader.message_overrides.clear();
+        self.reader.fully_listed_recipients.clear();
+        self.reader.focused_message = None;
+        self.reader.open_quotes.clear();
+        self.reader.failed_reply = None;
+        self.reader.text.start_over();
+        self.reader.images.clear(cx);
+        self.reader.chosen_page = None;
+        self.reader.html_view = Preferences::global(cx).message_view == MessageView::OriginalHtml;
+        cx.notify();
+    }
+}

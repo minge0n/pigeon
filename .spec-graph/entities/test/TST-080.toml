@@ -8,13 +8,13 @@ created_at = 2026-12-25T02:20:00+09:00
 updated_at = 2026-12-25T02:20:00+09:00
 
 [metadata]
-command = "cargo test -p pim-core --test markdown_mime_tests --test account_and_work_schedule_tests && cargo test -p pim-ui --test backend_bridges --test sqlite_drafts --test preferences"
+command = "cargo test -p pigeon-core --test markdown_mime_tests --test account_and_work_schedule_tests && cargo test -p pigeon-ui --test backend_bridges --test sqlite_drafts --test preferences"
 paths = [
-  "crates/pim-core/tests/markdown_mime_tests.rs",
-  "crates/pim-core/tests/account_and_work_schedule_tests.rs",
-  "crates/pim-ui/tests/backend_bridges.rs",
-  "crates/pim-ui/tests/sqlite_drafts.rs",
-  "crates/pim-ui/tests/preferences.rs",
+  "crates/pigeon-core/tests/markdown_mime_tests.rs",
+  "crates/pigeon-core/tests/account_and_work_schedule_tests.rs",
+  "crates/pigeon-ui/tests/backend_bridges.rs",
+  "crates/pigeon-ui/tests/sqlite_drafts.rs",
+  "crates/pigeon-ui/tests/preferences.rs",
 ]
 
 [[relations]]

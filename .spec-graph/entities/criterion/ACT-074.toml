@@ -2,7 +2,7 @@ schema = 1
 id = "ACT-074"
 type = "criterion"
 title = "Git History Reachable From HEAD Is Free of Secrets, Private Keys, Local Paths, and Banned Identifiers"
-description = "An automated test in crates/pim-updater/tests/public_repo_hygiene.rs scans every commit and reachable blob in git history from HEAD (and verifies negative detection via unit cases) for local macOS home paths, banned legacy organization names, Apple team IDs and certificate fingerprints, Google OAuth client IDs and client secrets, and PEM private key headers. Pre-scrub local history is backed up outside the repository, and main is replaced with a single clean root commit (git rev-list --count HEAD == 1) that passes the history scan and full ./scripts/check.sh."
+description = "An automated test in crates/pigeon-updater/tests/public_repo_hygiene.rs scans every commit and reachable blob in git history from HEAD (and verifies negative detection via unit cases) for local macOS home paths, banned legacy organization names, Apple team IDs and certificate fingerprints, Google OAuth client IDs and client secrets, and PEM private key headers. Pre-scrub local history is backed up outside the repository, and main is replaced with a single clean root commit (git rev-list --count HEAD == 1) that passes the history scan and full ./scripts/check.sh."
 status = "active"
 created_at = 2026-12-25T00:35:00+09:00
 updated_at = 2026-12-25T00:35:00+09:00

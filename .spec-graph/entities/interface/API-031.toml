@@ -2,13 +2,13 @@ schema = 1
 id = "API-031"
 type = "interface"
 title = "Unified rustls-platform-verifier TLS Config, message/rfc822 Attachment Listing & Pigeon Message-ID / PRODID"
-description = "One rustls trust configuration built on rustls-platform-verifier (aws-lc-rs provider, imap_smtp::config) is used by the IMAP client and the lettre SMTP transport; the root Cargo.toml adds rustls-platform-verifier and drops the lettre webpki-roots feature; pim-core::mime lists message/rfc822 parts as attachments; pim-core::{mime, markdown_mime, itip} emit Pigeon-branded Message-ID and PRODID."
+description = "One rustls trust configuration built on rustls-platform-verifier (aws-lc-rs provider, imap_smtp::config) is used by the IMAP client and the lettre SMTP transport; the root Cargo.toml adds rustls-platform-verifier and drops the lettre webpki-roots feature; pigeon-core::mime lists message/rfc822 parts as attachments; pigeon-core::{mime, markdown_mime, itip} emit Pigeon-branded Message-ID and PRODID."
 status = "active"
 created_at = 2026-12-24T17:15:44+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-paths = ["Cargo.toml", "crates/pim-connector/src/imap_smtp/client.rs", "crates/pim-connector/src/imap_smtp/smtp_transport.rs", "crates/pim-connector/src/imap_smtp/smtp.rs", "crates/pim-core/src/mime.rs", "crates/pim-core/src/markdown_mime.rs", "crates/pim-core/src/itip.rs", "crates/pim-connector/src/imap_smtp/config.rs"]
+paths = ["Cargo.toml", "crates/pigeon-connector/src/imap_smtp/client.rs", "crates/pigeon-connector/src/imap_smtp/smtp_transport.rs", "crates/pigeon-connector/src/imap_smtp/smtp.rs", "crates/pigeon-core/src/mime.rs", "crates/pigeon-core/src/markdown_mime.rs", "crates/pigeon-core/src/itip.rs", "crates/pigeon-connector/src/imap_smtp/config.rs"]
 
 [[relations]]
 to = "DEC-006"

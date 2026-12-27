@@ -2,14 +2,14 @@ schema = 1
 id = "TST-049"
 type = "test"
 title = "DNS MX/SRV/SPF Autodiscovery & Untrusted Hostname Validation Suite"
-description = "cargo test -p pim-connector --test autodiscover_tests: deterministic offline tests with an injected DnsResolver verifying MX preference ordering and provider mappings (Google Workspace, iCloud+ Custom Domain, Fastmail, Zoho, Migadu, Purelymail, Microsoft 365, Naver Works, Naver, Kakao/Daum, Proton Mail), SPF TXT fallback, RFC 6186/6764 SRV discovery (_imaps._tcp, _submissions._tcp, _submission._tcp, _caldavs._tcp), rejection of localhost/private IP literals/malformed labels, and timeout/error handling."
+description = "cargo test -p pigeon-connector --test autodiscover_tests: deterministic offline tests with an injected DnsResolver verifying MX preference ordering and provider mappings (Google Workspace, iCloud+ Custom Domain, Fastmail, Zoho, Migadu, Purelymail, Microsoft 365, Naver Works, Naver, Kakao/Daum, Proton Mail), SPF TXT fallback, RFC 6186/6764 SRV discovery (_imaps._tcp, _submissions._tcp, _submission._tcp, _caldavs._tcp), rejection of localhost/private IP literals/malformed labels, and timeout/error handling."
 status = "active"
 created_at = 2026-12-24T23:10:00+09:00
 updated_at = 2026-12-24T23:10:00+09:00
 
 [metadata]
-command = "cargo test -p pim-connector --test autodiscover_tests"
-paths = ["crates/pim-connector/tests/autodiscover_tests.rs", "crates/pim-connector/src/autodiscover.rs"]
+command = "cargo test -p pigeon-connector --test autodiscover_tests"
+paths = ["crates/pigeon-connector/tests/autodiscover_tests.rs", "crates/pigeon-connector/src/autodiscover.rs"]
 
 [[relations]]
 to = "ACT-049"

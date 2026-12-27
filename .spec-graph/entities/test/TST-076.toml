@@ -2,14 +2,14 @@ schema = 1
 id = "TST-076"
 type = "test"
 title = "GPUI Tests for Google Service Checkboxes & Settings Per-Service Controls"
-description = "Headless gpui::test coverage in crates/pim-ui/tests/google_sign_in.rs verifying Mail+Calendar, Mail-only, and Calendar-only sign-in toggles, the last-service guard, Settings -> Accounts per-service connect/disconnect, and the workspace of a Calendar-only account."
+description = "Headless gpui::test coverage in crates/pigeon-ui/tests/google_sign_in.rs verifying Mail+Calendar, Mail-only, and Calendar-only sign-in toggles, the last-service guard, Settings -> Accounts per-service connect/disconnect, and the workspace of a Calendar-only account."
 status = "active"
 created_at = 2026-12-25T01:06:00+09:00
 updated_at = 2026-12-25T01:41:22+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test google_sign_in --test mail_triage"
-paths = ["crates/pim-ui/tests/google_sign_in.rs", "crates/pim-ui/tests/mail_triage.rs"]
+command = "cargo test -p pigeon-ui --test google_sign_in --test mail_triage"
+paths = ["crates/pigeon-ui/tests/google_sign_in.rs", "crates/pigeon-ui/tests/mail_triage.rs"]
 
 [[relations]]
 to = "ACT-076"

@@ -1,4 +1,4 @@
-# Pigeon (`gpui-mail`) Agent Instructions
+# Pigeon Agent Instructions
 
 Rules below cover non-discoverable workflow, routing, linting, and macOS QA constraints.
 
@@ -21,8 +21,8 @@ Before writing implementation code for any feature, bugfix wave, or architectura
 
 ## 2. Model Routing — Strict 3-Way Split
 
-- **Frontend UI -> Claude** (`claudeAgent`, e.g. `claude-opus-5-6`): all GPUI components, layout, styling, animations, design-system, and interaction work in `crates/noon`, `crates/pim-ui`, and windowing/menus/native chrome in `crates/gpui-mail`.
-- **All non-frontend work -> Gemini** (`antigravity` `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`): `crates/pim-core`, `crates/pim-store`, `crates/pim-connector`, `crates/pim-updater`, CLI/bootstrap, `.spec-graph/` planning and merges, CI workflows, `scripts/`, packaging/signing/notarization, GitHub/repo ops, and backend/protocol debugging. Never route ordinary non-frontend implementation or merge tasks to Claude Opus.
+- **Frontend UI -> Claude** (`claudeAgent`, e.g. `claude-opus-5-6`): all GPUI components, layout, styling, animations, design-system, and interaction work in `crates/noon`, `crates/pigeon-ui`, and windowing/menus/native chrome in `crates/pigeon`.
+- **All non-frontend work -> Gemini** (`antigravity` `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`): `crates/pigeon-core`, `crates/pigeon-store`, `crates/pigeon-connector`, `crates/pigeon-updater`, CLI/bootstrap, `.spec-graph/` planning and merges, CI workflows, `scripts/`, packaging/signing/notarization, GitHub/repo ops, and backend/protocol debugging. Never route ordinary non-frontend implementation or merge tasks to Claude Opus.
 - **Verification / Audit (`verifier`) -> Claude Fable** (`claudeAgent` `claude-fable-5-2`): mandatory independent read-only verification and audit before any phase, milestone, or release is marked complete or shipped.
 
 ## 3. Linting & Verification Gates
@@ -47,10 +47,10 @@ One-time local git hook setup (wires `.githooks/pre-commit` to `./scripts/check.
 Enforced layers:
 - **Formatting**: `cargo fmt --all -- --check` (`rustfmt.toml`, Rust 2024).
 - **Clippy & Rust lints**: `cargo clippy --workspace --all-targets -- -D warnings` + `cargo check --example storybook -p noon`. Root `Cargo.toml` denies `unused_must_use`, `clippy::dbg_macro`, `clippy::todo`, `clippy::unimplemented`, `clippy::await_holding_lock`, and `clippy::undocumented_unsafe_blocks`.
-- **`unsafe` containment**: `#![forbid(unsafe_code)]` in `noon`, `pim-core`, `pim-store`, `pim-connector`, `pim-updater`; `#![deny(unsafe_code)]` in `pim-ui` and `gpui-mail` where every `#[allow(unsafe_code)]` FFI block requires a `// SAFETY:` justification.
-- **Noon House-Rules UI linter**: `cargo test -p noon --test house_rules_lint` and `cargo test -p pim-ui --test noon_house_rules_gate` scan UI crates for raw hex colors (outside `crates/noon/src/tokens.rs`), emoji glyphs, fractional or `<11px` font sizes, left-edge colored card stripes, and icons `>24px`.
+- **`unsafe` containment**: `#![forbid(unsafe_code)]` in `noon`, `pigeon-core`, `pigeon-store`, `pigeon-connector`, `pigeon-updater`; `#![deny(unsafe_code)]` in `pigeon-ui` and `pigeon` where every `#[allow(unsafe_code)]` FFI block requires a `// SAFETY:` justification.
+- **Noon House-Rules UI linter**: `cargo test -p noon --test house_rules_lint` and `cargo test -p pigeon-ui --test noon_house_rules_gate` scan UI crates for raw hex colors (outside `crates/noon/src/tokens.rs`), emoji glyphs, fractional or `<11px` font sizes, left-edge colored card stripes, and icons `>24px`.
 - **Commit messages**: `.githooks/commit-msg` (on every `git commit`), `./scripts/check.sh`, and CI run `./scripts/check-commit-msg.sh --since-baseline` to enforce Conventional Commits 1.0.0 on all commits after baseline `8d03175`.
-- **Main-thread macOS harnesses**: `crates/pim-ui/tests/webview_sandbox.rs` (`WKWebView`) and `crates/gpui-mail/tests/platform_text_rendering.rs` (CoreText) use `harness = false` because `libtest` worker threads abort `MainThreadMarker` / AppKit calls. Keep AppKit/WebKit/CoreText tests in `harness = false` targets and covered by `cargo test --workspace`.
+- **Main-thread macOS harnesses**: `crates/pigeon-ui/tests/webview_sandbox.rs` (`WKWebView`) and `crates/pigeon/tests/platform_text_rendering.rs` (CoreText) use `harness = false` because `libtest` worker threads abort `MainThreadMarker` / AppKit calls. Keep AppKit/WebKit/CoreText tests in `harness = false` targets and covered by `cargo test --workspace`.
 
 ## 4. Commit History & Conventional Commits
 
@@ -74,10 +74,10 @@ Never steal keyboard or window focus from the user on macOS:
 
 | Crate | Boundary | `unsafe` Policy | Model Routing |
 | --- | --- | --- | --- |
-| `crates/pim-core` | Pure domain models, MIME/HTML sanitization, iCal/iTIP, recurrence, JWZ threading | `forbid` | **Gemini** |
-| `crates/pim-store` | SQLite store, FTS/queries, outbox, blob store, macOS Keychain vault | `forbid` | **Gemini** |
-| `crates/pim-connector` | IMAP/SMTP, CalDAV, image proxy, sync coordinator, account verification | `forbid` | **Gemini** |
-| `crates/pim-updater` | Signed release manifest verification, staged updates, `pigeon-release-signer` CLI | `forbid` | **Gemini** |
+| `crates/pigeon-core` | Pure domain models, MIME/HTML sanitization, iCal/iTIP, recurrence, JWZ threading | `forbid` | **Gemini** |
+| `crates/pigeon-store` | SQLite store, FTS/queries, outbox, blob store, macOS Keychain vault | `forbid` | **Gemini** |
+| `crates/pigeon-connector` | IMAP/SMTP, CalDAV, image proxy, sync coordinator, account verification | `forbid` | **Gemini** |
+| `crates/pigeon-updater` | Signed release manifest verification, staged updates, `pigeon-release-signer` CLI | `forbid` | **Gemini** |
 | `crates/noon` | Design tokens, GPUI component library, SVG icons, House-Rules linter, `storybook` | `forbid` | **Claude** |
-| `crates/pim-ui` | Mail/Calendar/Composer GPUI views, `WKWebView` sandbox (`NativeView`), shortcuts | `deny` (`// SAFETY:`) | **Claude** |
-| `crates/gpui-mail` | `pigeon` binary, app bootstrap, menus/windowing, Quick Look, notifications, power events | `deny` (`// SAFETY:`) | **Claude** (UI/windowing/menus) / **Gemini** (CLI/bootstrap) |
+| `crates/pigeon-ui` | Mail/Calendar/Composer GPUI views, `WKWebView` sandbox (`NativeView`), shortcuts | `deny` (`// SAFETY:`) | **Claude** |
+| `crates/pigeon` | `pigeon` binary, app bootstrap, menus/windowing, Quick Look, notifications, power events | `deny` (`// SAFETY:`) | **Claude** (UI/windowing/menus) / **Gemini** (CLI/bootstrap) |

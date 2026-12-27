@@ -2,13 +2,13 @@ schema = 1
 id = "API-006"
 type = "interface"
 title = "Markdown MIME Compiler & Native Composer (Formatting, Recipients, Autosave, Drafts)"
-description = "Modules pim-core::markdown_mime + pim-ui::{composer, composer_view, composer_format, composer_autosave, composer_draft, recipient_field} on the text editing kit (API-022): docked and pop-out Markdown composer with formatting shortcuts, contacts_frecency recipient chips with preedit guards, collapsed quote pill, per-account signatures, NFC attachment filenames, pulldown-cmark 0.13 -> multipart MIME, autosaved drafts, and the crash/quit-safe Undo Send hold through the shadowing outbox."
+description = "Modules pigeon-core::markdown_mime + pigeon-ui::{composer, composer_view, composer_format, composer_autosave, composer_draft, recipient_field} on the text editing kit (API-022): docked and pop-out Markdown composer with formatting shortcuts, contacts_frecency recipient chips with preedit guards, collapsed quote pill, per-account signatures, NFC attachment filenames, pulldown-cmark 0.13 -> multipart MIME, autosaved drafts, and the crash/quit-safe Undo Send hold through the shadowing outbox."
 status = "active"
 created_at = 2026-12-21T03:13:45+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-paths = ["crates/pim-core/src/markdown_mime.rs", "crates/pim-ui/src/composer.rs", "crates/pim-ui/src/composer_view.rs", "crates/pim-ui/src/composer_format.rs", "crates/pim-ui/src/composer_autosave.rs", "crates/pim-ui/src/composer_draft.rs", "crates/pim-ui/src/recipient_field.rs"]
+paths = ["crates/pigeon-core/src/markdown_mime.rs", "crates/pigeon-ui/src/composer.rs", "crates/pigeon-ui/src/composer_view.rs", "crates/pigeon-ui/src/composer_format.rs", "crates/pigeon-ui/src/composer_autosave.rs", "crates/pigeon-ui/src/composer_draft.rs", "crates/pigeon-ui/src/recipient_field.rs"]
 
 [[relations]]
 to = "DEC-004"

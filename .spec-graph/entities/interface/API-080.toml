@@ -2,19 +2,19 @@ schema = 1
 id = "API-080"
 type = "interface"
 title = "SignatureTemplate Model, HTML Outbound MIME Builder & MailUiBackend Signature API"
-description = "SignatureTemplate and AccountSettings default signature IDs in pim-core, sanitize_html_fragment and html_to_plain_text in pim-core, MarkdownComposeRequest/ComposerDraftPayload signature_html & html_body, Preferences.signature_templates & resolve_signature_for, and MailUiBackend::{signature_templates, upsert_signature_template, delete_signature_template, set_account_default_signatures}."
+description = "SignatureTemplate and AccountSettings default signature IDs in pigeon-core, sanitize_html_fragment and html_to_plain_text in pigeon-core, MarkdownComposeRequest/ComposerDraftPayload signature_html & html_body, Preferences.signature_templates & resolve_signature_for, and MailUiBackend::{signature_templates, upsert_signature_template, delete_signature_template, set_account_default_signatures}."
 status = "active"
 created_at = 2026-12-25T02:20:00+09:00
 updated_at = 2026-12-25T02:20:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-core/src/model.rs",
-  "crates/pim-core/src/markdown_mime.rs",
-  "crates/pim-core/src/email_ast/original.rs",
-  "crates/pim-ui/src/bridge.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
-  "crates/pim-ui/src/preferences.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-core/src/markdown_mime.rs",
+  "crates/pigeon-core/src/email_ast/original.rs",
+  "crates/pigeon-ui/src/bridge.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/preferences.rs",
 ]
 
 [[relations]]

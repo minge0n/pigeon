@@ -2,13 +2,13 @@ schema = 1
 id = "API-062"
 type = "interface"
 title = "Bundle Copyright Metadata, Owner Copy & Plain Problem Text"
-description = "bundle/Info.plist NSHumanReadableCopyright is 'Copyright © 2026 Mingeon Kim'. The onboarding, account setup, settings, update and outbox copy uses the owner's exact strings and is tightened everywhere else. crates/pim-ui/src/sync_problem.rs turns connector and operating-system error text into short phrases such as 'Server unreachable' and 'Connection timed out', and keeps what a server said itself."
+description = "bundle/Info.plist NSHumanReadableCopyright is 'Copyright © 2026 Mingeon Kim'. The onboarding, account setup, settings, update and outbox copy uses the owner's exact strings and is tightened everywhere else. crates/pigeon-ui/src/sync_problem.rs turns connector and operating-system error text into short phrases such as 'Server unreachable' and 'Connection timed out', and keeps what a server said itself."
 status = "active"
 created_at = 2026-12-24T23:10:00+09:00
 updated_at = 2026-12-25T00:05:00+09:00
 
 [metadata]
-paths = ["bundle/Info.plist", "crates/pim-ui/src/onboarding.rs", "crates/pim-ui/src/account_setup.rs", "crates/pim-ui/src/account_settings.rs", "crates/pim-ui/src/settings.rs", "crates/pim-ui/src/updater_ui.rs", "crates/pim-ui/src/outbox_status.rs", "crates/pim-ui/src/sync_problem.rs"]
+paths = ["bundle/Info.plist", "crates/pigeon-ui/src/onboarding.rs", "crates/pigeon-ui/src/account_setup.rs", "crates/pigeon-ui/src/account_settings.rs", "crates/pigeon-ui/src/settings.rs", "crates/pigeon-ui/src/updater_ui.rs", "crates/pigeon-ui/src/outbox_status.rs", "crates/pigeon-ui/src/sync_problem.rs"]
 
 [[relations]]
 to = "REQ-053"

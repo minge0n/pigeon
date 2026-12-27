@@ -2,15 +2,15 @@ schema = 1
 id = "API-107"
 type = "interface"
 title = "BlobStore EMAIL_AST_CACHE_VERSION = 2 & PimStore::open Retroactive U+FFFD Repair"
-description = "EMAIL_AST_CACHE_VERSION = 2 in crates/pim-store/src/blobs.rs and startup repair_garbled_messages_from_raw_eml in crates/pim-store/src/writer.rs."
+description = "EMAIL_AST_CACHE_VERSION = 2 in crates/pigeon-store/src/blobs.rs and startup repair_garbled_messages_from_raw_eml in crates/pigeon-store/src/writer.rs."
 status = "active"
 created_at = 2026-12-25T21:30:00+09:00
 updated_at = 2026-12-25T21:30:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-store/src/blobs.rs",
-  "crates/pim-store/src/writer.rs",
+  "crates/pigeon-store/src/blobs.rs",
+  "crates/pigeon-store/src/writer.rs",
 ]
 
 [[relations]]

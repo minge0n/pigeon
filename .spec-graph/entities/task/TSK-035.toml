@@ -10,34 +10,34 @@ updated_at = 2026-12-25T21:38:00+09:00
 [metadata]
 acceptance = [
   "All 5 native EmailAst HTML-to-AST layout and sanitization fixes in dom.rs, sanitize.rs, and mod.rs pass behavioral tests in native_email_ast_overhaul_tests.rs.",
-  "parse_mime_message in crates/pim-core/src/mime.rs decodes EUC-KR, CP949, ks_c_5601-1987, and legacy charsets across RFC 2047 headers, body parts, HTML <meta> tags, and attachment filenames without U+FFFD corruption.",
+  "parse_mime_message in crates/pigeon-core/src/mime.rs decodes EUC-KR, CP949, ks_c_5601-1987, and legacy charsets across RFC 2047 headers, body parts, HTML <meta> tags, and attachment filenames without U+FFFD corruption.",
   "BlobStore enforces EMAIL_AST_CACHE_VERSION = 2 invalidation and PimStore::open retroactively repairs U+FFFD rows from archived .eml.zst blobs.",
   "Full ./scripts/check.sh passes with 0 spec-graph issues, 11/11 doctor checks, and 6/6 public_repo_hygiene.",
 ]
 instructions = [
-  "Overhaul HTML DOM normalization, sanitization, and EmailAst block/inline conversion in crates/pim-core/src/email_ast/{dom.rs, sanitize.rs, mod.rs}.",
-  "Add encoding_rs legacy charset decoding across headers, bodies, <meta> tags, and attachment filenames in crates/pim-core/src/mime.rs.",
-  "Bump EMAIL_AST_CACHE_VERSION = 2 in crates/pim-store/src/blobs.rs and add startup U+FFFD raw-EML repair in crates/pim-store/src/writer.rs.",
+  "Overhaul HTML DOM normalization, sanitization, and EmailAst block/inline conversion in crates/pigeon-core/src/email_ast/{dom.rs, sanitize.rs, mod.rs}.",
+  "Add encoding_rs legacy charset decoding across headers, bodies, <meta> tags, and attachment filenames in crates/pigeon-core/src/mime.rs.",
+  "Bump EMAIL_AST_CACHE_VERSION = 2 in crates/pigeon-store/src/blobs.rs and add startup U+FFFD raw-EML repair in crates/pigeon-store/src/writer.rs.",
   "Verify native_email_ast_overhaul_tests, mime_charset_tests, charset_repair_and_ast_cache, and full ./scripts/check.sh, then record redacted evidence.",
 ]
 must_not = [
-  "Do not edit crates/noon/ or any GPUI view files in crates/pim-ui/src/.",
+  "Do not edit crates/noon/ or any GPUI view files in crates/pigeon-ui/src/.",
   "Do not edit TSK-031.toml or any spec-graph entity with ID <= 089.",
   "Never embed local user paths or personal emails in code, tests, or evidence.",
 ]
 order = 3.0
 qa = [
-  {command = "cargo test -p pim-core --test native_email_ast_overhaul_tests --test mime_charset_tests && cargo test -p pim-store --test charset_repair_and_ast_cache", evidence = ".spec-graph/evidence/TSK-035-tests.txt", expected = "All native EmailAst overhaul, MIME charset, and startup repair tests pass"},
+  {command = "cargo test -p pigeon-core --test native_email_ast_overhaul_tests --test mime_charset_tests && cargo test -p pigeon-store --test charset_repair_and_ast_cache", evidence = ".spec-graph/evidence/TSK-035-tests.txt", expected = "All native EmailAst overhaul, MIME charset, and startup repair tests pass"},
   {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-035-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor, and 6/6 public_repo_hygiene"},
 ]
 references = [
-  "crates/pim-core/Cargo.toml",
-  "crates/pim-core/src/email_ast/dom.rs",
-  "crates/pim-core/src/email_ast/sanitize.rs",
-  "crates/pim-core/src/email_ast/mod.rs",
-  "crates/pim-core/src/mime.rs",
-  "crates/pim-store/src/blobs.rs",
-  "crates/pim-store/src/writer.rs",
+  "crates/pigeon-core/Cargo.toml",
+  "crates/pigeon-core/src/email_ast/dom.rs",
+  "crates/pigeon-core/src/email_ast/sanitize.rs",
+  "crates/pigeon-core/src/email_ast/mod.rs",
+  "crates/pigeon-core/src/mime.rs",
+  "crates/pigeon-store/src/blobs.rs",
+  "crates/pigeon-store/src/writer.rs",
 ]
 
 [[relations]]

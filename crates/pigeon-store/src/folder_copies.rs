@@ -1,0 +1,1005 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use pigeon_core::model::{
+    AccountId, BodyCacheState, CollectionId, MessageId, MutationId, OutboxOp, RemoteMessageRef,
+    SyncCursor, SystemRole, ThreadId, imap_copy_id,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::codec::{dt_to_ms, parse_id, parse_json, parse_opt_id};
+use crate::error::StoreResult;
+use crate::outbox::apply_pending_thread_overlays_tx;
+use crate::writer::{PimStore, recompute_thread_aggregates_tx};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyFlags {
+    pub is_unread: bool,
+    pub is_starred: bool,
+}
+
+/// Who a message is, whatever folder it is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageIdentity {
+    pub rfc_message_id: Option<String>,
+    pub header_fingerprint: String,
+}
+
+/// The copies in one folder that a mutation applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderCopies {
+    pub collection_remote_id: String,
+    pub copies: Vec<CopyRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyRef {
+    pub uid: u32,
+    pub rfc_message_id: Option<String>,
+}
+
+/// Marks the `remote_id` of a message that is only known by its copies.
+const IMAP_KEY_PREFIX: &str = "imap:";
+const LOCAL_KEY_PREFIXES: [&str; 3] = [IMAP_KEY_PREFIX, "local-draft-", "optimistic-send-"];
+
+pub(crate) fn imap_message_key(message_id: MessageId) -> String {
+    format!("{IMAP_KEY_PREFIX}{message_id}")
+}
+
+pub(crate) fn is_server_assigned(remote_id: &str) -> bool {
+    !LOCAL_KEY_PREFIXES
+        .iter()
+        .any(|prefix| remote_id.starts_with(prefix))
+}
+
+pub(crate) fn bind_copy_tx(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    collection_id: &str,
+    uid: u32,
+    flags: CopyFlags,
+) -> StoreResult<()> {
+    let displaced: Option<String> = tx
+        .query_row(
+            "SELECT message_id FROM message_copies WHERE collection_id = ?1 AND imap_uid = ?2",
+            params![collection_id, i64::from(uid)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if displaced.is_some_and(|previous| previous != message_id) {
+        unbind_copy_tx(tx, collection_id, uid, Utc::now())?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO message_copies
+            (collection_id, imap_uid, message_id, is_unread, is_starred)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            collection_id,
+            i64::from(uid),
+            message_id,
+            i64::from(flags.is_unread),
+            i64::from(flags.is_starred),
+        ],
+    )?;
+    add_membership_tx(tx, message_id, collection_id)?;
+    tx.execute(
+        "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
+        [message_id],
+    )?;
+    Ok(())
+}
+
+/// Binds a copy of a message that is already stored. The flags of a message with several copies
+/// follow the copy that changes, so finding one more does not touch them.
+pub(crate) fn locate_copy_tx(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    collection_id: &str,
+    uid: u32,
+    flags: CopyFlags,
+) -> StoreResult<()> {
+    let is_only_copy: bool = tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM message_copies WHERE message_id = ?1)",
+        [message_id],
+        |r| r.get(0),
+    )?;
+    if is_only_copy {
+        tx.execute(
+            "UPDATE messages SET is_unread = ?2, is_starred = ?3 WHERE id = ?1",
+            params![
+                message_id,
+                i64::from(flags.is_unread),
+                i64::from(flags.is_starred),
+            ],
+        )?;
+    }
+    bind_copy_tx(tx, message_id, collection_id, uid, flags)
+}
+
+pub(crate) fn add_membership_tx(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    collection_id: &str,
+) -> StoreResult<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO message_collections (message_id, collection_id) VALUES (?1, ?2)",
+        [message_id, collection_id],
+    )?;
+    Ok(())
+}
+
+/// Forgets a copy that left its folder. A message without any copy is kept as an orphan for a
+/// while, because a move shows up as a copy that vanishes here and appears elsewhere.
+pub(crate) fn unbind_copy_tx(
+    tx: &Transaction<'_>,
+    collection_id: &str,
+    uid: u32,
+    now: DateTime<Utc>,
+) -> StoreResult<Option<ThreadId>> {
+    let Some(message_id) = remove_copy_tx(tx, collection_id, uid)? else {
+        return Ok(None);
+    };
+    if !has_copies_tx(tx, &message_id)? {
+        orphan_message_tx(tx, &message_id, now)?;
+    }
+    thread_of_message_tx(tx, &message_id)
+}
+
+/// Deletes the row of one copy and returns its message.
+pub(crate) fn remove_copy_tx(
+    tx: &Transaction<'_>,
+    collection_id: &str,
+    uid: u32,
+) -> StoreResult<Option<String>> {
+    Ok(tx
+        .query_row(
+            "DELETE FROM message_copies WHERE collection_id = ?1 AND imap_uid = ?2
+             RETURNING message_id",
+            params![collection_id, i64::from(uid)],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn has_copies_tx(tx: &Transaction<'_>, message_id: &str) -> StoreResult<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_copies WHERE message_id = ?1)",
+        [message_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn orphan_message_tx(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    now: DateTime<Utc>,
+) -> StoreResult<()> {
+    tx.execute(
+        "DELETE FROM message_collections WHERE message_id = ?1",
+        [message_id],
+    )?;
+    tx.execute(
+        "UPDATE messages SET orphaned_at_ms = COALESCE(orphaned_at_ms, ?2) WHERE id = ?1",
+        params![message_id, dt_to_ms(now)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn thread_of_message_tx(
+    tx: &Transaction<'_>,
+    message_id: &str,
+) -> StoreResult<Option<ThreadId>> {
+    tx.query_row(
+        "SELECT thread_id FROM messages WHERE id = ?1",
+        [message_id],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .map(parse_id)
+    .transpose()
+}
+
+pub(crate) fn thread_has_copies_tx(tx: &Transaction<'_>, thread_id: ThreadId) -> StoreResult<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM message_copies copy
+            JOIN messages m ON m.id = copy.message_id
+            WHERE m.thread_id = ?1
+         )",
+        [thread_id.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Brings a thread in line with the server's copies, then applies the changes still in the
+/// outbox. Returns how many messages it has left.
+pub(crate) fn refresh_thread_tx(tx: &Transaction<'_>, thread_id: ThreadId) -> StoreResult<usize> {
+    let tid = thread_id.to_string();
+    tx.execute(
+        "UPDATE messages SET orphaned_at_ms = NULL
+         WHERE thread_id = ?1 AND orphaned_at_ms IS NOT NULL
+           AND EXISTS (SELECT 1 FROM message_copies WHERE message_id = messages.id)",
+        [&tid],
+    )?;
+    tx.execute(
+        "DELETE FROM message_collections
+         WHERE message_id IN (SELECT id FROM messages WHERE thread_id = ?1)
+           AND EXISTS (
+               SELECT 1 FROM message_copies WHERE message_id = message_collections.message_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM message_copies
+               WHERE message_id = message_collections.message_id
+                 AND collection_id = message_collections.collection_id
+           )",
+        [&tid],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO message_collections (message_id, collection_id)
+         SELECT copy.message_id, copy.collection_id
+         FROM message_copies copy
+         JOIN messages m ON m.id = copy.message_id
+         WHERE m.thread_id = ?1",
+        [&tid],
+    )?;
+    let remaining = recompute_thread_aggregates_tx(tx, thread_id)?;
+    if remaining > 0 {
+        apply_pending_thread_overlays_tx(tx, thread_id)?;
+    }
+    Ok(remaining)
+}
+
+/// A message in a folder, with every copy it has there.
+#[derive(Debug, Clone)]
+pub(crate) struct FolderMember {
+    pub message_id: String,
+    pub collection_id: CollectionId,
+    collection_remote_id: String,
+    role: Option<SystemRole>,
+    uids: Vec<u32>,
+    rfc_message_id: Option<String>,
+}
+
+/// Which side of a thread to look at. A mutation is sent for the copies the server holds; what
+/// the user sees next is worked out from the folders shown now, pending changes included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemberSource {
+    ServerCopies,
+    ShownFolders,
+}
+
+fn thread_members(
+    conn: &Connection,
+    thread_id: ThreadId,
+    source: MemberSource,
+) -> StoreResult<Vec<FolderMember>> {
+    let (table, uid) = match source {
+        MemberSource::ServerCopies => ("message_copies", "member.imap_uid"),
+        MemberSource::ShownFolders => ("message_collections", "NULL"),
+    };
+    type Row = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = conn
+        .prepare(&format!(
+            "SELECT member.message_id, member.collection_id, c.remote_id, c.system_role, {uid},
+                    m.rfc_message_id
+             FROM messages m
+             JOIN {table} member ON member.message_id = m.id
+             JOIN collections c ON c.id = member.collection_id
+             WHERE m.thread_id = ?1
+             ORDER BY 1, 2, 5"
+        ))?
+        .query_map([thread_id.to_string()], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+
+    let mut members: Vec<FolderMember> = Vec::new();
+    for (message_id, collection_id, collection_remote_id, role, uid, rfc_message_id) in rows {
+        let collection_id = parse_id(collection_id)?;
+        let uid = uid.and_then(|uid| u32::try_from(uid).ok());
+        match members.last_mut() {
+            Some(last) if last.message_id == message_id && last.collection_id == collection_id => {
+                last.uids.extend(uid);
+            }
+            _ => members.push(FolderMember {
+                message_id,
+                collection_id,
+                collection_remote_id,
+                role: parse_opt_id(role)?,
+                uids: uid.into_iter().collect(),
+                rfc_message_id,
+            }),
+        }
+    }
+    Ok(members)
+}
+
+/// Which of a thread's folder members a triage action takes along.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MemberScope<'a> {
+    Done,
+    Reopen,
+    Trash,
+    Untrash,
+    Spam,
+    NotSpam,
+    Delete,
+    Move {
+        from: &'a [CollectionId],
+        to: &'a [CollectionId],
+    },
+}
+
+fn is_kept_folder(role: Option<SystemRole>) -> bool {
+    matches!(
+        role,
+        None | Some(SystemRole::Inbox | SystemRole::Archive | SystemRole::Snoozed)
+    )
+}
+
+/// The first tier that is not empty. Sent mail and drafts are only taken when the thread has
+/// nothing else, so filing a conversation leaves the user's own copies where they are.
+fn first_tier(members: Vec<FolderMember>, tiers: &[&[SystemRole]]) -> Vec<FolderMember> {
+    let is_all_mail = |member: &FolderMember| member.role == Some(SystemRole::AllMail);
+    let own_folders: BTreeSet<&str> = members
+        .iter()
+        .filter(|member| !is_all_mail(member) && member.role != Some(SystemRole::Starred))
+        .map(|member| member.message_id.as_str())
+        .collect();
+    let kept: Vec<FolderMember> = members
+        .iter()
+        .filter(|member| {
+            is_kept_folder(member.role)
+                || (is_all_mail(member) && !own_folders.contains(member.message_id.as_str()))
+        })
+        .cloned()
+        .collect();
+    if !kept.is_empty() {
+        return kept;
+    }
+    tiers
+        .iter()
+        .map(|roles| {
+            members
+                .iter()
+                .filter(|member| member.role.is_some_and(|role| roles.contains(&role)))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .find(|tier| !tier.is_empty())
+        .unwrap_or_default()
+}
+
+pub(crate) fn members_in_scope(
+    conn: &Connection,
+    thread_id: ThreadId,
+    source: MemberSource,
+    scope: MemberScope<'_>,
+) -> StoreResult<Vec<FolderMember>> {
+    use SystemRole::{AllMail, Archive, Drafts, Inbox, Sent, Spam, Trash};
+
+    let mut members = thread_members(conn, thread_id, source)?;
+    let with_role = |members: Vec<FolderMember>, roles: &[SystemRole]| {
+        members
+            .into_iter()
+            .filter(|member| member.role.is_some_and(|role| roles.contains(&role)))
+            .collect::<Vec<_>>()
+    };
+    Ok(match scope {
+        MemberScope::Done => with_role(members, &[Inbox]),
+        MemberScope::Reopen => {
+            let roles_of = |message_id: &str| -> BTreeSet<&'static str> {
+                members
+                    .iter()
+                    .filter(|member| member.message_id == message_id)
+                    .filter_map(|member| member.role.map(SystemRole::as_str))
+                    .collect()
+            };
+            members
+                .iter()
+                .filter(|member| {
+                    let roles = roles_of(&member.message_id);
+                    match member.role {
+                        Some(Archive) => !roles.contains(Inbox.as_str()),
+                        Some(AllMail) => [Inbox, Archive, Sent, Drafts]
+                            .iter()
+                            .all(|role| !roles.contains(role.as_str())),
+                        _ => false,
+                    }
+                })
+                .cloned()
+                .collect()
+        }
+        MemberScope::Untrash => with_role(members, &[Trash]),
+        MemberScope::NotSpam => with_role(members, &[Spam]),
+        MemberScope::Trash => {
+            members.retain(|member| member.role != Some(Trash));
+            first_tier(members, &[&[Spam], &[Sent], &[Drafts]])
+        }
+        MemberScope::Spam => {
+            members.retain(|member| member.role != Some(Spam));
+            first_tier(members, &[&[Trash]])
+        }
+        MemberScope::Delete => {
+            let discarded = with_role(members.clone(), &[Trash, Spam]);
+            if discarded.is_empty() {
+                first_tier(members, &[&[Sent], &[Drafts]])
+            } else {
+                discarded
+            }
+        }
+        MemberScope::Move { from, to } => {
+            members.retain(|member| !to.contains(&member.collection_id));
+            if from.is_empty() {
+                first_tier(members, &[&[Trash, Spam], &[Sent]])
+            } else {
+                members.retain(|member| from.contains(&member.collection_id));
+                members
+            }
+        }
+    })
+}
+
+pub(crate) fn scope_of(op: &OutboxOp) -> Option<(&[ThreadId], MemberScope<'_>)> {
+    Some(match op {
+        OutboxOp::SetThreadsDone {
+            thread_ids,
+            is_done: true,
+        } => (thread_ids, MemberScope::Done),
+        OutboxOp::SetThreadsDone { thread_ids, .. } => (thread_ids, MemberScope::Reopen),
+        OutboxOp::TrashThreads { thread_ids } => (thread_ids, MemberScope::Trash),
+        OutboxOp::UntrashThreads { thread_ids, .. } => (thread_ids, MemberScope::Untrash),
+        OutboxOp::SetThreadsSpam {
+            thread_ids,
+            is_spam: true,
+        } => (thread_ids, MemberScope::Spam),
+        OutboxOp::SetThreadsSpam { thread_ids, .. } => (thread_ids, MemberScope::NotSpam),
+        OutboxOp::DeleteThreadsForever { thread_ids } => (thread_ids, MemberScope::Delete),
+        OutboxOp::MoveThreads {
+            thread_ids,
+            add_collections,
+            remove_collections,
+        } => (
+            thread_ids,
+            MemberScope::Move {
+                from: remove_collections,
+                to: add_collections,
+            },
+        ),
+        OutboxOp::EmptyCollection { .. }
+        | OutboxOp::SetReadState { .. }
+        | OutboxOp::SetStarredState { .. }
+        | OutboxOp::UpsertDraft { .. }
+        | OutboxOp::DeleteDraft { .. }
+        | OutboxOp::SendMessage { .. } => return None,
+    })
+}
+
+/// Shows `members` in `target` before the server has moved them. Without a target they leave
+/// their folders, and a message with no folder left is hidden.
+pub(crate) fn show_members_moved_tx(
+    tx: &Transaction<'_>,
+    members: &[FolderMember],
+    target: Option<CollectionId>,
+    now: DateTime<Utc>,
+) -> StoreResult<()> {
+    for member in members {
+        tx.execute(
+            "DELETE FROM message_collections WHERE message_id = ?1 AND collection_id = ?2",
+            [&member.message_id, &member.collection_id.to_string()],
+        )?;
+    }
+    for member in members {
+        if let Some(target) = target {
+            add_membership_tx(tx, &member.message_id, &target.to_string())?;
+            continue;
+        }
+        let is_shown: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_collections WHERE message_id = ?1)",
+            [&member.message_id],
+            |r| r.get(0),
+        )?;
+        if !is_shown {
+            orphan_message_tx(tx, &member.message_id, now)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn collection_with_role_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    role: SystemRole,
+) -> StoreResult<Option<CollectionId>> {
+    tx.query_row(
+        "SELECT id FROM collections WHERE account_id = ?1 AND system_role = ?2
+         ORDER BY remote_id LIMIT 1",
+        [account_id.to_string(), role.as_str().to_string()],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .map(parse_id)
+    .transpose()
+}
+
+fn copy_ids_of_message(conn: &Connection, message_id: &str) -> StoreResult<Vec<String>> {
+    let copies = conn
+        .prepare(
+            "SELECT c.remote_id, copy.imap_uid FROM message_copies copy
+             JOIN collections c ON c.id = copy.collection_id
+             WHERE copy.message_id = ?1
+             ORDER BY c.system_role IS 'trash', c.system_role IS NOT 'inbox', copy.imap_uid DESC",
+        )?
+        .query_map([message_id], |r| {
+            Ok(imap_copy_id(&r.get::<_, String>(0)?, r.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(copies)
+}
+
+/// The id the server knows a draft by, or `None` while it has not been uploaded.
+pub(crate) fn remote_draft_id(
+    conn: &Connection,
+    draft_message_id: MessageId,
+) -> StoreResult<Option<String>> {
+    let message_id = draft_message_id.to_string();
+    if let Some(copy) = copy_ids_of_message(conn, &message_id)?.into_iter().next() {
+        return Ok(Some(copy));
+    }
+    let remote_id: Option<String> = conn
+        .query_row(
+            "SELECT remote_id FROM messages WHERE id = ?1",
+            [&message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(remote_id.filter(|remote_id| is_server_assigned(remote_id)))
+}
+
+impl PimStore {
+    /// The UIDs known in a folder, or none when they belong to an older `UIDVALIDITY`.
+    pub fn known_copies(
+        &self,
+        account_id: AccountId,
+        collection_remote_id: &str,
+        uid_validity: u32,
+    ) -> StoreResult<BTreeMap<u32, CopyFlags>> {
+        self.read_pool().with_conn(|conn| {
+            let copies = conn
+                .prepare(
+                    "SELECT copy.imap_uid, copy.is_unread, copy.is_starred
+                     FROM message_copies copy
+                     JOIN collections c ON c.id = copy.collection_id
+                     WHERE c.account_id = ?1 AND c.remote_id = ?2 AND c.imap_uid_validity = ?3",
+                )?
+                .query_map(
+                    params![
+                        account_id.to_string(),
+                        collection_remote_id,
+                        i64::from(uid_validity)
+                    ],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            CopyFlags {
+                                is_unread: r.get(1)?,
+                                is_starred: r.get(2)?,
+                            },
+                        ))
+                    },
+                )?
+                .collect::<Result<_, _>>()?;
+            Ok(copies)
+        })
+    }
+
+    /// Finds the stored message for each identity, in the order given.
+    pub fn find_messages_by_identity(
+        &self,
+        account_id: AccountId,
+        identities: &[MessageIdentity],
+    ) -> StoreResult<Vec<Option<MessageId>>> {
+        self.read_pool().with_conn(|conn| {
+            identities
+                .iter()
+                .map(|identity| {
+                    let found = crate::imap_reconcile::find_message_by_identity(
+                        conn,
+                        account_id,
+                        identity.rfc_message_id.as_deref(),
+                        &identity.header_fingerprint,
+                    )?;
+                    Ok(found.map(|found| found.message_id))
+                })
+                .collect()
+        })
+    }
+
+    /// Finds the message that has the copy `uid` in a folder.
+    pub fn message_at_copy(
+        &self,
+        account_id: AccountId,
+        collection_remote_id: &str,
+        uid: u32,
+    ) -> StoreResult<Option<MessageId>> {
+        self.read_pool().with_conn(|conn| {
+            conn.query_row(
+                "SELECT copy.message_id FROM message_copies copy
+                 JOIN collections c ON c.id = copy.collection_id
+                 WHERE c.account_id = ?1 AND c.remote_id = ?2 AND copy.imap_uid = ?3",
+                params![account_id.to_string(), collection_remote_id, i64::from(uid)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(parse_id)
+            .transpose()
+        })
+    }
+
+    /// The folder to put a thread back in after a move: the inbox when it is there, or else where
+    /// it was filed.
+    pub fn home_collection(&self, thread_id: ThreadId) -> StoreResult<Option<CollectionId>> {
+        self.read_pool().with_conn(|conn| {
+            conn.query_row(
+                "SELECT member.collection_id FROM messages m
+                 JOIN message_collections member ON member.message_id = m.id
+                 JOIN collections c ON c.id = member.collection_id
+                 WHERE m.thread_id = ?1 AND m.orphaned_at_ms IS NULL
+                   AND (c.system_role IS NULL
+                        OR c.system_role IN ('inbox', 'archive', 'spam', 'trash'))
+                 ORDER BY CASE c.system_role
+                     WHEN 'inbox' THEN 0 WHEN 'archive' THEN 2
+                     WHEN 'spam' THEN 3 WHEN 'trash' THEN 4 ELSE 1 END
+                 LIMIT 1",
+                [thread_id.to_string()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(parse_id)
+            .transpose()
+        })
+    }
+
+    /// Whether an account has mail that a local search cannot see: messages that are not listed
+    /// yet, or that only have their headers here.
+    pub fn has_unsearchable_mail(&self, account_id: AccountId) -> StoreResult<bool> {
+        let cursor = self
+            .get_account(account_id)?
+            .map(|account| account.mail_sync_cursor);
+        match cursor {
+            Some(SyncCursor::Imap { folders })
+                if folders
+                    .values()
+                    .any(|folder| folder.min_synced_uid.is_none_or(|uid| uid > 1)) =>
+            {
+                return Ok(true);
+            }
+            Some(SyncCursor::Gmail {
+                backfill_page_token: Some(_),
+                ..
+            }) => {
+                return Ok(true);
+            }
+            _ => {}
+        }
+        self.read_pool().with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM messages
+                    WHERE account_id = ?1 AND body_cache_state < ?2 AND orphaned_at_ms IS NULL
+                 )",
+                params![account_id.to_string(), BodyCacheState::BodyCached.as_i64()],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    /// Unlinks local mail from a server the account no longer uses. The mail itself stays.
+    pub fn forget_server_copies(&self, account_id: AccountId) -> StoreResult<()> {
+        self.writer().transact(move |tx| {
+            tx.execute(
+                "DELETE FROM message_copies WHERE collection_id IN
+                     (SELECT id FROM collections WHERE account_id = ?1)",
+                [account_id.to_string()],
+            )?;
+            Ok(((), Vec::new()))
+        })
+    }
+
+    /// The copies a triage mutation applies to, grouped by folder. An empty list means that the
+    /// server already is as requested.
+    pub fn copies_for_op(&self, op: &OutboxOp) -> StoreResult<Vec<FolderCopies>> {
+        let Some((thread_ids, scope)) = scope_of(op) else {
+            return Ok(Vec::new());
+        };
+        self.read_pool().with_conn(|conn| {
+            let mut by_folder: BTreeMap<String, Vec<CopyRef>> = BTreeMap::new();
+            for thread_id in thread_ids {
+                for member in members_in_scope(conn, *thread_id, MemberSource::ServerCopies, scope)?
+                {
+                    let copies = by_folder.entry(member.collection_remote_id).or_default();
+                    copies.extend(member.uids.iter().map(|uid| CopyRef {
+                        uid: *uid,
+                        rfc_message_id: member.rfc_message_id.clone(),
+                    }));
+                }
+            }
+            Ok(by_folder
+                .into_iter()
+                .map(|(collection_remote_id, copies)| FolderCopies {
+                    collection_remote_id,
+                    copies,
+                })
+                .collect())
+        })
+    }
+
+    /// The server-assigned remote IDs of every message in `thread_ids`.
+    pub fn resolve_thread_message_remote_ids(
+        &self,
+        thread_ids: &[ThreadId],
+    ) -> StoreResult<Vec<String>> {
+        self.read_pool().with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT remote_id FROM messages WHERE thread_id = ?1")?;
+            let mut remote_ids = Vec::new();
+            for thread_id in thread_ids {
+                let rows = stmt.query_map([thread_id.to_string()], |r| r.get::<_, String>(0))?;
+                for remote_id in rows {
+                    let remote_id = remote_id?;
+                    if is_server_assigned(&remote_id) && !remote_ids.contains(&remote_id) {
+                        remote_ids.push(remote_id);
+                    }
+                }
+            }
+            Ok(remote_ids)
+        })
+    }
+
+    /// The server-assigned remote IDs of messages in `collection_id` for `thread_ids`.
+    pub fn resolve_collection_message_remote_ids(
+        &self,
+        collection_id: CollectionId,
+        thread_ids: &[ThreadId],
+    ) -> StoreResult<Vec<String>> {
+        self.read_pool().with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT m.remote_id FROM message_collections mc
+                 JOIN messages m ON m.id = mc.message_id
+                 WHERE mc.collection_id = ?1 AND m.thread_id = ?2",
+            )?;
+            let mut remote_ids = Vec::new();
+            for thread_id in thread_ids {
+                let rows = stmt
+                    .query_map([collection_id.to_string(), thread_id.to_string()], |r| {
+                        r.get::<_, String>(0)
+                    })?;
+                for remote_id in rows {
+                    let remote_id = remote_id?;
+                    if is_server_assigned(&remote_id) && !remote_ids.contains(&remote_id) {
+                        remote_ids.push(remote_id);
+                    }
+                }
+            }
+            Ok(remote_ids)
+        })
+    }
+
+    /// The UIDs, in one folder, of the messages of `thread_ids`.
+    pub fn copies_in_collection(
+        &self,
+        collection_id: CollectionId,
+        thread_ids: &[ThreadId],
+    ) -> StoreResult<Vec<u32>> {
+        self.read_pool().with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT copy.imap_uid FROM message_copies copy
+                 JOIN messages m ON m.id = copy.message_id
+                 WHERE copy.collection_id = ?1 AND m.thread_id = ?2",
+            )?;
+            let mut uids = Vec::new();
+            for thread_id in thread_ids {
+                let rows = stmt
+                    .query_map([collection_id.to_string(), thread_id.to_string()], |r| {
+                        r.get::<_, u32>(0)
+                    })?;
+                for uid in rows {
+                    uids.push(uid?);
+                }
+            }
+            Ok(uids)
+        })
+    }
+
+    /// Where to download a message that has no body here yet. `None` when it has one, or when no
+    /// server holds it.
+    pub fn undownloaded_message(
+        &self,
+        message_id: MessageId,
+    ) -> StoreResult<Option<RemoteMessageRef>> {
+        self.read_pool().with_conn(|conn| {
+            let row: Option<(String, Option<String>, i64)> = conn
+                .query_row(
+                    "SELECT m.remote_id, t.remote_thread_id, m.body_cache_state
+                     FROM messages m JOIN threads t ON t.id = m.thread_id
+                     WHERE m.id = ?1",
+                    [message_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((remote_id, remote_thread_id, cache_state)) = row else {
+                return Ok(None);
+            };
+            if BodyCacheState::try_from(cache_state)? == BodyCacheState::BodyCached {
+                return Ok(None);
+            }
+            server_message_ref(conn, message_id, remote_id, remote_thread_id)
+        })
+    }
+
+    pub fn message_remote_ids_for_mutation(
+        &self,
+        mutation_id: MutationId,
+    ) -> StoreResult<Vec<String>> {
+        self.read_pool().with_conn(|conn| {
+            let op_json: Option<String> = conn
+                .query_row(
+                    "SELECT op_json FROM outbox_mutations WHERE id = ?1",
+                    [mutation_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(op_json) = op_json else {
+                return Ok(Vec::new());
+            };
+            let op: OutboxOp = parse_json(&op_json)?;
+            let thread_ids = match &op {
+                OutboxOp::SetThreadsDone { thread_ids, .. }
+                | OutboxOp::MoveThreads { thread_ids, .. }
+                | OutboxOp::TrashThreads { thread_ids }
+                | OutboxOp::UntrashThreads { thread_ids, .. }
+                | OutboxOp::SetThreadsSpam { thread_ids, .. }
+                | OutboxOp::DeleteThreadsForever { thread_ids }
+                | OutboxOp::EmptyCollection { thread_ids, .. } => thread_ids.as_slice(),
+                OutboxOp::SetReadState { message_ids, .. }
+                | OutboxOp::SetStarredState { message_ids, .. } => {
+                    return remote_ids_of_messages(conn, message_ids);
+                }
+                OutboxOp::UpsertDraft { .. }
+                | OutboxOp::DeleteDraft { .. }
+                | OutboxOp::SendMessage { .. } => return Ok(Vec::new()),
+            };
+
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            for thread_id in thread_ids {
+                let rows: Vec<(String, bool, bool)> = conn
+                    .prepare(
+                        "SELECT m.remote_id, m.is_draft,
+                                (EXISTS (
+                                    SELECT 1 FROM message_collections mc
+                                    JOIN collections c ON c.id = mc.collection_id
+                                    WHERE mc.message_id = m.id AND c.system_role = 'sent'
+                                ) AND NOT EXISTS (
+                                    SELECT 1 FROM message_collections mc
+                                    JOIN collections c ON c.id = mc.collection_id
+                                    WHERE mc.message_id = m.id AND COALESCE(c.system_role, '') != 'sent'
+                                )) AS sent_only
+                         FROM messages m
+                         WHERE m.thread_id = ?1
+                         ORDER BY m.received_at_ms ASC",
+                    )?
+                    .query_map([thread_id.to_string()], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let primary: Vec<&str> = rows
+                    .iter()
+                    .filter(|(rid, is_draft, sent_only)| {
+                        is_server_assigned(rid) && !is_draft && !sent_only
+                    })
+                    .map(|(rid, _, _)| rid.as_str())
+                    .collect();
+                let chosen: Vec<&str> = if !primary.is_empty() {
+                    primary
+                } else {
+                    rows.iter()
+                        .filter(|(rid, _, _)| is_server_assigned(rid))
+                        .map(|(rid, _, _)| rid.as_str())
+                        .collect()
+                };
+                for rid in chosen {
+                    if seen.insert(rid.to_string()) {
+                        out.push(rid.to_string());
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Where the server holds a message, whether or not its body is stored here.
+    pub fn remote_message_ref(
+        &self,
+        message_id: MessageId,
+    ) -> StoreResult<Option<RemoteMessageRef>> {
+        self.read_pool().with_conn(|conn| {
+            let remote_id: Option<String> = conn
+                .query_row(
+                    "SELECT remote_id FROM messages WHERE id = ?1",
+                    [message_id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match remote_id {
+                Some(remote_id) => server_message_ref(conn, message_id, remote_id, None),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+fn server_message_ref(
+    conn: &Connection,
+    message_id: MessageId,
+    remote_id: String,
+    remote_thread_id: Option<String>,
+) -> StoreResult<Option<RemoteMessageRef>> {
+    if let Some(copy_id) = copy_ids_of_message(conn, &message_id.to_string())?
+        .into_iter()
+        .next()
+    {
+        let copy = pigeon_core::model::parse_imap_copy_id(&copy_id)
+            .map(|(folder, uid)| (folder.to_string(), uid));
+        return Ok(Some(RemoteMessageRef {
+            remote_id: copy_id,
+            remote_thread_id,
+            collection_remote_id: copy.as_ref().map(|(folder, _)| folder.clone()),
+            imap_uid: copy.map(|(_, uid)| uid),
+        }));
+    }
+    Ok(is_server_assigned(&remote_id).then_some(RemoteMessageRef {
+        remote_id,
+        remote_thread_id,
+        collection_remote_id: None,
+        imap_uid: None,
+    }))
+}
+
+pub(crate) fn remote_ids_of_messages(
+    conn: &Connection,
+    message_ids: &[MessageId],
+) -> StoreResult<Vec<String>> {
+    let mut remote_ids = Vec::with_capacity(message_ids.len());
+    for message_id in message_ids {
+        let message_id = message_id.to_string();
+        let copies = copy_ids_of_message(conn, &message_id)?;
+        if !copies.is_empty() {
+            remote_ids.extend(copies);
+            continue;
+        }
+        let remote_id: Option<String> = conn
+            .query_row(
+                "SELECT remote_id FROM messages WHERE id = ?1",
+                [&message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        remote_ids.extend(remote_id.filter(|remote_id| is_server_assigned(remote_id)));
+    }
+    Ok(remote_ids)
+}

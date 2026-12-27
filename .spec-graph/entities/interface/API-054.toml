@@ -2,13 +2,13 @@ schema = 1
 id = "API-054"
 type = "interface"
 title = "Snooze-Wake Notification & Immediate Dock Badge Refresh"
-description = "AccountCoordinator already wakes due snoozes without a server (wake_due_snoozes) and announces them as changed threads. This interface lets the UI tell a due wake apart from a manual reopen, adds a snooze-wake kind to pim-ui::notifications::DesktopNotification with a thread tag of API-052, and refreshes the badge in the same step."
+description = "AccountCoordinator already wakes due snoozes without a server (wake_due_snoozes) and announces them as changed threads. This interface lets the UI tell a due wake apart from a manual reopen, adds a snooze-wake kind to pigeon-ui::notifications::DesktopNotification with a thread tag of API-052, and refreshes the badge in the same step."
 status = "active"
 created_at = 2026-12-24T20:20:00+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/notifications.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-core/src/model.rs", "crates/pim-connector/src/coordinator.rs", "crates/pim-store/src/writer.rs"]
+paths = ["crates/pigeon-ui/src/notifications.rs", "crates/pigeon-ui/src/workspace.rs", "crates/pigeon-ui/src/bridge.rs", "crates/pigeon-ui/src/sqlite_backend.rs", "crates/pigeon-core/src/model.rs", "crates/pigeon-connector/src/coordinator.rs", "crates/pigeon-store/src/writer.rs"]
 
 [[relations]]
 to = "DEC-010"

@@ -2,20 +2,20 @@ schema = 1
 id = "API-111"
 type = "interface"
 title = "Microsoft Graph Mail v1.0 Driver & HTTP Transport"
-description = "crates/pim-connector/src/microsoft_graph/{mod.rs, mail.rs, driver.rs} implementing AccountSyncDriver and SyncCursor::MicrosoftGraph with non-IMAP flag-change and mutation message-id resolution in pim-store/store_adapter."
+description = "crates/pigeon-connector/src/microsoft_graph/{mod.rs, mail.rs, driver.rs} implementing AccountSyncDriver and SyncCursor::MicrosoftGraph with non-IMAP flag-change and mutation message-id resolution in pigeon-store/store_adapter."
 status = "active"
 created_at = 2026-12-25T02:45:00+09:00
 updated_at = 2026-12-25T02:45:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-connector/src/microsoft_graph/mod.rs",
-  "crates/pim-connector/src/microsoft_graph/mail.rs",
-  "crates/pim-connector/src/microsoft_graph/driver.rs",
-  "crates/pim-connector/src/driver.rs",
-  "crates/pim-connector/src/store_adapter.rs",
-  "crates/pim-store/src/writer.rs",
-  "crates/pim-store/src/folder_copies.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mod.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/pigeon-connector/src/microsoft_graph/driver.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
 ]
 
 [[relations]]

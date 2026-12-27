@@ -8,12 +8,12 @@ created_at = 2026-12-25T03:00:00+09:00
 updated_at = 2026-12-25T03:00:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test thread_list_exit --test mail_triage --test workspace_shortcuts --test inbox_filter"
+command = "cargo test -p pigeon-ui --test thread_list_exit --test mail_triage --test workspace_shortcuts --test inbox_filter"
 paths = [
-  "crates/pim-ui/tests/thread_list_exit.rs",
-  "crates/pim-ui/tests/mail_triage.rs",
-  "crates/pim-ui/tests/workspace_shortcuts.rs",
-  "crates/pim-ui/tests/inbox_filter.rs",
+  "crates/pigeon-ui/tests/thread_list_exit.rs",
+  "crates/pigeon-ui/tests/mail_triage.rs",
+  "crates/pigeon-ui/tests/workspace_shortcuts.rs",
+  "crates/pigeon-ui/tests/inbox_filter.rs",
 ]
 
 [[relations]]

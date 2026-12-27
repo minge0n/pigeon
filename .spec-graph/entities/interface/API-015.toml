@@ -1,14 +1,14 @@
 schema = 1
 id = "API-015"
 type = "interface"
-title = "Repeating-Event Series Engine (pim-core::recurrence & pim-store::calendar_series)"
-description = "Modules pim-core::recurrence + pim-store::calendar_series: EventSeries / EventDraft / OccurrenceWindow model the master event with its detached exceptions and compute this-event / this-and-following / all-events edits and deletes (series split, EXDATE and RECURRENCE-ID bookkeeping, new ids for split halves); pim-store::calendar_series persists a change atomically with its calendar outbox mutations and returns a CalendarSeriesReceipt and undo snapshot."
+title = "Repeating-Event Series Engine (pigeon-core::recurrence & pigeon-store::calendar_series)"
+description = "Modules pigeon-core::recurrence + pigeon-store::calendar_series: EventSeries / EventDraft / OccurrenceWindow model the master event with its detached exceptions and compute this-event / this-and-following / all-events edits and deletes (series split, EXDATE and RECURRENCE-ID bookkeeping, new ids for split halves); pigeon-store::calendar_series persists a change atomically with its calendar outbox mutations and returns a CalendarSeriesReceipt and undo snapshot."
 status = "active"
 created_at = 2026-12-24T17:15:42+09:00
 updated_at = 2026-12-24T17:15:42+09:00
 
 [metadata]
-paths = ["crates/pim-core/src/recurrence.rs", "crates/pim-store/src/calendar_series.rs"]
+paths = ["crates/pigeon-core/src/recurrence.rs", "crates/pigeon-store/src/calendar_series.rs"]
 
 [[relations]]
 to = "DEC-008"

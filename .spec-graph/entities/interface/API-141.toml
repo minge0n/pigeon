@@ -9,10 +9,10 @@ updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/developer_settings.rs",
-  "crates/pim-ui/src/settings.rs",
-  "crates/pim-ui/src/preferences.rs",
-  "crates/pim-ui/src/windows.rs",
+  "crates/pigeon-ui/src/developer_settings.rs",
+  "crates/pigeon-ui/src/settings.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/windows.rs",
 ]
 
 [[relations]]

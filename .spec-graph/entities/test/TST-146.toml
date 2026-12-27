@@ -8,14 +8,14 @@ created_at = 2026-12-25T23:10:00+09:00
 updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test event_windows --test calendar_interactions --test calendar_popup --test calendar_keyboard --test calendar_grid"
+command = "cargo test -p pigeon-ui --test event_windows --test calendar_interactions --test calendar_popup --test calendar_keyboard --test calendar_grid"
 paths = [
-  "crates/pim-ui/tests/event_windows.rs",
-  "crates/pim-ui/tests/calendar_interactions.rs",
-  "crates/pim-ui/tests/calendar_popup.rs",
-  "crates/pim-ui/tests/calendar_keyboard.rs",
-  "crates/pim-ui/tests/calendar_grid.rs",
-  "crates/pim-ui/tests/support/calendar.rs",
+  "crates/pigeon-ui/tests/event_windows.rs",
+  "crates/pigeon-ui/tests/calendar_interactions.rs",
+  "crates/pigeon-ui/tests/calendar_popup.rs",
+  "crates/pigeon-ui/tests/calendar_keyboard.rs",
+  "crates/pigeon-ui/tests/calendar_grid.rs",
+  "crates/pigeon-ui/tests/support/calendar.rs",
 ]
 
 [[relations]]

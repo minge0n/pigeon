@@ -2,15 +2,15 @@ schema = 1
 id = "TST-002"
 type = "test"
 title = "Headless #[gpui::test] Workspace Shortcuts, Window Seams, Backend Bridge & Preferences Suite"
-description = "Automated cargo test -p pim-ui (#[gpui::test] TestAppContext) verifying Tokio abort-on-Drop cancellation and backend bridges, scoped KeyContext isolation (single-key mail shortcuts blocked inside palette and text inputs), workspace/sidebar/toolbar seams, Frame-0 optimistic uniform_list rendering, preference persistence, and .env launch configuration parsing."
+description = "Automated cargo test -p pigeon-ui (#[gpui::test] TestAppContext) verifying Tokio abort-on-Drop cancellation and backend bridges, scoped KeyContext isolation (single-key mail shortcuts blocked inside palette and text inputs), workspace/sidebar/toolbar seams, Frame-0 optimistic uniform_list rendering, preference persistence, and .env launch configuration parsing."
 status = "active"
 created_at = 2026-12-21T03:13:47+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-command = "cargo test -p pim-ui"
-crate = "pim-ui"
-paths = ["crates/pim-ui/tests/workspace_shortcuts.rs", "crates/pim-ui/tests/workspace_seams.rs", "crates/pim-ui/tests/backend_bridges.rs", "crates/pim-ui/tests/preferences.rs", "crates/pim-ui/tests/env_file.rs"]
+command = "cargo test -p pigeon-ui"
+crate = "pigeon-ui"
+paths = ["crates/pigeon-ui/tests/workspace_shortcuts.rs", "crates/pigeon-ui/tests/workspace_seams.rs", "crates/pigeon-ui/tests/backend_bridges.rs", "crates/pigeon-ui/tests/preferences.rs", "crates/pigeon-ui/tests/env_file.rs"]
 
 [[relations]]
 to = "ACT-002"

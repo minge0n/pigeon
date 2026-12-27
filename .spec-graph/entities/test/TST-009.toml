@@ -2,14 +2,14 @@ schema = 1
 id = "TST-009"
 type = "test"
 title = "proptest JWZ Permutation Invariance, 14-Day Subject Guard & [COPYUID]/Soft-Orphan UID MOVE Suite"
-description = "Automated cargo test -p pim-core -p pim-store covering proptest N-message cross-folder arrival permutation convergence, atomic merge_threads, 14-day/12-char subject fallback guard, VANISHED-before-arrival 7-day soft-orphan retention, and 0-redownload [COPYUID] UID re-binding. These are store-level tests; the coordinator-path equivalent is TST-018."
+description = "Automated cargo test -p pigeon-core -p pigeon-store covering proptest N-message cross-folder arrival permutation convergence, atomic merge_threads, 14-day/12-char subject fallback guard, VANISHED-before-arrival 7-day soft-orphan retention, and 0-redownload [COPYUID] UID re-binding. These are store-level tests; the coordinator-path equivalent is TST-018."
 status = "active"
 created_at = 2026-12-21T03:13:47+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-command = "cargo test -p pim-core -p pim-store"
-paths = ["crates/pim-core/tests/jwz_tests.rs", "crates/pim-store/tests/jwz_imap_move_tests.rs"]
+command = "cargo test -p pigeon-core -p pigeon-store"
+paths = ["crates/pigeon-core/tests/jwz_tests.rs", "crates/pigeon-store/tests/jwz_imap_move_tests.rs"]
 
 [[relations]]
 to = "ACT-009"

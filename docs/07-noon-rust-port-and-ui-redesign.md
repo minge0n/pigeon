@@ -199,7 +199,7 @@ crates/noon/
       dot.rs                    # Dot (8px status circle or 8px 2px-radius project/account/calendar swatch)
       field.rs                  # Field (8px vertical stack), Label (13px/500), HelpText (12px, optional danger)
       heading.rs                # Heading (Page 20px / Section 15px, -0.01em tracking)
-      input.rs                  # InputBox chrome wrapper, Select, Textarea chrome (integrates pim-ui's IME TextInput!)
+      input.rs                  # InputBox chrome wrapper, Select, Textarea chrome (integrates pigeon-ui's IME TextInput!)
       kbd.rs                    # Kbd (20px, radius-xs, surface-2 + hairline, tabular-nums), KbdGroup
       menu.rs                   # MenuItem (36px, radius 10px, active/selected/danger), MenuHint, MenuSeparator, MenuLabel
       modal.rs                  # Modal (overlay + focus trap + Esc + 20px radius + shadow-xl), ConfirmModal, ModalSurface
@@ -287,7 +287,7 @@ crates/noon/
 5. **`components_gpui.rs`**:
    - Headless `#[gpui::test]` coverage for `Button`, `SegmentedControl`, `Tabs` keyboard navigation (`← → Home End`), `Modal` Esc & backdrop dismiss, `Popover` viewport clamping + `dismiss` suppression, `Combobox` Choseong filtering & create option, `Checkbox` states, `DatePickerPanel` / `TimePickerPanel`, and `TaskRow` `600ms` completion.
 6. **`house_rules_audit.rs`**:
-   - Static source-level guardrail scanning `crates/pim-ui/src/*.rs` (excluding `theme.rs` adapter and test modules) to fail CI if anyone re-introduces:
+   - Static source-level guardrail scanning `crates/pigeon-ui/src/*.rs` (excluding `theme.rs` adapter and test modules) to fail CI if anyone re-introduces:
      - Hardcoded `rgb(0x...)` / `rgba(0x...)` color literals (account/calendar dynamic hues come via `ProjectColor` mapping).
      - Fractional `text_size(px(9.5 | 10.5 | 11.5 | 12.5))` or sub-11px sizes (`px(9.0)`, `px(10.0)`).
      - ASCII/emoji placeholder chrome icons (`"◷"`, `"◧"`, `"◨"`, `"✎"`, `"▲"`, `"📎"`, `"📅"`, `"🔇"`, `"○"`, `"✉"`).
@@ -299,19 +299,19 @@ crates/noon/
 
 ### 3.1 Root-Cause Diagnosis: Why `Pigeon.app` Looks Ugly Today
 
-Inspecting every file in `crates/pim-ui/src/` against `better-interface`, `better-typography`, `better-colors`, `better-layout`, `better-ui`, `frontend-design`, and Noon's House Rules exposes **9 systemic visual defects**:
+Inspecting every file in `crates/pigeon-ui/src/` against `better-interface`, `better-typography`, `better-colors`, `better-layout`, `better-ui`, `frontend-design`, and Noon's House Rules exposes **9 systemic visual defects**:
 
 | # | Severity | Current Code Evidence | Violated Rule | Noon Fix |
 | --- | --- | --- | --- | --- |
-| 1 | **HIGH** | [theme.rs:64-134](../crates/pim-ui/src/theme.rs#L64-L134) uses 7 murky blue-grey fills (`0x14171d`, `0x181c23`, `0x1c2129`, `0x161a20`, `0x1f252e`, `0x252c37`, `0x22324a` dark; `0xe7ecf3`, `0xf2f5f9`, `0xf8fafc`, `0xf4f6fa` light) | Noon Pure Bases (`GreyBase` anti-pattern); low visual hierarchy | Pure `#ffffff` (light) / `#000000` (dark) bases across all panes, separated by `1px` `--border` hairlines and subtle `--surface-2`/`--surface-3` alpha fills |
-| 2 | **HIGH** | [folder_tree.rs:22-54](../crates/pim-ui/src/folder_tree.rs#L22-L54), [shell.rs:2345-2426](../crates/pim-ui/src/shell.rs#L2345-L2426), [thread_list.rs:521-909](../crates/pim-ui/src/thread_list.rs#L521-L909) use raw Unicode/emoji glyphs (`"I"`, `"◷"`, `"◧"`, `"◨"`, `"✉"`, `"📅"`, `"▲"`, `"📎"`, `"🔇"`, `"○"`) | `better-ui` unified SVG stroke set; Noon Icon rules | Replace every single placeholder glyph with `noon::Icon` (`24×24`, `1.75` stroke, `currentColor`) |
-| 3 | **HIGH** | [my_day.rs:58-420](../crates/pim-ui/src/my_day.rs#L58-L420), [thread_list.rs:284-925](../crates/pim-ui/src/thread_list.rs#L284-L925), [folder_tree.rs:101-445](../crates/pim-ui/src/folder_tree.rs#L101-L445), [palette.rs:431](../crates/pim-ui/src/palette.rs#L431) scatter fractional tiny sizes (`9px`, `9.5px`, `10px`, `10.5px`, `11.5px`, `12.5px`) with zero type scale | `better-typography` size floor (`≥12px` UI, `11px` kbd/counts only) & Noon 10-step integer scale | Strictly adopt Noon's `--fs-2xs (11)` through `--fs-display (28)` with weights `400/500/600` and `tabular-nums` |
-| 4 | **MEDIUM** | [folder_tree.rs:104,448](../crates/pim-ui/src/folder_tree.rs#L104), [my_day.rs:122,217](../crates/pim-ui/src/my_day.rs#L122) use ALL-CAPS kickers (`"UNIFIED"`, `"MY CALENDARS"`, `"TODAY'S AGENDA"`, `"INVITE SLOT PREVIEW"`) | `frontend-design` & Noon House Rules ("no ALL-CAPS kickers") | Sentence-case `12px`/`500` muted `--text-3` labels (`Mailboxes`, `Calendars`, `Today`, `Meeting invite`) |
-| 5 | **MEDIUM** | [my_day.rs:388-392](../crates/pim-ui/src/my_day.rs#L388-L392), [calendar_view.rs:1641-1645,1828](../crates/pim-ui/src/calendar_view.rs#L1641-L1645) draw 2–3px colored left-edge stripes on cards & event blocks + harsh saturated outlines (`border_color(colors.invite_indigo)`, `border_color(colors.warning_amber)`) | Noon House Rules (`StripeCard` anti-pattern); `better-colors` | Remove all edge stripes; use Noon 8px rounded-square `Dot::project` swatch + subtle `1px` hairline or Noon `Alert` soft tint well |
+| 1 | **HIGH** | [theme.rs:64-134](../crates/pigeon-ui/src/theme.rs#L64-L134) uses 7 murky blue-grey fills (`0x14171d`, `0x181c23`, `0x1c2129`, `0x161a20`, `0x1f252e`, `0x252c37`, `0x22324a` dark; `0xe7ecf3`, `0xf2f5f9`, `0xf8fafc`, `0xf4f6fa` light) | Noon Pure Bases (`GreyBase` anti-pattern); low visual hierarchy | Pure `#ffffff` (light) / `#000000` (dark) bases across all panes, separated by `1px` `--border` hairlines and subtle `--surface-2`/`--surface-3` alpha fills |
+| 2 | **HIGH** | [folder_tree.rs:22-54](../crates/pigeon-ui/src/folder_tree.rs#L22-L54), [shell.rs:2345-2426](../crates/pigeon-ui/src/shell.rs#L2345-L2426), [thread_list.rs:521-909](../crates/pigeon-ui/src/thread_list.rs#L521-L909) use raw Unicode/emoji glyphs (`"I"`, `"◷"`, `"◧"`, `"◨"`, `"✉"`, `"📅"`, `"▲"`, `"📎"`, `"🔇"`, `"○"`) | `better-ui` unified SVG stroke set; Noon Icon rules | Replace every single placeholder glyph with `noon::Icon` (`24×24`, `1.75` stroke, `currentColor`) |
+| 3 | **HIGH** | [my_day.rs:58-420](../crates/pigeon-ui/src/my_day.rs#L58-L420), [thread_list.rs:284-925](../crates/pigeon-ui/src/thread_list.rs#L284-L925), [folder_tree.rs:101-445](../crates/pigeon-ui/src/folder_tree.rs#L101-L445), [palette.rs:431](../crates/pigeon-ui/src/palette.rs#L431) scatter fractional tiny sizes (`9px`, `9.5px`, `10px`, `10.5px`, `11.5px`, `12.5px`) with zero type scale | `better-typography` size floor (`≥12px` UI, `11px` kbd/counts only) & Noon 10-step integer scale | Strictly adopt Noon's `--fs-2xs (11)` through `--fs-display (28)` with weights `400/500/600` and `tabular-nums` |
+| 4 | **MEDIUM** | [folder_tree.rs:104,448](../crates/pigeon-ui/src/folder_tree.rs#L104), [my_day.rs:122,217](../crates/pigeon-ui/src/my_day.rs#L122) use ALL-CAPS kickers (`"UNIFIED"`, `"MY CALENDARS"`, `"TODAY'S AGENDA"`, `"INVITE SLOT PREVIEW"`) | `frontend-design` & Noon House Rules ("no ALL-CAPS kickers") | Sentence-case `12px`/`500` muted `--text-3` labels (`Mailboxes`, `Calendars`, `Today`, `Meeting invite`) |
+| 5 | **MEDIUM** | [my_day.rs:388-392](../crates/pigeon-ui/src/my_day.rs#L388-L392), [calendar_view.rs:1641-1645,1828](../crates/pigeon-ui/src/calendar_view.rs#L1641-L1645) draw 2–3px colored left-edge stripes on cards & event blocks + harsh saturated outlines (`border_color(colors.invite_indigo)`, `border_color(colors.warning_amber)`) | Noon House Rules (`StripeCard` anti-pattern); `better-colors` | Remove all edge stripes; use Noon 8px rounded-square `Dot::project` swatch + subtle `1px` hairline or Noon `Alert` soft tint well |
 | 6 | **MEDIUM** | Loud saturated blue (`0x2f7bf6`/`0x1d6ae5`) competes across active rail buttons, selected segmented tabs, badges, search chips, "Done" buttons, and links | `better-colors` ("Fill one primary action per view"); Noon Monochrome Primary | Monochrome `--primary` (`#0d0d0d`/`#f3f3f3`) for primary actions, `--surface-3` for selected rows, `info` blue strictly for unread dot / active sync / links |
-| 7 | **MEDIUM** | Non-concentric cramped radii (`3px`, `4px`, `5px`, `6px`, `8px`, `10px`) and tight padding (`py(2px)`, `py(3px)`) across modals, popovers, buttons, and inputs ([palette.rs:354,397](../crates/pim-ui/src/palette.rs#L354), [account_modal.rs:439,482,494](../crates/pim-ui/src/account_modal.rs#L439)) | `better-ui` concentric radius (`outer = inner + pad`); Noon radius & control height scales | Enforce Noon radii (`6/8/10/16/20/999px`) and control heights (`24/30/36/40px`) everywhere |
-| 8 | **MEDIUM** | [reader.rs:451-571](../crates/pim-ui/src/reader.rs#L451-L571) packs 7 bordered toolbar buttons onto one row + full-bleed unmeasured email body (`flex_1` with no `max_w`) | `better-layout` ("≤3 secondary actions + menu"); `better-typography` (`60–75ch` reading measure) | Keep 3 primary actions (`Reply`, `Done`, overflow `DropdownMenu`) and center message cards in a `760px` (`Noon Page`) reading column |
-| 9 | **MEDIUM** | [theme.rs:5](../crates/pim-ui/src/theme.rs#L5) hardcodes `ThemeMode::Dark` default without following macOS `WindowAppearance`, and [shell.rs:2439-2549](../crates/pim-ui/src/shell.rs#L2439-L2549) anchors toasts awkwardly at `left(64px)` over the folder pane | Native macOS appearance integration; Noon `ToastStack` | Default to `ThemePreference::System` synced via `window.observe_window_appearance`, and center `ToastStack` cleanly at bottom-center |
+| 7 | **MEDIUM** | Non-concentric cramped radii (`3px`, `4px`, `5px`, `6px`, `8px`, `10px`) and tight padding (`py(2px)`, `py(3px)`) across modals, popovers, buttons, and inputs ([palette.rs:354,397](../crates/pigeon-ui/src/palette.rs#L354), [account_modal.rs:439,482,494](../crates/pigeon-ui/src/account_modal.rs#L439)) | `better-ui` concentric radius (`outer = inner + pad`); Noon radius & control height scales | Enforce Noon radii (`6/8/10/16/20/999px`) and control heights (`24/30/36/40px`) everywhere |
+| 8 | **MEDIUM** | [reader.rs:451-571](../crates/pigeon-ui/src/reader.rs#L451-L571) packs 7 bordered toolbar buttons onto one row + full-bleed unmeasured email body (`flex_1` with no `max_w`) | `better-layout` ("≤3 secondary actions + menu"); `better-typography` (`60–75ch` reading measure) | Keep 3 primary actions (`Reply`, `Done`, overflow `DropdownMenu`) and center message cards in a `760px` (`Noon Page`) reading column |
+| 9 | **MEDIUM** | [theme.rs:5](../crates/pigeon-ui/src/theme.rs#L5) hardcodes `ThemeMode::Dark` default without following macOS `WindowAppearance`, and [shell.rs:2439-2549](../crates/pigeon-ui/src/shell.rs#L2439-L2549) anchors toasts awkwardly at `left(64px)` over the folder pane | Native macOS appearance integration; Noon `ToastStack` | Default to `ThemePreference::System` synced via `window.observe_window_appearance`, and center `ToastStack` cleanly at bottom-center |
 
 ### 3.2 Coordination Seam with `fix/text-rendering-root-cause`
 
@@ -322,11 +322,11 @@ The sibling worker on `fix/text-rendering-root-cause` owns the root cause of mis
 
 ### 3.3 Surface-by-Surface Pigeon UI Overhaul Blueprint
 
-#### 1. Root Theme, Window Chrome & Assets (`theme.rs`, `lib.rs`, `gpui-mail/src/main.rs`)
+#### 1. Root Theme, Window Chrome & Assets (`theme.rs`, `lib.rs`, `pigeon/src/main.rs`)
 - Replace `ThemeColors`'s 31 hand-picked hex fields with a thin compatibility adapter backed by `noon::NoonTheme` (`ThemePreference::System | Light | Dark`).
 - Wire `window.observe_window_appearance(...)` in `MailWorkspace::new` so switching macOS Light/Dark mode updates Pigeon instantaneously with zero smear.
 - Configure `WindowOptions::titlebar` with clean macOS traffic-light integration (`appears_transparent: true`, `traffic_light_position: Some(point(px(14.0), px(16.0)))`) and a `44–52px` top chrome inset matching `--header-h` (`52px`).
-- Register `NoonAssetSource` in `gpui-mail/src/main.rs` (`application().with_assets(noon::NoonAssetSource)`) while also supporting zero-setup `svg().data(...)` in headless tests.
+- Register `NoonAssetSource` in `pigeon/src/main.rs` (`application().with_assets(noon::NoonAssetSource)`) while also supporting zero-setup `svg().data(...)` in headless tests.
 - Mount `<NoonTooltipOverlay />` (`deferred(...).priority(100)`) and `<ToastStack />` (`deferred(...).priority(80)`) once at the root of `MailWorkspace::render`.
 
 #### 2. App Rail (`shell.rs`)
@@ -444,9 +444,9 @@ To execute the port and UI overhaul rapidly with **zero merge conflicts**, split
 
 ```mermaid
 flowchart LR
-    M["main + fix/text-rendering-root-cause"] --> W1["Wave 1: feat/noon-crate-foundation\n(Cargo.toml, crates/noon core + 28 base components, pim-ui/theme.rs)"]
+    M["main + fix/text-rendering-root-cause"] --> W1["Wave 1: feat/noon-crate-foundation\n(Cargo.toml, crates/noon core + 28 base components, pigeon-ui/theme.rs)"]
     W1 --> W2A["Wave 2A: feat/noon-domain-components\n(crates/noon/src/domain/** + storybook)"]
-    W1 --> W2B["Wave 2B: feat/ui-chrome-sidebar-list\n(folder_tree.rs, thread_list.rs, text_input.rs, gpui-mail/main.rs)"]
+    W1 --> W2B["Wave 2B: feat/ui-chrome-sidebar-list\n(folder_tree.rs, thread_list.rs, text_input.rs, pigeon/main.rs)"]
     W1 --> W2C["Wave 2C: feat/ui-reader-composer\n(reader.rs, composer.rs, webview.rs)"]
     W1 --> W2D["Wave 2D: feat/ui-calendar-myday-overlays\n(calendar_view.rs, my_day.rs, palette.rs, account_modal.rs)"]
     W2A --> W3["Wave 3: feat/ui-shell-integration-audit\n(shell.rs, lib.rs, house_rules_audit.rs, visual QA)"]
@@ -460,11 +460,11 @@ flowchart LR
 - **Branch**: `feat/noon-crate-foundation` (branched off `main` after merging `fix/text-rendering-root-cause`).
 - **Exclusive File Ownership**:
   - `Cargo.toml` (add `"crates/noon"` to `members`, `noon = { path = "crates/noon" }` to `[workspace.dependencies]`)
-  - `crates/pim-ui/Cargo.toml` (add `noon.workspace = true`)
+  - `crates/pigeon-ui/Cargo.toml` (add `noon.workspace = true`)
   - `crates/noon/Cargo.toml`
   - `crates/noon/src/{lib.rs,tokens/**,icons/**,util/**,components/**}`
   - `crates/noon/tests/{token_parity_and_contrast.rs,dates_and_geometry_parity.rs,choseong_parity.rs,icons_svg_parse.rs,components_gpui.rs}`
-  - `crates/pim-ui/src/theme.rs` (bridge `ThemeColors` & `ThemeMode` → `noon::NoonTheme` + `ThemePreference::System | Light | Dark` while keeping existing field names compiling so Wave 2 builders start from a green build!)
+  - `crates/pigeon-ui/src/theme.rs` (bridge `ThemeColors` & `ThemeMode` → `noon::NoonTheme` + `ThemePreference::System | Light | Dark` while keeping existing field names compiling so Wave 2 builders start from a green build!)
 - **Exit Gate**: `cargo test -p noon && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings`.
 
 ### Wave 2 — 4 Disjoint Parallel Worktrees (Zero Overlapping Files)
@@ -472,18 +472,18 @@ flowchart LR
 | Worktree Branch | Exclusive Files Owned | Scope of Work |
 | --- | --- | --- |
 | **`feat/noon-domain-components`** (Worker 2A) | `crates/noon/src/domain/**`, `crates/noon/examples/storybook.rs`, `crates/noon/tests/domain_gpui.rs` | Port all 13 upstream domain components (`Page`, `TaskRow`, `Toast`/`ToastStack`, `SelectionBar`, `QuickAdd`, `Signals`, `CodeBlock`/`CopyField`, `ContextMenu`/`DropdownMenu`, `DatePickerPanel`/`TimePickerPanel`, `ImpactView`, `Timeline` + `geometry.rs`, `WorkspaceMark`, `PhotoEditor`) + runnable native GPUI Storybook example. |
-| **`feat/ui-chrome-sidebar-list`** (Worker 2B) | `crates/pim-ui/src/folder_tree.rs`, `crates/pim-ui/src/thread_list.rs`, `crates/pim-ui/src/text_input.rs`, `crates/gpui-mail/Cargo.toml`, `crates/gpui-mail/src/main.rs` | Register `NoonAssetSource` in `main.rs`; restyle `TextInput` to Noon `InputBox`; rebuild Folder Tree, Calendar Sidebar, Empty-Account Sidebar Card, and `[Active | Done | Inline]` Thread List with Noon `SegmentedControl`, `Checkbox`, `Icon`, `Badge`, `Dot`, `EmptyState`, and `TaskRow`-grade visual hierarchy. |
-| **`feat/ui-reader-composer`** (Worker 2C) | `crates/pim-ui/src/reader.rs`, `crates/pim-ui/src/composer.rs`, `crates/pim-ui/src/webview.rs` | Rebuild Reading Pane (`760px` centered editorial column, Noon `Card` messages, `Avatar`, calm 3-action header + overflow menu, redesigned RSVP `Card` + `Alert` conflict well, `CodeBlock` wells), Markdown Composer (Noon `Field`/`Chip`/`PopoverSurface`/`Button`/`IconButton`), and WKWebView Noon pure-base CSS. |
-| **`feat/ui-calendar-myday-overlays`** (Worker 2D) | `crates/pim-ui/src/calendar_view.rs`, `crates/pim-ui/src/my_day.rs`, `crates/pim-ui/src/palette.rs`, `crates/pim-ui/src/account_modal.rs` | Rebuild Day/WorkWeek/Week/Month Calendar (`Timeline`-style hairline grid, tinted hue bars without left stripes, `SegmentedControl` view switcher, Noon `PopoverSurface`), My Day Drawer (Noon mini-month + stripe-free `Card` agenda + calm invite preview), Command Palette (Noon `ModalSurface` + Choseong search + `MenuItem`/`Kbd`), and Add Account Modal (`Modal` + `Tabs` + `Field`/`InputBox` + `Alert`). |
+| **`feat/ui-chrome-sidebar-list`** (Worker 2B) | `crates/pigeon-ui/src/folder_tree.rs`, `crates/pigeon-ui/src/thread_list.rs`, `crates/pigeon-ui/src/text_input.rs`, `crates/pigeon/Cargo.toml`, `crates/pigeon/src/main.rs` | Register `NoonAssetSource` in `main.rs`; restyle `TextInput` to Noon `InputBox`; rebuild Folder Tree, Calendar Sidebar, Empty-Account Sidebar Card, and `[Active | Done | Inline]` Thread List with Noon `SegmentedControl`, `Checkbox`, `Icon`, `Badge`, `Dot`, `EmptyState`, and `TaskRow`-grade visual hierarchy. |
+| **`feat/ui-reader-composer`** (Worker 2C) | `crates/pigeon-ui/src/reader.rs`, `crates/pigeon-ui/src/composer.rs`, `crates/pigeon-ui/src/webview.rs` | Rebuild Reading Pane (`760px` centered editorial column, Noon `Card` messages, `Avatar`, calm 3-action header + overflow menu, redesigned RSVP `Card` + `Alert` conflict well, `CodeBlock` wells), Markdown Composer (Noon `Field`/`Chip`/`PopoverSurface`/`Button`/`IconButton`), and WKWebView Noon pure-base CSS. |
+| **`feat/ui-calendar-myday-overlays`** (Worker 2D) | `crates/pigeon-ui/src/calendar_view.rs`, `crates/pigeon-ui/src/my_day.rs`, `crates/pigeon-ui/src/palette.rs`, `crates/pigeon-ui/src/account_modal.rs` | Rebuild Day/WorkWeek/Week/Month Calendar (`Timeline`-style hairline grid, tinted hue bars without left stripes, `SegmentedControl` view switcher, Noon `PopoverSurface`), My Day Drawer (Noon mini-month + stripe-free `Card` agenda + calm invite preview), Command Palette (Noon `ModalSurface` + Choseong search + `MenuItem`/`Kbd`), and Add Account Modal (`Modal` + `Tabs` + `Field`/`InputBox` + `Alert`). |
 
-> **Merge-Conflict Guarantee**: No two Wave-2 branches edit the same file. Worker 2A works exclusively under `crates/noon/src/domain/` & `examples/`, while Workers 2B, 2C, and 2D consume Wave-1 base components (`Button`, `IconButton`, `Icon`, `Card`, `Badge`, `Chip`, `Dot`, `Avatar`, `Checkbox`, `InputBox`, `Field`, `SegmentedControl`, `Tabs`, `Modal`, `PopoverSurface`, `MenuItem`, `Alert`, `Kbd`, `Separator`, `Spinner`, `NoonTheme`) across strictly disjoint `pim-ui` modules.
+> **Merge-Conflict Guarantee**: No two Wave-2 branches edit the same file. Worker 2A works exclusively under `crates/noon/src/domain/` & `examples/`, while Workers 2B, 2C, and 2D consume Wave-1 base components (`Button`, `IconButton`, `Icon`, `Card`, `Badge`, `Chip`, `Dot`, `Avatar`, `Checkbox`, `InputBox`, `Field`, `SegmentedControl`, `Tabs`, `Modal`, `PopoverSurface`, `MenuItem`, `Alert`, `Kbd`, `Separator`, `Spinner`, `NoonTheme`) across strictly disjoint `pigeon-ui` modules.
 
 ### Wave 3 — Shell Integration, Domain Wiring & Visual Release Audit (Single Worktree)
 
 - **Branch**: `feat/ui-shell-integration-audit` (branched off `main` after merging Wave 2A–2D).
 - **Exclusive File Ownership**:
-  - `crates/pim-ui/src/shell.rs`
-  - `crates/pim-ui/src/lib.rs`
+  - `crates/pigeon-ui/src/shell.rs`
+  - `crates/pigeon-ui/src/lib.rs`
   - `crates/noon/tests/house_rules_audit.rs`
   - Minor hookups to Wave-2A domain components (`ToastStack`, `DropdownMenu` in reader header, `DatePickerPanel`/`TimePickerPanel` in snooze popover & calendar sidebar, `dissolve` in Trash permanent delete, `EmptyState` in reader/list).
 - **Scope**:
@@ -492,7 +492,7 @@ flowchart LR
   3. Mount root `NoonTooltipOverlay` and bottom-center `ToastStack` (replacing `render_pending_send_toast`, `render_bottom_toast`, and `status_notice`).
   4. Replace Snooze Popover with Noon `PopoverSurface` + `DatePickerPanel`/`TimePickerPanel`.
   5. Upgrade `titlebar` in `open_main_window` for unified native macOS chrome.
-  6. Enable `crates/noon/tests/house_rules_audit.rs` and confirm **0 violations** across `crates/pim-ui/src/`.
+  6. Enable `crates/noon/tests/house_rules_audit.rs` and confirm **0 violations** across `crates/pigeon-ui/src/`.
 - **Final Release Verification Gate**:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
@@ -504,18 +504,18 @@ flowchart LR
 
 ## Final Shipped Architecture & Verification Status (Phase 5 / Wave-N3)
 
-All waves (`Wave-N1` foundation, `Wave-N2` 4-way parallel domain + `pim-ui` redesign, and `Wave-N3` shell integration + live macOS visual QA) are merged and verified on `main`:
+All waves (`Wave-N1` foundation, `Wave-N2` 4-way parallel domain + `pigeon-ui` redesign, and `Wave-N3` shell integration + live macOS visual QA) are merged and verified on `main`:
 
 - **`crates/noon` (`#![forbid(unsafe_code)]`)**:
   - `src/tokens.rs`, `src/theme.rs`, `src/icons.rs` (104 SVG stroke icons + `Logo` + `PigeonMark`), `src/assets.rs` (`NoonAssetSource`), `src/utils/` (`choseong.rs`, `dates.rs`, `dismiss.rs`, `dissolve.rs`, `motion.rs`).
   - `src/components/`: all 28 base UI primitives (`Alert`, `Avatar`, `Badge`/`Chip`, `Button`/`IconButton`/`TextLink`, `Card`, `Checkbox`, `Combobox`, `Dot`, `EmptyBlock`, `Field`/`Label`/`HelpText`, `Heading`/`SectionHeader`, `InputBox`/`SearchField`/`TextareaChrome`, `Kbd`, `ListRow`, `MenuItem`, `Modal`/`ModalSurface`, `PopoverSurface`, `Progress`, `RadioGroup`, `ScrollContainer`, `SegmentedControl`, `Separator`, `SettingRow`, `Skeleton`, `Spinner`, `Stat`, `Switch`, `Table`, `Tabs`, `Truncate`, `Toolbar`, `Tooltip`).
   - `src/domain/`: all 13 domain components (`Page`/`EmptyState`, `TaskRow`, `Toast`/`ToastStack`, `SelectionBar`, `QuickAdd`, `Signals`, `CodeBlock`, `DropdownMenu`/`ContextMenu`, `DatePickerPanel`/`TimePickerPanel`, `ImpactView`, `Timeline` + `timeline_geometry`, `WorkspaceMark`, `PhotoEditor`) + `house_rules::audit_source_str`.
   - `examples/storybook.rs`: interactive native GPUI Storybook gallery (`cargo check --example storybook -p noon`).
-- **`crates/pim-ui` + `crates/gpui-mail` Shell Integration**:
+- **`crates/pigeon-ui` + `crates/pigeon` Shell Integration**:
   - Integrated transparent macOS titlebar (`TitlebarOptions { title: None, appears_transparent: true, traffic_light_position: Some(point(px(14.0), px(13.0))) }`) with `38px` hairlined chrome and `86px` traffic-light safe zone.
   - Austere `52px` left rail with prominent monochrome `SquarePen` Compose CTA, pure SVG navigation/pane controls (`surface_3` active tile, zero blue borders, zero emoji/dingbat placeholders), `Spinner` sync indicator, theme switcher, and account connect trigger.
   - Spacious default proportions (`show_my_day_drawer = false` on boot; toggleable via `Cmd+Shift+D` or rail), full-canvas `noon::EmptyState` onboarding when zero accounts exist, centered `noon::ToastStack` Undo / Undo-Send toasts, and whisper-quiet `24px` hairlined status bar.
-  - Static enforcement gate `crates/pim-ui/tests/noon_house_rules_gate.rs` verifies **0 House-Rules violations** across all `crates/pim-ui/src/*.rs` modules.
+  - Static enforcement gate `crates/pigeon-ui/tests/noon_house_rules_gate.rs` verifies **0 House-Rules violations** across all `crates/pigeon-ui/src/*.rs` modules.
   - Live macOS window screenshots captured and visually verified across Empty Onboarding Dark, Mail Demo Dark, Mail Demo Light, Calendar Work Week Light, Inline Composer Dark, Command Palette Dark, Live RSVP + My Day Dark, and Connect Account Modal Light.
 
 ## Reference Notes

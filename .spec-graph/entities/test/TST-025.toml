@@ -2,14 +2,14 @@ schema = 1
 id = "TST-025"
 type = "test"
 title = "Mail-Only iMIP REPLY & Local RSVP State Suite"
-description = "cargo test -p pim-connector --test caldav_imip_tests and cargo test -p pim-store --test cal_rsvp_tests: one REPLY per answer, PARTSTAT / SEQUENCE / DTSTAMP correctness, persistence across restart, reset on a newer REQUEST, CANCEL handling, and zero CalDAV traffic."
+description = "cargo test -p pigeon-connector --test caldav_imip_tests and cargo test -p pigeon-store --test cal_rsvp_tests: one REPLY per answer, PARTSTAT / SEQUENCE / DTSTAMP correctness, persistence across restart, reset on a newer REQUEST, CANCEL handling, and zero CalDAV traffic."
 status = "active"
 created_at = 2026-12-24T17:15:45+09:00
 updated_at = 2026-12-24T20:32:50+09:00
 
 [metadata]
-command = "cargo test -p pim-connector --test caldav_imip_tests && cargo test -p pim-store --test cal_rsvp_tests"
-paths = ["crates/pim-connector/tests/caldav_imip_tests.rs", "crates/pim-store/tests/cal_rsvp_tests.rs", "crates/pim-store/tests/schema_and_plans.rs", "crates/pim-ui/tests/imap_caldav_e2e.rs"]
+command = "cargo test -p pigeon-connector --test caldav_imip_tests && cargo test -p pigeon-store --test cal_rsvp_tests"
+paths = ["crates/pigeon-connector/tests/caldav_imip_tests.rs", "crates/pigeon-store/tests/cal_rsvp_tests.rs", "crates/pigeon-store/tests/schema_and_plans.rs", "crates/pigeon-ui/tests/imap_caldav_e2e.rs"]
 
 [[relations]]
 to = "ACT-025"

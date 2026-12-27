@@ -2,14 +2,14 @@ schema = 1
 id = "TST-018"
 type = "test"
 title = "AccountCoordinator Triage Move, COPYUID Rebinding & Expunge Guard Suite"
-description = "cargo test -p pim-connector --test coordinator_tests plus pim-store move and outbox tests: the INBOX/Archive/Sent folder-count round trip, bulk batching, COPYUID and Message-ID-search rebinding, follow-up mutations after a move, non-UIDPLUS expunge guard, permanent delete, and the Sent-only Done filter."
+description = "cargo test -p pigeon-connector --test coordinator_tests plus pigeon-store move and outbox tests: the INBOX/Archive/Sent folder-count round trip, bulk batching, COPYUID and Message-ID-search rebinding, follow-up mutations after a move, non-UIDPLUS expunge guard, permanent delete, and the Sent-only Done filter."
 status = "active"
 created_at = 2026-12-24T17:15:43+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-command = "cargo test -p pim-connector --test coordinator_tests && cargo test -p pim-store"
-paths = ["crates/pim-connector/tests/coordinator_tests.rs", "crates/pim-store/tests/jwz_imap_move_tests.rs", "crates/pim-store/tests/outbox_and_shadowing.rs", "crates/pim-connector/tests/support/mod.rs", "crates/pim-connector/tests/support/imap_server.rs", "crates/pim-ui/tests/imap_caldav_e2e.rs"]
+command = "cargo test -p pigeon-connector --test coordinator_tests && cargo test -p pigeon-store"
+paths = ["crates/pigeon-connector/tests/coordinator_tests.rs", "crates/pigeon-store/tests/jwz_imap_move_tests.rs", "crates/pigeon-store/tests/outbox_and_shadowing.rs", "crates/pigeon-connector/tests/support/mod.rs", "crates/pigeon-connector/tests/support/imap_server.rs", "crates/pigeon-ui/tests/imap_caldav_e2e.rs"]
 
 [[relations]]
 to = "ACT-018"

@@ -2,13 +2,13 @@ schema = 1
 id = "API-065"
 type = "interface"
 title = "4-Segment Active | Done | Inline | All Inbox Filter UI & Shortcut"
-description = "Exposes the 4-segment Active | Done | Inline | All Inbox filter in crates/pim-ui/src/thread_list.rs, D cycle shortcut, and crates/pim-ui/src/settings.rs."
+description = "Exposes the 4-segment Active | Done | Inline | All Inbox filter in crates/pigeon-ui/src/thread_list.rs, D cycle shortcut, and crates/pigeon-ui/src/settings.rs."
 status = "active"
 created_at = 2026-12-24T23:10:00+09:00
 updated_at = 2026-12-25T00:05:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/thread_list.rs", "crates/pim-ui/src/thread_list_triage.rs", "crates/pim-ui/src/settings.rs", "crates/pim-ui/src/actions.rs", "crates/pim-ui/src/palette.rs"]
+paths = ["crates/pigeon-ui/src/thread_list.rs", "crates/pigeon-ui/src/thread_list_triage.rs", "crates/pigeon-ui/src/settings.rs", "crates/pigeon-ui/src/actions.rs", "crates/pigeon-ui/src/palette.rs"]
 
 [[relations]]
 to = "REQ-052"

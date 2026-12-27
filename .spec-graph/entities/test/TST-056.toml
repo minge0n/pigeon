@@ -8,8 +8,8 @@ created_at = 2026-12-24T23:10:00+09:00
 updated_at = 2026-12-25T00:05:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --lib chrome && cargo test -p pim-ui --test sync_progress"
-paths = ["crates/pim-ui/src/chrome.rs", "crates/pim-ui/tests/sync_progress.rs"]
+command = "cargo test -p pigeon-ui --lib chrome && cargo test -p pigeon-ui --test sync_progress"
+paths = ["crates/pigeon-ui/src/chrome.rs", "crates/pigeon-ui/tests/sync_progress.rs"]
 
 [[relations]]
 to = "ACT-051"

@@ -9,17 +9,17 @@ updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/event_editor_window.rs",
-  "crates/pim-ui/src/event_viewer.rs",
-  "crates/pim-ui/src/event_details.rs",
-  "crates/pim-ui/src/event_popover.rs",
-  "crates/pim-ui/src/event_scope.rs",
-  "crates/pim-ui/src/calendar_change.rs",
-  "crates/pim-ui/src/calendar_editor.rs",
-  "crates/pim-ui/src/calendar_menu.rs",
-  "crates/pim-ui/src/calendar_event_row.rs",
-  "crates/pim-ui/src/calendar_week.rs",
-  "crates/pim-ui/src/calendar_day_list.rs",
+  "crates/pigeon-ui/src/event_editor_window.rs",
+  "crates/pigeon-ui/src/event_viewer.rs",
+  "crates/pigeon-ui/src/event_details.rs",
+  "crates/pigeon-ui/src/event_popover.rs",
+  "crates/pigeon-ui/src/event_scope.rs",
+  "crates/pigeon-ui/src/calendar_change.rs",
+  "crates/pigeon-ui/src/calendar_editor.rs",
+  "crates/pigeon-ui/src/calendar_menu.rs",
+  "crates/pigeon-ui/src/calendar_event_row.rs",
+  "crates/pigeon-ui/src/calendar_week.rs",
+  "crates/pigeon-ui/src/calendar_day_list.rs",
 ]
 
 [[relations]]

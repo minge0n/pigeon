@@ -1,0 +1,113 @@
+---
+source: crates/pigeon-core/tests/email_ast_tests.rs
+expression: ast
+---
+{
+  "calendar_banner": null,
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 2,
+      "spans": [
+        {
+          "kind": "text",
+          "text": "[gpui-mail] PR #128 merged",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "kind": "text",
+          "text": "alice",
+          "style": {
+            "bold": true,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        },
+        {
+          "kind": "text",
+          "text": " merged ",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        },
+        {
+          "kind": "code",
+          "text": "feat/hangul-ime"
+        },
+        {
+          "kind": "text",
+          "text": " into ",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        },
+        {
+          "kind": "code",
+          "text": "main"
+        },
+        {
+          "kind": "text",
+          "text": ".",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "code_block",
+      "language": "rust",
+      "code": "fn commit_preedit(&mut self) -> bool"
+    },
+    {
+      "kind": "simple_table",
+      "headers": [
+        "Check",
+        "Status"
+      ],
+      "rows": [
+        [
+          "cargo test",
+          "Passed"
+        ],
+        [
+          "cargo clippy",
+          "0 warnings"
+        ]
+      ]
+    },
+    {
+      "kind": "action_button",
+      "label": "View Pull Request",
+      "href": "https://github.com/acme/gpui-mail/pull/128"
+    }
+  ],
+  "remote_image_urls": [],
+  "cid_references": [],
+  "stripped_tracker_count": 0,
+  "requires_webview_fallback": false,
+  "fallback_reasons": [],
+  "novel_snippet": "[gpui-mail] PR #128 merged alice merged feat/hangul-ime into main. fn commit_preedit(&mut self) -> bool Check Status cargo test Passed cargo clippy 0 warnings View Pull Request",
+  "plain_search_text": "[gpui-mail] PR #128 merged alice merged feat/hangul-ime into main. fn commit_preedit(&mut self) -> bool Check Status cargo test Passed cargo clippy 0 warnings View Pull Request",
+  "sanitized_html": "\n        <table>\n            <tbody><tr><td>\n                <h2>[gpui-mail] PR #128 merged</h2>\n                <p><strong>alice</strong> merged <code>feat/hangul-ime</code> into <code>main</code>.</p>\n                <pre><code data-pim-lang=\"rust\">fn commit_preedit(&amp;mut self) -&gt; bool</code></pre>\n                <table>\n                    <thead><tr><th>Check</th><th>Status</th></tr></thead>\n                    <tbody>\n                        <tr><td>cargo test</td><td>Passed</td></tr>\n                        <tr><td>cargo clippy</td><td>0 warnings</td></tr>\n                    </tbody>\n                </table>\n                <table><tbody><tr><td data-pim-cta=\"1\">\n                    <a href=\"https://github.com/acme/gpui-mail/pull/128\" rel=\"noopener noreferrer\">View Pull Request</a>\n                </td></tr></tbody></table>\n            </td></tr>\n        </tbody></table>\n    "
+}

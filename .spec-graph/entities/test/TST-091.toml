@@ -8,10 +8,10 @@ created_at = 2026-12-25T02:40:00+09:00
 updated_at = 2026-12-25T02:40:00+09:00
 
 [metadata]
-command = "cargo test -p pim-core --test model_tests && cargo test -p pim-ui --lib sqlite_backend"
+command = "cargo test -p pigeon-core --test model_tests && cargo test -p pigeon-ui --lib sqlite_backend"
 paths = [
-  "crates/pim-core/tests/model_tests.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pigeon-core/tests/model_tests.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
 ]
 
 [[relations]]

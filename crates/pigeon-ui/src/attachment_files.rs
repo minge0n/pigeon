@@ -1,0 +1,271 @@
+use std::path::{Path, PathBuf};
+
+use gpui::ClipboardItem;
+use pigeon_core::mime::OutgoingAttachment;
+
+/// What Gmail, iCloud, and most other servers accept for one message.
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+const FILENAME_LABEL_MAX_CHARS: usize = 40;
+const MAX_FILENAME_BYTES: usize = 200;
+
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
+    }
+}
+
+/// Shortens the middle, so the end of the name and the extension stay readable.
+pub fn filename_label(filename: &str) -> String {
+    let chars: Vec<char> = filename.chars().collect();
+    if chars.len() <= FILENAME_LABEL_MAX_CHARS {
+        return filename.to_string();
+    }
+    let tail = FILENAME_LABEL_MAX_CHARS / 3;
+    let head = FILENAME_LABEL_MAX_CHARS - tail - 1;
+    let start: String = chars[..head].iter().collect();
+    let end: String = chars[chars.len() - tail..].iter().collect();
+    format!("{}…{}", start.trim_end(), end.trim_start())
+}
+
+/// A name the save panel can use as it is, made from text a sender controls.
+pub fn safe_filename(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '/' | ':' | '\\' => '-',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect();
+    let mut cleaned = cleaned.trim().trim_start_matches('.').trim().to_string();
+    while cleaned.len() > MAX_FILENAME_BYTES {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// `name` inside `directory`, numbered like Finder does when that file already exists.
+pub fn unused_path(directory: &Path, name: &str) -> PathBuf {
+    let path = Path::new(name);
+    let stem = path.file_stem().map_or_else(
+        || name.to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = path
+        .extension()
+        .map_or_else(String::new, |ext| format!(".{}", ext.to_string_lossy()));
+    let mut candidate = directory.join(name);
+    let mut copy = 2;
+    while candidate.exists() {
+        candidate = directory.join(format!("{stem} {copy}{extension}"));
+        copy += 1;
+    }
+    candidate
+}
+
+/// Where a save panel opens: the Downloads folder, when there is one.
+pub fn downloads_directory() -> PathBuf {
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() { downloads } else { home }
+}
+
+fn mime_type_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "heic" => "image/heic",
+        "webp" => "image/webp",
+        "tif" | "tiff" => "image/tiff",
+        "svg" => "image/svg+xml",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "ics" => "text/calendar",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "hwp" => "application/x-hwp",
+        "hwpx" => "application/hwp+zip",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The files that could be attached, and why the first of the others could not.
+#[derive(Debug, Default)]
+pub struct AttachmentBatch {
+    pub files: Vec<OutgoingAttachment>,
+    pub problem: Option<String>,
+}
+
+impl AttachmentBatch {
+    fn reject(&mut self, problem: String) {
+        self.problem.get_or_insert(problem);
+    }
+
+    pub fn push_within(&mut self, budget: &mut u64, file: OutgoingAttachment) {
+        let size = file.bytes.len() as u64;
+        if size > *budget {
+            self.reject(too_large(&file.filename, size));
+            return;
+        }
+        *budget -= size;
+        self.files.push(file);
+    }
+}
+
+fn too_large(filename: &str, size: u64) -> String {
+    format!(
+        "\"{}\" is {}. Attachments can total up to {}",
+        filename_label(filename),
+        human_size(size),
+        human_size(MAX_TOTAL_ATTACHMENT_BYTES)
+    )
+}
+
+/// Reads files to attach. The size check comes before the read, so a huge file never loads.
+pub fn read_attachments(paths: Vec<PathBuf>, mut budget: u64) -> AttachmentBatch {
+    let mut batch = AttachmentBatch::default();
+    for path in paths {
+        let filename = path.file_name().map_or_else(
+            || "attachment".to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let label = filename_label(&filename);
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {
+                batch.reject(format!("\"{label}\" is a folder. Compress it first"));
+                continue;
+            }
+            Ok(metadata) if metadata.len() > budget => {
+                batch.reject(too_large(&filename, metadata.len()));
+                continue;
+            }
+            _ => {}
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => batch.push_within(
+                &mut budget,
+                OutgoingAttachment {
+                    filename,
+                    mime_type: mime_type_for(&path).to_string(),
+                    bytes,
+                },
+            ),
+            Err(err) => batch.reject(format!("Couldn't read \"{label}\": {err}")),
+        }
+    }
+    batch
+}
+
+pub fn pasted_paths(item: &ClipboardItem) -> Vec<PathBuf> {
+    item.entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+pub fn pasted_images(item: ClipboardItem) -> Vec<OutgoingAttachment> {
+    item.into_entries()
+        .filter_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) => Some(OutgoingAttachment {
+                filename: format!("Pasted image.{}", image.format.extension()),
+                mime_type: image.format.mime_type().to_string(),
+                bytes: image.bytes,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_and_unreadable_files_are_named_and_the_rest_still_attach() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let small = dir.path().join("notes.txt");
+        std::fs::write(&small, b"hello").expect("write");
+        let large = dir.path().join("video.mov");
+        std::fs::File::create(&large)
+            .and_then(|file| file.set_len(MAX_TOTAL_ATTACHMENT_BYTES + 1))
+            .expect("sparse file");
+
+        let batch = read_attachments(vec![large, small.clone()], MAX_TOTAL_ATTACHMENT_BYTES);
+        assert_eq!(batch.files.len(), 1);
+        assert_eq!(batch.files[0].mime_type, "text/plain");
+        assert_eq!(batch.files[0].bytes, b"hello");
+        let problem = batch.problem.expect("the video is rejected");
+        assert!(problem.contains("video.mov") && problem.contains("25 MB"));
+
+        let batch = read_attachments(vec![small, dir.path().to_path_buf()], 4);
+        assert!(batch.files.is_empty(), "the budget counts earlier files");
+        assert!(batch.problem.expect("problem").contains("notes.txt"));
+    }
+
+    #[test]
+    fn names_from_senders_become_safe_and_short() {
+        assert_eq!(safe_filename("../../etc/passwd", "file"), "-..-etc-passwd");
+        assert_eq!(
+            safe_filename("Re: Q4 / 회의록\n", "file"),
+            "Re- Q4 - 회의록"
+        );
+        assert_eq!(safe_filename(" . ", "Message"), "Message");
+        assert!(safe_filename(&"가".repeat(300), "file").len() <= MAX_FILENAME_BYTES);
+
+        let label = filename_label("2026-12-24 quarterly architecture review final v3.pdf");
+        assert!(label.chars().count() <= FILENAME_LABEL_MAX_CHARS);
+        assert!(label.starts_with("2026-12-24") && label.ends_with("v3.pdf"));
+    }
+
+    #[test]
+    fn saving_twice_numbers_the_second_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = unused_path(dir.path(), "report.pdf");
+        std::fs::write(&first, b"1").expect("write");
+        assert_eq!(
+            unused_path(dir.path(), "report.pdf"),
+            dir.path().join("report 2.pdf")
+        );
+    }
+}

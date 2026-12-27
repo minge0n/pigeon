@@ -2,14 +2,14 @@ schema = 1
 id = "TST-046"
 type = "test"
 title = "Snooze Wake Notification & Dock Badge End-to-End Suite"
-description = "cargo test -p pim-ui --test snooze_wake: a due snooze through AccountCoordinator to a recording NotificationSink, offline, after a restart, and the quiet cases."
+description = "cargo test -p pigeon-ui --test snooze_wake: a due snooze through AccountCoordinator to a recording NotificationSink, offline, after a restart, and the quiet cases."
 status = "active"
 created_at = 2026-12-24T20:20:00+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test snooze_wake"
-paths = ["crates/pim-ui/tests/snooze_wake.rs", "crates/pim-ui/tests/support/mod.rs"]
+command = "cargo test -p pigeon-ui --test snooze_wake"
+paths = ["crates/pigeon-ui/tests/snooze_wake.rs", "crates/pigeon-ui/tests/support/mod.rs"]
 
 [[relations]]
 to = "ACT-046"

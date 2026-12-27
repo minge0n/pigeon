@@ -9,12 +9,12 @@ updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/notification_toast.rs",
-  "crates/pim-ui/src/notifications.rs",
-  "crates/pim-ui/src/preferences.rs",
-  "crates/pim-ui/src/settings.rs",
+  "crates/pigeon-ui/src/notification_toast.rs",
+  "crates/pigeon-ui/src/notifications.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/settings.rs",
   "crates/noon/src/domain/toast.rs",
-  "crates/gpui-mail/src/notifications.rs",
+  "crates/pigeon/src/notifications.rs",
 ]
 
 [[relations]]

@@ -2,14 +2,14 @@ schema = 1
 id = "TST-016"
 type = "test"
 title = "Noon Parity, Contrast, SVG, Component & House-Rules Gate Suite"
-description = "Automated cargo test -p noon plus cargo test -p pim-ui --test noon_house_rules_gate and cargo check --example storybook -p noon; the House-Rules tests also run in the pre-commit gate."
+description = "Automated cargo test -p noon plus cargo test -p pigeon-ui --test noon_house_rules_gate and cargo check --example storybook -p noon; the House-Rules tests also run in the pre-commit gate."
 status = "active"
 created_at = 2026-12-24T17:15:42+09:00
 updated_at = 2026-12-24T17:15:42+09:00
 
 [metadata]
-command = "cargo test -p noon && cargo test -p pim-ui --test noon_house_rules_gate"
-paths = ["crates/noon/tests/choseong_parity.rs", "crates/noon/tests/components_gpui.rs", "crates/noon/tests/dates_and_motion_parity.rs", "crates/noon/tests/domain_components_gpui.rs", "crates/noon/tests/house_rules_lint.rs", "crates/noon/tests/icons_svg_parse.rs", "crates/noon/tests/timeline_geometry_and_dates_parity.rs", "crates/noon/tests/token_parity_and_contrast.rs", "crates/pim-ui/tests/noon_house_rules_gate.rs"]
+command = "cargo test -p noon && cargo test -p pigeon-ui --test noon_house_rules_gate"
+paths = ["crates/noon/tests/choseong_parity.rs", "crates/noon/tests/components_gpui.rs", "crates/noon/tests/dates_and_motion_parity.rs", "crates/noon/tests/domain_components_gpui.rs", "crates/noon/tests/house_rules_lint.rs", "crates/noon/tests/icons_svg_parse.rs", "crates/noon/tests/timeline_geometry_and_dates_parity.rs", "crates/noon/tests/token_parity_and_contrast.rs", "crates/pigeon-ui/tests/noon_house_rules_gate.rs"]
 
 [[relations]]
 to = "ACT-016"

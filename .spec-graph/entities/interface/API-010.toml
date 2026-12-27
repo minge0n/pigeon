@@ -2,13 +2,13 @@ schema = 1
 id = "API-010"
 type = "interface"
 title = "Incremental Cross-Folder JWZ Threading & [COPYUID]/Soft-Orphan IMAP UID MOVE Reconciler"
-description = "Modules pim-core::jwz + pim-store::{imap_reconcile, folder_copies} (with pim-store::writer): account-wide thread_references graph, forward-reference placeholders, atomic merge_threads, bounded 14-day subject fallback (len>=12, overlapping participants), RFC 4315 [COPYUID] single-transaction UID re-binding, and 7-day orphaned_at_ms soft-orphan retention across UID MOVE. The coordinator feeds every pair of a MutationReceipt into it (API-026)."
+description = "Modules pigeon-core::jwz + pigeon-store::{imap_reconcile, folder_copies} (with pigeon-store::writer): account-wide thread_references graph, forward-reference placeholders, atomic merge_threads, bounded 14-day subject fallback (len>=12, overlapping participants), RFC 4315 [COPYUID] single-transaction UID re-binding, and 7-day orphaned_at_ms soft-orphan retention across UID MOVE. The coordinator feeds every pair of a MutationReceipt into it (API-026)."
 status = "active"
 created_at = 2026-12-21T03:13:45+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-paths = ["crates/pim-core/src/jwz.rs", "crates/pim-store/src/imap_reconcile.rs", "crates/pim-store/src/folder_copies.rs"]
+paths = ["crates/pigeon-core/src/jwz.rs", "crates/pigeon-store/src/imap_reconcile.rs", "crates/pigeon-store/src/folder_copies.rs"]
 
 [[relations]]
 to = "DEC-007"

@@ -2,13 +2,13 @@ schema = 1
 id = "API-052"
 type = "interface"
 title = "NotificationTarget for Threads and Events & Deep-Link Selection in the Workspace"
-description = "pim-ui::notifications gives every DesktopNotification a tag that names its thread, or its event and occurrence; NotificationTarget parses it; the response arrives through cx.on_system_notification_response, where GPUI owns the UNUserNotificationCenterDelegate; pim-ui::windows shows the main window and pim-ui::workspace selects the thread in the folder where it is now, or the event in the calendar."
+description = "pigeon-ui::notifications gives every DesktopNotification a tag that names its thread, or its event and occurrence; NotificationTarget parses it; the response arrives through cx.on_system_notification_response, where GPUI owns the UNUserNotificationCenterDelegate; pigeon-ui::windows shows the main window and pigeon-ui::workspace selects the thread in the folder where it is now, or the event in the calendar."
 status = "active"
 created_at = 2026-12-24T20:20:00+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/notifications.rs", "crates/pim-ui/src/windows.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/calendar.rs", "crates/gpui-mail/src/notifications.rs", "crates/pim-ui/src/folder_actions.rs"]
+paths = ["crates/pigeon-ui/src/notifications.rs", "crates/pigeon-ui/src/windows.rs", "crates/pigeon-ui/src/workspace.rs", "crates/pigeon-ui/src/calendar.rs", "crates/pigeon/src/notifications.rs", "crates/pigeon-ui/src/folder_actions.rs"]
 
 [[relations]]
 to = "DEC-001"

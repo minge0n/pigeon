@@ -8,12 +8,12 @@ created_at = 2026-12-25T02:20:00+09:00
 updated_at = 2026-12-25T02:20:00+09:00
 
 [metadata]
-command = "cargo test -p pim-core --test email_ast_tests && cargo test -p pim-store --test mail_and_cal_queries && cargo test -p pim-connector --test google_cal_oauth_tests && cargo test -p pim-ui --test calendar_backends"
+command = "cargo test -p pigeon-core --test email_ast_tests && cargo test -p pigeon-store --test mail_and_cal_queries && cargo test -p pigeon-connector --test google_cal_oauth_tests && cargo test -p pigeon-ui --test calendar_backends"
 paths = [
-  "crates/pim-core/tests/email_ast_tests.rs",
-  "crates/pim-store/tests/mail_and_cal_queries.rs",
-  "crates/pim-connector/tests/google_cal_oauth_tests.rs",
-  "crates/pim-ui/tests/calendar_backends.rs",
+  "crates/pigeon-core/tests/email_ast_tests.rs",
+  "crates/pigeon-store/tests/mail_and_cal_queries.rs",
+  "crates/pigeon-connector/tests/google_cal_oauth_tests.rs",
+  "crates/pigeon-ui/tests/calendar_backends.rs",
 ]
 
 [[relations]]

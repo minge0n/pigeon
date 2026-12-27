@@ -2,14 +2,14 @@ schema = 1
 id = "TST-017"
 type = "test"
 title = "AccountCoordinator Two-Way IMAP Sync Suite (Loopback TLS Server)"
-description = "cargo test -p pim-connector --test coordinator_tests (and the IMAP + CalDAV end-to-end test in pim-ui): remote flag change, remote expunge, remote move, second-folder copies, and the 0-refetch assertions on QRESYNC / CONDSTORE / plain-UID servers, all driven through CoordinatorHandle::sync_now."
+description = "cargo test -p pigeon-connector --test coordinator_tests (and the IMAP + CalDAV end-to-end test in pigeon-ui): remote flag change, remote expunge, remote move, second-folder copies, and the 0-refetch assertions on QRESYNC / CONDSTORE / plain-UID servers, all driven through CoordinatorHandle::sync_now."
 status = "active"
 created_at = 2026-12-24T17:15:43+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-command = "cargo test -p pim-connector --test coordinator_tests"
-paths = ["crates/pim-connector/tests/coordinator_tests.rs", "crates/pim-connector/tests/imap_smtp_tests.rs", "crates/pim-ui/tests/imap_caldav_e2e.rs", "crates/pim-connector/tests/support/mod.rs", "crates/pim-connector/tests/support/imap_server.rs"]
+command = "cargo test -p pigeon-connector --test coordinator_tests"
+paths = ["crates/pigeon-connector/tests/coordinator_tests.rs", "crates/pigeon-connector/tests/imap_smtp_tests.rs", "crates/pigeon-ui/tests/imap_caldav_e2e.rs", "crates/pigeon-connector/tests/support/mod.rs", "crates/pigeon-connector/tests/support/imap_server.rs"]
 
 [[relations]]
 to = "ACT-017"

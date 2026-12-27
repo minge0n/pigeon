@@ -2,14 +2,14 @@ schema = 1
 id = "TST-030"
 type = "test"
 title = "#[gpui::test] mailto: Open-URL Routing Suite"
-description = "cargo test -p pim-ui --test composer_writing --test app_lifecycle: URL parsing, field prefill, launch-time and onboarding queueing, running-app delivery, a closed main window, several links, background QA, and rejection of malformed input."
+description = "cargo test -p pigeon-ui --test composer_writing --test app_lifecycle: URL parsing, field prefill, launch-time and onboarding queueing, running-app delivery, a closed main window, several links, background QA, and rejection of malformed input."
 status = "active"
 created_at = 2026-12-24T17:15:46+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test composer_writing --test app_lifecycle"
-paths = ["crates/pim-ui/tests/composer_writing.rs", "crates/pim-ui/tests/app_lifecycle.rs", "crates/pim-ui/tests/support/mod.rs"]
+command = "cargo test -p pigeon-ui --test composer_writing --test app_lifecycle"
+paths = ["crates/pigeon-ui/tests/composer_writing.rs", "crates/pigeon-ui/tests/app_lifecycle.rs", "crates/pigeon-ui/tests/support/mod.rs"]
 
 [[relations]]
 to = "ACT-030"

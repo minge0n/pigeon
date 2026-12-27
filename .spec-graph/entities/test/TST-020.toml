@@ -2,14 +2,14 @@ schema = 1
 id = "TST-020"
 type = "test"
 title = "AccountCoordinator Offline Outbox Suite (Mail & CalDAV)"
-description = "cargo test -p pim-connector --test coordinator_tests --test caldav_imip_tests and cargo test -p pim-ui --test outbox_recovery: outage longer than the old cap, paused state, exactly-once commit after reconnect, permanent-error rollback, and restart during an outage."
+description = "cargo test -p pigeon-connector --test coordinator_tests --test caldav_imip_tests and cargo test -p pigeon-ui --test outbox_recovery: outage longer than the old cap, paused state, exactly-once commit after reconnect, permanent-error rollback, and restart during an outage."
 status = "active"
 created_at = 2026-12-24T17:15:44+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-command = "cargo test -p pim-connector --test coordinator_tests --test caldav_imip_tests"
-paths = ["crates/pim-connector/tests/coordinator_tests.rs", "crates/pim-connector/tests/caldav_imip_tests.rs", "crates/pim-ui/tests/outbox_recovery.rs", "crates/pim-connector/tests/support/mod.rs", "crates/pim-connector/tests/support/imap_server.rs"]
+command = "cargo test -p pigeon-connector --test coordinator_tests --test caldav_imip_tests"
+paths = ["crates/pigeon-connector/tests/coordinator_tests.rs", "crates/pigeon-connector/tests/caldav_imip_tests.rs", "crates/pigeon-ui/tests/outbox_recovery.rs", "crates/pigeon-connector/tests/support/mod.rs", "crates/pigeon-connector/tests/support/imap_server.rs"]
 
 [[relations]]
 to = "ACT-020"

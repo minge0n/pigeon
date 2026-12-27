@@ -15,7 +15,7 @@ fail() {
     exit 1
 }
 
-PACKAGE_ID="$(cargo pkgid -p gpui-mail)"
+PACKAGE_ID="$(cargo pkgid -p pigeon)"
 VERSION="${PACKAGE_ID##*[@#]}"
 
 case "${1:-}" in

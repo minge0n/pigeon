@@ -2,16 +2,16 @@ schema = 1
 id = "API-078"
 type = "interface"
 title = "WorkSchedule Model & Preferences Work Schedule Persistence API"
-description = "WorkSchedule domain struct and helpers in crates/pim-core/src/model.rs, persisted Preferences.work_schedule with automatic normalization on load and update in crates/pim-ui/src/preferences.rs, and re-exports in crates/pim-ui/src/lib.rs."
+description = "WorkSchedule domain struct and helpers in crates/pigeon-core/src/model.rs, persisted Preferences.work_schedule with automatic normalization on load and update in crates/pigeon-ui/src/preferences.rs, and re-exports in crates/pigeon-ui/src/lib.rs."
 status = "active"
 created_at = 2026-12-25T02:10:00+09:00
 updated_at = 2026-12-25T02:10:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-core/src/model.rs",
-  "crates/pim-ui/src/preferences.rs",
-  "crates/pim-ui/src/lib.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/lib.rs",
 ]
 
 [[relations]]

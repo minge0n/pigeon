@@ -1,15 +1,15 @@
 schema = 1
 id = "API-050"
 type = "interface"
-title = "pim-updater Channel-Switch Update: Verified Downgrade From a Prerelease to Stable & Schema Guard"
-description = "When the running version is a prerelease and the channel is Stable, the check returns the latest Stable as a channel-switch update even when its version is lower, and UpdateCheck tells this case apart so the UI can name it. The version rule changes nowhere else; signing_payload, SignedArchive, TrustPolicy and StagedUpdate apply unchanged. Packaging writes the pim-store SCHEMA_VERSION into Info.plist (PigeonMaxSchemaVersion) and into latest.json (max_schema_version, pigeon-release-signer sign --max-schema-version); without the key a release counts as schema 3. The check compares the manifest with the schema version that the caller read from the database on disk and returns UpdateCheck::IncompatibleMailbox instead of an offer. The manifest value is not signed, so it only saves a download: the Info.plist inside the signed archive decides again before the swap (UpdateError::IncompatibleMailbox)."
+title = "pigeon-updater Channel-Switch Update: Verified Downgrade From a Prerelease to Stable & Schema Guard"
+description = "When the running version is a prerelease and the channel is Stable, the check returns the latest Stable as a channel-switch update even when its version is lower, and UpdateCheck tells this case apart so the UI can name it. The version rule changes nowhere else; signing_payload, SignedArchive, TrustPolicy and StagedUpdate apply unchanged. Packaging writes the pigeon-store SCHEMA_VERSION into Info.plist (PigeonMaxSchemaVersion) and into latest.json (max_schema_version, pigeon-release-signer sign --max-schema-version); without the key a release counts as schema 3. The check compares the manifest with the schema version that the caller read from the database on disk and returns UpdateCheck::IncompatibleMailbox instead of an offer. The manifest value is not signed, so it only saves a download: the Info.plist inside the signed archive decides again before the swap (UpdateError::IncompatibleMailbox)."
 status = "active"
 created_at = 2026-12-24T20:20:00+09:00
 updated_at = 2026-12-24T21:00:00+09:00
 
 [metadata]
-crate = "pim-updater"
-paths = ["crates/pim-updater/src/updater.rs", "crates/pim-updater/src/channel.rs", "crates/pim-updater/src/install.rs", "crates/pim-updater/src/bundle.rs", "crates/pim-updater/src/manifest.rs", "crates/pim-updater/src/bin/pigeon-release-signer.rs", "crates/pim-updater/src/error.rs", "crates/pim-store/src/schema.rs", "scripts/package-macos-app.sh", "scripts/package-update-release.sh", "crates/pim-ui/src/updater_ui.rs"]
+crate = "pigeon-updater"
+paths = ["crates/pigeon-updater/src/updater.rs", "crates/pigeon-updater/src/channel.rs", "crates/pigeon-updater/src/install.rs", "crates/pigeon-updater/src/bundle.rs", "crates/pigeon-updater/src/manifest.rs", "crates/pigeon-updater/src/bin/pigeon-release-signer.rs", "crates/pigeon-updater/src/error.rs", "crates/pigeon-store/src/schema.rs", "scripts/package-macos-app.sh", "scripts/package-update-release.sh", "crates/pigeon-ui/src/updater_ui.rs"]
 
 [[relations]]
 to = "DEC-013"

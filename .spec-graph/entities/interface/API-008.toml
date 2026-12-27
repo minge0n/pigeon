@@ -1,14 +1,14 @@
 schema = 1
 id = "API-008"
 type = "interface"
-title = "CalendarSyncDriver Contract, pim-core::{ical, vtimezone} & pim-store::cal_queries"
-description = "Modules pim-core::{ical, vtimezone} + pim-store::cal_queries behind the CalendarSyncDriver / CalendarStorePort contract (pim-connector::driver, API-003): calcard-next 3.0 + rrule 0.14 + chrono-tz (Windows TZID mapper, floating YYYY-MM-DD all-day dates, VTIMEZONE emission) occurrence expander suppressing detached/cancelled recurrence_id_ms master instances, and <0.3ms bounded short-span + idx_occurrences_long_span UNION ALL range/conflict queries. The only CalendarSyncDriver is CalDavConnector (API-012); the Google Calendar connector was removed (DEC-009)."
+title = "CalendarSyncDriver Contract, pigeon-core::{ical, vtimezone} & pigeon-store::cal_queries"
+description = "Modules pigeon-core::{ical, vtimezone} + pigeon-store::cal_queries behind the CalendarSyncDriver / CalendarStorePort contract (pigeon-connector::driver, API-003): calcard-next 3.0 + rrule 0.14 + chrono-tz (Windows TZID mapper, floating YYYY-MM-DD all-day dates, VTIMEZONE emission) occurrence expander suppressing detached/cancelled recurrence_id_ms master instances, and <0.3ms bounded short-span + idx_occurrences_long_span UNION ALL range/conflict queries. The only CalendarSyncDriver is CalDavConnector (API-012); the Google Calendar connector was removed (DEC-009)."
 status = "active"
 created_at = 2026-12-21T03:13:45+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-paths = ["crates/pim-core/src/ical.rs", "crates/pim-core/src/vtimezone.rs", "crates/pim-store/src/cal_queries.rs"]
+paths = ["crates/pigeon-core/src/ical.rs", "crates/pigeon-core/src/vtimezone.rs", "crates/pigeon-store/src/cal_queries.rs"]
 
 [[relations]]
 to = "DEC-008"

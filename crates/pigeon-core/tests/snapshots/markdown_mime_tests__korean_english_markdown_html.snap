@@ -1,0 +1,8 @@
+---
+source: crates/pigeon-core/tests/markdown_mime_tests.rs
+expression: compiled.text_html
+---
+<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;font-size:14px;line-height:1.55;color:#1f2937;"><h1 style="margin:16px 0 8px 0;font-size:20px;font-weight:600;line-height:1.3;">주간 아키텍처 요약</h1><p style="margin:0 0 12px 0;">안녕하세요! <strong>120 Hz GPUI</strong> 컴포저 <em>테스트</em>입니다.</p><ul style="margin:0 0 12px 0;padding-left:22px;"><li style="margin:0 0 4px 0;">항목 1: <code style="padding:1px 4px;background:#f1f5f9;border-radius:3px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;">TextBuffer</code> UTF-16 안전성</li><li style="margin:0 0 4px 0;">항목 2: <a href="https://docs.acme.dev/gpui-mail" style="color:#2563eb;text-decoration:underline;">Spec 문서</a></li></ul><blockquote style="margin:0 0 12px 0;padding:4px 12px;border-left:3px solid #cbd5e1;color:#475569;"><p style="margin:0 0 12px 0;">인용문 테스트</p></blockquote><pre data-lang="rust" style="margin:0 0 12px 0;padding:10px 12px;background:#f1f5f9;border-radius:6px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.45;"><code>fn hello() -&gt; &amp;'static str {
+    "안녕"
+}
+</code></pre></div>

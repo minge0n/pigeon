@@ -2,14 +2,14 @@ schema = 1
 id = "TST-037"
 type = "test"
 title = "Tracked-File Hygiene Scan & Identity-Neutral Packaging Check"
-description = "crates/pim-updater/tests/public_repo_hygiene.rs scans the tracked files for the legacy organization name, certificate hashes, team ids, /Users/ paths and stale Google design terms on every cargo test run; plus the packaging runs for each signing identity, the identity-migration tests, and ./scripts/check.sh."
+description = "crates/pigeon-updater/tests/public_repo_hygiene.rs scans the tracked files for the legacy organization name, certificate hashes, team ids, /Users/ paths and stale Google design terms on every cargo test run; plus the packaging runs for each signing identity, the identity-migration tests, and ./scripts/check.sh."
 status = "active"
 created_at = 2026-12-24T17:15:47+09:00
 updated_at = 2026-12-24T18:30:00+09:00
 
 [metadata]
-command = "./scripts/check.sh && cargo test -p pim-updater --test public_repo_hygiene && cargo test -p pim-store --test identity_migration"
-paths = ["crates/pim-updater/tests/public_repo_hygiene.rs", "scripts/check.sh", "crates/pim-store/tests/identity_migration.rs"]
+command = "./scripts/check.sh && cargo test -p pigeon-updater --test public_repo_hygiene && cargo test -p pigeon-store --test identity_migration"
+paths = ["crates/pigeon-updater/tests/public_repo_hygiene.rs", "scripts/check.sh", "crates/pigeon-store/tests/identity_migration.rs"]
 
 [[relations]]
 to = "ACT-037"

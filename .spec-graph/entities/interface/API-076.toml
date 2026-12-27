@@ -2,20 +2,20 @@ schema = 1
 id = "API-076"
 type = "interface"
 title = "GPUI Google Sign-In Service Selector & Settings Per-Service Account Controls"
-description = "GPUI views in crates/pim-ui (google_sign_in.rs, account_setup.rs, account_settings.rs) consuming GoogleSignInServices, AccountServiceStatus, and MailUiBackend per-service OAuth methods delivered by TSK-028."
+description = "GPUI views in crates/pigeon-ui (google_sign_in.rs, account_setup.rs, account_settings.rs) consuming GoogleSignInServices, AccountServiceStatus, and MailUiBackend per-service OAuth methods delivered by TSK-028."
 status = "active"
 created_at = 2026-12-25T01:06:00+09:00
 updated_at = 2026-12-25T01:41:22+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/google_sign_in.rs",
-  "crates/pim-ui/src/account_setup.rs",
-  "crates/pim-ui/src/account_settings.rs",
-  "crates/pim-ui/src/workspace.rs",
-  "crates/pim-ui/src/sidebar.rs",
-  "crates/pim-ui/src/thread_list.rs",
-  "crates/pim-ui/src/thread_pages.rs",
+  "crates/pigeon-ui/src/google_sign_in.rs",
+  "crates/pigeon-ui/src/account_setup.rs",
+  "crates/pigeon-ui/src/account_settings.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+  "crates/pigeon-ui/src/sidebar.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/thread_pages.rs",
   "crates/noon/src/icons.rs",
 ]
 

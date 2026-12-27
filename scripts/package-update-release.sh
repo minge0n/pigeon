@@ -14,7 +14,7 @@
 #   PIGEON_RELEASE_CHANNEL           stable (default) or alpha.
 #   PIGEON_UPDATER_PUBKEY            Another public key to put in the app.
 #                                    Default: DEFAULT_UPDATER_PUBLIC_KEY in
-#                                    crates/pim-updater/src/updater.rs
+#                                    crates/pigeon-updater/src/updater.rs
 #   PIGEON_RELEASE_DOWNLOAD_URL      Folder address for the archive. Default: the GitHub release
 #                                    for v<version>, or for the tag alpha.
 #   PIGEON_RELEASE_NOTES_FILE        Text that Pigeon shows under "What's new".
@@ -56,7 +56,7 @@ if [[ -n "${PIGEON_RELEASE_SIGNER:-}" ]]; then
     SIGNER="$PIGEON_RELEASE_SIGNER"
 else
     echo "==> Building the release signer..."
-    cargo build --release --locked -p pim-updater --bin pigeon-release-signer
+    cargo build --release --locked -p pigeon-updater --bin pigeon-release-signer
     SIGNER="$ROOT_DIR/target/release/pigeon-release-signer"
 fi
 require_private_key_for() {
@@ -64,7 +64,7 @@ require_private_key_for() {
         fail "Installed copies would refuse this release: it needs the private key of $1."
 }
 
-DEFAULT_UPDATER_PUBLIC_KEY="$(sed -nE 's/^pub const DEFAULT_UPDATER_PUBLIC_KEY: &str = "([^"]+)";$/\1/p' crates/pim-updater/src/updater.rs)"
+DEFAULT_UPDATER_PUBLIC_KEY="$(sed -nE 's/^pub const DEFAULT_UPDATER_PUBLIC_KEY: &str = "([^"]+)";$/\1/p' crates/pigeon-updater/src/updater.rs)"
 echo "==> Checking the update signing key..."
 require_private_key_for "${PIGEON_UPDATER_PUBKEY:-$DEFAULT_UPDATER_PUBLIC_KEY}"
 

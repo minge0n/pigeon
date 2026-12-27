@@ -2,13 +2,13 @@ schema = 1
 id = "API-058"
 type = "interface"
 title = "App-Password Whitespace Normalization & Gmail CalDAV Documentation"
-description = "normalize_app_password(host_or_provider, raw_secret) in pim-connector strips internal ASCII spaces from 16-letter grouped app passwords (e.g. 'abcd efgh ijkl mnop' -> 'abcdefghijklmnop') for known Gmail and Yahoo hosts during IMAP/SMTP verification and sign-in, while leaving arbitrary passwords on custom servers unchanged. Updates README.md and docs/02-connector-and-architecture.md to document that Google CalDAV requires OAuth while .ics mail invitations still support RSVP."
+description = "normalize_app_password(host_or_provider, raw_secret) in pigeon-connector strips internal ASCII spaces from 16-letter grouped app passwords (e.g. 'abcd efgh ijkl mnop' -> 'abcdefghijklmnop') for known Gmail and Yahoo hosts during IMAP/SMTP verification and sign-in, while leaving arbitrary passwords on custom servers unchanged. Updates README.md and docs/02-connector-and-architecture.md to document that Google CalDAV requires OAuth while .ics mail invitations still support RSVP."
 status = "active"
 created_at = 2026-12-24T23:10:00+09:00
 updated_at = 2026-12-24T23:10:00+09:00
 
 [metadata]
-paths = ["crates/pim-connector/src/imap_smtp/config.rs", "crates/pim-connector/src/imap_smtp/client.rs", "crates/pim-connector/src/imap_smtp/smtp_transport.rs", "crates/pim-connector/src/verify.rs", "README.md", "docs/02-connector-and-architecture.md"]
+paths = ["crates/pigeon-connector/src/imap_smtp/config.rs", "crates/pigeon-connector/src/imap_smtp/client.rs", "crates/pigeon-connector/src/imap_smtp/smtp_transport.rs", "crates/pigeon-connector/src/verify.rs", "README.md", "docs/02-connector-and-architecture.md"]
 
 [[relations]]
 to = "REQ-050"

@@ -2,13 +2,13 @@ schema = 1
 id = "API-027"
 type = "interface"
 title = "Descending UID-Window Backfill (min_synced_uid), ThreadPageCursor Paging & hydrate_message / fetch_attachment / search_remote_threads Wiring"
-description = "CoordinatorHandle::request_backfill gets real callers (automatic idle-time backfill and scroll-driven requests); AccountSyncDriver::backfill_window fetches the UID window below min_synced_uid and reports exhausted truthfully; the per-folder fetch cap in imap_smtp::config no longer bounds the mailbox; pim-ui::sqlite_backend pages thread lists with ThreadPageCursor and reaches hydrate_message, fetch_attachment and search_remote_threads through the coordinator (backend wiring only; no layout change)."
+description = "CoordinatorHandle::request_backfill gets real callers (automatic idle-time backfill and scroll-driven requests); AccountSyncDriver::backfill_window fetches the UID window below min_synced_uid and reports exhausted truthfully; the per-folder fetch cap in imap_smtp::config no longer bounds the mailbox; pigeon-ui::sqlite_backend pages thread lists with ThreadPageCursor and reaches hydrate_message, fetch_attachment and search_remote_threads through the coordinator (backend wiring only; no layout change)."
 status = "active"
 created_at = 2026-12-24T17:15:43+09:00
 updated_at = 2026-12-24T17:15:43+09:00
 
 [metadata]
-paths = ["crates/pim-connector/src/imap_smtp/config.rs", "crates/pim-connector/src/imap_smtp/client.rs", "crates/pim-connector/src/imap_smtp/connector.rs", "crates/pim-connector/src/coordinator.rs", "crates/pim-connector/src/driver.rs", "crates/pim-store/src/mail_queries.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-ui/src/bridge.rs"]
+paths = ["crates/pigeon-connector/src/imap_smtp/config.rs", "crates/pigeon-connector/src/imap_smtp/client.rs", "crates/pigeon-connector/src/imap_smtp/connector.rs", "crates/pigeon-connector/src/coordinator.rs", "crates/pigeon-connector/src/driver.rs", "crates/pigeon-store/src/mail_queries.rs", "crates/pigeon-ui/src/sqlite_backend.rs", "crates/pigeon-ui/src/bridge.rs"]
 
 [[relations]]
 to = "DEC-010"

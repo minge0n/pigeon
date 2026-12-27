@@ -2,22 +2,22 @@ schema = 1
 id = "API-081"
 type = "interface"
 title = "HTML Sanitizer/Fallback Upgrades, Mini-Calendar Indicators API & Round-4 Hardening"
-description = "Enhanced HTML sanitization/DOM complexity analysis in pim-core (email_ast), MailUiBackend::calendar_day_indicators in pim-ui (bridge.rs), BlobStore account/mail blob cleanup in pim-store (blobs.rs, writer.rs), CalDavError::Protocol mapping in pim-connector (verify.rs), and Google OAuth granted scope verification in pim-connector (google_cal_oauth.rs)."
+description = "Enhanced HTML sanitization/DOM complexity analysis in pigeon-core (email_ast), MailUiBackend::calendar_day_indicators in pigeon-ui (bridge.rs), BlobStore account/mail blob cleanup in pigeon-store (blobs.rs, writer.rs), CalDavError::Protocol mapping in pigeon-connector (verify.rs), and Google OAuth granted scope verification in pigeon-connector (google_cal_oauth.rs)."
 status = "active"
 created_at = 2026-12-25T02:20:00+09:00
 updated_at = 2026-12-25T02:20:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-core/src/email_ast/sanitize.rs",
-  "crates/pim-core/src/email_ast/dom.rs",
-  "crates/pim-core/src/email_ast/mod.rs",
-  "crates/pim-core/src/email_ast/original.rs",
-  "crates/pim-store/src/blobs.rs",
-  "crates/pim-store/src/writer.rs",
-  "crates/pim-connector/src/verify.rs",
-  "crates/pim-connector/src/google_cal_oauth.rs",
-  "crates/pim-ui/src/bridge.rs",
+  "crates/pigeon-core/src/email_ast/sanitize.rs",
+  "crates/pigeon-core/src/email_ast/dom.rs",
+  "crates/pigeon-core/src/email_ast/mod.rs",
+  "crates/pigeon-core/src/email_ast/original.rs",
+  "crates/pigeon-store/src/blobs.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-connector/src/verify.rs",
+  "crates/pigeon-connector/src/google_cal_oauth.rs",
+  "crates/pigeon-ui/src/bridge.rs",
 ]
 
 [[relations]]

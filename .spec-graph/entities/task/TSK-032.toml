@@ -17,38 +17,38 @@ acceptance = [
   "Comprehensive mock-server integration tests and full ./scripts/check.sh pass with 0 spec-graph issues, 11/11 doctor checks, and 6/6 public_repo_hygiene.",
 ]
 instructions = [
-  "Update GoogleOAuthScopes and scope validation in crates/pim-connector/src/google_cal_oauth.rs for granular REST scopes and legacy mail.google.com compatibility.",
-  "Add ProviderKind::GoogleApi, CollectionKind::GmailLabel, SyncCursor::Gmail, and GoogleApi capabilities in crates/pim-core/src/model.rs, plus store dedup, flag update, and migration helpers in crates/pim-store.",
-  "Implement shared Google REST HTTP transport (single-flight 401 refresh, Retry-After backoff), Gmail API v1 client/driver, and Google Calendar API v3 client/connector in crates/pim-connector/src/google_api/.",
-  "Generalize CoordinatorCalendar to CalendarConnectorPort and wire ProviderKind::GoogleApi into verify.rs, coordinator.rs, and crates/pim-ui/src/sqlite_backend.rs.",
-  "Write mock-server integration tests in crates/pim-connector/tests/google_api_tests.rs and SqliteMailUiBackend tests, run ./scripts/check.sh, record redacted evidence, and resolve TSK-032 and PHS-010.",
+  "Update GoogleOAuthScopes and scope validation in crates/pigeon-connector/src/google_cal_oauth.rs for granular REST scopes and legacy mail.google.com compatibility.",
+  "Add ProviderKind::GoogleApi, CollectionKind::GmailLabel, SyncCursor::Gmail, and GoogleApi capabilities in crates/pigeon-core/src/model.rs, plus store dedup, flag update, and migration helpers in crates/pigeon-store.",
+  "Implement shared Google REST HTTP transport (single-flight 401 refresh, Retry-After backoff), Gmail API v1 client/driver, and Google Calendar API v3 client/connector in crates/pigeon-connector/src/google_api/.",
+  "Generalize CoordinatorCalendar to CalendarConnectorPort and wire ProviderKind::GoogleApi into verify.rs, coordinator.rs, and crates/pigeon-ui/src/sqlite_backend.rs.",
+  "Write mock-server integration tests in crates/pigeon-connector/tests/google_api_tests.rs and SqliteMailUiBackend tests, run ./scripts/check.sh, record redacted evidence, and resolve TSK-032 and PHS-010.",
 ]
 must_not = [
-  "Do not edit crates/noon/ or any GPUI view files in crates/pim-ui/src/ outside sqlite_backend.rs and bridge.rs.",
+  "Do not edit crates/noon/ or any GPUI view files in crates/pigeon-ui/src/ outside sqlite_backend.rs and bridge.rs.",
   "Do not bump Cargo.toml version away from 0.0.1.",
   "Do not use spec-graph entity IDs below 090 or edit PHS-009 / TSK-031 files.",
   "Never steal macOS focus or embed local user paths in code, tests, or evidence.",
 ]
 order = 1.0
 qa = [
-  {command = "cargo test -p pim-core --test model_tests && cargo test -p pim-connector --test google_api_tests --test google_cal_oauth_tests --test verify_tests && cargo test -p pim-ui --lib sqlite_backend && cargo test -p pim-ui --test google_sign_in", evidence = ".spec-graph/evidence/TSK-032-google-api-tests.txt", expected = "All native Google REST API, OAuth scope, verification, and SQLite backend tests pass"},
+  {command = "cargo test -p pigeon-core --test model_tests && cargo test -p pigeon-connector --test google_api_tests --test google_cal_oauth_tests --test verify_tests && cargo test -p pigeon-ui --lib sqlite_backend && cargo test -p pigeon-ui --test google_sign_in", evidence = ".spec-graph/evidence/TSK-032-google-api-tests.txt", expected = "All native Google REST API, OAuth scope, verification, and SQLite backend tests pass"},
   {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-032-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor, and 6/6 public_repo_hygiene"},
 ]
 references = [
-  "crates/pim-core/src/model.rs",
-  "crates/pim-store/src/writer.rs",
-  "crates/pim-store/src/folder_copies.rs",
-  "crates/pim-store/src/outbox.rs",
-  "crates/pim-connector/src/google_cal_oauth.rs",
-  "crates/pim-connector/src/google_api/mod.rs",
-  "crates/pim-connector/src/google_api/http.rs",
-  "crates/pim-connector/src/google_api/gmail.rs",
-  "crates/pim-connector/src/google_api/gcal.rs",
-  "crates/pim-connector/src/verify.rs",
-  "crates/pim-connector/src/coordinator.rs",
-  "crates/pim-connector/src/driver.rs",
-  "crates/pim-connector/src/store_adapter.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-connector/src/google_cal_oauth.rs",
+  "crates/pigeon-connector/src/google_api/mod.rs",
+  "crates/pigeon-connector/src/google_api/http.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/google_api/gcal.rs",
+  "crates/pigeon-connector/src/verify.rs",
+  "crates/pigeon-connector/src/coordinator.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
 ]
 
 [[relations]]

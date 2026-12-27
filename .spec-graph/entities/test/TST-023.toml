@@ -2,14 +2,14 @@ schema = 1
 id = "TST-023"
 type = "test"
 title = "TLS Trust Parity, message/rfc822 Attachment & Outgoing Identifier Suite"
-description = "cargo test -p pim-core --test mime_tests --test markdown_mime_tests --test itip_tests and cargo test -p pim-connector --test imap_smtp_tests --test coordinator_tests: trusted and untrusted CA cases for both protocols, the attached-email fixture, and Message-ID / PRODID assertions."
+description = "cargo test -p pigeon-core --test mime_tests --test markdown_mime_tests --test itip_tests and cargo test -p pigeon-connector --test imap_smtp_tests --test coordinator_tests: trusted and untrusted CA cases for both protocols, the attached-email fixture, and Message-ID / PRODID assertions."
 status = "active"
 created_at = 2026-12-24T17:15:44+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-command = "cargo test -p pim-core && cargo test -p pim-connector --test imap_smtp_tests --test coordinator_tests"
-paths = ["crates/pim-core/tests/mime_tests.rs", "crates/pim-core/tests/markdown_mime_tests.rs", "crates/pim-core/tests/itip_tests.rs", "crates/pim-connector/tests/imap_smtp_tests.rs", "crates/pim-connector/tests/coordinator_tests.rs", "crates/pim-connector/tests/support/mod.rs", "crates/pim-connector/tests/support/imap_server.rs"]
+command = "cargo test -p pigeon-core && cargo test -p pigeon-connector --test imap_smtp_tests --test coordinator_tests"
+paths = ["crates/pigeon-core/tests/mime_tests.rs", "crates/pigeon-core/tests/markdown_mime_tests.rs", "crates/pigeon-core/tests/itip_tests.rs", "crates/pigeon-connector/tests/imap_smtp_tests.rs", "crates/pigeon-connector/tests/coordinator_tests.rs", "crates/pigeon-connector/tests/support/mod.rs", "crates/pigeon-connector/tests/support/imap_server.rs"]
 
 [[relations]]
 to = "ACT-023"

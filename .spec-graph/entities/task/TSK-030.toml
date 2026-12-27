@@ -18,11 +18,11 @@ acceptance = [
   "Full ./scripts/check.sh passes with 0 spec-graph issues, 11/11 doctor checks, and 6/6 public_repo_hygiene.",
 ]
 instructions = [
-  "Implement AccountSettings.send_as_name, Account outbound helpers, update_account_identity, and WorkSchedule in pim-core, pim-connector, and pim-ui backend.",
-  "Implement SignatureTemplate, per-account default signature IDs, CRUD APIs, and multipart/alternative HTML outbound MIME in pim-core and pim-ui backend.",
+  "Implement AccountSettings.send_as_name, Account outbound helpers, update_account_identity, and WorkSchedule in pigeon-core, pigeon-connector, and pigeon-ui backend.",
+  "Implement SignatureTemplate, per-account default signature IDs, CRUD APIs, and multipart/alternative HTML outbound MIME in pigeon-core and pigeon-ui backend.",
   "Upgrade HTML sanitization, DOM table complexity detection, and OriginalHtml fragment sanitization for Google Calendar RSVP and complex table emails.",
   "Add MailUiBackend::calendar_day_indicators with multi-day and recurring occurrence coverage.",
-  "Close Round-4 Fable P2-1, P3-1, P3-2, and P3-4 across pim-store and pim-connector.",
+  "Close Round-4 Fable P2-1, P3-1, P3-2, and P3-4 across pigeon-store and pigeon-connector.",
   "Write falsifiable behavioral tests, run ./scripts/check.sh, save redacted evidence, and resolve TSK-030.",
 ]
 must_not = [
@@ -32,26 +32,26 @@ must_not = [
 ]
 order = 1.0
 qa = [
-  {command = "cargo test -p pim-core --test account_and_work_schedule_tests --test markdown_mime_tests --test email_ast_tests && cargo test -p pim-store --test mail_and_cal_queries && cargo test -p pim-connector --test caldav_imip_tests --test google_cal_oauth_tests --test verify_tests && cargo test -p pim-ui --test backend_bridges --test sqlite_drafts --test preferences --test calendar_backends", evidence = ".spec-graph/evidence/TSK-030-backend-tests.txt", expected = "All PHS-009 backend behavioral tests pass"},
+  {command = "cargo test -p pigeon-core --test account_and_work_schedule_tests --test markdown_mime_tests --test email_ast_tests && cargo test -p pigeon-store --test mail_and_cal_queries && cargo test -p pigeon-connector --test caldav_imip_tests --test google_cal_oauth_tests --test verify_tests && cargo test -p pigeon-ui --test backend_bridges --test sqlite_drafts --test preferences --test calendar_backends", evidence = ".spec-graph/evidence/TSK-030-backend-tests.txt", expected = "All PHS-009 backend behavioral tests pass"},
   {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-030-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor, and 6/6 public_repo_hygiene"},
 ]
 references = [
-  "crates/pim-core/src/model.rs",
-  "crates/pim-core/src/itip.rs",
-  "crates/pim-core/src/markdown_mime.rs",
-  "crates/pim-core/src/email_ast/sanitize.rs",
-  "crates/pim-core/src/email_ast/dom.rs",
-  "crates/pim-core/src/email_ast/mod.rs",
-  "crates/pim-core/src/email_ast/original.rs",
-  "crates/pim-store/src/blobs.rs",
-  "crates/pim-store/src/writer.rs",
-  "crates/pim-connector/src/store_adapter.rs",
-  "crates/pim-connector/src/verify.rs",
-  "crates/pim-connector/src/google_cal_oauth.rs",
-  "crates/pim-ui/src/bridge.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
-  "crates/pim-ui/src/preferences.rs",
-  "crates/pim-ui/src/lib.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-core/src/itip.rs",
+  "crates/pigeon-core/src/markdown_mime.rs",
+  "crates/pigeon-core/src/email_ast/sanitize.rs",
+  "crates/pigeon-core/src/email_ast/dom.rs",
+  "crates/pigeon-core/src/email_ast/mod.rs",
+  "crates/pigeon-core/src/email_ast/original.rs",
+  "crates/pigeon-store/src/blobs.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-connector/src/verify.rs",
+  "crates/pigeon-connector/src/google_cal_oauth.rs",
+  "crates/pigeon-ui/src/bridge.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/lib.rs",
 ]
 
 [[relations]]

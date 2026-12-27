@@ -2,13 +2,13 @@ schema = 1
 id = "API-061"
 type = "interface"
 title = "Google Sign-In First, App-Password Fallback & Live DNS Autodiscovery UI"
-description = "crates/pim-ui/src/account_setup.rs looks up an unknown domain through MailUiBackend::autodiscover_domain (ended by an edit, Back or Cancel) and goes straight to the provider or to the discovered servers; crates/pim-ui/src/mail_provider.rs maps DetectedProvider and sets caldav_url: None for Gmail. crates/pim-ui/src/google_sign_in.rs runs the loopback sign-in: Sign in with Google first, Use App Password instead below it, and an optional OAuth client of the user's own when the build has none. crates/pim-ui/src/{account_settings.rs, workspace.rs, windows.rs} offer Connect Google Calendar, Reconnect Google and Switch to App Password. crates/pim-ui/src/sqlite_backend.rs takes the domain lookup and the Google services as collaborators, as it already does with the connection verifier."
+description = "crates/pigeon-ui/src/account_setup.rs looks up an unknown domain through MailUiBackend::autodiscover_domain (ended by an edit, Back or Cancel) and goes straight to the provider or to the discovered servers; crates/pigeon-ui/src/mail_provider.rs maps DetectedProvider and sets caldav_url: None for Gmail. crates/pigeon-ui/src/google_sign_in.rs runs the loopback sign-in: Sign in with Google first, Use App Password instead below it, and an optional OAuth client of the user's own when the build has none. crates/pigeon-ui/src/{account_settings.rs, workspace.rs, windows.rs} offer Connect Google Calendar, Reconnect Google and Switch to App Password. crates/pigeon-ui/src/sqlite_backend.rs takes the domain lookup and the Google services as collaborators, as it already does with the connection verifier."
 status = "active"
 created_at = 2026-12-24T23:10:00+09:00
 updated_at = 2026-12-25T00:05:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/mail_provider.rs", "crates/pim-ui/src/account_setup.rs", "crates/pim-ui/src/google_sign_in.rs", "crates/pim-ui/src/account_settings.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/windows.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs"]
+paths = ["crates/pigeon-ui/src/mail_provider.rs", "crates/pigeon-ui/src/account_setup.rs", "crates/pigeon-ui/src/google_sign_in.rs", "crates/pigeon-ui/src/account_settings.rs", "crates/pigeon-ui/src/workspace.rs", "crates/pigeon-ui/src/windows.rs", "crates/pigeon-ui/src/bridge.rs", "crates/pigeon-ui/src/sqlite_backend.rs"]
 
 [[relations]]
 to = "REQ-049"

@@ -1,0 +1,264 @@
+use std::path::PathBuf;
+
+use pigeon_core::model::normalize_filename_nfc;
+use pigeon_ui::{QuickLookPresenter, StagedAttachmentPreview};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickLookOutcome {
+    PresentedNative,
+    HeadlessSkipped,
+}
+
+pub fn prepare_quicklook_paths(items: &[StagedAttachmentPreview]) -> Result<Vec<PathBuf>, String> {
+    if items.is_empty() {
+        return Err("no attachments staged for Quick Look".to_string());
+    }
+
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let normalized_name = normalize_filename_nfc(&item.nfc_filename);
+        if normalized_name != item.nfc_filename {
+            return Err(format!(
+                "attachment filename is not NFC-normalized: {}",
+                item.nfc_filename
+            ));
+        }
+        if !item.local_path.exists() {
+            return Err(format!(
+                "staged attachment file does not exist: {}",
+                item.local_path.display()
+            ));
+        }
+        let disk_name = item
+            .local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "staged attachment path has non-UTF-8 filename".to_string())?;
+        if normalize_filename_nfc(disk_name) != disk_name {
+            return Err(format!(
+                "staged file path on disk is not NFC-normalized: {disk_name}"
+            ));
+        }
+        paths.push(item.local_path.clone());
+    }
+
+    Ok(paths)
+}
+
+#[derive(Debug, Default)]
+pub struct MacOsQuickLookPresenter;
+
+impl MacOsQuickLookPresenter {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn present_with_outcome(
+        &self,
+        items: &[StagedAttachmentPreview],
+        selected_index: usize,
+    ) -> Result<QuickLookOutcome, String> {
+        let paths = prepare_quicklook_paths(items)?;
+        let clamped_index = selected_index.min(paths.len().saturating_sub(1));
+
+        #[cfg(target_os = "macos")]
+        {
+            macos_panel::present_paths(&paths, clamped_index)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (paths, clamped_index);
+            Ok(QuickLookOutcome::HeadlessSkipped)
+        }
+    }
+}
+
+impl QuickLookPresenter for MacOsQuickLookPresenter {
+    fn present_files(
+        &self,
+        items: &[StagedAttachmentPreview],
+        selected_index: usize,
+    ) -> Result<(), String> {
+        self.present_with_outcome(items, selected_index).map(|_| ())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_panel {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSString, NSURL};
+    use objc2_quick_look_ui::{QLPreviewItem, QLPreviewPanel, QLPreviewPanelDataSource};
+
+    use super::QuickLookOutcome;
+
+    struct QuickLookDataSourceIvars {
+        urls: RefCell<Vec<Retained<NSURL>>>,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing invariants; GpuiMailQuickLookDataSource has no Drop.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = QuickLookDataSourceIvars]
+        struct GpuiMailQuickLookDataSource;
+
+        unsafe impl NSObjectProtocol for GpuiMailQuickLookDataSource {}
+
+        unsafe impl QLPreviewPanelDataSource for GpuiMailQuickLookDataSource {
+            #[unsafe(method(numberOfPreviewItemsInPreviewPanel:))]
+            fn number_of_preview_items(&self, _panel: Option<&QLPreviewPanel>) -> NSInteger {
+                self.ivars().urls.borrow().len() as NSInteger
+            }
+
+            #[unsafe(method_id(previewPanel:previewItemAtIndex:))]
+            fn preview_item_at_index(
+                &self,
+                _panel: Option<&QLPreviewPanel>,
+                index: NSInteger,
+            ) -> Option<Retained<ProtocolObject<dyn QLPreviewItem>>> {
+                if index < 0 {
+                    None
+                } else {
+                    let urls = self.ivars().urls.borrow();
+                    urls.get(index as usize)
+                        .map(|url| ProtocolObject::from_retained(url.clone()))
+                }
+            }
+        }
+    );
+
+    impl GpuiMailQuickLookDataSource {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(QuickLookDataSourceIvars {
+                urls: RefCell::new(Vec::new()),
+            });
+            // SAFETY: NSObject::init is the designated initializer for superclass NSObject.
+            unsafe { msg_send![super(this), init] }
+        }
+
+        fn set_urls(&self, urls: Vec<Retained<NSURL>>) {
+            *self.ivars().urls.borrow_mut() = urls;
+        }
+    }
+
+    thread_local! {
+        // QLPreviewPanel::setDataSource is unretained; keep the Objective-C data source alive on the main thread.
+        static DATA_SOURCE: RefCell<Option<Retained<GpuiMailQuickLookDataSource>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub fn present_paths(
+        paths: &[PathBuf],
+        selected_index: usize,
+    ) -> Result<QuickLookOutcome, String> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            tracing::debug!(
+                count = paths.len(),
+                "QuickLook invoked off main thread (headless/test context); skipping native panel"
+            );
+            return Ok(QuickLookOutcome::HeadlessSkipped);
+        };
+
+        let urls: Vec<Retained<NSURL>> = paths
+            .iter()
+            .map(|p| {
+                let path_str = NSString::from_str(&p.to_string_lossy());
+                NSURL::fileURLWithPath(&path_str)
+            })
+            .collect();
+
+        let data_source = DATA_SOURCE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let ds = guard
+                .get_or_insert_with(|| GpuiMailQuickLookDataSource::new(mtm))
+                .clone();
+            ds.set_urls(urls);
+            ds
+        });
+
+        // SAFETY: Called strictly on the AppKit main thread (verified by MainThreadMarker);
+        // `data_source` is retained in the main-thread `DATA_SOURCE` thread-local for the lifetime of the panel.
+        unsafe {
+            let Some(panel) = QLPreviewPanel::sharedPreviewPanel(mtm) else {
+                return Err("QLPreviewPanel::sharedPreviewPanel returned nil".to_string());
+            };
+            let ds_proto = ProtocolObject::from_ref(&*data_source);
+            panel.setDataSource(Some(ds_proto));
+            panel.setCurrentPreviewItemIndex(selected_index as NSInteger);
+            panel.reloadData();
+
+            let window: &NSWindow = &panel;
+            if window.isVisible() {
+                panel.refreshCurrentPreviewItem();
+            } else {
+                window.makeKeyAndOrderFront(None);
+            }
+        }
+
+        Ok(QuickLookOutcome::PresentedNative)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pigeon_core::model::{AttachmentId, normalize_filename_nfc};
+    use pigeon_ui::StagedAttachmentPreview;
+    use tempfile::TempDir;
+    use unicode_normalization::UnicodeNormalization;
+
+    use super::{MacOsQuickLookPresenter, QuickLookOutcome, prepare_quicklook_paths};
+
+    #[test]
+    fn quicklook_validates_nfc_korean_attachment_paths_and_skips_headless_safely() {
+        let dir = TempDir::new().expect("tempdir");
+        let nfc_name: String = "회의록-최종-2026.pdf".nfc().collect();
+        let file_path = dir.path().join(&nfc_name);
+        std::fs::write(&file_path, b"%PDF-1.4\n% test\n").expect("write staged pdf");
+
+        let staged = StagedAttachmentPreview {
+            attachment_id: AttachmentId::new_v7(),
+            nfc_filename: normalize_filename_nfc(&nfc_name),
+            mime_type: "application/pdf".to_string(),
+            local_path: file_path.clone(),
+        };
+
+        let paths = prepare_quicklook_paths(std::slice::from_ref(&staged))
+            .expect("NFC staged file must validate");
+        assert_eq!(paths, vec![file_path]);
+
+        let presenter = MacOsQuickLookPresenter::new();
+        let outcome = presenter
+            .present_with_outcome(&[staged], 0)
+            .expect("headless cargo test invocation must degrade cleanly");
+        assert_eq!(outcome, QuickLookOutcome::HeadlessSkipped);
+    }
+
+    #[test]
+    fn quicklook_rejects_nfd_filename_and_missing_files() {
+        let dir = TempDir::new().expect("tempdir");
+        let nfd_name: String = "회의록.pdf".nfd().collect();
+        let nfd_staged = StagedAttachmentPreview {
+            attachment_id: AttachmentId::new_v7(),
+            nfc_filename: nfd_name,
+            mime_type: "application/pdf".to_string(),
+            local_path: dir.path().join("missing.pdf"),
+        };
+        assert!(prepare_quicklook_paths(&[nfd_staged]).is_err());
+
+        let missing = StagedAttachmentPreview {
+            attachment_id: AttachmentId::new_v7(),
+            nfc_filename: "missing.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            local_path: dir.path().join("does-not-exist.pdf"),
+        };
+        assert!(prepare_quicklook_paths(&[missing]).is_err());
+    }
+}

@@ -2,7 +2,7 @@ schema = 1
 id = "API-082"
 type = "interface"
 title = "EventEditor Popup, rsvp Controls, split_series & Event Reminder Choices"
-description = "calendar_editor and event_reminders in pim-ui, the shared rsvp control, calendar_split::split_series with MailUiBackend::change_following_events and delete_following_events on both backends, and ModalOverlay centering and exit in noon."
+description = "calendar_editor and event_reminders in pigeon-ui, the shared rsvp control, calendar_split::split_series with MailUiBackend::change_following_events and delete_following_events on both backends, and ModalOverlay centering and exit in noon."
 status = "active"
 created_at = 2026-12-25T03:00:00+09:00
 updated_at = 2026-12-25T22:00:00+09:00
@@ -10,15 +10,15 @@ updated_at = 2026-12-25T22:00:00+09:00
 [metadata]
 paths = [
   "crates/noon/src/components/modal.rs",
-  "crates/pim-ui/src/calendar_editor.rs",
-  "crates/pim-ui/src/calendar_change.rs",
-  "crates/pim-ui/src/calendar_split.rs",
-  "crates/pim-ui/src/rsvp.rs",
-  "crates/pim-ui/src/event_reminders.rs",
-  "crates/pim-ui/src/invite_card.rs",
-  "crates/pim-ui/src/notifications.rs",
-  "crates/pim-ui/src/bridge.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/calendar_editor.rs",
+  "crates/pigeon-ui/src/calendar_change.rs",
+  "crates/pigeon-ui/src/calendar_split.rs",
+  "crates/pigeon-ui/src/rsvp.rs",
+  "crates/pigeon-ui/src/event_reminders.rs",
+  "crates/pigeon-ui/src/invite_card.rs",
+  "crates/pigeon-ui/src/notifications.rs",
+  "crates/pigeon-ui/src/bridge.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
 ]
 
 [[relations]]

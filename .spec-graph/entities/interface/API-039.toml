@@ -1,14 +1,14 @@
 schema = 1
 id = "API-039"
 type = "interface"
-title = "Reader Invite Card RSVP Actions for Mail-Only / Unsynced Invites (pim-ui::invite_card)"
-description = "pim-ui::invite_card enables the RSVP buttons whenever the invite .ics is present, calls the mail-only RSVP port of API-033 through MailUiBackend (bridge, sqlite_backend), renders the stored, pending and failed states, and drops the wait-for-sync message; pim-ui::calendar_editor drops its guests-are-not-emailed note."
+title = "Reader Invite Card RSVP Actions for Mail-Only / Unsynced Invites (pigeon-ui::invite_card)"
+description = "pigeon-ui::invite_card enables the RSVP buttons whenever the invite .ics is present, calls the mail-only RSVP port of API-033 through MailUiBackend (bridge, sqlite_backend), renders the stored, pending and failed states, and drops the wait-for-sync message; pigeon-ui::calendar_editor drops its guests-are-not-emailed note."
 status = "active"
 created_at = 2026-12-24T17:15:46+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/invite_card.rs", "crates/pim-ui/src/reader.rs", "crates/pim-ui/src/calendar_editor.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-store/src/invite_states.rs"]
+paths = ["crates/pigeon-ui/src/invite_card.rs", "crates/pigeon-ui/src/reader.rs", "crates/pigeon-ui/src/calendar_editor.rs", "crates/pigeon-ui/src/bridge.rs", "crates/pigeon-ui/src/sqlite_backend.rs", "crates/pigeon-store/src/invite_states.rs"]
 
 [[relations]]
 to = "API-009"

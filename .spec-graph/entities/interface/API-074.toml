@@ -2,13 +2,13 @@ schema = 1
 id = "API-074"
 type = "interface"
 title = "Git History Reachable-Blob Leak Scanner & Clean Root Main History"
-description = "Automated git history scanner in crates/pim-updater/tests/public_repo_hygiene.rs inspecting every commit reachable from HEAD (commit diffs, commit messages, and reachable blobs) for leaked local paths, legacy organization identifiers, Apple signing identities/fingerprints, Google OAuth credentials, and private key headers, backed by a clean single-commit public root on main."
+description = "Automated git history scanner in crates/pigeon-updater/tests/public_repo_hygiene.rs inspecting every commit reachable from HEAD (commit diffs, commit messages, and reachable blobs) for leaked local paths, legacy organization identifiers, Apple signing identities/fingerprints, Google OAuth credentials, and private key headers, backed by a clean single-commit public root on main."
 status = "active"
 created_at = 2026-12-25T00:35:00+09:00
 updated_at = 2026-12-25T00:35:00+09:00
 
 [metadata]
-paths = ["crates/pim-updater/tests/public_repo_hygiene.rs"]
+paths = ["crates/pigeon-updater/tests/public_repo_hygiene.rs"]
 
 [[relations]]
 to = "REQ-074"

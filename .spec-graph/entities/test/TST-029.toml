@@ -2,14 +2,14 @@ schema = 1
 id = "TST-029"
 type = "test"
 title = "#[gpui::test] Folder Tree, Move / Spam / Delete Actions & Coordinator End-to-End Suite"
-description = "cargo test -p pim-ui --test mail_triage --test workspace_shortcuts --test imap_caldav_e2e: tree rendering, picker, drag target, shortcut scoping, confirmation flows, Undo, and one end-to-end move, spam and permanent delete through AccountCoordinator."
+description = "cargo test -p pigeon-ui --test mail_triage --test workspace_shortcuts --test imap_caldav_e2e: tree rendering, picker, drag target, shortcut scoping, confirmation flows, Undo, and one end-to-end move, spam and permanent delete through AccountCoordinator."
 status = "active"
 created_at = 2026-12-24T17:15:46+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test mail_triage --test workspace_shortcuts --test imap_caldav_e2e"
-paths = ["crates/pim-ui/tests/mail_triage.rs", "crates/pim-ui/tests/workspace_shortcuts.rs", "crates/pim-ui/tests/imap_caldav_e2e.rs", "crates/pim-ui/tests/support/mod.rs"]
+command = "cargo test -p pigeon-ui --test mail_triage --test workspace_shortcuts --test imap_caldav_e2e"
+paths = ["crates/pigeon-ui/tests/mail_triage.rs", "crates/pigeon-ui/tests/workspace_shortcuts.rs", "crates/pigeon-ui/tests/imap_caldav_e2e.rs", "crates/pigeon-ui/tests/support/mod.rs"]
 
 [[relations]]
 to = "ACT-029"

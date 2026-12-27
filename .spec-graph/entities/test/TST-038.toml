@@ -2,14 +2,14 @@ schema = 1
 id = "TST-038"
 type = "test"
 title = "Default Identifier & Legacy com.fastractive.pigeon Migration Suite"
-description = "cargo test -p pim-core and cargo test -p pim-store --test identity_migration --test blobs_and_keychain: the default identifier constants, data-folder migration from the legacy folder, Keychain lookup through the legacy service, and the packaged CFBundleIdentifier check."
+description = "cargo test -p pigeon-core and cargo test -p pigeon-store --test identity_migration --test blobs_and_keychain: the default identifier constants, data-folder migration from the legacy folder, Keychain lookup through the legacy service, and the packaged CFBundleIdentifier check."
 status = "active"
 created_at = 2026-12-24T17:15:48+09:00
 updated_at = 2026-12-24T17:15:48+09:00
 
 [metadata]
-command = "cargo test -p pim-core && cargo test -p pim-store --test identity_migration --test blobs_and_keychain"
-paths = ["crates/pim-store/tests/identity_migration.rs", "crates/pim-store/tests/blobs_and_keychain.rs"]
+command = "cargo test -p pigeon-core && cargo test -p pigeon-store --test identity_migration --test blobs_and_keychain"
+paths = ["crates/pigeon-store/tests/identity_migration.rs", "crates/pigeon-store/tests/blobs_and_keychain.rs"]
 
 [[relations]]
 to = "ACT-038"

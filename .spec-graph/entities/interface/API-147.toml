@@ -9,13 +9,13 @@ updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/thread_viewer.rs",
-  "crates/pim-ui/src/secondary_windows.rs",
-  "crates/pim-ui/src/windows.rs",
-  "crates/pim-ui/src/workspace.rs",
-  "crates/pim-ui/src/reader.rs",
-  "crates/pim-ui/src/notifications.rs",
-  "crates/pim-ui/src/palette.rs",
+  "crates/pigeon-ui/src/thread_viewer.rs",
+  "crates/pigeon-ui/src/secondary_windows.rs",
+  "crates/pigeon-ui/src/windows.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/notifications.rs",
+  "crates/pigeon-ui/src/palette.rs",
 ]
 
 [[relations]]

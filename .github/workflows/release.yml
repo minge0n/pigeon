@@ -203,14 +203,14 @@ jobs:
           set -euo pipefail
           ROOT_DIR="$PWD"
           CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-          DEFAULT_BUNDLE_ID="$(sed -nE 's/^pub const DEFAULT_BUNDLE_ID: &str = "([^"]+)";$/\1/p' crates/pim-core/src/app_identity.rs)"
+          DEFAULT_BUNDLE_ID="$(sed -nE 's/^pub const DEFAULT_BUNDLE_ID: &str = "([^"]+)";$/\1/p' crates/pigeon-core/src/app_identity.rs)"
           export PIGEON_BUNDLE_ID="${PIGEON_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
           REMAP_RUSTFLAGS="--remap-path-prefix=${HOME}=/build/home --remap-path-prefix=${CARGO_HOME_DIR}=/build/cargo --remap-path-prefix=${ROOT_DIR}=/build/pigeon"
           export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_RUSTFLAGS}"
           REMAP_CFLAGS="-ffile-prefix-map=${HOME}=/build/home -ffile-prefix-map=${CARGO_HOME_DIR}=/build/cargo -ffile-prefix-map=${ROOT_DIR}=/build/pigeon"
           export CFLAGS="${CFLAGS:+${CFLAGS} }${REMAP_CFLAGS}"
           cargo build --release --locked --bin pigeon
-          cargo build --release --locked -p pim-updater --bin pigeon-release-signer
+          cargo build --release --locked -p pigeon-updater --bin pigeon-release-signer
 
       - name: Import the Apple certificate
         if: steps.secrets_check.outputs.proceed == 'true'

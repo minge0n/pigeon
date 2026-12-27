@@ -9,10 +9,10 @@ updated_at = 2026-12-25T23:00:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/microsoft_sign_in.rs",
-  "crates/pim-ui/src/account_setup.rs",
-  "crates/pim-ui/src/account_settings.rs",
-  "crates/pim-ui/src/lib.rs",
+  "crates/pigeon-ui/src/microsoft_sign_in.rs",
+  "crates/pigeon-ui/src/account_setup.rs",
+  "crates/pigeon-ui/src/account_settings.rs",
+  "crates/pigeon-ui/src/lib.rs",
 ]
 
 [[relations]]

@@ -10,8 +10,8 @@ updated_at = 2026-12-25T09:00:00+09:00
 [metadata]
 paths = [
   "crates/noon/src/tokens.rs",
-  "crates/pim-ui/src/theme.rs",
-  "crates/pim-ui/src/webview.rs",
+  "crates/pigeon-ui/src/theme.rs",
+  "crates/pigeon-ui/src/webview.rs",
 ]
 
 [[relations]]

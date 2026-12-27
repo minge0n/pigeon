@@ -8,11 +8,11 @@ created_at = 2026-12-25T09:00:00+09:00
 updated_at = 2026-12-25T09:00:00+09:00
 
 [metadata]
-command = "cargo test -p noon --test token_parity_and_contrast && cargo test -p pim-ui --test webview_sandbox --test painted_colors"
+command = "cargo test -p noon --test token_parity_and_contrast && cargo test -p pigeon-ui --test webview_sandbox --test painted_colors"
 paths = [
   "crates/noon/tests/token_parity_and_contrast.rs",
-  "crates/pim-ui/tests/webview_sandbox.rs",
-  "crates/pim-ui/tests/painted_colors.rs",
+  "crates/pigeon-ui/tests/webview_sandbox.rs",
+  "crates/pigeon-ui/tests/painted_colors.rs",
 ]
 
 [[relations]]

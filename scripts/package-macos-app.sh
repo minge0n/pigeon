@@ -4,7 +4,7 @@
 #   PIGEON_RELEASE_CHANNEL    stable (default) or alpha. scripts/release-version.sh turns it into the
 #                             version of the app.
 #   PIGEON_BUNDLE_ID          CFBundleIdentifier, data folder and Keychain service.
-#                             Default: DEFAULT_BUNDLE_ID in crates/pim-core/src/app_identity.rs
+#                             Default: DEFAULT_BUNDLE_ID in crates/pigeon-core/src/app_identity.rs
 #   PIGEON_CODESIGN_IDENTITY  Certificate name or SHA-1, or "-" for an ad-hoc signature.
 #                             CODESIGN_IDENTITY also works. Default: the first "Developer ID
 #                             Application" certificate in the Keychain, else the first "Apple
@@ -17,7 +17,7 @@
 #   PIGEON_ALPHA_UPDATE_FEED_URL  https address of the Alpha latest.json. Default: the GitHub release
 #                             with the tag alpha.
 #   PIGEON_UPDATER_PUBKEY     Ed25519 public key that signs updates for this app.
-#                             Default: DEFAULT_UPDATER_PUBLIC_KEY in crates/pim-updater/src/updater.rs
+#                             Default: DEFAULT_UPDATER_PUBLIC_KEY in crates/pigeon-updater/src/updater.rs
 #   PIGEON_TRUSTED_TEAM_IDS   Apple team IDs, separated by commas. When set, only these teams may
 #                             sign later updates. Default: any Apple team, because the Ed25519 key
 #                             authorizes updates.
@@ -38,8 +38,8 @@ BIN_NAME="pigeon"
 rust_constant() {
     sed -nE "s/^pub const $1: &str = \"([^\"]+)\";\$/\\1/p" "$2"
 }
-DEFAULT_BUNDLE_ID="$(rust_constant DEFAULT_BUNDLE_ID crates/pim-core/src/app_identity.rs)"
-DEFAULT_UPDATER_PUBLIC_KEY="$(rust_constant DEFAULT_UPDATER_PUBLIC_KEY crates/pim-updater/src/updater.rs)"
+DEFAULT_BUNDLE_ID="$(rust_constant DEFAULT_BUNDLE_ID crates/pigeon-core/src/app_identity.rs)"
+DEFAULT_UPDATER_PUBLIC_KEY="$(rust_constant DEFAULT_UPDATER_PUBLIC_KEY crates/pigeon-updater/src/updater.rs)"
 BUNDLE_ID="${PIGEON_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
 UPDATE_FEED_URL="${PIGEON_UPDATE_FEED_URL:-https://github.com/minge0n/pigeon/releases/latest/download/latest.json}"
 ALPHA_UPDATE_FEED_URL="${PIGEON_ALPHA_UPDATE_FEED_URL:-https://github.com/minge0n/pigeon/releases/download/alpha/latest.json}"
@@ -69,9 +69,9 @@ fail() {
 [[ "$UPDATE_FEED_URL" == https://* ]] || fail "PIGEON_UPDATE_FEED_URL must use https: $UPDATE_FEED_URL"
 [[ "$ALPHA_UPDATE_FEED_URL" == https://* ]] ||
     fail "PIGEON_ALPHA_UPDATE_FEED_URL must use https: $ALPHA_UPDATE_FEED_URL"
-[[ -n "$UPDATER_PUBKEY" ]] || fail "No DEFAULT_UPDATER_PUBLIC_KEY in crates/pim-updater/src/updater.rs"
-MAX_SCHEMA_VERSION="$(sed -nE 's/^pub const SCHEMA_VERSION: i32 = ([0-9]+);$/\1/p' crates/pim-store/src/schema.rs)"
-[[ -n "$MAX_SCHEMA_VERSION" ]] || fail "No SCHEMA_VERSION in crates/pim-store/src/schema.rs"
+[[ -n "$UPDATER_PUBKEY" ]] || fail "No DEFAULT_UPDATER_PUBLIC_KEY in crates/pigeon-updater/src/updater.rs"
+MAX_SCHEMA_VERSION="$(sed -nE 's/^pub const SCHEMA_VERSION: i32 = ([0-9]+);$/\1/p' crates/pigeon-store/src/schema.rs)"
+[[ -n "$MAX_SCHEMA_VERSION" ]] || fail "No SCHEMA_VERSION in crates/pigeon-store/src/schema.rs"
 [[ "$TRUSTED_TEAM_IDS" =~ ^([A-Z0-9]{10}(,[A-Z0-9]{10})*)?$ ]] ||
     fail "PIGEON_TRUSTED_TEAM_IDS must list 10-character team IDs, separated by commas"
 

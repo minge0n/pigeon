@@ -2,13 +2,13 @@ schema = 1
 id = "API-028"
 type = "interface"
 title = "Outbox Retry Classification (Transient vs Permanent) & Paused-While-Unreachable State"
-description = "ConnectorError tells apart Transient / RateLimited (the server cannot be reached or asks to wait), Refused (the server said no), Permanent and AuthRevoked. On a transient error the AccountCoordinator pauses the mail or the calendar outbox with growing backoff and uses up no attempt; the coordinator alone decides when to try again. A refusal is tried 5 times and then rolled back; a permanent error rolls back at once. pim-store keeps the paused status with its reason, and outbox_pause exposes it to the UI bridge."
+description = "ConnectorError tells apart Transient / RateLimited (the server cannot be reached or asks to wait), Refused (the server said no), Permanent and AuthRevoked. On a transient error the AccountCoordinator pauses the mail or the calendar outbox with growing backoff and uses up no attempt; the coordinator alone decides when to try again. A refusal is tried 5 times and then rolled back; a permanent error rolls back at once. pigeon-store keeps the paused status with its reason, and outbox_pause exposes it to the UI bridge."
 status = "active"
 created_at = 2026-12-24T17:15:44+09:00
 updated_at = 2026-12-24T18:40:00+09:00
 
 [metadata]
-paths = ["crates/pim-connector/src/coordinator.rs", "crates/pim-connector/src/driver.rs", "crates/pim-connector/src/caldav/mod.rs", "crates/pim-store/src/outbox.rs", "crates/pim-connector/src/cal_store_adapter.rs", "crates/pim-connector/src/store_adapter.rs", "crates/pim-store/src/writer.rs"]
+paths = ["crates/pigeon-connector/src/coordinator.rs", "crates/pigeon-connector/src/driver.rs", "crates/pigeon-connector/src/caldav/mod.rs", "crates/pigeon-store/src/outbox.rs", "crates/pigeon-connector/src/cal_store_adapter.rs", "crates/pigeon-connector/src/store_adapter.rs", "crates/pigeon-store/src/writer.rs"]
 
 [[relations]]
 to = "DEC-010"

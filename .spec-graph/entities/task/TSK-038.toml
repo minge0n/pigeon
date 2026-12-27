@@ -2,7 +2,7 @@ schema = 1
 id = "TSK-038"
 type = "task"
 title = "Commercial Studio-White Retina macOS DMG Installer (100% Headless)"
-description = "Upgrade Pigeon's macOS DMG packaging from plain unstyled hdiutil -srcfolder into a commercial studio-white Retina DMG installer (Pigeon.app left, crisp centered arrow, Applications right, subtle bottom caption) built 100% headlessly using built-in macOS tools (swift, tiffutil, hdiutil, ditto, chflags) with zero Finder AppleScript or focus theft, wired into scripts/package-update-release.sh and verified end-to-end in crates/pim-updater/tests/release_signer.rs."
+description = "Upgrade Pigeon's macOS DMG packaging from plain unstyled hdiutil -srcfolder into a commercial studio-white Retina DMG installer (Pigeon.app left, crisp centered arrow, Applications right, subtle bottom caption) built 100% headlessly using built-in macOS tools (swift, tiffutil, hdiutil, ditto, chflags) with zero Finder AppleScript or focus theft, wired into scripts/package-update-release.sh and verified end-to-end in crates/pigeon-updater/tests/release_signer.rs."
 status = "resolved"
 created_at = 2026-12-25T22:12:00+09:00
 updated_at = 2026-12-25T22:22:00+09:00
@@ -13,24 +13,24 @@ acceptance = [
   "scripts/generate-dmg-layout.swift renders 660x400 @1x (72 DPI) and 1320x800 @2x (144 DPI) pure #FFFFFF studio-white PNGs via CoreGraphics/CoreText (without AppKit/NSApplication) combined via tiffutil -cathidpicheck into .background/background.tiff.",
   "scripts/generate-dmg-layout.swift writes a valid strictly sorted Bud1 .DS_Store with bwsp (660x428, all chrome hidden), icvp (backgroundType=2, pure white RGB, HFS+ alis v2), Foundation pBBk bookmark resolving on mounted UDZO volumes, vSrn=1, vstl=icnv, and Iloc for Pigeon.app (180, 188), Applications (480, 188), and offscreen hidden dotfiles.",
   "scripts/package-update-release.sh invokes scripts/package-macos-dmg.sh while preserving existing zip, manifest, codesign, and notarization steps unchanged.",
-  "crates/pim-updater/tests/release_signer.rs builds and mounts a real styled DMG headlessly and asserts codesign --verify --deep --strict, Applications symlink, UF_HIDDEN .background, Retina TIFF pages and pixel checks, sorted Bud1 .DS_Store records, alis v2 CNIDs, and pBBk bookmark resolution.",
+  "crates/pigeon-updater/tests/release_signer.rs builds and mounts a real styled DMG headlessly and asserts codesign --verify --deep --strict, Applications symlink, UF_HIDDEN .background, Retina TIFF pages and pixel checks, sorted Bud1 .DS_Store records, alis v2 CNIDs, and pBBk bookmark resolution.",
   "shellcheck scripts/*.sh, actionlint, and PIGEON_QA_BACKGROUND=1 ./scripts/check.sh pass with 0 warnings and 0 spec-graph issues.",
 ]
 instructions = [
   "Create scripts/generate-dmg-layout.swift for headless Retina background rendering and Bud1 .DS_Store / alis v2 / pBBk generation.",
   "Create scripts/package-macos-dmg.sh implementing the two-stage HFS+ UDRW -> UDZO headless DMG pipeline and wire scripts/package-update-release.sh to call it.",
-  "Add end-to-end headless DMG layout, Retina TIFF, signature, and .DS_Store verification tests in crates/pim-updater/tests/release_signer.rs.",
-  "Verify with shellcheck, actionlint, cargo test -p pim-updater --test release_signer, and full ./scripts/check.sh, save redacted evidence under .spec-graph/evidence/TSK-038-*.txt, and resolve TSK-038.",
+  "Add end-to-end headless DMG layout, Retina TIFF, signature, and .DS_Store verification tests in crates/pigeon-updater/tests/release_signer.rs.",
+  "Verify with shellcheck, actionlint, cargo test -p pigeon-updater --test release_signer, and full ./scripts/check.sh, save redacted evidence under .spec-graph/evidence/TSK-038-*.txt, and resolve TSK-038.",
 ]
 must_not = [
   "Never run osascript, AppleScript Finder commands, open, NSApplication.shared, or hdiutil attach without -nobrowse -noautoopen.",
-  "Do not touch crates/noon/, crates/pim-ui/, crates/pim-connector/, crates/pim-store/, or crates/pim-core/.",
+  "Do not touch crates/noon/, crates/pigeon-ui/, crates/pigeon-connector/, crates/pigeon-store/, or crates/pigeon-core/.",
   "Do not use third-party Python/Node/Homebrew packages at runtime in packaging scripts.",
   "Do not allocate spec-graph IDs outside 160..165 or TSK-038.",
 ]
 order = 3.0
 qa = [
-  {command = "cargo test -p pim-updater --test release_signer", evidence = ".spec-graph/evidence/TSK-038-release-signer.txt", expected = "All release signer and headless styled DMG verification tests pass"},
+  {command = "cargo test -p pigeon-updater --test release_signer", evidence = ".spec-graph/evidence/TSK-038-release-signer.txt", expected = "All release signer and headless styled DMG verification tests pass"},
   {command = "uvx --from shellcheck-py shellcheck scripts/*.sh && uvx --from actionlint-py actionlint", evidence = ".spec-graph/evidence/TSK-038-lint.txt", expected = "0 warnings across all shell scripts and GitHub Actions workflows"},
   {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-038-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues and 11/11 doctor checks"},
 ]
@@ -38,7 +38,7 @@ references = [
   "scripts/package-macos-dmg.sh",
   "scripts/generate-dmg-layout.swift",
   "scripts/package-update-release.sh",
-  "crates/pim-updater/tests/release_signer.rs",
+  "crates/pigeon-updater/tests/release_signer.rs",
 ]
 
 [[relations]]

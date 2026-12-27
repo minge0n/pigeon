@@ -2,16 +2,16 @@ schema = 1
 id = "API-105"
 type = "interface"
 title = "Native EmailAst DOM, Sanitizer, and AST Builder Overhaul"
-description = "Updated HTML DOM normalization, sanitizer rules, and EmailAst block/inline conversion in crates/pim-core/src/email_ast/{dom.rs, sanitize.rs, mod.rs}."
+description = "Updated HTML DOM normalization, sanitizer rules, and EmailAst block/inline conversion in crates/pigeon-core/src/email_ast/{dom.rs, sanitize.rs, mod.rs}."
 status = "active"
 created_at = 2026-12-25T21:30:00+09:00
 updated_at = 2026-12-25T21:30:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-core/src/email_ast/dom.rs",
-  "crates/pim-core/src/email_ast/sanitize.rs",
-  "crates/pim-core/src/email_ast/mod.rs",
+  "crates/pigeon-core/src/email_ast/dom.rs",
+  "crates/pigeon-core/src/email_ast/sanitize.rs",
+  "crates/pigeon-core/src/email_ast/mod.rs",
 ]
 
 [[relations]]

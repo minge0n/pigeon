@@ -9,13 +9,13 @@ updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/calendar_settings.rs",
-  "crates/pim-ui/src/work_schedule_settings.rs",
-  "crates/pim-ui/src/calendar.rs",
-  "crates/pim-ui/src/calendar_layout.rs",
-  "crates/pim-ui/src/calendar_month.rs",
-  "crates/pim-ui/src/mini_calendar.rs",
-  "crates/pim-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/calendar_settings.rs",
+  "crates/pigeon-ui/src/work_schedule_settings.rs",
+  "crates/pigeon-ui/src/calendar.rs",
+  "crates/pigeon-ui/src/calendar_layout.rs",
+  "crates/pigeon-ui/src/calendar_month.rs",
+  "crates/pigeon-ui/src/mini_calendar.rs",
+  "crates/pigeon-ui/src/preferences.rs",
   "crates/noon/src/domain/pickers.rs",
 ]
 

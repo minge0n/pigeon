@@ -2,13 +2,13 @@ schema = 1
 id = "API-041"
 type = "interface"
 title = "Window-Active / Power Hook -> set_power_focus, Graceful Quit Flow & Startup Error Alert Window"
-description = "pim-ui::workspace observes window activation and gpui-mail::macos_events power events and calls MailUiBackend::set_power_focus (sqlite_backend -> CoordinatorHandle, served by API-029); the quit action waits on flush_all_holds_and_drain with a Noon confirmation when work remains; gpui-mail::main and pim-ui::windows open a Noon alert window for store-open and Keychain failures."
+description = "pigeon-ui::workspace observes window activation and pigeon::macos_events power events and calls MailUiBackend::set_power_focus (sqlite_backend -> CoordinatorHandle, served by API-029); the quit action waits on flush_all_holds_and_drain with a Noon confirmation when work remains; pigeon::main and pigeon-ui::windows open a Noon alert window for store-open and Keychain failures."
 status = "active"
 created_at = 2026-12-24T17:15:46+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-paths = ["crates/gpui-mail/src/main.rs", "crates/gpui-mail/src/macos_events.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/windows.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/lifecycle.rs", "crates/pim-ui/src/alert_window.rs", "crates/pim-store/src/writer.rs"]
+paths = ["crates/pigeon/src/main.rs", "crates/pigeon/src/macos_events.rs", "crates/pigeon-ui/src/workspace.rs", "crates/pigeon-ui/src/windows.rs", "crates/pigeon-ui/src/sqlite_backend.rs", "crates/pigeon-ui/src/bridge.rs", "crates/pigeon-ui/src/lifecycle.rs", "crates/pigeon-ui/src/alert_window.rs", "crates/pigeon-store/src/writer.rs"]
 
 [[relations]]
 to = "XCT-002"

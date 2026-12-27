@@ -1,0 +1,256 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::Utc;
+use gpui::{Context, Image, ImageFormat};
+use noon::ToastTone;
+use pigeon_core::email_ast::ImageSource;
+use pigeon_core::model::{EmailAddress, MessageId, SenderPreference};
+
+use crate::bridge::{MessageDetail, TokioBridge};
+use crate::preferences::Preferences;
+use crate::reader_body::BodyImage;
+use crate::workspace::PigeonWorkspace;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ImageKey {
+    Remote(String),
+    Inline(MessageId, String),
+}
+
+#[derive(Debug, Clone)]
+enum ImageState {
+    Loading,
+    Ready(Arc<Image>),
+    Failed,
+}
+
+/// Images of the open conversation. Remote ones load only after the user allowed them, for one
+/// message, for its sender, or for all mail.
+#[derive(Debug, Default)]
+pub struct ReaderImages {
+    states: HashMap<ImageKey, ImageState>,
+    allowed_once: HashSet<MessageId>,
+    allowed_by_sender: HashSet<MessageId>,
+    allows_all: bool,
+}
+
+impl ReaderImages {
+    pub(crate) fn allows_remote(&self, message_id: MessageId) -> bool {
+        self.allows_all
+            || self.allowed_once.contains(&message_id)
+            || self.allowed_by_sender.contains(&message_id)
+    }
+
+    pub(crate) fn loaded_count(&self) -> usize {
+        self.states
+            .values()
+            .filter(|state| matches!(state, ImageState::Ready(_)))
+            .count()
+    }
+
+    pub(crate) fn resolve(&self, message_id: MessageId, source: &ImageSource) -> BodyImage {
+        let key = match source {
+            ImageSource::BlockedRemote { .. } if !self.allows_remote(message_id) => {
+                return BodyImage::Blocked;
+            }
+            ImageSource::BlockedRemote { url } => ImageKey::Remote(url.clone()),
+            ImageSource::Cid { content_id, .. } => {
+                ImageKey::Inline(message_id, content_id.to_ascii_lowercase())
+            }
+        };
+        match self.states.get(&key) {
+            Some(ImageState::Loading) => BodyImage::Loading,
+            Some(ImageState::Ready(image)) => BodyImage::Ready(image.clone()),
+            Some(ImageState::Failed) | None => BodyImage::Unavailable,
+        }
+    }
+
+    /// Starts over for another conversation, and frees the decoded images of this one.
+    pub(crate) fn clear(&mut self, cx: &mut gpui::App) {
+        for state in std::mem::take(&mut self.states).into_values() {
+            if let ImageState::Ready(image) = state {
+                image.remove_asset(cx);
+            }
+        }
+        self.allowed_once.clear();
+        self.allowed_by_sender.clear();
+    }
+
+    fn finish(&mut self, key: ImageKey, mime_type: &str, bytes: Vec<u8>) {
+        let format = ImageFormat::from_mime_type(mime_type.trim());
+        let state = match format {
+            Some(format) => ImageState::Ready(Arc::new(Image::from_bytes(format, bytes))),
+            None => ImageState::Failed,
+        };
+        self.states.insert(key, state);
+    }
+}
+
+pub(crate) fn sender_of(message: &MessageDetail) -> Option<&EmailAddress> {
+    message.message.from.first()
+}
+
+impl PigeonWorkspace {
+    /// Loads whatever images the open conversation may show and does not have yet.
+    pub(crate) fn load_reader_images(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.mail.detail.as_ref() else {
+            return;
+        };
+        let mut remote = Vec::new();
+        let mut inline = Vec::new();
+        self.reader.images.allowed_by_sender.clear();
+        self.reader.images.allows_all = Preferences::global(cx).always_load_remote_images;
+        for message in &detail.messages {
+            let id = message.message.id;
+            if !message.ast.remote_image_urls.is_empty() {
+                let is_allowed = sender_of(message).is_some_and(|sender| {
+                    let preference = self.backend.sender_preference(&sender.email);
+                    preference.allow_remote_images
+                });
+                if is_allowed {
+                    self.reader.images.allowed_by_sender.insert(id);
+                }
+                if self.reader.images.allows_remote(id) {
+                    remote.extend(message.ast.remote_image_urls.iter().cloned());
+                }
+            }
+            if !message.ast.cid_references.is_empty() {
+                inline.push((id, message.ast.cid_references.clone()));
+            }
+        }
+        for url in remote {
+            self.load_remote_image(url, cx);
+        }
+        for (message_id, references) in inline {
+            self.load_inline_images(message_id, references, cx);
+        }
+    }
+
+    fn load_remote_image(&mut self, url: String, cx: &mut Context<Self>) {
+        let key = ImageKey::Remote(url.clone());
+        if self.reader.images.states.contains_key(&key) {
+            return;
+        }
+        let Some(proxy) = self.backend.image_proxy() else {
+            self.reader.images.states.insert(key, ImageState::Failed);
+            return;
+        };
+        self.reader
+            .images
+            .states
+            .insert(key.clone(), ImageState::Loading);
+        let fetch = TokioBridge::spawn(cx, async move { proxy.fetch(&url).await });
+        cx.spawn(async move |this, cx| {
+            let fetched = fetch.await;
+            this.update(cx, |this, cx| {
+                let images = &mut this.reader.images;
+                if !images.states.contains_key(&key) {
+                    return;
+                }
+                match fetched {
+                    Ok(Ok(image)) => images.finish(key, &image.content_type, image.bytes),
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "remote image did not load");
+                        images.states.insert(key, ImageState::Failed);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "remote image task did not run");
+                        images.states.insert(key, ImageState::Failed);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_inline_images(
+        &mut self,
+        message_id: MessageId,
+        references: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let missing: Vec<ImageKey> = references
+            .into_iter()
+            .map(|reference| ImageKey::Inline(message_id, reference.to_ascii_lowercase()))
+            .filter(|key| !self.reader.images.states.contains_key(key))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for key in &missing {
+            self.reader
+                .images
+                .states
+                .insert(key.clone(), ImageState::Loading);
+        }
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let mut resources = cx
+                .background_executor()
+                .spawn(async move { backend.load_message_cid_resources(message_id) })
+                .await;
+            this.update(cx, |this, cx| {
+                let images = &mut this.reader.images;
+                for key in missing {
+                    if !images.states.contains_key(&key) {
+                        continue;
+                    }
+                    let ImageKey::Inline(_, reference) = &key else {
+                        continue;
+                    };
+                    match resources.remove(reference) {
+                        Some(resource) => images.finish(key, &resource.mime_type, resource.bytes),
+                        None => {
+                            images.states.insert(key, ImageState::Failed);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn allow_images_once(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+        self.reader.images.allowed_once.insert(message_id);
+        self.load_reader_images(cx);
+        cx.notify();
+    }
+
+    pub fn set_sender_images_allowed(
+        &mut self,
+        sender: &str,
+        is_allowed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let preference = SenderPreference {
+            sender_email_or_domain: sender.trim().to_ascii_lowercase(),
+            allow_remote_images: is_allowed,
+            updated_at: Utc::now(),
+            ..self.backend.sender_preference(sender)
+        };
+        match self.backend.set_sender_preference(preference) {
+            Ok(()) => {
+                let message = if is_allowed {
+                    format!("Images from {sender} always load")
+                } else {
+                    self.reader.images.allowed_once.clear();
+                    format!("Images from {sender} are blocked")
+                };
+                self.push_toast(message, ToastTone::Default, false, cx);
+            }
+            Err(err) => self.push_toast(
+                format!("Couldn't save the choice: {err}"),
+                ToastTone::Error,
+                false,
+                cx,
+            ),
+        }
+        self.load_reader_images(cx);
+        cx.notify();
+    }
+}

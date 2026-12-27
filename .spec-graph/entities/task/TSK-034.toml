@@ -16,27 +16,27 @@ acceptance = [
   "Headless GPUI tests and Noon House Rules lint gates pass cleanly.",
 ]
 instructions = [
-  "Add crates/pim-ui/src/microsoft_sign_in.rs beside google_sign_in.rs, and wire it into account_setup.rs and account_settings.rs through the MailUiBackend Microsoft OAuth methods.",
+  "Add crates/pigeon-ui/src/microsoft_sign_in.rs beside google_sign_in.rs, and wire it into account_setup.rs and account_settings.rs through the MailUiBackend Microsoft OAuth methods.",
   "Draw the four-pane Microsoft mark from GPUI quads, so crates/noon stays unchanged.",
-  "Add headless GPUI tests in crates/pim-ui/tests/microsoft_sign_in_ui.rs that drive SqliteMailUiBackend, and run ./scripts/check.sh.",
+  "Add headless GPUI tests in crates/pigeon-ui/tests/microsoft_sign_in_ui.rs that drive SqliteMailUiBackend, and run ./scripts/check.sh.",
 ]
 must_not = [
   "Do not violate Noon House Rules.",
   "Never steal macOS focus during QA.",
-  "Do not edit crates/noon, crates/gpui-mail or the view files that TSK-036 changes in parallel.",
+  "Do not edit crates/noon, crates/pigeon or the view files that TSK-036 changes in parallel.",
 ]
 order = 2.0
 qa = [
-  {command = "cargo test -p pim-ui --test microsoft_sign_in_ui --test google_sign_in --test app_windows", evidence = ".spec-graph/evidence/TSK-034-ui-tests.txt", expected = "All Microsoft, Google and onboarding UI tests pass"},
+  {command = "cargo test -p pigeon-ui --test microsoft_sign_in_ui --test google_sign_in --test app_windows", evidence = ".spec-graph/evidence/TSK-034-ui-tests.txt", expected = "All Microsoft, Google and onboarding UI tests pass"},
   {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-034-check.txt", expected = "Full workspace gate passes"},
-  {command = "cargo test -p pim-updater --test public_repo_hygiene", evidence = ".spec-graph/evidence/TSK-034-public-repo-hygiene.txt", expected = "6/6 hygiene tests pass"},
+  {command = "cargo test -p pigeon-updater --test public_repo_hygiene", evidence = ".spec-graph/evidence/TSK-034-public-repo-hygiene.txt", expected = "6/6 hygiene tests pass"},
 ]
 references = [
-  "crates/pim-ui/src/microsoft_sign_in.rs",
-  "crates/pim-ui/src/account_setup.rs",
-  "crates/pim-ui/src/account_settings.rs",
-  "crates/pim-ui/src/lib.rs",
-  "crates/pim-ui/tests/microsoft_sign_in_ui.rs",
+  "crates/pigeon-ui/src/microsoft_sign_in.rs",
+  "crates/pigeon-ui/src/account_setup.rs",
+  "crates/pigeon-ui/src/account_settings.rs",
+  "crates/pigeon-ui/src/lib.rs",
+  "crates/pigeon-ui/tests/microsoft_sign_in_ui.rs",
 ]
 
 [[relations]]

@@ -8,9 +8,9 @@ created_at = 2026-12-25T02:45:00+09:00
 updated_at = 2026-12-25T02:45:00+09:00
 
 [metadata]
-command = "cargo test -p pim-connector --test microsoft_graph_tests mail"
+command = "cargo test -p pigeon-connector --test microsoft_graph_tests mail"
 paths = [
-  "crates/pim-connector/tests/microsoft_graph_tests.rs",
+  "crates/pigeon-connector/tests/microsoft_graph_tests.rs",
 ]
 
 [[relations]]

@@ -2,14 +2,14 @@ schema = 1
 id = "API-019"
 type = "interface"
 title = "Onboarding Window, Verified Account Setup, Account Settings & Provider Presets"
-description = "Modules pim-ui::{onboarding, account_setup, account_settings, mail_provider}: OnboardingWindow for the no-account launch state; AccountSetup (SetupStep, AccountField, per-field InvalidAccountField problems) that runs the connection probe (API-016) before saving, supports cancel and the mail-only fallback; the account editor that reconfigures the running coordinator; and MailProvider presets that derive servers, labels and username rules from the address domain."
+description = "Modules pigeon-ui::{onboarding, account_setup, account_settings, mail_provider}: OnboardingWindow for the no-account launch state; AccountSetup (SetupStep, AccountField, per-field InvalidAccountField problems) that runs the connection probe (API-016) before saving, supports cancel and the mail-only fallback; the account editor that reconfigures the running coordinator; and MailProvider presets that derive servers, labels and username rules from the address domain."
 status = "active"
 created_at = 2026-12-24T17:15:42+09:00
 updated_at = 2026-12-24T17:15:42+09:00
 
 [metadata]
-crate = "pim-ui"
-paths = ["crates/pim-ui/src/onboarding.rs", "crates/pim-ui/src/account_setup.rs", "crates/pim-ui/src/account_settings.rs", "crates/pim-ui/src/mail_provider.rs"]
+crate = "pigeon-ui"
+paths = ["crates/pigeon-ui/src/onboarding.rs", "crates/pigeon-ui/src/account_setup.rs", "crates/pigeon-ui/src/account_settings.rs", "crates/pigeon-ui/src/mail_provider.rs"]
 
 [[relations]]
 to = "DEC-009"

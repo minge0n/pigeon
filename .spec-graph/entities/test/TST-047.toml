@@ -2,14 +2,14 @@ schema = 1
 id = "TST-047"
 type = "test"
 title = "#[gpui::test] Thread List Paging & Outbox Paused Suite"
-description = "cargo test -p pim-ui --lib --test mail_triage --test outbox_recovery --test imap_caldav_e2e: 1,200 threads across pages with changes in between, search operators on what a server finds, and the indicator while a loopback server is down and after it is back."
+description = "cargo test -p pigeon-ui --lib --test mail_triage --test outbox_recovery --test imap_caldav_e2e: 1,200 threads across pages with changes in between, search operators on what a server finds, and the indicator while a loopback server is down and after it is back."
 status = "active"
 created_at = 2026-12-24T20:20:00+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --lib --test mail_triage --test outbox_recovery --test imap_caldav_e2e"
-paths = ["crates/pim-ui/tests/mail_triage.rs", "crates/pim-ui/tests/outbox_recovery.rs", "crates/pim-ui/tests/imap_caldav_e2e.rs", "crates/pim-ui/src/outbox_status.rs", "crates/pim-ui/tests/support/mod.rs"]
+command = "cargo test -p pigeon-ui --lib --test mail_triage --test outbox_recovery --test imap_caldav_e2e"
+paths = ["crates/pigeon-ui/tests/mail_triage.rs", "crates/pigeon-ui/tests/outbox_recovery.rs", "crates/pigeon-ui/tests/imap_caldav_e2e.rs", "crates/pigeon-ui/src/outbox_status.rs", "crates/pigeon-ui/tests/support/mod.rs"]
 
 [[relations]]
 to = "ACT-047"

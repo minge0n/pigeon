@@ -2,14 +2,14 @@ schema = 1
 id = "API-020"
 type = "interface"
 title = "Settings Window, Preferences Store & .env Launch Configuration"
-description = "Modules pim-ui::{settings, preferences, env_file}: the Settings window with General, Accounts and Shortcuts tabs; Preferences (appearance, thread-list density, inbox filter, sidebar and My Day state, Dock badge, notifications, saved main-window bounds, per-account signatures) persisted to preferences.json through PreferenceStore, where a launch flag may override a choice for one run; and PigeonEnv, the launch configuration merged from the process environment and optional .env files (PIGEON_DATA_DIR, PIGEON_MEMORY_VAULT, PIGEON_QA_BACKGROUND), where files never override the process."
+description = "Modules pigeon-ui::{settings, preferences, env_file}: the Settings window with General, Accounts and Shortcuts tabs; Preferences (appearance, thread-list density, inbox filter, sidebar and My Day state, Dock badge, notifications, saved main-window bounds, per-account signatures) persisted to preferences.json through PreferenceStore, where a launch flag may override a choice for one run; and PigeonEnv, the launch configuration merged from the process environment and optional .env files (PIGEON_DATA_DIR, PIGEON_MEMORY_VAULT, PIGEON_QA_BACKGROUND), where files never override the process."
 status = "active"
 created_at = 2026-12-24T17:15:42+09:00
 updated_at = 2026-12-24T17:15:42+09:00
 
 [metadata]
-crate = "pim-ui"
-paths = ["crates/pim-ui/src/settings.rs", "crates/pim-ui/src/preferences.rs", "crates/pim-ui/src/env_file.rs"]
+crate = "pigeon-ui"
+paths = ["crates/pigeon-ui/src/settings.rs", "crates/pigeon-ui/src/preferences.rs", "crates/pigeon-ui/src/env_file.rs"]
 
 [[relations]]
 to = "API-004"

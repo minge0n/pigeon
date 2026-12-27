@@ -14,12 +14,12 @@ This document describes what Pigeon 0.0.1 runs. Pigeon is a local-first mail and
 ```mermaid
 flowchart TB
     app["gpui-mail (binary: pigeon)<br/>startup, menus, Quick Look, notifications"]
-    ui["pim-ui<br/>mail, calendar, composer, settings"]
+    ui["pigeon-ui<br/>mail, calendar, composer, settings"]
     noon["noon<br/>design tokens and components"]
-    connector["pim-connector<br/>IMAP, SMTP, CalDAV, image proxy"]
-    store["pim-store<br/>SQLite, blobs, Keychain"]
-    core["pim-core<br/>MIME, threading, iCalendar, app identity"]
-    updater["pim-updater<br/>signed updates"]
+    connector["pigeon-connector<br/>IMAP, SMTP, CalDAV, image proxy"]
+    store["pigeon-store<br/>SQLite, blobs, Keychain"]
+    core["pigeon-core<br/>MIME, threading, iCalendar, app identity"]
+    updater["pigeon-updater<br/>signed updates"]
 
     app --> ui
     ui --> noon
@@ -30,7 +30,7 @@ flowchart TB
     store --> core
 ```
 
-`pim-core` does no network or database work. `pim-connector` and `pim-store` do not know about the UI. `pim-updater` stands alone.
+`pigeon-core` does no network or database work. `pigeon-connector` and `pigeon-store` do not know about the UI. `pigeon-updater` stands alone.
 
 ## 3. Data flow
 
@@ -78,7 +78,7 @@ flowchart TB
 
 ## 7. Around the windows
 
-The code is in [`lifecycle.rs`](../crates/pim-ui/src/lifecycle.rs), [`notifications.rs`](../crates/pim-ui/src/notifications.rs), [`reminders.rs`](../crates/pim-ui/src/reminders.rs), [`external_urls.rs`](../crates/pim-ui/src/external_urls.rs) and [`alert_window.rs`](../crates/pim-ui/src/alert_window.rs).
+The code is in [`lifecycle.rs`](../crates/pigeon-ui/src/lifecycle.rs), [`notifications.rs`](../crates/pigeon-ui/src/notifications.rs), [`reminders.rs`](../crates/pigeon-ui/src/reminders.rs), [`external_urls.rs`](../crates/pigeon-ui/src/external_urls.rs) and [`alert_window.rs`](../crates/pigeon-ui/src/alert_window.rs).
 
 - **Launch.** The store opens first. If it cannot open, a window says why, and nothing on disk changes. If the Keychain does not answer, Pigeon asks before it keeps passwords only in memory. Accounts start last, so that a snooze that is already due finds someone who listens.
 - **Links.** `mailto:` links wait in a queue until the main window is open, also during onboarding. Pigeon reads them as RFC 6068 defines them.
@@ -100,7 +100,7 @@ Everything is in `~/Library/Application Support/me.mingeon.pigeon/`:
 
 Passwords are only in the macOS Keychain, under the service `me.mingeon.pigeon.credentials`.
 
-An earlier build used another bundle identifier. On the first launch, Pigeon copies that build's data folder to the new one and keeps the original as a backup. It copies each password to the new Keychain service when it first needs it. The code is in [`app_identity.rs`](../crates/pim-core/src/app_identity.rs) and [`keychain.rs`](../crates/pim-store/src/keychain.rs).
+An earlier build used another bundle identifier. On the first launch, Pigeon copies that build's data folder to the new one and keeps the original as a backup. It copies each password to the new Keychain service when it first needs it. The code is in [`app_identity.rs`](../crates/pigeon-core/src/app_identity.rs) and [`keychain.rs`](../crates/pigeon-store/src/keychain.rs).
 
 ## 9. Releases and updates
 
@@ -127,4 +127,4 @@ An update replaces the app only when all of these are true:
 6. If the running app pins Apple teams (`PIGEON_TRUSTED_TEAM_IDS` at build time), one of those teams signed the new app.
 7. The new app can open the database on disk. Packaging writes `SCHEMA_VERSION` to `PigeonMaxSchemaVersion` in `Info.plist` and to `max_schema_version` in `latest.json`. A release without it counts as schema 3. The value in `latest.json` is not signed, so it only saves a download. The value in the signed app decides.
 
-Pigeon checks points 4 to 6 again just before it swaps the app, and it puts the old app back if the swap fails. The code is in [`crates/pim-updater`](../crates/pim-updater/src).
+Pigeon checks points 4 to 6 again just before it swaps the app, and it puts the old app back if the swap fails. The code is in [`crates/pigeon-updater`](../crates/pigeon-updater/src).

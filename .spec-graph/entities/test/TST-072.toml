@@ -8,8 +8,8 @@ created_at = 2026-12-24T23:41:00+09:00
 updated_at = 2026-12-24T23:41:00+09:00
 
 [metadata]
-command = "cargo test -p pim-connector --test google_cal_oauth_tests && cargo test -p pim-updater --test public_repo_hygiene && cargo test -p pim-ui --lib sqlite_backend::tests"
-paths = ["crates/pim-connector/tests/google_cal_oauth_tests.rs", "crates/pim-updater/tests/public_repo_hygiene.rs", "crates/pim-ui/src/sqlite_backend.rs"]
+command = "cargo test -p pigeon-connector --test google_cal_oauth_tests && cargo test -p pigeon-updater --test public_repo_hygiene && cargo test -p pigeon-ui --lib sqlite_backend::tests"
+paths = ["crates/pigeon-connector/tests/google_cal_oauth_tests.rs", "crates/pigeon-updater/tests/public_repo_hygiene.rs", "crates/pigeon-ui/src/sqlite_backend.rs"]
 
 [[relations]]
 to = "ACT-072"

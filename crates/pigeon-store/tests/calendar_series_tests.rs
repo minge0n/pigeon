@@ -1,0 +1,570 @@
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use pigeon_core::ical::Tz;
+use pigeon_core::model::{
+    Account, AccountId, AccountSettings, Calendar, CalendarCapabilities, CalendarId,
+    CalendarOutboxMutation, CalendarOutboxOp, CalendarSeriesMember, EmailAddress, EventId,
+    ProviderCapabilities, ProviderKind, SyncCursor,
+};
+use pigeon_core::recurrence::{
+    EventDraft, EventSeries, NewEventIds, OccurrenceWindow, SeriesError,
+};
+use pigeon_store::keychain::MemoryCredentialVault;
+use pigeon_store::{
+    CalendarRangeQuery, CalendarSeriesKey, CalendarSeriesReceipt, CalendarSyncBatch,
+    IngestCalendarEvent, PimStore, StoreConfig, StoreError,
+};
+
+const HREF: &str = "/calendars/me/work/standup.ics";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    store: PimStore,
+    key: CalendarSeriesKey,
+}
+
+fn first_start() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 5, 4, 10, 0, 0)
+        .single()
+        .expect("valid time")
+}
+
+fn day(offset: i64) -> DateTime<Utc> {
+    first_start() + Duration::days(offset)
+}
+
+fn window() -> OccurrenceWindow {
+    OccurrenceWindow {
+        start: day(-7),
+        end: day(30),
+        display_tz: Tz::UTC,
+    }
+}
+
+fn draft(start: DateTime<Utc>) -> EventDraft {
+    EventDraft {
+        summary: "Standup".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start,
+        end_utc: start + Duration::minutes(30),
+        is_all_day: false,
+        rrule: Some("FREQ=DAILY;COUNT=4".to_string()),
+        guests: Vec::new(),
+        timezone: Tz::UTC,
+        self_address: EmailAddress::new(Some("Me"), "me@example.com"),
+    }
+}
+
+impl Fixture {
+    /// A store with one daily event, created here and not sent yet.
+    fn with_unsent_event() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = PimStore::open(
+            StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+            Arc::new(MemoryCredentialVault::default()),
+        )
+        .expect("open store");
+        let account_id = AccountId::new_v7();
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::ImapSmtpCalDav,
+                primary_email: "me@example.com".to_string(),
+                display_name: "Me".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: SyncCursor::None,
+                mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+                cal_capabilities: CalendarCapabilities::caldav_default(),
+                settings: AccountSettings::default(),
+                created_at: first_start(),
+            })
+            .expect("account");
+        let calendar_id = CalendarId::new_v7();
+        store
+            .apply_calendar_sync_batch(
+                account_id,
+                CalendarSyncBatch {
+                    calendars: vec![Calendar {
+                        id: calendar_id,
+                        account_id,
+                        remote_id_or_href: "/calendars/me/work/".to_string(),
+                        display_name: "Work".to_string(),
+                        color_hex: 0x3b82f6,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: true,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: None,
+                    }],
+                    ..CalendarSyncBatch::default()
+                },
+            )
+            .expect("calendar");
+        let ids = NewEventIds {
+            event_id: EventId::new_v7(),
+            calendar_id,
+            account_id,
+        };
+        let created = EventSeries::new_event(ids, &draft(day(0)), day(0)).expect("draft");
+        let key = CalendarSeriesKey {
+            account_id,
+            calendar_id,
+            ical_uid: created
+                .members()
+                .next()
+                .expect("master")
+                .event
+                .ical_uid
+                .clone(),
+        };
+        store
+            .change_calendar_series(key.clone(), window(), move |_| Ok(created))
+            .expect("create");
+        Self {
+            _dir: dir,
+            store,
+            key,
+        }
+    }
+
+    /// The same event after the server accepted it.
+    fn with_synced_event() -> Self {
+        let fixture = Self::with_unsent_event();
+        let creation = fixture.claim();
+        fixture.accept(&creation, "\"v1\"");
+        fixture
+    }
+
+    fn edit(
+        &self,
+        change: impl FnOnce(&mut EventSeries) -> Result<(), SeriesError> + Send + 'static,
+    ) -> CalendarSeriesReceipt {
+        self.store
+            .change_calendar_series(self.key.clone(), window(), move |mut series| {
+                change(&mut series)?;
+                Ok(series)
+            })
+            .expect("edit series")
+    }
+
+    fn skip(&self, recurrence_id: DateTime<Utc>) -> CalendarSeriesReceipt {
+        self.edit(move |series| series.remove_occurrence(recurrence_id, day(0)))
+    }
+
+    fn move_one(&self, recurrence_id: DateTime<Utc>, by: Duration) -> CalendarSeriesReceipt {
+        self.edit(move |series| {
+            series.edit_occurrence(recurrence_id, &draft(recurrence_id + by), day(0))
+        })
+    }
+
+    fn delete(&self) -> CalendarSeriesReceipt {
+        self.edit(|series| {
+            *series = EventSeries::default();
+            Ok(())
+        })
+    }
+
+    fn undo(&self, receipt: &CalendarSeriesReceipt) {
+        self.store
+            .undo_calendar_series_change(receipt, window())
+            .expect("undo");
+    }
+
+    fn claim(&self) -> CalendarOutboxMutation {
+        self.store
+            .claim_next_calendar_mutation(self.key.account_id, day(0))
+            .expect("claim")
+            .expect("an edit is queued")
+    }
+
+    fn accept(&self, mutation: &CalendarOutboxMutation, etag: &str) {
+        let (href, etag) = match mutation.op {
+            CalendarOutboxOp::DeleteEvent { .. } => (HREF, None),
+            _ => (HREF, Some(etag.to_string())),
+        };
+        self.store
+            .complete_calendar_mutation_with_receipt(mutation.id, Some(href.to_string()), etag)
+            .expect("complete");
+    }
+
+    fn pending(&self) -> usize {
+        self.store
+            .list_pending_calendar_outbox(self.key.account_id)
+            .expect("outbox")
+            .len()
+    }
+
+    fn members(&self) -> Vec<CalendarSeriesMember> {
+        self.store
+            .calendar_series(self.key.calendar_id, &self.key.ical_uid)
+            .expect("read series")
+            .into_members()
+    }
+
+    fn starts(&self) -> Vec<DateTime<Utc>> {
+        self.store
+            .list_calendar_occurrences(&CalendarRangeQuery {
+                window_start: window().start,
+                window_end: window().end,
+                visible_only: true,
+            })
+            .expect("occurrences")
+            .into_iter()
+            .map(|occurrence| occurrence.occurrence_start)
+            .collect()
+    }
+
+    /// What a sync writes when the server still holds `members`.
+    fn sync(&self, members: Vec<CalendarSeriesMember>, etag: &str, is_full: bool) {
+        let occurrences = EventSeries::from_members(members.clone())
+            .occurrences(&window())
+            .expect("expand");
+        let items: Vec<IngestCalendarEvent> = members
+            .into_iter()
+            .map(|mut member| {
+                member.event.remote_etag = Some(etag.to_string());
+                IngestCalendarEvent {
+                    occurrences: occurrences
+                        .iter()
+                        .filter(|occurrence| occurrence.event_id == member.event.id)
+                        .cloned()
+                        .collect(),
+                    event: member.event,
+                    attendees: member.attendees,
+                }
+            })
+            .collect();
+        let (account_id, calendar_id) = (self.key.account_id, self.key.calendar_id);
+        if is_full {
+            self.store
+                .replace_calendar_events_for_full_resync(account_id, calendar_id, items, None)
+                .expect("full sync");
+        } else {
+            self.store
+                .apply_calendar_sync_batch(
+                    account_id,
+                    CalendarSyncBatch {
+                        upserted_events: items,
+                        ..CalendarSyncBatch::default()
+                    },
+                )
+                .expect("delta sync");
+        }
+    }
+}
+
+#[test]
+fn undoing_an_unsent_edit_restores_the_series_and_sends_nothing() {
+    let fixture = Fixture::with_synced_event();
+    let before = fixture.members();
+
+    let skipped = fixture.skip(day(1));
+    let moved = fixture.move_one(day(2), Duration::hours(3));
+    assert_eq!(
+        fixture.starts(),
+        [day(0), day(2) + Duration::hours(3), day(3)]
+    );
+    assert_eq!(fixture.pending(), 2);
+
+    fixture.undo(&moved);
+    fixture.undo(&skipped);
+    assert_eq!(fixture.members(), before);
+    assert_eq!(fixture.starts(), [day(0), day(1), day(2), day(3)]);
+    assert_eq!(fixture.pending(), 0);
+}
+
+#[test]
+fn undoing_a_sent_edit_queues_the_opposite_edit() {
+    let fixture = Fixture::with_synced_event();
+    let moved = fixture.move_one(day(2), Duration::hours(3));
+    fixture.accept(&fixture.claim(), "\"v2\"");
+    fixture.skip(day(0));
+
+    fixture.undo(&moved);
+    assert_eq!(
+        fixture.starts(),
+        [day(1), day(2), day(3)],
+        "the later edit survives"
+    );
+    let skip = fixture.claim();
+    fixture.accept(&skip, "\"v3\"");
+    let compensation = fixture.claim();
+    let CalendarOutboxOp::UpsertEvent {
+        change: Some(change),
+        ..
+    } = &compensation.op
+    else {
+        panic!("undo is an edit of the same resource");
+    };
+    let removed: Vec<_> = change.removals().collect();
+    assert_eq!(removed.len(), 1, "the override goes away again");
+    assert!(
+        change.pending[0].event.sequence > removed[0].event.sequence,
+        "a later change of that day has to be newer than the override was"
+    );
+}
+
+#[test]
+fn a_sync_of_the_old_resource_does_not_undo_queued_edits() {
+    for is_full in [false, true] {
+        let fixture = Fixture::with_synced_event();
+        let on_server = fixture.members();
+        fixture.skip(day(1));
+        fixture.move_one(day(2), Duration::hours(3));
+        let expected = fixture.starts();
+
+        let mut renamed = on_server;
+        renamed[0].event.summary = "Daily sync".to_string();
+        fixture.sync(renamed, "\"v9\"", is_full);
+        assert_eq!(fixture.starts(), expected, "full sync: {is_full}");
+        let members = fixture.members();
+        assert_eq!(members[0].event.summary, "Daily sync");
+        assert!(
+            members
+                .iter()
+                .all(|member| member.event.remote_etag.as_deref() == Some("\"v9\"")),
+            "the next upload builds on the version just fetched"
+        );
+    }
+}
+
+#[test]
+fn a_full_sync_keeps_an_event_that_was_never_sent() {
+    let fixture = Fixture::with_unsent_event();
+    fixture.sync(Vec::new(), "\"v1\"", true);
+    assert_eq!(fixture.starts(), [day(0), day(1), day(2), day(3)]);
+}
+
+#[test]
+fn a_refused_edit_leaves_the_edits_queued_after_it() {
+    let fixture = Fixture::with_synced_event();
+    fixture.edit(|series| {
+        series.edit_series(Some(day(0)), &draft(day(0) + Duration::hours(1)), day(0))
+    });
+    fixture.edit(|series| {
+        let mut renamed = draft(day(0) + Duration::hours(1));
+        renamed.summary = "Daily sync".to_string();
+        series.edit_series(Some(day(0) + Duration::hours(1)), &renamed, day(0))
+    });
+
+    let refused = fixture.claim();
+    fixture
+        .store
+        .rollback_calendar_mutation(refused.id, "403 Forbidden")
+        .expect("roll back the move");
+    assert_eq!(fixture.starts(), [day(0), day(1), day(2), day(3)]);
+    assert_eq!(fixture.members()[0].event.summary, "Daily sync");
+
+    let also_refused = fixture.claim();
+    fixture
+        .store
+        .rollback_calendar_mutation(also_refused.id, "403 Forbidden")
+        .expect("roll back the rename");
+    assert_eq!(fixture.starts(), [day(0), day(1), day(2), day(3)]);
+    assert_eq!(fixture.members()[0].event.summary, "Standup");
+}
+
+#[test]
+fn a_refused_new_event_takes_its_later_edits_with_it() {
+    let fixture = Fixture::with_unsent_event();
+    fixture.skip(day(1));
+    let creation = fixture.claim();
+    fixture
+        .store
+        .rollback_calendar_mutation(creation.id, "403 Forbidden")
+        .expect("roll back the creation");
+    assert!(fixture.members().is_empty());
+    assert_eq!(fixture.pending(), 0);
+}
+
+#[test]
+fn deleting_an_unsent_event_needs_no_server() {
+    let fixture = Fixture::with_unsent_event();
+    let deleted = fixture.delete();
+    assert_eq!(deleted.mutation_id, None);
+    assert_eq!(fixture.pending(), 0);
+    assert!(fixture.members().is_empty());
+
+    fixture.undo(&deleted);
+    assert_eq!(fixture.starts(), [day(0), day(1), day(2), day(3)]);
+    assert_eq!(
+        fixture.pending(),
+        1,
+        "the restored event still has to be sent"
+    );
+}
+
+#[test]
+fn deleting_while_the_event_is_being_created_targets_the_created_resource() {
+    let fixture = Fixture::with_unsent_event();
+    let creation = fixture.claim();
+    fixture.delete();
+    fixture.accept(&creation, "\"v1\"");
+
+    let deletion = fixture.claim();
+    let CalendarOutboxOp::DeleteEvent {
+        remote_id_or_href,
+        expected_etag,
+        ..
+    } = &deletion.op
+    else {
+        panic!("a deletion is queued");
+    };
+    assert_eq!(remote_id_or_href, HREF);
+    assert_eq!(expected_etag.as_deref(), Some("\"v1\""));
+    assert!(fixture.starts().is_empty());
+}
+
+#[test]
+fn undoing_a_deletion_creates_the_event_again() {
+    for undo_before_the_server_answers in [true, false] {
+        let fixture = Fixture::with_synced_event();
+        fixture.skip(day(1));
+        fixture.accept(&fixture.claim(), "\"v2\"");
+
+        let deleted = fixture.delete();
+        assert!(fixture.starts().is_empty());
+        let deletion = fixture.claim();
+        if undo_before_the_server_answers {
+            fixture.undo(&deleted);
+            fixture.accept(&deletion, "");
+        } else {
+            fixture.accept(&deletion, "");
+            assert!(fixture.members().is_empty());
+            fixture.undo(&deleted);
+        }
+
+        assert_eq!(fixture.starts(), [day(0), day(2), day(3)]);
+        assert_eq!(
+            fixture.members()[0].event.remote_id_or_href,
+            "",
+            "the old resource is gone, so the event is uploaded as a new one"
+        );
+        assert_eq!(fixture.pending(), 1);
+        let deleted_sequence = deleted.change.prior[0].event.sequence;
+        assert_eq!(
+            fixture.members()[0].event.sequence,
+            deleted_sequence + 2,
+            "newer than the cancellation, which took the next number"
+        );
+    }
+}
+
+#[test]
+fn a_move_into_a_read_only_calendar_changes_nothing() {
+    let fixture = Fixture::with_synced_event();
+    let before = fixture.members();
+    let holidays = Calendar {
+        id: CalendarId::new_v7(),
+        account_id: fixture.key.account_id,
+        remote_id_or_href: "/calendars/me/holidays/".to_string(),
+        display_name: "Holidays".to_string(),
+        color_hex: 0x3b82f6,
+        timezone_iana: "UTC".to_string(),
+        is_primary: false,
+        is_writable: false,
+        is_visible: true,
+        sync_token_or_ctag: None,
+    };
+    let target = CalendarSeriesKey {
+        calendar_id: holidays.id,
+        ..fixture.key.clone()
+    };
+    fixture
+        .store
+        .apply_calendar_sync_batch(
+            fixture.key.account_id,
+            CalendarSyncBatch {
+                calendars: vec![holidays],
+                ..CalendarSyncBatch::default()
+            },
+        )
+        .expect("a calendar to look at");
+
+    let moved = fixture
+        .store
+        .move_calendar_series(fixture.key.clone(), target, window(), Ok);
+    assert!(matches!(moved, Err(StoreError::ReadOnlyCalendar)));
+    assert_eq!(fixture.members(), before);
+    assert_eq!(fixture.pending(), 0);
+}
+
+#[test]
+fn an_edit_of_a_missing_occurrence_changes_nothing() {
+    let fixture = Fixture::with_synced_event();
+    let before = fixture.members();
+    let result =
+        fixture
+            .store
+            .change_calendar_series(fixture.key.clone(), window(), |mut series| {
+                series.remove_occurrence(day(99), day(0))?;
+                Ok(series)
+            });
+    assert!(matches!(
+        result,
+        Err(StoreError::Series(SeriesError::OccurrenceNotFound))
+    ));
+    assert_eq!(fixture.members(), before);
+    assert_eq!(fixture.pending(), 0);
+}
+
+#[test]
+fn occurrences_come_into_range_as_time_passes() {
+    let fixture = Fixture::with_synced_event();
+    fixture.edit(|series| {
+        let mut endless = draft(day(0));
+        endless.rrule = Some("FREQ=WEEKLY".to_string());
+        series.edit_series(Some(day(0)), &endless, day(0))
+    });
+    let ids = NewEventIds {
+        event_id: EventId::new_v7(),
+        calendar_id: fixture.key.calendar_id,
+        account_id: fixture.key.account_id,
+    };
+    let mut conference = draft(day(350));
+    conference.rrule = None;
+    let conference = EventSeries::new_event(ids, &conference, day(0)).expect("draft");
+    fixture.sync(conference.into_members(), "\"v1\"", false);
+
+    let later = OccurrenceWindow {
+        start: day(300),
+        end: day(365),
+        ..window()
+    };
+    let count_in = |window: &OccurrenceWindow| {
+        fixture
+            .store
+            .list_calendar_occurrences(&CalendarRangeQuery {
+                window_start: window.start,
+                window_end: window.end,
+                visible_only: true,
+            })
+            .expect("occurrences")
+            .len()
+    };
+    let already_there = count_in(&window());
+    assert_eq!(count_in(&later), 0);
+    let sliding = OccurrenceWindow {
+        start: day(0),
+        ..later
+    };
+    for _ in 0..2 {
+        fixture.store.extend_occurrences(sliding).expect("extend");
+        assert_eq!(count_in(&later), 10 + 1, "weekly events and the conference");
+        assert_eq!(count_in(&window()), already_there);
+    }
+
+    fixture.delete();
+    let after_a_year = OccurrenceWindow {
+        end: day(700),
+        ..sliding
+    };
+    fixture
+        .store
+        .extend_occurrences(after_a_year)
+        .expect("extend");
+    assert_eq!(count_in(&after_a_year), 1, "a deleted series stays deleted");
+}

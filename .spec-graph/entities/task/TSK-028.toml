@@ -24,28 +24,28 @@ instructions = [
   "Add falsifiable unit and integration tests, run ./scripts/check.sh, save redacted evidence, and resolve TSK-028.",
 ]
 must_not = [
-  "Do not edit GPUI visual view layout files in crates/noon/** or crates/pim-ui/src/{account_setup.rs, account_settings.rs, google_sign_in.rs} beyond minimal compile-safe shims if required.",
+  "Do not edit GPUI visual view layout files in crates/noon/** or crates/pigeon-ui/src/{account_setup.rs, account_settings.rs, google_sign_in.rs} beyond minimal compile-safe shims if required.",
   "Never steal macOS focus or trigger interactive Keychain popups.",
 ]
 order = 5.0
 qa = [
-  {command = "cargo test -p pim-connector --test google_cal_oauth_tests --test coordinator_tests --test autodiscover_tests", evidence = ".spec-graph/evidence/TSK-028-connector-tests.txt", expected = "All Google CalDAV v2, SMTP 334 retry, Calendar-only coordinator, and DNS hardening tests pass"},
-  {command = "cargo test -p pim-ui --lib sync_problem && cargo test -p pim-ui --lib sqlite_backend && cargo test -p pim-ui --test google_sign_in", evidence = ".spec-graph/evidence/TSK-028-ui-backend-tests.txt", expected = "All truthful error diagnostic, service selection, upgrade/disconnect, and Google sign-in tests pass"},
+  {command = "cargo test -p pigeon-connector --test google_cal_oauth_tests --test coordinator_tests --test autodiscover_tests", evidence = ".spec-graph/evidence/TSK-028-connector-tests.txt", expected = "All Google CalDAV v2, SMTP 334 retry, Calendar-only coordinator, and DNS hardening tests pass"},
+  {command = "cargo test -p pigeon-ui --lib sync_problem && cargo test -p pigeon-ui --lib sqlite_backend && cargo test -p pigeon-ui --test google_sign_in", evidence = ".spec-graph/evidence/TSK-028-ui-backend-tests.txt", expected = "All truthful error diagnostic, service selection, upgrade/disconnect, and Google sign-in tests pass"},
   {command = "./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-028-check.txt", expected = "Full workspace gate passes with 0 spec-graph issues and 11/11 doctor checks"},
 ]
 references = [
-  "crates/pim-core/src/model.rs",
-  "crates/pim-connector/src/caldav/client.rs",
-  "crates/pim-connector/src/caldav/xml.rs",
-  "crates/pim-connector/src/google_cal_oauth.rs",
-  "crates/pim-connector/src/imap_smtp/smtp.rs",
-  "crates/pim-connector/src/imap_smtp/smtp_transport.rs",
-  "crates/pim-connector/src/verify.rs",
-  "crates/pim-connector/src/coordinator.rs",
-  "crates/pim-connector/src/autodiscover.rs",
-  "crates/pim-ui/src/bridge.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
-  "crates/pim-ui/src/sync_problem.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-connector/src/caldav/client.rs",
+  "crates/pigeon-connector/src/caldav/xml.rs",
+  "crates/pigeon-connector/src/google_cal_oauth.rs",
+  "crates/pigeon-connector/src/imap_smtp/smtp.rs",
+  "crates/pigeon-connector/src/imap_smtp/smtp_transport.rs",
+  "crates/pigeon-connector/src/verify.rs",
+  "crates/pigeon-connector/src/coordinator.rs",
+  "crates/pigeon-connector/src/autodiscover.rs",
+  "crates/pigeon-ui/src/bridge.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/sync_problem.rs",
 ]
 
 [[relations]]

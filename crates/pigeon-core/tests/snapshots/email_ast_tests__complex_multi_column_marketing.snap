@@ -1,0 +1,91 @@
+---
+source: crates/pigeon-core/tests/email_ast_tests.rs
+expression: ast
+---
+{
+  "calendar_banner": null,
+  "blocks": [
+    {
+      "kind": "heading",
+      "level": 1,
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Winter Collection",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "image",
+      "source": {
+        "kind": "blocked_remote",
+        "url": "https://shop.example.com/a.jpg"
+      },
+      "alt": null,
+      "width": 280,
+      "height": 200
+    },
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Item A",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "image",
+      "source": {
+        "kind": "blocked_remote",
+        "url": "https://shop.example.com/b.jpg"
+      },
+      "alt": null,
+      "width": 280,
+      "height": 200
+    },
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Item B",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    }
+  ],
+  "remote_image_urls": [
+    "https://shop.example.com/a.jpg",
+    "https://shop.example.com/b.jpg"
+  ],
+  "cid_references": [],
+  "stripped_tracker_count": 0,
+  "requires_webview_fallback": true,
+  "fallback_reasons": [
+    "multi_column_layout_table",
+    "deep_table_nesting",
+    "complex_table_spans",
+    "heavy_stylesheet"
+  ],
+  "novel_snippet": "Winter Collection Item A Item B",
+  "plain_search_text": "Winter Collection Item A Item B",
+  "sanitized_html": "\n        \n        <table>\n            <tbody><tr>\n                <td colspan=\"2\"><h1>Winter Collection</h1></td>\n            </tr>\n            <tr>\n                <td>\n                    <table><tbody><tr><td><img src=\"https://shop.example.com/a.jpg\" width=\"280\" height=\"200\"><p>Item A</p></td></tr></tbody></table>\n                </td>\n                <td>\n                    <table><tbody><tr><td>\n                        <table><tbody><tr><td><img src=\"https://shop.example.com/b.jpg\" width=\"280\" height=\"200\"><p>Item B</p></td></tr></tbody></table>\n                    </td></tr></tbody></table>\n                </td>\n            </tr>\n        </tbody></table>\n    "
+}

@@ -2,13 +2,13 @@ schema = 1
 id = "API-055"
 type = "interface"
 title = "Thread List Paging (list_threads_page) & Outbox Paused Indicator (outbox_pause)"
-description = "pim-ui::thread_list asks MailUiBackend::list_threads_page for the next ThreadPageCursor when the user nears the end and merges changed threads into the loaded pages; the workspace shows MailUiBackend::outbox_pause (OutboxPause: reason, retry_at) of every account next to the sync status and clears it when the pause ends."
+description = "pigeon-ui::thread_list asks MailUiBackend::list_threads_page for the next ThreadPageCursor when the user nears the end and merges changed threads into the loaded pages; the workspace shows MailUiBackend::outbox_pause (OutboxPause: reason, retry_at) of every account next to the sync status and clears it when the pause ends."
 status = "active"
 created_at = 2026-12-24T20:20:00+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/thread_list.rs", "crates/pim-ui/src/thread_list_selection.rs", "crates/pim-ui/src/workspace.rs", "crates/pim-ui/src/sidebar.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs", "crates/pim-ui/src/thread_pages.rs", "crates/pim-ui/src/outbox_status.rs"]
+paths = ["crates/pigeon-ui/src/thread_list.rs", "crates/pigeon-ui/src/thread_list_selection.rs", "crates/pigeon-ui/src/workspace.rs", "crates/pigeon-ui/src/sidebar.rs", "crates/pigeon-ui/src/bridge.rs", "crates/pigeon-ui/src/sqlite_backend.rs", "crates/pigeon-ui/src/thread_pages.rs", "crates/pigeon-ui/src/outbox_status.rs"]
 
 [[relations]]
 to = "XCT-001"

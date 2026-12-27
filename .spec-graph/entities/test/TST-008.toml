@@ -2,15 +2,15 @@ schema = 1
 id = "TST-008"
 type = "test"
 title = "proptest Sweep-Line Overlap Invariants & #[gpui::test] Calendar Drag / My Day / Pinned RSVP Suite"
-description = "Automated cargo test -p pim-ui covering proptest O(N log N) sweep-line non-overlap invariants and #[gpui::test] 15m/Option-5m drag create/move/resize outbox emission, My Day invite-selection conflict preview, and Reader RSVP card state transitions above AST and WebViewSlot."
+description = "Automated cargo test -p pigeon-ui covering proptest O(N log N) sweep-line non-overlap invariants and #[gpui::test] 15m/Option-5m drag create/move/resize outbox emission, My Day invite-selection conflict preview, and Reader RSVP card state transitions above AST and WebViewSlot."
 status = "active"
 created_at = 2026-12-21T03:13:47+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-command = "cargo test -p pim-ui"
-crate = "pim-ui"
-paths = ["crates/pim-ui/tests/calendar_interactions.rs", "crates/pim-ui/tests/calendar_keyboard.rs"]
+command = "cargo test -p pigeon-ui"
+crate = "pigeon-ui"
+paths = ["crates/pigeon-ui/tests/calendar_interactions.rs", "crates/pigeon-ui/tests/calendar_keyboard.rs"]
 
 [[relations]]
 to = "ACT-008"

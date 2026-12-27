@@ -8,10 +8,10 @@ created_at = 2026-12-25T23:10:00+09:00
 updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --lib windows && cargo test -p pim-ui --test viewer_windows"
+command = "cargo test -p pigeon-ui --lib windows && cargo test -p pigeon-ui --test viewer_windows"
 paths = [
-  "crates/pim-ui/src/windows.rs",
-  "crates/pim-ui/tests/viewer_windows.rs",
+  "crates/pigeon-ui/src/windows.rs",
+  "crates/pigeon-ui/tests/viewer_windows.rs",
 ]
 
 [[relations]]

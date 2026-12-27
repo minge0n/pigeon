@@ -2,14 +2,14 @@ schema = 1
 id = "TST-003"
 type = "test"
 title = "proptest TextBuffer Fuzzing, Active/Done Triage State & Optimistic Shadowing/Undo Suite"
-description = "Automated unit, proptest, and integration tests across pim-core/pim-ui verifying UTF-16/UTF-8 Hangul/emoji indexing, Active <-> Done transitions, zero Smart Inbox bucketing, rapid-toggle coalescing & delta shadowing, bulk triage, and Undo restoration."
+description = "Automated unit, proptest, and integration tests across pigeon-core/pigeon-ui verifying UTF-16/UTF-8 Hangul/emoji indexing, Active <-> Done transitions, zero Smart Inbox bucketing, rapid-toggle coalescing & delta shadowing, bulk triage, and Undo restoration."
 status = "active"
 created_at = 2026-12-21T03:13:47+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-command = "cargo test -p pim-core -p pim-ui"
-paths = ["crates/pim-core/tests/text_buffer_tests.rs", "crates/pim-core/tests/model_tests.rs", "crates/pim-ui/tests/mail_triage.rs"]
+command = "cargo test -p pigeon-core -p pigeon-ui"
+paths = ["crates/pigeon-core/tests/text_buffer_tests.rs", "crates/pigeon-core/tests/model_tests.rs", "crates/pigeon-ui/tests/mail_triage.rs"]
 
 [[relations]]
 to = "ACT-003"

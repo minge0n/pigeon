@@ -2,14 +2,14 @@ schema = 1
 id = "TST-052"
 type = "test"
 title = "InboxFilterMode::All Store Query & Pagination Suite"
-description = "cargo test -p pim-store --test mail_and_cal_queries && cargo test -p pim-core --test model_tests: verifies InboxFilterMode::All SQL query includes Active, Done/Archived, Snoozed, Sent, and custom-folder threads, excludes Trash-only, Spam-only, and Draft-only threads, orders by is_pinned DESC, last_message_at_ms DESC, id DESC with account scoping and cursor pagination, and cycles all four InboxFilterMode variants."
+description = "cargo test -p pigeon-store --test mail_and_cal_queries && cargo test -p pigeon-core --test model_tests: verifies InboxFilterMode::All SQL query includes Active, Done/Archived, Snoozed, Sent, and custom-folder threads, excludes Trash-only, Spam-only, and Draft-only threads, orders by is_pinned DESC, last_message_at_ms DESC, id DESC with account scoping and cursor pagination, and cycles all four InboxFilterMode variants."
 status = "active"
 created_at = 2026-12-24T23:10:00+09:00
 updated_at = 2026-12-24T23:10:00+09:00
 
 [metadata]
-command = "cargo test -p pim-store --test mail_and_cal_queries && cargo test -p pim-core --test model_tests"
-paths = ["crates/pim-store/tests/mail_and_cal_queries.rs", "crates/pim-core/tests/model_tests.rs", "crates/pim-store/src/mail_queries.rs", "crates/pim-core/src/model.rs"]
+command = "cargo test -p pigeon-store --test mail_and_cal_queries && cargo test -p pigeon-core --test model_tests"
+paths = ["crates/pigeon-store/tests/mail_and_cal_queries.rs", "crates/pigeon-core/tests/model_tests.rs", "crates/pigeon-store/src/mail_queries.rs", "crates/pigeon-core/src/model.rs"]
 
 [[relations]]
 to = "ACT-052"

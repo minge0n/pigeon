@@ -2,14 +2,14 @@ schema = 1
 id = "TST-011"
 type = "test"
 title = "wiremock CalDavConnector (libdav 0.12), Lossless .ics & Loopback SMTP Dual-Path iTIP/iMIP Suite"
-description = "Automated cargo test -p pim-core -p pim-store -p pim-connector (wiremock CalDAV + loopback SMTP) verifying sync-collection, CTag/ETag fallback, unknown X-*/VALARM round-trip preservation, RFC 5546 (SEQUENCE, DTSTAMP) ordering, auto-schedule SMTP reply suppression, and strict attendee-stripped RFC 5546/6047 METHOD:REPLY."
+description = "Automated cargo test -p pigeon-core -p pigeon-store -p pigeon-connector (wiremock CalDAV + loopback SMTP) verifying sync-collection, CTag/ETag fallback, unknown X-*/VALARM round-trip preservation, RFC 5546 (SEQUENCE, DTSTAMP) ordering, auto-schedule SMTP reply suppression, and strict attendee-stripped RFC 5546/6047 METHOD:REPLY."
 status = "active"
 created_at = 2026-12-21T03:13:47+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-command = "cargo test -p pim-core -p pim-store -p pim-connector"
-paths = ["crates/pim-core/tests/itip_tests.rs", "crates/pim-store/tests/cal_rsvp_tests.rs", "crates/pim-connector/tests/caldav_imip_tests.rs"]
+command = "cargo test -p pigeon-core -p pigeon-store -p pigeon-connector"
+paths = ["crates/pigeon-core/tests/itip_tests.rs", "crates/pigeon-store/tests/cal_rsvp_tests.rs", "crates/pigeon-connector/tests/caldav_imip_tests.rs"]
 
 [[relations]]
 to = "ACT-011"

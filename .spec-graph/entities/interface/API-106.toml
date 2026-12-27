@@ -2,14 +2,14 @@ schema = 1
 id = "API-106"
 type = "interface"
 title = "encoding_rs Legacy Charset MIME Parser"
-description = "crates/pim-core/src/mime.rs charset-aware RFC 2047 header, MIME body part, attachment filename, and HTML <meta> charset decoding powered by encoding_rs."
+description = "crates/pigeon-core/src/mime.rs charset-aware RFC 2047 header, MIME body part, attachment filename, and HTML <meta> charset decoding powered by encoding_rs."
 status = "active"
 created_at = 2026-12-25T21:30:00+09:00
 updated_at = 2026-12-25T21:30:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-core/src/mime.rs",
+  "crates/pigeon-core/src/mime.rs",
 ]
 
 [[relations]]

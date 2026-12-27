@@ -2,13 +2,13 @@ schema = 1
 id = "API-073"
 type = "interface"
 title = "Hardened CI/Release Workflows, Prebuilt-Binary Packaging Seam & CI Supply-Chain Hygiene Guard"
-description = "Zero-secret .github/workflows/ci.yml; protected-environment, step-compartmentalized .github/workflows/release.yml; PIGEON_PREBUILT_BIN support in scripts/package-macos-app.sh for post-Cargo signing/packaging; and automated CI supply-chain and secret-isolation assertions in crates/pim-updater/tests/public_repo_hygiene.rs and crates/pim-updater/tests/release_signer.rs."
+description = "Zero-secret .github/workflows/ci.yml; protected-environment, step-compartmentalized .github/workflows/release.yml; PIGEON_PREBUILT_BIN support in scripts/package-macos-app.sh for post-Cargo signing/packaging; and automated CI supply-chain and secret-isolation assertions in crates/pigeon-updater/tests/public_repo_hygiene.rs and crates/pigeon-updater/tests/release_signer.rs."
 status = "active"
 created_at = 2026-12-24T23:55:00+09:00
 updated_at = 2026-12-24T23:55:00+09:00
 
 [metadata]
-paths = [".github/workflows/ci.yml", ".github/workflows/release.yml", "scripts/package-macos-app.sh", "crates/pim-updater/tests/public_repo_hygiene.rs", "crates/pim-updater/tests/release_signer.rs", "README.md"]
+paths = [".github/workflows/ci.yml", ".github/workflows/release.yml", "scripts/package-macos-app.sh", "crates/pigeon-updater/tests/public_repo_hygiene.rs", "crates/pigeon-updater/tests/release_signer.rs", "README.md"]
 
 [[relations]]
 to = "REQ-073"

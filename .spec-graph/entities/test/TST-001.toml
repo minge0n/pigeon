@@ -1,16 +1,16 @@
 schema = 1
 id = "TST-001"
 type = "test"
-title = "pim-store WAL Concurrency Stress, contentless_delete=1 FTS5 Cascade, 50k Benchmark, Shadowing Outbox & Keychain Suite"
-description = "Automated cargo test -p pim-store (tempfile) covering concurrent StoreReadPool + StoreWriter stress (0 SQLITE_BUSY), FTS5 ON DELETE CASCADE cleanup, dual partial unique calendar_events indexes, <0.5ms Unified & Per-Account Active/Done/Inline queries on 50k synthetic threads, FK cascade delete latency, mutation_seq outbox delta shadowing, UndoSnapshot rollback, zstd .eml.zst blobs, and keyring-core 1.1 + apple-native-keyring-store keychain round-trip."
+title = "pigeon-store WAL Concurrency Stress, contentless_delete=1 FTS5 Cascade, 50k Benchmark, Shadowing Outbox & Keychain Suite"
+description = "Automated cargo test -p pigeon-store (tempfile) covering concurrent StoreReadPool + StoreWriter stress (0 SQLITE_BUSY), FTS5 ON DELETE CASCADE cleanup, dual partial unique calendar_events indexes, <0.5ms Unified & Per-Account Active/Done/Inline queries on 50k synthetic threads, FK cascade delete latency, mutation_seq outbox delta shadowing, UndoSnapshot rollback, zstd .eml.zst blobs, and keyring-core 1.1 + apple-native-keyring-store keychain round-trip."
 status = "active"
 created_at = 2026-12-21T03:13:47+09:00
 updated_at = 2026-12-24T17:15:40+09:00
 
 [metadata]
-command = "cargo test -p pim-store"
-crate = "pim-store"
-paths = ["crates/pim-store/tests/concurrency_and_benchmarks.rs", "crates/pim-store/tests/schema_and_plans.rs", "crates/pim-store/tests/outbox_and_shadowing.rs", "crates/pim-store/tests/blobs_and_keychain.rs", "crates/pim-store/tests/mail_and_cal_queries.rs"]
+command = "cargo test -p pigeon-store"
+crate = "pigeon-store"
+paths = ["crates/pigeon-store/tests/concurrency_and_benchmarks.rs", "crates/pigeon-store/tests/schema_and_plans.rs", "crates/pigeon-store/tests/outbox_and_shadowing.rs", "crates/pigeon-store/tests/blobs_and_keychain.rs", "crates/pigeon-store/tests/mail_and_cal_queries.rs"]
 
 [[relations]]
 to = "ACT-001"

@@ -1,0 +1,18 @@
+---
+source: crates/pigeon-core/tests/markdown_mime_tests.rs
+expression: compiled.text_plain
+---
+# 주간 아키텍처 요약
+
+안녕하세요! **120 Hz GPUI** 컴포저 *테스트*입니다.
+
+- 항목 1: `TextBuffer` UTF-16 안전성
+- 항목 2: [Spec 문서](https://docs.acme.dev/gpui-mail)
+
+> 인용문 테스트
+
+```rust
+fn hello() -> &'static str {
+    "안녕"
+}
+```

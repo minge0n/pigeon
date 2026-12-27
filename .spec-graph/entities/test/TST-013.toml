@@ -1,15 +1,15 @@
 schema = 1
 id = "TST-013"
 type = "test"
-title = "pim-updater Update Flow, Release Signer & pim-ui Updater Controller Suite"
-description = "Automated cargo test -p pim-updater -p pim-ui covering manifest signature verification, size-cap and hash streaming, codesign and identifier checks, staged swap with rollback, the pigeon-release-signer keygen/sign round trip, and UpdaterController status transitions."
+title = "pigeon-updater Update Flow, Release Signer & pigeon-ui Updater Controller Suite"
+description = "Automated cargo test -p pigeon-updater -p pigeon-ui covering manifest signature verification, size-cap and hash streaming, codesign and identifier checks, staged swap with rollback, the pigeon-release-signer keygen/sign round trip, and UpdaterController status transitions."
 status = "active"
 created_at = 2026-12-24T17:15:42+09:00
 updated_at = 2026-12-24T17:15:42+09:00
 
 [metadata]
-command = "cargo test -p pim-updater && cargo test -p pim-ui --test updater_ui"
-paths = ["crates/pim-updater/tests/update_flow.rs", "crates/pim-updater/tests/release_signer.rs", "crates/pim-updater/tests/support/mod.rs", "crates/pim-ui/tests/updater_ui.rs"]
+command = "cargo test -p pigeon-updater && cargo test -p pigeon-ui --test updater_ui"
+paths = ["crates/pigeon-updater/tests/update_flow.rs", "crates/pigeon-updater/tests/release_signer.rs", "crates/pigeon-updater/tests/support/mod.rs", "crates/pigeon-ui/tests/updater_ui.rs"]
 
 [[relations]]
 to = "ACT-013"

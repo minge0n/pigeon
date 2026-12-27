@@ -8,9 +8,9 @@ created_at = 2026-12-25T02:45:00+09:00
 updated_at = 2026-12-25T02:45:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test app_windows && cargo test -p noon --test house_rules_lint && cargo test -p pim-ui --test noon_house_rules_gate"
+command = "cargo test -p pigeon-ui --test app_windows && cargo test -p noon --test house_rules_lint && cargo test -p pigeon-ui --test noon_house_rules_gate"
 paths = [
-  "crates/pim-ui/tests/app_windows.rs",
+  "crates/pigeon-ui/tests/app_windows.rs",
 ]
 
 [[relations]]

@@ -2,12 +2,12 @@
 resolver = "2"
 members = [
     "crates/noon",
-    "crates/pim-core",
-    "crates/pim-store",
-    "crates/pim-connector",
-    "crates/pim-updater",
-    "crates/pim-ui",
-    "crates/gpui-mail",
+    "crates/pigeon-core",
+    "crates/pigeon-store",
+    "crates/pigeon-connector",
+    "crates/pigeon-updater",
+    "crates/pigeon-ui",
+    "crates/pigeon",
 ]
 
 [workspace.package]
@@ -40,11 +40,11 @@ unused_workspace_dependencies = "allow"
 [workspace.dependencies]
 # Workspace crates
 noon = { path = "crates/noon" }
-pim-core = { path = "crates/pim-core" }
-pim-store = { path = "crates/pim-store" }
-pim-connector = { path = "crates/pim-connector" }
-pim-updater = { path = "crates/pim-updater" }
-pim-ui = { path = "crates/pim-ui" }
+pigeon-core = { path = "crates/pigeon-core" }
+pigeon-store = { path = "crates/pigeon-store" }
+pigeon-connector = { path = "crates/pigeon-connector" }
+pigeon-updater = { path = "crates/pigeon-updater" }
+pigeon-ui = { path = "crates/pigeon-ui" }
 
 # GPUI Core & macOS Platform
 gpui = "=0.3.0"

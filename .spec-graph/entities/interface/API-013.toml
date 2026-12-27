@@ -2,13 +2,13 @@ schema = 1
 id = "API-013"
 type = "interface"
 title = "macOS Quick Look Bridge, Native Notifications, Dock Badge & Sleep/Wake Observer"
-description = "Modules gpui-mail::{quicklook, notifications, macos_events} + pim-ui::notifications: Spacebar / Cmd+Y QLPreviewPanel (objc2-quick-look-ui) over NFC-normalized staged attachments, NSBundle-guarded UNUserNotificationCenter delivery (objc2-user-notifications) and the Dock badge gated by mute, Active state and preferences, meeting reminders, the NSWorkspace sleep/wake observer (SystemPowerEvent), the About panel, and reduced-motion detection. No GPUI fork or [patch.crates-io] exists (DEC-001)."
+description = "Modules pigeon::{quicklook, notifications, macos_events} + pigeon-ui::notifications: Spacebar / Cmd+Y QLPreviewPanel (objc2-quick-look-ui) over NFC-normalized staged attachments, NSBundle-guarded UNUserNotificationCenter delivery (objc2-user-notifications) and the Dock badge gated by mute, Active state and preferences, meeting reminders, the NSWorkspace sleep/wake observer (SystemPowerEvent), the About panel, and reduced-motion detection. No GPUI fork or [patch.crates-io] exists (DEC-001)."
 status = "active"
 created_at = 2026-12-21T03:13:46+09:00
 updated_at = 2026-12-24T17:15:41+09:00
 
 [metadata]
-paths = ["crates/gpui-mail/src/quicklook.rs", "crates/gpui-mail/src/notifications.rs", "crates/gpui-mail/src/macos_events.rs", "crates/pim-ui/src/notifications.rs"]
+paths = ["crates/pigeon/src/quicklook.rs", "crates/pigeon/src/notifications.rs", "crates/pigeon/src/macos_events.rs", "crates/pigeon-ui/src/notifications.rs"]
 
 [[relations]]
 to = "DEC-001"

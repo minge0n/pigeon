@@ -1,15 +1,15 @@
 schema = 1
 id = "API-021"
 type = "interface"
-title = "pim-ui::updater_ui: Update Controller, Status & Settings Surface"
-description = "Module pim-ui::updater_ui: UpdaterController drives pim-updater (API-017) off the main thread, exposes UpdateStatus (Idle, Checking, UpToDate, NeedsNewerMacOs, Available, Downloading with progress, Ready, Installing, and failure states), runs automatic and manual checks, persists the auto-check setting and last check time, and renders the update row in Settings with the install-and-relaunch step."
+title = "pigeon-ui::updater_ui: Update Controller, Status & Settings Surface"
+description = "Module pigeon-ui::updater_ui: UpdaterController drives pigeon-updater (API-017) off the main thread, exposes UpdateStatus (Idle, Checking, UpToDate, NeedsNewerMacOs, Available, Downloading with progress, Ready, Installing, and failure states), runs automatic and manual checks, persists the auto-check setting and last check time, and renders the update row in Settings with the install-and-relaunch step."
 status = "active"
 created_at = 2026-12-24T17:15:42+09:00
 updated_at = 2026-12-24T17:15:42+09:00
 
 [metadata]
-crate = "pim-ui"
-paths = ["crates/pim-ui/src/updater_ui.rs"]
+crate = "pigeon-ui"
+paths = ["crates/pigeon-ui/src/updater_ui.rs"]
 
 [[relations]]
 to = "API-017"

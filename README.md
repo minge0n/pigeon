@@ -41,17 +41,17 @@ Pigeon is a Cargo workspace of seven crates. It uses the published `gpui` 0.3.0 
 
 | Crate | What it does |
 |---|---|
-| [`gpui-mail`](crates/gpui-mail) | The `pigeon` program: startup, menus, windows, Quick Look, notifications, sleep and wake |
-| [`pim-ui`](crates/pim-ui) | Mail, calendar, composer, onboarding and settings views, and the sandboxed web view |
+| [`pigeon`](crates/pigeon) | The `pigeon` program: startup, menus, windows, Quick Look, notifications, sleep and wake |
+| [`pigeon-ui`](crates/pigeon-ui) | Mail, calendar, composer, onboarding and settings views, and the sandboxed web view |
 | [`noon`](crates/noon) | The design system: tokens, icons, components, and a linter for its rules. A Rust port of [Noon](https://github.com/luvxxxu/noon) |
-| [`pim-core`](crates/pim-core) | Domain models, MIME and HTML cleaning, threading, iCalendar, repeating events, invitations |
-| [`pim-store`](crates/pim-store) | The SQLite database, full-text search, outbox, message files, and Keychain access |
-| [`pim-connector`](crates/pim-connector) | IMAP, SMTP and CalDAV sync, account checks, and the remote image proxy |
-| [`pim-updater`](crates/pim-updater) | Signed self-updates, and the `pigeon-release-signer` command |
+| [`pigeon-core`](crates/pigeon-core) | Domain models, MIME and HTML cleaning, threading, iCalendar, repeating events, invitations |
+| [`pigeon-store`](crates/pigeon-store) | The SQLite database, full-text search, outbox, message files, and Keychain access |
+| [`pigeon-connector`](crates/pigeon-connector) | IMAP, SMTP and CalDAV sync, account checks, and the remote image proxy |
+| [`pigeon-updater`](crates/pigeon-updater) | Signed self-updates, and the `pigeon-release-signer` command |
 
 The interface reads only the local database. Each account has a background task that syncs with its servers. An action such as Mark Done changes the local database at once and waits in an outbox until the server has it.
 
-Five crates forbid `unsafe` code. `pim-ui` and `gpui-mail` allow it only in macOS bindings, where each block states why it is safe.
+Five crates forbid `unsafe` code. `pigeon-ui` and `pigeon` allow it only in macOS bindings, where each block states why it is safe.
 
 [`docs/02-connector-and-architecture.md`](docs/02-connector-and-architecture.md) has the details.
 
@@ -135,7 +135,7 @@ When you choose Stable in an alpha build, the button **Switch to Stable `<versio
 
 ### Publish a release
 
-The public key is `DEFAULT_UPDATER_PUBLIC_KEY` in [`updater.rs`](crates/pim-updater/src/updater.rs). Its private key is never in this repository. The release machine keeps it in `~/.config/pigeon/updater-signing.key`, and GitHub Actions reads it from the secret `PIGEON_UPDATER_SIGNING_KEY`.
+The public key is `DEFAULT_UPDATER_PUBLIC_KEY` in [`updater.rs`](crates/pigeon-updater/src/updater.rs). Its private key is never in this repository. The release machine keeps it in `~/.config/pigeon/updater-signing.key`, and GitHub Actions reads it from the secret `PIGEON_UPDATER_SIGNING_KEY`.
 
 > **Keep a backup of the private key.** Without it, installed copies cannot accept another update. Never make a new key after the first release.
 
@@ -153,7 +153,7 @@ To build the same files on your own Mac, run `./scripts/package-update-release.s
 Make your own key, and give the packaging scripts your own values:
 
 ```bash
-cargo run -p pim-updater --bin pigeon-release-signer -- keygen --out ~/my-updater.key
+cargo run -p pigeon-updater --bin pigeon-release-signer -- keygen --out ~/my-updater.key
 export PIGEON_UPDATER_SIGNING_KEY_FILE=~/my-updater.key
 export PIGEON_UPDATER_PUBKEY="<the public key that keygen printed>"
 export PIGEON_UPDATE_FEED_URL="https://example.com/latest.json"
@@ -162,7 +162,7 @@ export PIGEON_RELEASE_DOWNLOAD_URL="https://example.com/downloads"
 ./scripts/package-update-release.sh
 ```
 
-`PIGEON_BUNDLE_ID` changes the bundle identifier, the data folder and the Keychain service of one build. The updater accepts only the identifiers in `TRUSTED_BUNDLE_IDS` in [`app_identity.rs`](crates/pim-core/src/app_identity.rs), so add yours there. `PIGEON_TRUSTED_TEAM_IDS` limits later updates to the Apple teams that you list.
+`PIGEON_BUNDLE_ID` changes the bundle identifier, the data folder and the Keychain service of one build. The updater accepts only the identifiers in `TRUSTED_BUNDLE_IDS` in [`app_identity.rs`](crates/pigeon-core/src/app_identity.rs), so add yours there. `PIGEON_TRUSTED_TEAM_IDS` limits later updates to the Apple teams that you list.
 
 ### Data from an earlier build
 

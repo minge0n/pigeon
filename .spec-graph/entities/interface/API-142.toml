@@ -9,14 +9,14 @@ updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/privacy_settings.rs",
-  "crates/pim-ui/src/link_tracking.rs",
-  "crates/pim-ui/src/reader_images.rs",
-  "crates/pim-ui/src/reader_menus.rs",
-  "crates/pim-ui/src/webview.rs",
-  "crates/pim-ui/src/bridge.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
-  "crates/pim-store/src/mail_queries.rs",
+  "crates/pigeon-ui/src/privacy_settings.rs",
+  "crates/pigeon-ui/src/link_tracking.rs",
+  "crates/pigeon-ui/src/reader_images.rs",
+  "crates/pigeon-ui/src/reader_menus.rs",
+  "crates/pigeon-ui/src/webview.rs",
+  "crates/pigeon-ui/src/bridge.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-store/src/mail_queries.rs",
 ]
 
 [[relations]]

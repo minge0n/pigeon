@@ -1,14 +1,14 @@
 schema = 1
 id = "API-043"
 type = "interface"
-title = "WebView Color-Scheme Isolation for Original HTML (pim-ui::webview)"
-description = "pim-ui::webview decides per message whether the document styles its own colors and injects either an isolated light color scheme or the dark theme stylesheet, inside the existing sandbox (same CSP, no script execution)."
+title = "WebView Color-Scheme Isolation for Original HTML (pigeon-ui::webview)"
+description = "pigeon-ui::webview decides per message whether the document styles its own colors and injects either an isolated light color scheme or the dark theme stylesheet, inside the existing sandbox (same CSP, no script execution)."
 status = "active"
 created_at = 2026-12-24T17:15:47+09:00
 updated_at = 2026-12-24T22:45:00+09:00
 
 [metadata]
-paths = ["crates/pim-ui/src/webview.rs", "crates/pim-core/src/email_ast/original.rs", "crates/pim-ui/src/reader_original.rs", "crates/pim-core/src/email_ast/mod.rs", "crates/pim-core/src/email_ast/sanitize.rs"]
+paths = ["crates/pigeon-ui/src/webview.rs", "crates/pigeon-core/src/email_ast/original.rs", "crates/pigeon-ui/src/reader_original.rs", "crates/pigeon-core/src/email_ast/mod.rs", "crates/pigeon-core/src/email_ast/sanitize.rs"]
 
 [[relations]]
 to = "DEC-003"

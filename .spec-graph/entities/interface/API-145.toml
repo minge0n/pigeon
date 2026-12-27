@@ -9,14 +9,14 @@ updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-ui/src/composer_window.rs",
-  "crates/pim-ui/src/composer.rs",
-  "crates/pim-ui/src/composer_view.rs",
-  "crates/pim-ui/src/multiline_input.rs",
-  "crates/pim-ui/src/external_urls.rs",
-  "crates/pim-ui/src/windows.rs",
-  "crates/pim-ui/src/workspace.rs",
-  "crates/pim-ui/src/actions.rs",
+  "crates/pigeon-ui/src/composer_window.rs",
+  "crates/pigeon-ui/src/composer.rs",
+  "crates/pigeon-ui/src/composer_view.rs",
+  "crates/pigeon-ui/src/multiline_input.rs",
+  "crates/pigeon-ui/src/external_urls.rs",
+  "crates/pigeon-ui/src/windows.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+  "crates/pigeon-ui/src/actions.rs",
 ]
 
 [[relations]]

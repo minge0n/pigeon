@@ -2,15 +2,15 @@ schema = 1
 id = "TST-106"
 type = "test"
 title = "Tests for EUC-KR, CP949, ks_c_5601-1987 & Legacy Charset MIME Decoding"
-description = "Tests in crates/pim-core/tests/mime_charset_tests.rs covering EUC-KR, CP949, ks_c_5601-1987, and legacy charset decoding across headers, bodies, HTML <meta> tags, and attachment filenames."
+description = "Tests in crates/pigeon-core/tests/mime_charset_tests.rs covering EUC-KR, CP949, ks_c_5601-1987, and legacy charset decoding across headers, bodies, HTML <meta> tags, and attachment filenames."
 status = "active"
 created_at = 2026-12-25T21:30:00+09:00
 updated_at = 2026-12-25T21:30:00+09:00
 
 [metadata]
-command = "cargo test -p pim-core --test mime_charset_tests"
+command = "cargo test -p pigeon-core --test mime_charset_tests"
 paths = [
-  "crates/pim-core/tests/mime_charset_tests.rs",
+  "crates/pigeon-core/tests/mime_charset_tests.rs",
 ]
 
 [[relations]]

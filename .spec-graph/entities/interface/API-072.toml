@@ -2,13 +2,13 @@ schema = 1
 id = "API-072"
 type = "interface"
 title = "Unified Google Loopback OAuth, Dynamic XOAUTH2 IMAP/SMTP, Shared Startup Reconstruction & Secret Leak Guard"
-description = "GoogleOAuthScopes, start_loopback_flow_with_scopes, fetch_google_userinfo, resolve_google_oauth_client in crates/pim-connector/src/google_cal_oauth.rs; ImapAuth::DynamicXOAuth2 in crates/pim-connector/src/imap_smtp/{config.rs, client.rs, smtp_transport.rs, smtp.rs}; verify_google_oauth_account in crates/pim-connector/src/verify.rs; CalDavOAuthCredentials::mail_xoauth2 in crates/pim-store/src/keychain.rs; MailUiBackend/SqliteMailUiBackend unified Google OAuth seam in crates/pim-ui/src/{bridge.rs, sqlite_backend.rs}; secrets-only packaging/CI in scripts/package-macos-app.sh and .github/workflows/release.yml; and Google OAuth client ID/secret leak-scan guard in crates/pim-updater/tests/public_repo_hygiene.rs."
+description = "GoogleOAuthScopes, start_loopback_flow_with_scopes, fetch_google_userinfo, resolve_google_oauth_client in crates/pigeon-connector/src/google_cal_oauth.rs; ImapAuth::DynamicXOAuth2 in crates/pigeon-connector/src/imap_smtp/{config.rs, client.rs, smtp_transport.rs, smtp.rs}; verify_google_oauth_account in crates/pigeon-connector/src/verify.rs; CalDavOAuthCredentials::mail_xoauth2 in crates/pigeon-store/src/keychain.rs; MailUiBackend/SqliteMailUiBackend unified Google OAuth seam in crates/pigeon-ui/src/{bridge.rs, sqlite_backend.rs}; secrets-only packaging/CI in scripts/package-macos-app.sh and .github/workflows/release.yml; and Google OAuth client ID/secret leak-scan guard in crates/pigeon-updater/tests/public_repo_hygiene.rs."
 status = "active"
 created_at = 2026-12-24T23:41:00+09:00
 updated_at = 2026-12-24T23:41:00+09:00
 
 [metadata]
-paths = ["crates/pim-connector/src/google_cal_oauth.rs", "crates/pim-connector/src/imap_smtp/config.rs", "crates/pim-connector/src/imap_smtp/client.rs", "crates/pim-connector/src/imap_smtp/smtp_transport.rs", "crates/pim-connector/src/imap_smtp/smtp.rs", "crates/pim-connector/src/verify.rs", "crates/pim-store/src/keychain.rs", "crates/pim-ui/src/bridge.rs", "crates/pim-ui/src/sqlite_backend.rs", "scripts/package-macos-app.sh", ".github/workflows/release.yml", "crates/pim-updater/tests/public_repo_hygiene.rs"]
+paths = ["crates/pigeon-connector/src/google_cal_oauth.rs", "crates/pigeon-connector/src/imap_smtp/config.rs", "crates/pigeon-connector/src/imap_smtp/client.rs", "crates/pigeon-connector/src/imap_smtp/smtp_transport.rs", "crates/pigeon-connector/src/imap_smtp/smtp.rs", "crates/pigeon-connector/src/verify.rs", "crates/pigeon-store/src/keychain.rs", "crates/pigeon-ui/src/bridge.rs", "crates/pigeon-ui/src/sqlite_backend.rs", "scripts/package-macos-app.sh", ".github/workflows/release.yml", "crates/pigeon-updater/tests/public_repo_hygiene.rs"]
 
 [[relations]]
 to = "REQ-072"

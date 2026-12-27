@@ -2,15 +2,15 @@ schema = 1
 id = "API-110"
 type = "interface"
 title = "Microsoft Entra ID OAuth Module & Build/CI Client ID Passthrough"
-description = "crates/pim-connector/src/microsoft_graph/oauth.rs (MicrosoftOAuthScopes, MicrosoftOAuthClientConfig, MicrosoftOAuthTokens, MicrosoftOAuthCredentials, MicrosoftUserInfo, MicrosoftPendingLoopbackFlow, MicrosoftOAuthTokenSource, resolve_microsoft_oauth_client, start_microsoft_loopback_flow, fetch_microsoft_userinfo), Keychain key in pim-store, and PIGEON_MICROSOFT_CLIENT_ID passthrough in packaging/release/docs."
+description = "crates/pigeon-connector/src/microsoft_graph/oauth.rs (MicrosoftOAuthScopes, MicrosoftOAuthClientConfig, MicrosoftOAuthTokens, MicrosoftOAuthCredentials, MicrosoftUserInfo, MicrosoftPendingLoopbackFlow, MicrosoftOAuthTokenSource, resolve_microsoft_oauth_client, start_microsoft_loopback_flow, fetch_microsoft_userinfo), Keychain key in pigeon-store, and PIGEON_MICROSOFT_CLIENT_ID passthrough in packaging/release/docs."
 status = "active"
 created_at = 2026-12-25T02:45:00+09:00
 updated_at = 2026-12-25T02:45:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-connector/src/microsoft_graph/oauth.rs",
-  "crates/pim-store/src/keychain.rs",
+  "crates/pigeon-connector/src/microsoft_graph/oauth.rs",
+  "crates/pigeon-store/src/keychain.rs",
   "scripts/package-macos-app.sh",
   ".github/workflows/release.yml",
   ".env.example",

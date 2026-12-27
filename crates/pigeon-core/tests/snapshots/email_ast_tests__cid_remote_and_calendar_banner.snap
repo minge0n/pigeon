@@ -1,0 +1,82 @@
+---
+source: crates/pigeon-core/tests/email_ast_tests.rs
+expression: ast
+---
+{
+  "calendar_banner": {
+    "ical_uid": "uid-42@acme.io",
+    "summary": "Architecture Review",
+    "start_utc": "2026-12-24T05:00:00Z",
+    "end_utc": "2026-12-24T05:45:00Z",
+    "location": "Zoom",
+    "conference_url": "https://zoom.us/j/123456",
+    "organizer": {
+      "name": "Priya",
+      "email": "priya@acme.io"
+    },
+    "method": "request",
+    "self_rsvp": "needs_action"
+  },
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "kind": "text",
+          "text": "Here is the architecture diagram:",
+          "style": {
+            "bold": false,
+            "italic": false,
+            "underline": false,
+            "strikethrough": false
+          }
+        }
+      ]
+    },
+    {
+      "kind": "image",
+      "source": {
+        "kind": "cid",
+        "content_id": "chart@acme.io",
+        "available": true
+      },
+      "alt": "Architecture diagram",
+      "width": 600,
+      "height": 320
+    },
+    {
+      "kind": "image",
+      "source": {
+        "kind": "cid",
+        "content_id": "missing@acme.io",
+        "available": false
+      },
+      "alt": "Missing inline",
+      "width": null,
+      "height": null
+    },
+    {
+      "kind": "image",
+      "source": {
+        "kind": "blocked_remote",
+        "url": "https://images.example.com/banner.jpg"
+      },
+      "alt": "Hero photo",
+      "width": 800,
+      "height": 400
+    }
+  ],
+  "remote_image_urls": [
+    "https://images.example.com/banner.jpg"
+  ],
+  "cid_references": [
+    "chart@acme.io",
+    "missing@acme.io"
+  ],
+  "stripped_tracker_count": 0,
+  "requires_webview_fallback": false,
+  "fallback_reasons": [],
+  "novel_snippet": "Here is the architecture diagram: Architecture diagram Missing inline Hero photo",
+  "plain_search_text": "Here is the architecture diagram: Architecture diagram Missing inline Hero photo",
+  "sanitized_html": "\n        <p>Here is the architecture diagram:</p>\n        <img src=\"cid:chart@acme.io\" alt=\"Architecture diagram\" width=\"600\" height=\"320\">\n        <img src=\"cid:missing@acme.io\" alt=\"Missing inline\">\n        <img src=\"https://images.example.com/banner.jpg\" alt=\"Hero photo\" width=\"800\" height=\"400\">\n    "
+}

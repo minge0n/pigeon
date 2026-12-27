@@ -2,7 +2,7 @@ schema = 1
 id = "API-079"
 type = "interface"
 title = "GPUI Calendar, Reader HTML, Signature Templates & Identity UI"
-description = "Noon calendar tokens, EventSurface and ToggleChip in crates/noon, and the pim-ui views on top of them: calendar_lanes (interval packing), calendar_month, calendar_week and calendar_event_row (surfaces), calendar_day_list (the popover behind \"+N more\"), mini_calendar, work_schedule_settings, select (keyboard-reachable drop-down), signature_settings and signatures (template manager), account_identity (the name fields), the Composer signature switcher, reader_table (detail lists and data tables) and reader_body for native message bodies, and the message canvas of the Original HTML view."
+description = "Noon calendar tokens, EventSurface and ToggleChip in crates/noon, and the pigeon-ui views on top of them: calendar_lanes (interval packing), calendar_month, calendar_week and calendar_event_row (surfaces), calendar_day_list (the popover behind \"+N more\"), mini_calendar, work_schedule_settings, select (keyboard-reachable drop-down), signature_settings and signatures (template manager), account_identity (the name fields), the Composer signature switcher, reader_table (detail lists and data tables) and reader_body for native message bodies, and the message canvas of the Original HTML view."
 status = "active"
 created_at = 2026-12-25T02:10:00+09:00
 updated_at = 2026-12-25T22:00:00+09:00
@@ -12,32 +12,32 @@ paths = [
   "crates/noon/src/tokens.rs",
   "crates/noon/src/domain/event_surface.rs",
   "crates/noon/src/components/toggle_chip.rs",
-  "crates/pim-ui/src/calendar.rs",
-  "crates/pim-ui/src/calendar_layout.rs",
-  "crates/pim-ui/src/calendar_lanes.rs",
-  "crates/pim-ui/src/calendar_event_row.rs",
-  "crates/pim-ui/src/calendar_month.rs",
-  "crates/pim-ui/src/calendar_week.rs",
-  "crates/pim-ui/src/calendar_day_list.rs",
-  "crates/pim-ui/src/mini_calendar.rs",
-  "crates/pim-ui/src/select.rs",
-  "crates/pim-ui/src/work_schedule_settings.rs",
-  "crates/pim-ui/src/account_identity.rs",
-  "crates/pim-ui/src/signatures.rs",
-  "crates/pim-ui/src/signature_settings.rs",
-  "crates/pim-ui/src/settings.rs",
-  "crates/pim-ui/src/account_settings.rs",
-  "crates/pim-ui/src/account_setup.rs",
-  "crates/pim-ui/src/google_sign_in.rs",
-  "crates/pim-ui/src/composer.rs",
-  "crates/pim-ui/src/composer_view.rs",
-  "crates/pim-ui/src/composer_draft.rs",
-  "crates/pim-ui/src/reader.rs",
-  "crates/pim-ui/src/reader_table.rs",
-  "crates/pim-ui/src/reader_body.rs",
-  "crates/pim-ui/src/reader_selection.rs",
-  "crates/pim-ui/src/reader_original.rs",
-  "crates/pim-ui/src/webview.rs",
+  "crates/pigeon-ui/src/calendar.rs",
+  "crates/pigeon-ui/src/calendar_layout.rs",
+  "crates/pigeon-ui/src/calendar_lanes.rs",
+  "crates/pigeon-ui/src/calendar_event_row.rs",
+  "crates/pigeon-ui/src/calendar_month.rs",
+  "crates/pigeon-ui/src/calendar_week.rs",
+  "crates/pigeon-ui/src/calendar_day_list.rs",
+  "crates/pigeon-ui/src/mini_calendar.rs",
+  "crates/pigeon-ui/src/select.rs",
+  "crates/pigeon-ui/src/work_schedule_settings.rs",
+  "crates/pigeon-ui/src/account_identity.rs",
+  "crates/pigeon-ui/src/signatures.rs",
+  "crates/pigeon-ui/src/signature_settings.rs",
+  "crates/pigeon-ui/src/settings.rs",
+  "crates/pigeon-ui/src/account_settings.rs",
+  "crates/pigeon-ui/src/account_setup.rs",
+  "crates/pigeon-ui/src/google_sign_in.rs",
+  "crates/pigeon-ui/src/composer.rs",
+  "crates/pigeon-ui/src/composer_view.rs",
+  "crates/pigeon-ui/src/composer_draft.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_table.rs",
+  "crates/pigeon-ui/src/reader_body.rs",
+  "crates/pigeon-ui/src/reader_selection.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/webview.rs",
 ]
 
 [[relations]]

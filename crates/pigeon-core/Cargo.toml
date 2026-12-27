@@ -1,0 +1,36 @@
+[package]
+name = "pigeon-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ammonia.workspace = true
+base64.workspace = true
+calcard-next.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+encoding_rs = "0.8"
+html5ever.workspace = true
+lol_html.workspace = true
+mail-builder.workspace = true
+mail-parser = { workspace = true, features = ["full_encoding"] }
+pulldown-cmark.workspace = true
+rrule.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
+serde_json.workspace = true

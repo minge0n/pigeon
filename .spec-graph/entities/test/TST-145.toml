@@ -8,12 +8,12 @@ created_at = 2026-12-25T23:10:00+09:00
 updated_at = 2026-12-25T23:33:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test composer_windows --test composer_keyboard --test composer_writing --test composer_signature"
+command = "cargo test -p pigeon-ui --test composer_windows --test composer_keyboard --test composer_writing --test composer_signature"
 paths = [
-  "crates/pim-ui/tests/composer_windows.rs",
-  "crates/pim-ui/tests/composer_keyboard.rs",
-  "crates/pim-ui/tests/composer_writing.rs",
-  "crates/pim-ui/tests/composer_signature.rs",
+  "crates/pigeon-ui/tests/composer_windows.rs",
+  "crates/pigeon-ui/tests/composer_keyboard.rs",
+  "crates/pigeon-ui/tests/composer_writing.rs",
+  "crates/pigeon-ui/tests/composer_signature.rs",
 ]
 
 [[relations]]

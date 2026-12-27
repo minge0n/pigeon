@@ -1,0 +1,386 @@
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
+use std::path::{Component, Path, PathBuf};
+
+use pigeon_core::email_ast::EmailAst;
+use pigeon_core::model::{AccountId, MessageId, normalize_filename_nfc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::error::{StoreError, StoreResult};
+
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+pub const EMAIL_AST_CACHE_VERSION: u32 = 2;
+
+#[derive(Serialize)]
+struct CachedEmailAstRef<'a> {
+    ast_cache_version: u32,
+    ast: &'a EmailAst,
+}
+
+#[derive(Deserialize)]
+struct CachedEmailAst {
+    ast_cache_version: u32,
+    ast: EmailAst,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlob {
+    pub relpath: String,
+    pub sha256_hex: String,
+    pub raw_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderedHtmlKind {
+    Novel,
+    Quoted,
+}
+
+impl RenderedHtmlKind {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Novel => "novel.html",
+            Self::Quoted => "quoted.html",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BlobStore {
+    root: PathBuf,
+}
+
+impl BlobStore {
+    pub fn new(root: impl Into<PathBuf>) -> StoreResult<Self> {
+        let root = root.into();
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn resolve_path(&self, relpath: &str) -> StoreResult<PathBuf> {
+        let rel = Path::new(relpath);
+        if rel.is_absolute() || relpath.is_empty() {
+            return Err(StoreError::InvalidBlobPath(relpath.to_string()));
+        }
+
+        let mut normalized = PathBuf::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(part) => normalized.push(part),
+                _ => return Err(StoreError::InvalidBlobPath(relpath.to_string())),
+            }
+        }
+        Ok(self.root.join(normalized))
+    }
+
+    pub fn write_raw_eml(&self, account_id: AccountId, raw_eml: &[u8]) -> StoreResult<StoredBlob> {
+        let hash = sha256_hex(raw_eml);
+        let shard = &hash[..2];
+        let relpath = format!("{account_id}/eml/{shard}/{hash}.eml.zst");
+        let dest = self.resolve_path(&relpath)?;
+        let compressed = zstd::encode_all(Cursor::new(raw_eml), ZSTD_COMPRESSION_LEVEL)?;
+        atomic_write(&dest, &compressed)?;
+        Ok(StoredBlob {
+            relpath,
+            sha256_hex: hash,
+            raw_len: raw_eml.len() as u64,
+        })
+    }
+
+    pub fn read_raw_eml(
+        &self,
+        relpath: &str,
+        expected_sha256: Option<&str>,
+    ) -> StoreResult<Vec<u8>> {
+        let path = self.resolve_path(relpath)?;
+        let compressed = fs::read(path)?;
+        let raw = zstd::decode_all(Cursor::new(compressed))?;
+        verify_checksum(&raw, expected_sha256)?;
+        Ok(raw)
+    }
+
+    pub fn write_email_ast(
+        &self,
+        account_id: AccountId,
+        message_id: MessageId,
+        ast: &EmailAst,
+    ) -> StoreResult<String> {
+        let msg_str = message_id.to_string();
+        let shard = &msg_str[..2];
+        let relpath = format!("{account_id}/rendered/{shard}/{msg_str}.ast.json");
+        let dest = self.resolve_path(&relpath)?;
+        let cached = CachedEmailAstRef {
+            ast_cache_version: EMAIL_AST_CACHE_VERSION,
+            ast,
+        };
+        let json = serde_json::to_vec(&cached)?;
+        atomic_write(&dest, &json)?;
+        Ok(relpath)
+    }
+
+    pub fn read_email_ast(&self, relpath: &str) -> StoreResult<EmailAst> {
+        let path = self.resolve_path(relpath)?;
+        let bytes = fs::read(path)?;
+        let cached: CachedEmailAst = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::CorruptData("stale email ast cache format".to_string()))?;
+        if cached.ast_cache_version != EMAIL_AST_CACHE_VERSION {
+            return Err(StoreError::CorruptData(format!(
+                "stale email ast cache version {}",
+                cached.ast_cache_version
+            )));
+        }
+        Ok(cached.ast)
+    }
+
+    pub fn write_rendered_html(
+        &self,
+        account_id: AccountId,
+        message_id: MessageId,
+        kind: RenderedHtmlKind,
+        html: &str,
+    ) -> StoreResult<String> {
+        let msg_str = message_id.to_string();
+        let shard = &msg_str[..2];
+        let relpath = format!("{account_id}/rendered/{shard}/{msg_str}.{}", kind.suffix());
+        let dest = self.resolve_path(&relpath)?;
+        atomic_write(&dest, html.as_bytes())?;
+        Ok(relpath)
+    }
+
+    pub fn read_rendered_html(&self, relpath: &str) -> StoreResult<String> {
+        let path = self.resolve_path(relpath)?;
+        Ok(fs::read_to_string(path)?)
+    }
+
+    pub fn write_ics(&self, account_id: AccountId, raw_ics: &str) -> StoreResult<StoredBlob> {
+        let bytes = raw_ics.as_bytes();
+        let hash = sha256_hex(bytes);
+        let shard = &hash[..2];
+        let relpath = format!("{account_id}/ics/{shard}/{hash}.ics");
+        let dest = self.resolve_path(&relpath)?;
+        atomic_write(&dest, bytes)?;
+        Ok(StoredBlob {
+            relpath,
+            sha256_hex: hash,
+            raw_len: bytes.len() as u64,
+        })
+    }
+
+    pub fn read_ics(&self, relpath: &str, expected_sha256: Option<&str>) -> StoreResult<String> {
+        let path = self.resolve_path(relpath)?;
+        let bytes = fs::read(path)?;
+        verify_checksum(&bytes, expected_sha256)?;
+        String::from_utf8(bytes).map_err(|err| StoreError::CorruptData(err.to_string()))
+    }
+
+    pub fn write_attachment(
+        &self,
+        account_id: AccountId,
+        filename: &str,
+        bytes: &[u8],
+    ) -> StoreResult<StoredBlob> {
+        let nfc_name = normalize_filename_nfc(filename);
+        let hash = sha256_hex(bytes);
+        let shard = &hash[..2];
+        let relpath = format!("{account_id}/attachments/{shard}/{hash}/{nfc_name}");
+        let dest = self.resolve_path(&relpath)?;
+        atomic_write(&dest, bytes)?;
+        Ok(StoredBlob {
+            relpath,
+            sha256_hex: hash,
+            raw_len: bytes.len() as u64,
+        })
+    }
+
+    pub fn read_attachment(
+        &self,
+        relpath: &str,
+        expected_sha256: Option<&str>,
+    ) -> StoreResult<Vec<u8>> {
+        let path = self.resolve_path(relpath)?;
+        let bytes = fs::read(path)?;
+        verify_checksum(&bytes, expected_sha256)?;
+        Ok(bytes)
+    }
+
+    pub fn delete_blob(&self, relpath: &str) -> StoreResult<()> {
+        let path = self.resolve_path(relpath)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(StoreError::Io(err)),
+        }
+    }
+
+    pub fn delete_account_dir(&self, account_id: AccountId) -> StoreResult<()> {
+        let path = self.resolve_path(&account_id.to_string())?;
+        match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(StoreError::Io(err)),
+        }
+    }
+
+    pub fn delete_account_mail_blobs(&self, account_id: AccountId) -> StoreResult<()> {
+        let account_dir = self.resolve_path(&account_id.to_string())?;
+        for subdir in ["eml", "rendered", "attachments"] {
+            let path = account_dir.join(subdir);
+            match fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+        match fs::remove_dir(&account_dir) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(StoreError::Io(err)),
+        }
+    }
+
+    pub fn delete_all_blobs(&self) -> StoreResult<()> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.root)?;
+                return Ok(());
+            }
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let result = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            match result {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+        fs::create_dir_all(&self.root)?;
+        Ok(())
+    }
+
+    pub fn delete_all_rendered_ast_blobs(&self) -> StoreResult<usize> {
+        let mut deleted = 0usize;
+        delete_ast_files_recursive(&self.root, &mut deleted)?;
+        Ok(deleted)
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        dir_size_recursive(&self.root)
+    }
+}
+
+fn delete_ast_files_recursive(dir: &Path, deleted: &mut usize) -> StoreResult<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            delete_ast_files_recursive(&path, deleted)?;
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(".ast.json"))
+        {
+            match fs::remove_file(&path) {
+                Ok(()) => *deleted += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dir_size_recursive(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_dir() {
+                total = total.saturating_add(dir_size_recursive(&path));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn verify_checksum(bytes: &[u8], expected: Option<&str>) -> StoreResult<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let actual = sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(StoreError::BlobChecksumMismatch {
+            expected: expected.to_string(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn atomic_write(dest: &Path, bytes: &[u8]) -> StoreResult<()> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| StoreError::InvalidBlobPath(dest.display().to_string()))?;
+    fs::create_dir_all(parent)?;
+
+    let tmp_name = format!(".tmp-{}", Uuid::now_v7());
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(err));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(err));
+    }
+
+    Ok(())
+}

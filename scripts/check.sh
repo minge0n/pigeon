@@ -44,7 +44,7 @@ run_step "rustfmt" cargo fmt --all -- --check
 run_step "noon storybook check" cargo check --example storybook -p noon
 run_step "workspace clippy" cargo clippy --workspace --all-targets -- -D warnings
 run_step "noon house-rules lint" cargo test -p noon --test house_rules_lint
-run_step "pim-ui noon house-rules gate" cargo test -p pim-ui --test noon_house_rules_gate
+run_step "pigeon-ui noon house-rules gate" cargo test -p pigeon-ui --test noon_house_rules_gate
 run_step "commit message lint" "$SCRIPT_DIR/check-commit-msg.sh" --since-baseline
 
 SPEC_GRAPH_BIN=""

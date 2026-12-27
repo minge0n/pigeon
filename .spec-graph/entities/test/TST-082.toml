@@ -8,14 +8,14 @@ created_at = 2026-12-25T03:00:00+09:00
 updated_at = 2026-12-25T03:00:00+09:00
 
 [metadata]
-command = "cargo test -p pim-ui --test calendar_popup --test calendar_interactions --test calendar_backends --test invite_card --test preferences --test painted_colors"
+command = "cargo test -p pigeon-ui --test calendar_popup --test calendar_interactions --test calendar_backends --test invite_card --test preferences --test painted_colors"
 paths = [
-  "crates/pim-ui/tests/calendar_popup.rs",
-  "crates/pim-ui/tests/calendar_interactions.rs",
-  "crates/pim-ui/tests/calendar_backends.rs",
-  "crates/pim-ui/tests/invite_card.rs",
-  "crates/pim-ui/tests/preferences.rs",
-  "crates/pim-ui/tests/painted_colors.rs",
+  "crates/pigeon-ui/tests/calendar_popup.rs",
+  "crates/pigeon-ui/tests/calendar_interactions.rs",
+  "crates/pigeon-ui/tests/calendar_backends.rs",
+  "crates/pigeon-ui/tests/invite_card.rs",
+  "crates/pigeon-ui/tests/preferences.rs",
+  "crates/pigeon-ui/tests/painted_colors.rs",
 ]
 
 [[relations]]

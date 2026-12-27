@@ -2,19 +2,19 @@ schema = 1
 id = "API-132"
 type = "interface"
 title = "AccountSettings::recent_full_body_count & Two-Tier Sync Drivers"
-description = "DEFAULT_RECENT_FULL_BODY_COUNT and AccountSettings.recent_full_body_count in crates/pim-core/src/model.rs, two-tier initial/backfill metadata sync in GmailApiDriver, MicrosoftGraphMailDriver, and ImapSmtpConnector, and coordinator/backend hydration wiring."
+description = "DEFAULT_RECENT_FULL_BODY_COUNT and AccountSettings.recent_full_body_count in crates/pigeon-core/src/model.rs, two-tier initial/backfill metadata sync in GmailApiDriver, MicrosoftGraphMailDriver, and ImapSmtpConnector, and coordinator/backend hydration wiring."
 status = "active"
 created_at = 2026-12-25T21:55:00+09:00
 updated_at = 2026-12-25T21:55:00+09:00
 
 [metadata]
 paths = [
-  "crates/pim-core/src/model.rs",
-  "crates/pim-connector/src/google_api/gmail.rs",
-  "crates/pim-connector/src/microsoft_graph/mail.rs",
-  "crates/pim-connector/src/microsoft_graph/driver.rs",
-  "crates/pim-connector/src/imap_smtp/config.rs",
-  "crates/pim-ui/src/sqlite_backend.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/pigeon-connector/src/microsoft_graph/driver.rs",
+  "crates/pigeon-connector/src/imap_smtp/config.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
 ]
 
 [[relations]]

@@ -258,5 +258,295 @@ fn reopening_store_repairs_garbled_cp949_messages_threads_fts_and_ast() {
         detail_again.thread.subject,
         "[범부처통합연구지원시스템] NST 연구개발"
     );
+    assert_eq!(
+        reopened_again
+            .get_meta("charset_repair_v2_done")
+            .expect("get meta"),
+        Some("1".to_string())
+    );
     reopened_again.shutdown().expect("shutdown final store");
+}
+
+#[test]
+fn startup_repair_skips_after_meta_marker_and_ast_rebuild_preserves_banner_and_deferred_cids() {
+    use pim_core::email_ast::{
+        CalendarInviteBanner, EmailBlock, EmailBodyInput, ImageSource, build_email_ast,
+    };
+    use pim_core::model::{
+        AttachmentId, AttachmentMeta, CalendarCapabilities, FolderPath, ItipMethod, SyncCursor,
+    };
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+    let account_id = AccountId::new_v7();
+    let inbox_id = CollectionId::new_v7();
+    let msg_id = MessageId::new_v7();
+    let thread_id = ThreadId::new_v7();
+    let sent_at = Utc.with_ymd_and_hms(2026, 12, 26, 9, 0, 0).unwrap();
+
+    let banner = CalendarInviteBanner {
+        ical_uid: "invite-1@example.test".to_string(),
+        summary: "Quarterly Review".to_string(),
+        start_utc: sent_at,
+        end_utc: sent_at + chrono::Duration::hours(1),
+        organizer: Some(EmailAddress::new(Some("Host"), "host@example.test")),
+        location: Some("Room A".to_string()),
+        conference_url: None,
+        method: ItipMethod::Request,
+        self_rsvp: None,
+    };
+
+    {
+        let store =
+            PimStore::open(config.clone(), Arc::new(MemoryCredentialVault::new())).expect("open");
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::GoogleApi,
+                primary_email: "me@example.test".to_string(),
+                display_name: "Me".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: SyncCursor::None,
+                mail_capabilities: ProviderCapabilities::google_api_default(),
+                cal_capabilities: CalendarCapabilities::google_api_default(),
+                settings: AccountSettings::default(),
+                created_at: sent_at,
+            })
+            .expect("account");
+        store
+            .upsert_collection(&Collection {
+                id: inbox_id,
+                account_id,
+                remote_id: "INBOX".to_string(),
+                display_name: "Inbox".to_string(),
+                kind: CollectionKind::GmailLabel,
+                system_role: Some(SystemRole::Inbox),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: FolderPath::default(),
+            })
+            .expect("collection");
+
+        let body_only_eml = concat!(
+            "From: host@example.test\r\n",
+            "To: me@example.test\r\n",
+            "Subject: Invite With Inline Logo\r\n",
+            "Message-ID: <cid-banner@example.test>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+            "<p>See logo <img src=\"cid:logo123\" alt=\"Logo\"></p>"
+        );
+        let raw_blob = store
+            .blobs()
+            .write_raw_eml(account_id, body_only_eml.as_bytes())
+            .expect("write raw eml");
+        let known_cids: BTreeSet<String> = ["logo123".to_string()].into_iter().collect();
+        let initial_ast = build_email_ast(&EmailBodyInput {
+            html: Some("<p>See logo <img src=\"cid:logo123\" alt=\"Logo\"></p>"),
+            plain_text: None,
+            known_cids: &known_cids,
+            calendar_banner: Some(banner.clone()),
+        });
+        let ast_rel = store
+            .blobs()
+            .write_email_ast(account_id, msg_id, &initial_ast)
+            .expect("write ast");
+
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![IngestMessage {
+                        message: Message {
+                            id: msg_id,
+                            thread_id,
+                            account_id,
+                            remote_id: "gm-cid-1".to_string(),
+                            rfc_message_id: Some("<cid-banner@example.test>".to_string()),
+                            header_fingerprint: "fp-cid-1".to_string(),
+                            in_reply_to: None,
+                            references: Vec::new(),
+                            from: vec![EmailAddress::new(Some("Host"), "host@example.test")],
+                            to: vec![EmailAddress::new(Some("Me"), "me@example.test")],
+                            cc: Vec::new(),
+                            bcc: Vec::new(),
+                            reply_to: Vec::new(),
+                            subject: "Invite With Inline Logo".to_string(),
+                            novel_snippet: "See logo".to_string(),
+                            plain_search_text: "See logo".to_string(),
+                            sent_at,
+                            received_at: sent_at,
+                            is_unread: true,
+                            is_starred: false,
+                            is_draft: false,
+                            is_optimistic_send: false,
+                            body_cache_state: BodyCacheState::BodyCached,
+                            sanitized_html_relpath: Some(ast_rel),
+                            quoted_html_relpath: None,
+                            raw_eml_relpath: Some(raw_blob.relpath),
+                            orphaned_at: None,
+                        },
+                        remote_thread_id: Some("thr-cid-1".to_string()),
+                        collection_ids: vec![(inbox_id, None)],
+                        attachments: vec![
+                            AttachmentMeta {
+                                id: AttachmentId::new_v7(),
+                                message_id: msg_id,
+                                thread_id,
+                                remote_part_id: "gmail:gm-cid-1:att-logo".to_string(),
+                                filename: "logo.png".to_string(),
+                                mime_type: "image/png".to_string(),
+                                byte_size: 128,
+                                content_id: Some("logo123".to_string()),
+                                is_inline: true,
+                                is_calendar_invite: false,
+                                sha256_hex: None,
+                                local_cache_relpath: None,
+                            },
+                            AttachmentMeta {
+                                id: AttachmentId::new_v7(),
+                                message_id: msg_id,
+                                thread_id,
+                                remote_part_id: "gmail:gm-cid-1:att-pdf".to_string(),
+                                filename: "report.pdf".to_string(),
+                                mime_type: "application/pdf".to_string(),
+                                byte_size: 4096,
+                                content_id: None,
+                                is_inline: false,
+                                is_calendar_invite: false,
+                                sha256_hex: None,
+                                local_cache_relpath: None,
+                            },
+                        ],
+                        invite_links: Vec::new(),
+                    }],
+                    ..MailSyncBatch::default()
+                },
+            )
+            .expect("ingest");
+        store.shutdown().expect("shutdown");
+    }
+
+    let reopened =
+        PimStore::open(config.clone(), Arc::new(MemoryCredentialVault::new())).expect("reopen 1");
+    assert_eq!(
+        reopened
+            .get_meta("charset_repair_v2_done")
+            .expect("get meta"),
+        Some("1".to_string())
+    );
+
+    let rebuilt = reopened.rebuild_email_ast_cache().expect("rebuild ast");
+    assert_eq!(rebuilt, 1);
+
+    let threads = reopened
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account_id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 10,
+            cursor: None,
+        })
+        .expect("threads");
+    let detail = reopened
+        .get_thread_detail(threads.items[0].id)
+        .expect("detail")
+        .expect("exists");
+    assert_eq!(detail.attachments.len(), 2);
+    let ast_rel = detail.messages[0]
+        .sanitized_html_relpath
+        .as_deref()
+        .expect("ast relpath");
+    let ast = reopened.blobs().read_email_ast(ast_rel).expect("read ast");
+    assert_eq!(ast.calendar_banner, Some(banner));
+    let has_available_cid = ast.blocks.iter().any(|b| {
+        matches!(
+            b,
+            EmailBlock::Image {
+                source: ImageSource::Cid {
+                    content_id,
+                    available: true
+                },
+                ..
+            } if content_id == "logo123"
+        )
+    });
+    assert!(
+        has_available_cid,
+        "rebuilt AST must keep deferred cid available: {:?}",
+        ast.blocks
+    );
+
+    let marker_msg_id = MessageId::new_v7();
+    let marker_raw = reopened
+        .blobs()
+        .write_raw_eml(
+            account_id,
+            b"From: a@example.test\r\nTo: me@example.test\r\nSubject: Clean Subject\r\nMessage-ID: <marker-skip@example.test>\r\n\r\nClean body",
+        )
+        .expect("raw");
+    reopened
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![IngestMessage {
+                    message: Message {
+                        id: marker_msg_id,
+                        thread_id: ThreadId::new_v7(),
+                        account_id,
+                        remote_id: "gm-skip-1".to_string(),
+                        rfc_message_id: Some("<marker-skip@example.test>".to_string()),
+                        header_fingerprint: "fp-skip-1".to_string(),
+                        in_reply_to: None,
+                        references: Vec::new(),
+                        from: vec![EmailAddress::new(None::<String>, "a@example.test")],
+                        to: vec![EmailAddress::new(None::<String>, "me@example.test")],
+                        cc: Vec::new(),
+                        bcc: Vec::new(),
+                        reply_to: Vec::new(),
+                        subject: "Literal \u{FFFD} stays untouched".to_string(),
+                        novel_snippet: "Clean".to_string(),
+                        plain_search_text: "Clean".to_string(),
+                        sent_at,
+                        received_at: sent_at,
+                        is_unread: false,
+                        is_starred: false,
+                        is_draft: false,
+                        is_optimistic_send: false,
+                        body_cache_state: BodyCacheState::BodyCached,
+                        sanitized_html_relpath: None,
+                        quoted_html_relpath: None,
+                        raw_eml_relpath: Some(marker_raw.relpath),
+                        orphaned_at: None,
+                    },
+                    remote_thread_id: Some("thr-skip-1".to_string()),
+                    collection_ids: vec![(inbox_id, None)],
+                    attachments: Vec::new(),
+                    invite_links: Vec::new(),
+                }],
+                ..MailSyncBatch::default()
+            },
+        )
+        .expect("ingest marker check msg");
+    reopened.shutdown().expect("shutdown 1");
+
+    let reopened_after_marker =
+        PimStore::open(config, Arc::new(MemoryCredentialVault::new())).expect("reopen 2");
+    let skip_thread = reopened_after_marker
+        .get_message_thread_id(marker_msg_id)
+        .expect("tid")
+        .expect("exists");
+    let skip_detail = reopened_after_marker
+        .get_thread_detail(skip_thread)
+        .expect("detail")
+        .expect("exists");
+    assert_eq!(
+        skip_detail.messages[0].subject, "Literal \u{FFFD} stays untouched",
+        "startup repair must not rescan once charset_repair_v2_done is set"
+    );
+    reopened_after_marker.shutdown().expect("shutdown 2");
 }

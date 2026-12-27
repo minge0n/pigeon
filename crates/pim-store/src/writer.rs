@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -546,10 +546,96 @@ impl PimStore {
                 dirty_hub,
             }),
         };
-        if let Err(err) = store.repair_garbled_messages_from_raw_eml() {
+        if let Err(err) = store.run_startup_charset_repair_once() {
             warn!("startup garbled-message repair skipped: {err}");
         }
         Ok(store)
+    }
+
+    pub fn get_meta(&self, key: &str) -> StoreResult<Option<String>> {
+        let key = key.to_string();
+        self.inner.read_pool.with_conn(|conn| {
+            let table_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)?;
+            if !table_exists {
+                return Ok(None);
+            }
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(StoreError::from)
+        })
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> StoreResult<()> {
+        let key = key.to_string();
+        let value = value.to_string();
+        self.inner.writer.transact(move |tx| {
+            tx.execute(
+                "CREATE TABLE IF NOT EXISTS meta (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                ) STRICT",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(((), Vec::new()))
+        })
+    }
+
+    fn run_startup_charset_repair_once(&self) -> StoreResult<()> {
+        const CHARSET_REPAIR_META_KEY: &str = "charset_repair_v2_done";
+        if self.get_meta(CHARSET_REPAIR_META_KEY)?.as_deref() == Some("1") {
+            return Ok(());
+        }
+        let has_messages: bool = self.inner.read_pool.with_conn(|conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|v| v != 0)
+            .map_err(StoreError::from)
+        })?;
+        if !has_messages {
+            return Ok(());
+        }
+        self.repair_garbled_messages_from_raw_eml()?;
+        self.set_meta(CHARSET_REPAIR_META_KEY, "1")?;
+        Ok(())
+    }
+
+    fn load_message_attachment_cids(&self, message_id: MessageId) -> BTreeSet<String> {
+        let msg_id_str = message_id.to_string();
+        self.inner
+            .read_pool
+            .with_conn(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT content_id FROM attachments
+                     WHERE message_id = ?1 AND content_id IS NOT NULL",
+                )?;
+                let rows = stmt
+                    .query_map([&msg_id_str], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows
+                    .into_iter()
+                    .map(|cid| {
+                        cid.trim()
+                            .trim_matches(|ch| ch == '<' || ch == '>')
+                            .to_ascii_lowercase()
+                    })
+                    .filter(|cid| !cid.is_empty())
+                    .collect::<BTreeSet<String>>())
+            })
+            .unwrap_or_default()
     }
 
     pub fn db_path(&self) -> &Path {
@@ -689,9 +775,6 @@ impl PimStore {
     }
 
     pub fn rebuild_email_ast_cache(&self) -> StoreResult<usize> {
-        let _ = self.inner.blobs.delete_all_rendered_ast_blobs()?;
-        let repaired = self.repair_garbled_messages_from_raw_eml()?;
-
         let raw_messages: Vec<(MessageId, AccountId, String, Option<String>)> =
             self.inner.read_pool.with_conn(|conn| {
                 let mut stmt = conn.prepare(
@@ -720,6 +803,20 @@ impl PimStore {
                 Ok(out)
             })?;
 
+        let mut existing_banners: HashMap<MessageId, pim_core::email_ast::CalendarInviteBanner> =
+            HashMap::new();
+        for (message_id, _, _, existing_ast_relpath) in &raw_messages {
+            if let Some(rel) = existing_ast_relpath.as_deref()
+                && let Ok(existing_ast) = self.inner.blobs.read_email_ast(rel)
+                && let Some(banner) = existing_ast.calendar_banner
+            {
+                existing_banners.insert(*message_id, banner);
+            }
+        }
+
+        let _ = self.inner.blobs.delete_all_rendered_ast_blobs()?;
+        let repaired = self.repair_garbled_messages_from_raw_eml_with_banners(&existing_banners)?;
+
         let mut updates: Vec<(MessageId, String)> = Vec::new();
         let mut refreshed = repaired;
         for (message_id, account_id, raw_relpath, existing_ast_relpath) in raw_messages {
@@ -736,12 +833,13 @@ impl PimStore {
             let Ok(parsed) = parse_mime_message(&raw_bytes) else {
                 continue;
             };
-            let known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+            let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+            known_cids.extend(self.load_message_attachment_cids(message_id));
             let ast = build_email_ast(&EmailBodyInput {
                 html: parsed.text_html.as_deref(),
                 plain_text: parsed.text_plain.as_deref(),
                 known_cids: &known_cids,
-                calendar_banner: None,
+                calendar_banner: existing_banners.get(&message_id).cloned(),
             });
             if let Ok(relpath) = self
                 .inner
@@ -768,6 +866,13 @@ impl PimStore {
     }
 
     fn repair_garbled_messages_from_raw_eml(&self) -> StoreResult<usize> {
+        self.repair_garbled_messages_from_raw_eml_with_banners(&HashMap::new())
+    }
+
+    fn repair_garbled_messages_from_raw_eml_with_banners(
+        &self,
+        preserved_banners: &HashMap<MessageId, pim_core::email_ast::CalendarInviteBanner>,
+    ) -> StoreResult<usize> {
         struct GarbledCandidate {
             rowid: i64,
             message_id: MessageId,
@@ -902,12 +1007,22 @@ impl PimStore {
                 continue;
             };
 
-            let known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+            let existing_banner = preserved_banners
+                .get(&item.message_id)
+                .cloned()
+                .or_else(|| {
+                    item.sanitized_html_relpath
+                        .as_deref()
+                        .and_then(|rel| self.inner.blobs.read_email_ast(rel).ok())
+                        .and_then(|ast| ast.calendar_banner)
+                });
+            let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+            known_cids.extend(self.load_message_attachment_cids(item.message_id));
             let ast = build_email_ast(&EmailBodyInput {
                 html: parsed.text_html.as_deref(),
                 plain_text: parsed.text_plain.as_deref(),
                 known_cids: &known_cids,
-                calendar_banner: None,
+                calendar_banner: existing_banner,
             });
             let new_ast_relpath = self
                 .inner

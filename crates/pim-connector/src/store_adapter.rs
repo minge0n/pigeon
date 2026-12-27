@@ -828,7 +828,18 @@ fn read_full_message(
             }
         }
 
-        let known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+        let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+        for deferred in &payload.deferred_attachments {
+            if let Some(cid) = deferred.content_id.as_deref() {
+                let normalized = cid
+                    .trim()
+                    .trim_matches(|ch| ch == '<' || ch == '>')
+                    .to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    known_cids.insert(normalized);
+                }
+            }
+        }
         let ast = build_email_ast(&EmailBodyInput {
             html: parsed.text_html.as_deref(),
             plain_text: parsed.text_plain.as_deref(),

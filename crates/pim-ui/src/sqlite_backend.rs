@@ -1857,40 +1857,68 @@ impl MailUiBackend for SqliteMailUiBackend {
         };
 
         if let Ok(Some(detail)) = self.store.get_thread_detail(thread_id) {
-            for att in detail.attachments {
+            let mut deferred_inline = Vec::new();
+            for att in &detail.attachments {
                 if att.message_id != message_id {
                     continue;
                 }
-                if let (Some(cid), Some(relpath)) = (&att.content_id, &att.local_cache_relpath)
+                let Some(cid) = att.content_id.as_deref() else {
+                    continue;
+                };
+                let key = cid
+                    .trim()
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .to_ascii_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(relpath) = att.local_cache_relpath.as_deref()
                     && let Ok(bytes) = self.store.blobs().read_attachment(relpath, None)
                 {
-                    let key = cid
-                        .trim()
-                        .trim_matches(|c| c == '<' || c == '>')
-                        .to_ascii_lowercase();
                     map.insert(
                         key,
                         InlineCidResource {
-                            mime_type: att.mime_type,
+                            mime_type: att.mime_type.clone(),
                             bytes,
                         },
                     );
+                } else if att.is_inline || att.mime_type.to_ascii_lowercase().starts_with("image/")
+                {
+                    deferred_inline.push((att.id, key, att.mime_type.clone()));
                 }
             }
-            if map.is_empty()
-                && let Some(msg) = detail.messages.iter().find(|m| m.id == message_id)
+
+            if let Some(msg) = detail.messages.iter().find(|m| m.id == message_id)
                 && let Some(raw_relpath) = &msg.raw_eml_relpath
                 && let Ok(raw) = self.store.blobs().read_raw_eml(raw_relpath, None)
                 && let Ok(parsed) = parse_mime_message(&raw)
             {
                 for (cid, res) in parsed.cid_map {
-                    map.insert(
-                        cid.to_ascii_lowercase(),
-                        InlineCidResource {
+                    map.entry(cid.to_ascii_lowercase())
+                        .or_insert_with(|| InlineCidResource {
                             mime_type: res.mime_type,
                             bytes: res.bytes,
-                        },
-                    );
+                        });
+                }
+            }
+
+            for (att_id, key, mime_type) in deferred_inline {
+                if map.contains_key(&key) {
+                    continue;
+                }
+                match self.stage_attachment_for_preview(att_id) {
+                    Ok(staged) => {
+                        if let Ok(bytes) = std::fs::read(&staged.local_path) {
+                            map.insert(key, InlineCidResource { mime_type, bytes });
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            attachment_id = %att_id,
+                            error = %err,
+                            "deferred inline cid fetch failed"
+                        );
+                    }
                 }
             }
         }
@@ -2406,7 +2434,7 @@ impl MailUiBackend for SqliteMailUiBackend {
                 let banner = invite_by_msg
                     .get(&message.id)
                     .map(|link| invite_link_to_banner(link, stored.thread.invite_rsvp_status));
-                let ast = load_message_ast(&self.store, &message, banner);
+                let ast = load_message_ast(&self.store, &message, &stored.attachments, banner);
                 MessageDetail { message, ast }
             })
             .collect();
@@ -4645,6 +4673,7 @@ fn invite_link_to_banner(
 fn load_message_ast(
     store: &PimStore,
     message: &Message,
+    attachments: &[AttachmentMeta],
     banner: Option<CalendarInviteBanner>,
 ) -> EmailAst {
     if let Some(relpath) = &message.sanitized_html_relpath
@@ -4661,7 +4690,20 @@ fn load_message_ast(
         && let Ok(raw_bytes) = store.blobs().read_raw_eml(raw_relpath, None)
         && let Ok(parsed) = parse_mime_message(&raw_bytes)
     {
-        let known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+        let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+        for att in attachments {
+            if att.message_id == message.id
+                && let Some(cid) = att.content_id.as_deref()
+            {
+                let normalized = cid
+                    .trim()
+                    .trim_matches(|ch| ch == '<' || ch == '>')
+                    .to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    known_cids.insert(normalized);
+                }
+            }
+        }
         return build_email_ast(&EmailBodyInput {
             html: parsed.text_html.as_deref(),
             plain_text: parsed.text_plain.as_deref(),
@@ -5674,5 +5716,280 @@ mod tests {
         let events = store.list_calendar_events(cal_id).unwrap();
         assert_eq!(events.len(), 1, "zero duplicate events after migration");
         assert_eq!(events[0].remote_id_or_href, "gcal-ev-1");
+    }
+
+    #[test]
+    fn two_tier_sync_defers_attachments_then_hydrates_inline_cid_on_open_only() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use pim_core::email_ast::{EmailBlock, ImageSource};
+        use pim_core::model::CalendarCapabilities;
+        use pim_store::{CalDavOAuthCredentials, StoreConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let store = PimStore::open(
+            StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+            Arc::new(MemoryCredentialVault::new()),
+        )
+        .expect("open store");
+
+        let account_id = AccountId::new_v7();
+        let account = Account {
+            id: account_id,
+            provider: ProviderKind::GoogleApi,
+            primary_email: "reader@gmail.com".to_string(),
+            display_name: "Reader".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::google_api_default(),
+            cal_capabilities: CalendarCapabilities::google_api_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        };
+        store.upsert_account(&account).expect("account");
+        store
+            .vault()
+            .set_caldav_oauth(
+                account_id,
+                &CalDavOAuthCredentials {
+                    client_id: "test-client".to_string(),
+                    client_secret: Some("test-secret".to_string()),
+                    refresh_token: "1//refresh".to_string(),
+                    access_token: Some("ya29.inline-cid".to_string()),
+                    expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                    mail_xoauth2: true,
+                },
+            )
+            .expect("oauth");
+        set_vault_json(
+            store.vault().as_ref(),
+            &endpoints_key(account_id),
+            &gmail_servers(),
+        )
+        .expect("save endpoints");
+
+        let logo_bytes = b"\x89PNG\r\n\x1a\nINLINE_LOGO_123".to_vec();
+        let pdf_bytes = b"%PDF-1.7\nDO_NOT_DOWNLOAD_ON_OPEN".to_vec();
+        let logo_fetches = Arc::new(AtomicUsize::new(0));
+        let pdf_fetches = Arc::new(AtomicUsize::new(0));
+        let logo_fetches_bg = Arc::clone(&logo_fetches);
+        let pdf_fetches_bg = Arc::clone(&pdf_fetches);
+
+        let server = rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/profile"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "emailAddress": "reader@gmail.com",
+                    "historyId": "9001"
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/labels"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "labels": [{ "id": "INBOX", "name": "INBOX", "type": "system" }]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/messages"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "messages": [{ "id": "gm-cid-open", "threadId": "thr-cid-open" }]
+                })))
+                .mount(&server)
+                .await;
+            let html = r#"<html><body><p>Welcome</p><img src="cid:logo123" alt="Brand"></body></html>"#;
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/messages/gm-cid-open"))
+                .and(query_param("format", "full"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "gm-cid-open",
+                    "threadId": "thr-cid-open",
+                    "labelIds": ["INBOX", "UNREAD"],
+                    "payload": {
+                        "mimeType": "multipart/mixed",
+                        "headers": [
+                            { "name": "From", "value": "brand@example.test" },
+                            { "name": "To", "value": "reader@gmail.com" },
+                            { "name": "Subject", "value": "Logo And PDF" },
+                            { "name": "Message-ID", "value": "<gm-cid-open@example.test>" }
+                        ],
+                        "parts": [
+                            {
+                                "partId": "0",
+                                "mimeType": "text/html",
+                                "headers": [{ "name": "Content-Type", "value": "text/html; charset=UTF-8" }],
+                                "body": { "size": html.len(), "data": URL_SAFE_NO_PAD.encode(html.as_bytes()) }
+                            },
+                            {
+                                "partId": "1",
+                                "mimeType": "image/png",
+                                "filename": "logo.png",
+                                "headers": [
+                                    { "name": "Content-ID", "value": "<logo123>" },
+                                    { "name": "Content-Disposition", "value": "inline; filename=\"logo.png\"" }
+                                ],
+                                "body": { "size": logo_bytes.len(), "attachmentId": "att-logo" }
+                            },
+                            {
+                                "partId": "2",
+                                "mimeType": "application/pdf",
+                                "filename": "report.pdf",
+                                "headers": [
+                                    { "name": "Content-Disposition", "value": "attachment; filename=\"report.pdf\"" }
+                                ],
+                                "body": { "size": pdf_bytes.len(), "attachmentId": "att-pdf" }
+                            }
+                        ]
+                    }
+                })))
+                .mount(&server)
+                .await;
+
+            let logo_resp_bytes = logo_bytes.clone();
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/messages/gm-cid-open/attachments/att-logo"))
+                .respond_with(move |_req: &Request| {
+                    logo_fetches_bg.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "size": logo_resp_bytes.len(),
+                        "data": URL_SAFE_NO_PAD.encode(&logo_resp_bytes)
+                    }))
+                })
+                .mount(&server)
+                .await;
+
+            let pdf_resp_bytes = pdf_bytes.clone();
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/messages/gm-cid-open/attachments/att-pdf"))
+                .respond_with(move |_req: &Request| {
+                    pdf_fetches_bg.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "size": pdf_resp_bytes.len(),
+                        "data": URL_SAFE_NO_PAD.encode(&pdf_resp_bytes)
+                    }))
+                })
+                .mount(&server)
+                .await;
+
+            server
+        });
+
+        let backend = SqliteMailUiBackend::new(store.clone(), rt.handle().clone())
+            .with_google_api_endpoints(server.uri(), server.uri());
+        let handle = backend
+            .spawn_saved_imap_caldav_coordinator(&account, CoordinatorConfig::default())
+            .expect("spawn coordinator");
+
+        rt.block_on(async {
+            handle.sync_now().await.expect("sync");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let threads = store
+                    .list_threads(&StoreThreadListQuery {
+                        account_id: Some(account_id),
+                        filter_mode: InboxFilterMode::ActiveOnly,
+                        limit: 10,
+                        cursor: None,
+                    })
+                    .expect("threads");
+                if threads.items.len() == 1 {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "sync timed out");
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        });
+
+        assert_eq!(
+            logo_fetches.load(Ordering::SeqCst),
+            0,
+            "sync must download zero inline attachment bytes"
+        );
+        assert_eq!(
+            pdf_fetches.load(Ordering::SeqCst),
+            0,
+            "sync must download zero file attachment bytes"
+        );
+
+        let threads = store
+            .list_threads(&StoreThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 10,
+                cursor: None,
+            })
+            .expect("threads");
+        let thread_id = threads.items[0].id;
+        let detail = backend
+            .load_thread_detail(thread_id)
+            .expect("load thread detail");
+        assert_eq!(detail.messages.len(), 1);
+        let msg_detail = &detail.messages[0];
+        let has_cid_logo = msg_detail.ast.blocks.iter().any(|b| {
+            matches!(
+                b,
+                EmailBlock::Image {
+                    source: ImageSource::Cid {
+                        content_id,
+                        available: true
+                    },
+                    ..
+                } if content_id == "logo123"
+            )
+        });
+        assert!(
+            has_cid_logo,
+            "EmailAst must mark deferred inline cid:logo123 as available: {:?}",
+            msg_detail.ast.blocks
+        );
+
+        let cid_resources = backend.load_message_cid_resources(msg_detail.message.id);
+        let inline_logo = cid_resources
+            .get("logo123")
+            .expect("inline cid:logo123 hydrated on open");
+        assert_eq!(inline_logo.bytes, logo_bytes);
+        assert_eq!(inline_logo.mime_type, "image/png");
+        assert_eq!(logo_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            pdf_fetches.load(Ordering::SeqCst),
+            0,
+            "opening inline cid must never download regular file attachment report.pdf"
+        );
+
+        // Second load reads from local blob cache with zero additional network calls.
+        let cid_resources_cached = backend.load_message_cid_resources(msg_detail.message.id);
+        assert_eq!(
+            cid_resources_cached.get("logo123").expect("cached").bytes,
+            logo_bytes
+        );
+        assert_eq!(logo_fetches.load(Ordering::SeqCst), 1);
+
+        let stored_after = store
+            .get_thread_detail(thread_id)
+            .expect("stored detail")
+            .expect("exists");
+        let pdf_att = stored_after
+            .attachments
+            .iter()
+            .find(|a| a.filename == "report.pdf")
+            .expect("report.pdf row exists");
+        assert!(
+            !pdf_att.is_downloaded(),
+            "report.pdf must remain uncached until explicitly requested"
+        );
+
+        rt.block_on(async {
+            handle.shutdown().await.expect("shutdown");
+        });
     }
 }

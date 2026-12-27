@@ -163,7 +163,7 @@ pub enum BackendError {
 }
 
 impl BackendError {
-    /// The text to show in the app, without the category that `Display` adds for logs.
+    /// The text to show in the app.
     pub fn message(&self) -> &str {
         match self {
             Self::NotFound(message) | Self::Failed(message) => message,
@@ -173,10 +173,7 @@ impl BackendError {
 
 impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound(msg) => write!(f, "not found: {msg}"),
-            Self::Failed(msg) => write!(f, "backend error: {msg}"),
-        }
+        f.write_str(self.message())
     }
 }
 

@@ -119,7 +119,10 @@ impl PigeonWorkspace {
             BackendError::Failed(reason) if is_offline(reason) => {
                 "You're offline. Reconnect to download this attachment".to_string()
             }
-            BackendError::Failed(reason) => format!("Couldn't download the attachment: {reason}"),
+            BackendError::Failed(reason) => {
+                tracing::warn!(reason, "could not download an attachment");
+                "Couldn't download the attachment. Try again".to_string()
+            }
         };
         self.push_toast(message, ToastTone::Error, false, cx);
     }

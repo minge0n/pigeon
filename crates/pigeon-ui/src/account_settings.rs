@@ -101,7 +101,10 @@ fn account_status(
             DotKind::Danger,
             format!("Sign-in required: {}", sign_in_problem(reason)),
         ),
-        Some(SyncState::Error { message }) => (DotKind::Danger, plain_problem(message)),
+        Some(SyncState::Error { message }) => (
+            DotKind::Danger,
+            format!("{}. Try Sync Now.", plain_problem(message)),
+        ),
         Some(SyncState::Backoff { retry_at, reason }) => (
             DotKind::Warn,
             format!(

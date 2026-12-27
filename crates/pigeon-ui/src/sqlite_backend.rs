@@ -4661,11 +4661,19 @@ fn microsoft_sign_in_error(err: &ConnectorError) -> BackendError {
     BackendError::Failed(message)
 }
 
+/// What the store reports is for the log. The user learns what it means for them.
 fn map_store_err(err: StoreError) -> BackendError {
     match err {
-        StoreError::NotFound { kind, id } => BackendError::NotFound(format!("{kind} {id}")),
+        StoreError::NotFound { kind, id } => {
+            tracing::warn!(kind, %id, "the mailbox does not have this item");
+            BackendError::NotFound("That item is no longer here.".to_string())
+        }
         StoreError::Series(err) => rejected(err),
-        other => BackendError::Failed(other.to_string()),
+        StoreError::ReadOnlyCalendar => BackendError::Failed(err.to_string()),
+        other => {
+            tracing::error!(error = %other, "the mailbox refused a request");
+            BackendError::Failed("Pigeon couldn't save that change. Try again.".to_string())
+        }
     }
 }
 

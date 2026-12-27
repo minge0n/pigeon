@@ -11,6 +11,7 @@ use pigeon_core::model::{RecurrenceScope, RsvpStatus};
 use crate::bridge::{BackendError, CalendarRsvpAction, CorrelatedInviteVm, InviteRsvpAction};
 use crate::calendar_layout::{format_event_span, format_time_range};
 use crate::rsvp::{RsvpControl, answer_sentence, rsvp_badge};
+use crate::sync_problem::known_problem;
 use crate::workspace::PigeonWorkspace;
 
 /// An answer that could not be queued. It stays on the card until the next try.
@@ -27,6 +28,13 @@ pub fn rsvp_confirmation(response: RsvpStatus) -> &'static str {
         RsvpStatus::Tentative => "Replied maybe",
         RsvpStatus::Declined => "Invitation declined",
         RsvpStatus::NeedsAction => "Reply cleared",
+    }
+}
+
+fn reply_problem(reason: &str) -> String {
+    match known_problem(reason) {
+        Some(problem) => format!("Your reply was not sent. {problem}."),
+        None => "Your reply was not sent.".to_string(),
     }
 }
 
@@ -134,7 +142,7 @@ impl PigeonWorkspace {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(format!("Your reply was not sent. {}", failed.reason)),
+                        .child(reply_problem(&failed.reason)),
                 )
                 .child(
                     div()

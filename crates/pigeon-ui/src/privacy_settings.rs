@@ -74,7 +74,7 @@ impl SettingsWindow {
             .backend
             .set_sender_preference(preference)
             .err()
-            .map(|err| format!("Couldn't save the choice: {err}").into());
+            .map(|_| "Couldn't update this sender. Try again.".into());
         self.refresh_trusted_senders();
         update_readers(|reader, cx| reader.load_reader_images(cx), cx);
         cx.notify();

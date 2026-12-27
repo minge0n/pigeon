@@ -1,7 +1,10 @@
 //! Short phrases for what connectors, macOS, Google and Microsoft report when a connection fails.
 
+use std::sync::LazyLock;
+
 use pigeon_connector::driver::ConnectorError;
 use pigeon_connector::{ConnectionProbeError, ProbeFailure, ProbeService};
+use regex::Regex;
 
 const EXPIRED_SIGN_IN: [&str; 3] = ["invalid_grant", "oauth token rejected", "refresh token is"];
 
@@ -53,23 +56,84 @@ const PHRASES: [(&[&str], &str); 6] = [
     ),
 ];
 
-/// Says in a few words what went wrong. What a server said itself stays, without its codes.
+const DISK_FULL: [&str; 3] = ["disk is full", "no space left", "disk quota"];
+const KEYCHAIN: [&str; 2] = ["keychain", "credential vault"];
+const LOCAL_STORE: [&str; 7] = [
+    "sqlite",
+    "constraint failed",
+    "database is",
+    "storage error",
+    "local store",
+    "corrupt stored data",
+    "writer thread",
+];
+const SLOW_DOWN: [&str; 3] = ["rate limited", "ratelimit", "too many requests"];
+/// Words of a program, which no server writes in an answer for people.
+const TECHNICAL: [&str; 9] = [
+    "error:",
+    "failure:",
+    "rejection:",
+    "http",
+    "json",
+    "::",
+    "{",
+    "_",
+    "expected",
+];
+
+/// Says in a few words what went wrong. What a server said itself to people stays, without its
+/// codes. The raw reason is in the log.
 pub(crate) fn plain_problem(raw: &str) -> String {
+    known_problem(raw).unwrap_or_else(|| "Sync failed".to_string())
+}
+
+/// `None` when the reason would mean nothing to the user.
+pub(crate) fn known_problem(raw: &str) -> Option<String> {
     let lowercase = raw.to_lowercase();
-    if EXPIRED_SIGN_IN.iter().any(|sign| lowercase.contains(sign)) {
-        let provider = if lowercase.contains("microsoft") {
+    let says = |signs: &[&str]| signs.iter().any(|sign| lowercase.contains(sign));
+    if says(&EXPIRED_SIGN_IN) {
+        let provider = if says(&["microsoft"]) {
             "Microsoft"
         } else {
             "Google"
         };
-        return format!("{provider} sign-in expired");
+        return Some(format!("{provider} sign-in expired"));
     }
-    let known = PHRASES
-        .iter()
-        .find(|(signs, _)| signs.iter().any(|sign| lowercase.contains(sign)));
-    if let Some((_, phrase)) = known {
-        return phrase.to_string();
+    if let Some((_, phrase)) = PHRASES.iter().find(|(signs, _)| says(signs)) {
+        return Some(phrase.to_string());
     }
+    let is_calendar = says(&["calendar", "caldav"]);
+    let phrase = if says(&DISK_FULL) {
+        "This Mac's disk is full"
+    } else if says(&KEYCHAIN) {
+        "Pigeon couldn't use the Keychain"
+    } else if says(&LOCAL_STORE) && is_calendar {
+        "Pigeon couldn't save calendar changes on this Mac"
+    } else if says(&LOCAL_STORE) {
+        "Pigeon couldn't save new mail on this Mac"
+    } else if says(&SLOW_DOWN) {
+        "The server asked Pigeon to slow down"
+    } else {
+        match http_status(&lowercase) {
+            Some(403) => "The server denied access",
+            Some(404 | 410) if is_calendar => "A calendar was not found on the server",
+            Some(404 | 410) => "Some mail was not found on the server",
+            Some(429) => "The server asked Pigeon to slow down",
+            Some(500..=599) => "The server had a problem",
+            _ => return server_answer(raw),
+        }
+    };
+    Some(phrase.to_string())
+}
+
+/// The code in "Google API HTTP 404 (notFound)", "CalDAV HTTP error 500" and the like.
+fn http_status(lowercase: &str) -> Option<u16> {
+    static STATUS: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r"\bhttp(?: error| status)? (\d{3})\b").ok());
+    STATUS.as_ref()?.captures(lowercase)?[1].parse().ok()
+}
+
+fn server_answer(raw: &str) -> Option<String> {
     let text = raw.trim();
     let text = match text.split_once(']') {
         Some((code, reply)) if code.starts_with('[') && !reply.trim().is_empty() => reply.trim(),
@@ -77,7 +141,10 @@ pub(crate) fn plain_problem(raw: &str) -> String {
     };
     let text = text.split(" (os error ").next().unwrap_or(text);
     let text = text.trim_end_matches('.').trim_end_matches("(Failure)");
-    text.trim_end().trim_end_matches('.').to_string()
+    let text = text.trim_end().trim_end_matches('.');
+    let lowercase = text.to_lowercase();
+    let is_technical = TECHNICAL.iter().any(|sign| lowercase.contains(sign));
+    (!text.is_empty() && !is_technical).then(|| text.to_string())
 }
 
 /// Whether a refused sign-in was for the calendar, which can sign in on its own.
@@ -157,7 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_errors_become_short_phrases_and_server_replies_stay() {
+    fn errors_of_programs_become_short_phrases_and_server_replies_stay() {
         for (raw, plain) in [
             (
                 "IMAP connection failed: Connection refused (os error 61)",
@@ -206,6 +273,40 @@ mod tests {
                 "Too many simultaneous connections",
             ),
             ("[ALERT]", "[ALERT]"),
+            (
+                "local store error: storage error: SQLite error: UNIQUE constraint failed: messages.id",
+                "Pigeon couldn't save new mail on this Mac",
+            ),
+            (
+                "Calendar sync failed. local store error: storage error: SQLite error: database is locked",
+                "Pigeon couldn't save calendar changes on this Mac",
+            ),
+            (
+                "local store error: storage error: SQLite error: database or disk is full",
+                "This Mac's disk is full",
+            ),
+            (
+                "Calendar sync failed. Google API HTTP 404 (notFound): Not Found",
+                "A calendar was not found on the server",
+            ),
+            (
+                "Google API HTTP 403 (insufficientPermissions): Insufficient Permission",
+                "The server denied access",
+            ),
+            (
+                "Google API HTTP 403 (rateLimitExceeded): Rate Limit Exceeded",
+                "The server asked Pigeon to slow down",
+            ),
+            (
+                "rate limited; retry after 3000ms",
+                "The server asked Pigeon to slow down",
+            ),
+            ("CalDAV HTTP error 503", "The server had a problem"),
+            (
+                "permanent protocol rejection: unexpected token `{` at line 3",
+                "Sync failed",
+            ),
+            ("", "Sync failed"),
         ] {
             assert_eq!(plain_problem(raw), plain, "{raw}");
         }

@@ -241,8 +241,8 @@ impl PigeonWorkspace {
                 };
                 self.push_toast(message, ToastTone::Default, false, cx);
             }
-            Err(err) => self.push_toast(
-                format!("Couldn't save the choice: {err}"),
+            Err(_) => self.push_toast(
+                "Couldn't update this sender. Try again",
                 ToastTone::Error,
                 false,
                 cx,

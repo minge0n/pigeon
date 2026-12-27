@@ -10,7 +10,7 @@ use noon::{
 use pigeon_core::model::AccountId;
 
 use crate::bridge::MailUiBackend;
-use crate::sync_problem::plain_problem;
+use crate::sync_problem::known_problem;
 use crate::workspace::PigeonWorkspace;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -120,7 +120,7 @@ impl PigeonWorkspace {
             let clock = at.with_timezone(&tz).format("%H:%M");
             format!("Trying again at {clock}")
         });
-        let details = [Some(who), Some(plain_problem(&first.reason)), next_try]
+        let details = [Some(who), known_problem(&first.reason), next_try]
             .into_iter()
             .flatten()
             .filter(|part| !part.is_empty())

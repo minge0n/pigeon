@@ -225,7 +225,7 @@ impl PigeonWorkspace {
                             .h(px(height))
                             .opacity(1.0 - progress)
                             .bg(colors.surface_2)
-                            .child(self.render_row_content(&row.thread, false, cx)),
+                            .child(self.render_row_content(&row.thread, false, false, cx)),
                     )
                     .into_any_element()
             })

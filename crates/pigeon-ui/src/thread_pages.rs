@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{Context, Task};
-use pigeon_core::model::{InboxFilterMode, ThreadId, ThreadSummary};
+use pigeon_core::model::{AccountId, InboxFilterMode, ThreadId, ThreadSummary};
 use pigeon_store::{ThreadListPage, ThreadPageCursor};
 
 use crate::bridge::{MailUiBackend, MailboxScope, ThreadListQuery};
@@ -89,6 +89,12 @@ pub(crate) struct ThreadPages {
     asked_for_older_at: Option<usize>,
 }
 
+/// The conversation the user is reading, and the rows above it from the closest one up.
+struct OpenRow {
+    id: ThreadId,
+    above: Vec<ThreadId>,
+}
+
 struct ReadPages {
     threads: Vec<ThreadSummary>,
     next_cursor: Option<ThreadPageCursor>,
@@ -152,6 +158,7 @@ impl PigeonWorkspace {
     fn show_first_page(&mut self, listing: Listing, page: ThreadListPage, cx: &mut Context<Self>) {
         let ThreadListPage { items, next_cursor } = page;
         let is_same_list = self.mail.pages.listing == listing;
+        let open_row = is_same_list.then(|| self.open_row()).flatten();
         let mut threads: Vec<ThreadSummary> = items
             .into_iter()
             .filter(|thread| listing.shows(thread))
@@ -184,22 +191,61 @@ impl PigeonWorkspace {
             _ if older_count > 0 => Some(Goal::MoreRows(older_count)),
             _ => None,
         };
-        let first_page_len = threads.len() - older_count;
-        self.show_threads(threads);
+        self.show_threads(threads, open_row);
         self.reload_detail(cx);
         if let Some(goal) = goal {
-            self.read_from(first_page_len, goal, cx);
+            self.read_from(first_page_ids, goal, cx);
         }
+    }
+
+    fn open_row(&self) -> Option<OpenRow> {
+        let index = self.mail.selected_index()?;
+        let above = self.mail.threads[..index].iter().rev();
+        Some(OpenRow {
+            id: self.mail.threads[index].id,
+            above: above.map(|thread| thread.id).collect(),
+        })
+    }
+
+    /// Reading a conversation can take it out of the list, as in a search for unread mail, and so
+    /// can another device. Its row stays where it is until the user opens something else.
+    fn keep_open_row(&mut self, open_row: OpenRow) {
+        let OpenRow { id, above } = open_row;
+        if self.mail.selected != Some(id) || self.mail.threads.iter().any(|it| it.id == id) {
+            return;
+        }
+        let summary = self.backend.thread_summary(id);
+        let Some(summary) = summary.filter(|it| self.has_mail_account(it.account_id)) else {
+            return;
+        };
+        let place_of = |id: &ThreadId| self.mail.threads.iter().position(|it| it.id == *id);
+        let index = above.iter().find_map(place_of).map_or(0, |index| index + 1);
+        self.mail.threads.insert(index, summary);
+        self.mail.kept_row = Some(id);
+    }
+
+    /// Lets go of a row that only stayed because it was open.
+    pub(crate) fn drop_kept_row(&mut self) {
+        if let Some(id) = self.mail.kept_row.take() {
+            self.mail.threads.retain(|thread| thread.id != id);
+        }
+    }
+
+    fn has_mail_account(&self, account_id: AccountId) -> bool {
+        self.mail_accounts
+            .iter()
+            .any(|account| account.id == account_id)
     }
 
     /// Lists `threads`. An account whose mail was disconnected leaves its messages on this Mac, and
     /// they are not listed.
-    fn show_threads(&mut self, mut threads: Vec<ThreadSummary>) {
-        threads.retain(|thread| {
-            let mut accounts = self.mail_accounts.iter();
-            accounts.any(|account| account.id == thread.account_id)
-        });
+    fn show_threads(&mut self, mut threads: Vec<ThreadSummary>, open_row: Option<OpenRow>) {
+        threads.retain(|thread| self.has_mail_account(thread.account_id));
         self.mail.threads = threads;
+        self.mail.kept_row = None;
+        if let Some(open_row) = open_row {
+            self.keep_open_row(open_row);
+        }
         self.mail.selection.retain_listed(&self.mail.threads);
 
         let is_kept = self.mail.selected.is_some_and(|id| {
@@ -215,18 +261,11 @@ impl PigeonWorkspace {
         }
     }
 
-    /// Replaces the rows from `kept_rows` on with what the backend lists there now.
-    fn read_from(&mut self, kept_rows: usize, goal: Goal, cx: &mut Context<Self>) {
+    /// Replaces all rows but `kept` with what the backend lists below them now.
+    fn read_from(&mut self, kept: HashSet<ThreadId>, goal: Goal, cx: &mut Context<Self>) {
         let Some(cursor) = self.mail.pages.next_cursor.clone() else {
             return;
         };
-        let kept: HashSet<ThreadId> = self
-            .mail
-            .threads
-            .iter()
-            .take(kept_rows)
-            .map(|thread| thread.id)
-            .collect();
         let backend: Arc<dyn MailUiBackend> = self.backend.clone();
         let listing = self.mail.pages.listing.clone();
         let read = cx
@@ -239,6 +278,10 @@ impl PigeonWorkspace {
         }));
     }
 
+    fn listed_ids(&self) -> HashSet<ThreadId> {
+        self.mail.threads.iter().map(|thread| thread.id).collect()
+    }
+
     fn show_later_pages(
         &mut self,
         kept: &HashSet<ThreadId>,
@@ -247,6 +290,7 @@ impl PigeonWorkspace {
     ) {
         self.mail.pages.loading = None;
         self.mail.pages.next_cursor = read.next_cursor;
+        let open_row = self.open_row();
         let mut threads: Vec<ThreadSummary> = std::mem::take(&mut self.mail.threads)
             .into_iter()
             .filter(|thread| kept.contains(&thread.id))
@@ -258,7 +302,7 @@ impl PigeonWorkspace {
         );
         let revealed = self.mail.pages.revealing.take();
         let selected = self.mail.selected;
-        self.show_threads(threads);
+        self.show_threads(threads, open_row);
         if self.mail.selected != selected {
             self.reload_detail(cx);
         }
@@ -277,7 +321,7 @@ impl PigeonWorkspace {
             return;
         }
         if pages.next_cursor.is_some() {
-            self.read_from(rows, Goal::MoreRows(MIN_NEW_ROWS), cx);
+            self.read_from(self.listed_ids(), Goal::MoreRows(MIN_NEW_ROWS), cx);
             return;
         }
         let is_at_end = last_visible >= rows;
@@ -300,8 +344,7 @@ impl PigeonWorkspace {
             .any(|thread| thread.id == thread_id);
         if !is_listed && self.mail.pages.next_cursor.is_some() {
             self.mail.pages.revealing = Some(thread_id);
-            let rows = self.mail.threads.len();
-            self.read_from(rows, Goal::Thread(thread_id), cx);
+            self.read_from(self.listed_ids(), Goal::Thread(thread_id), cx);
         }
         self.reload_detail(cx);
         self.note_reading(cx);

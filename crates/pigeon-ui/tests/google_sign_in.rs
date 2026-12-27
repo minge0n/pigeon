@@ -568,8 +568,9 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
         "shortcuts still work"
     );
 
-    click(workspace, "open-account-settings", cx);
+    click(workspace, "add-mail-account", cx);
     let settings = find::<SettingsWindow>(cx).expect("Settings opens");
+    keys(settings, "escape", cx);
     assert!(
         shows(settings, "calendar-switch-locked-0", cx),
         "nothing would be left"

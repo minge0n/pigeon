@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use chrono::{Datelike, Duration as Days, NaiveTime, Utc};
 use gpui::{AppContext, HeadlessAppContext, Hsla, Rgba, px, size};
-use noon::{NoonColors, ProjectHue, ThemePreference};
+use noon::{NoonColors, ProjectHue, ThemePreference, composite_over};
 use pigeon_core::model::{RecurrenceScope, RsvpStatus};
+use pigeon_ui::thread_list::THREAD_LIST_WIDTH_COMPACT_PX;
 use pigeon_ui::{
     CalendarEventUpsertRequest, CalendarRsvpAction, InMemoryDemoBackend, LaunchOptions,
-    MailUiBackend, MessageView, PigeonWorkspace, Preferences, WorkspaceMode,
+    MailUiBackend, MessageView, PigeonWorkspace, Preferences, THREAD_ROW_HEIGHT_COMPACT_PX,
+    WorkspaceMode,
 };
 
 type Color = [u8; 3];
@@ -210,6 +212,19 @@ fn each_answer_has_its_own_color(theme: ThemePreference, colors: &NoonColors) {
     }
 }
 
+/// Its fill covers one row of the list, and no other row has it.
+fn the_open_conversation_stands_out(theme: ThemePreference, colors: &NoonColors) {
+    let picture = draw(theme, LaunchOptions::default(), |_| {});
+    let fill = opaque(composite_over(colors.row_open, colors.bg));
+    let row = THREAD_LIST_WIDTH_COMPACT_PX * THREAD_ROW_HEIGHT_COMPACT_PX;
+    let pixels = picture.rows.len() as f32 / HEIGHT as f32;
+    let rows = picture.count(fill) as f32 / (row * pixels * pixels);
+    assert!(
+        (0.7..1.3).contains(&rows),
+        "{theme:?}: {rows} rows are filled"
+    );
+}
+
 /// The sidebar and the canvas cover most of the window, and each theme has its own.
 fn each_theme_paints_its_own_canvas() {
     for (theme, sidebar, canvas) in [
@@ -244,6 +259,7 @@ fn main() {
     ] {
         a_bar_over_five_days_has_no_seams(theme, &colors);
         each_answer_has_its_own_color(theme, &colors);
+        the_open_conversation_stands_out(theme, &colors);
     }
     println!("painted colors verified in all three themes");
 }

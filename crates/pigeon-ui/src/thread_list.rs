@@ -9,8 +9,8 @@ use gpui::{
 };
 use noon::{
     Badge, BadgeTone, Button, ButtonSize, EmptyBlock, Icon, IconName, MotionDuration, MotionExt,
-    NoonAppExt, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl, SegmentedSize, TypeScale,
-    tabular_nums,
+    NoonAppExt, NoonColors, Radius, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl,
+    SegmentedSize, TypeScale, tabular_nums,
 };
 use pigeon_core::ical::Tz;
 use pigeon_core::model::{
@@ -24,19 +24,19 @@ use crate::folder_actions::drag_label;
 use crate::folder_tree::folder_name;
 use crate::preferences::{MarkAsRead, Preferences};
 use crate::rsvp::answer_badge;
-use crate::settings::SettingsTab;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::thread_list_exit::{RowExits, RowOffsets};
 use crate::thread_list_selection::MultiSelection;
 use crate::thread_pages::{Listing, ThreadPages};
 use crate::webview::WebViewClearElement;
-use crate::windows::show_settings;
+use crate::windows::show_add_account;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
 pub const THREAD_ROW_HEIGHT_COMPACT_PX: f32 = 74.0;
 pub const THREAD_ROW_HEIGHT_ULTRA_DENSE_PX: f32 = 34.0;
 pub const THREAD_LIST_WIDTH_COMPACT_PX: f32 = 380.0;
 pub const THREAD_LIST_WIDTH_ULTRA_DENSE_PX: f32 = 560.0;
+const STATUS_SLOT_PX: f32 = 14.0;
 const THREAD_LIST_MIN_WIDTH_PX: f32 = 340.0;
 const READER_MIN_WIDTH_PX: f32 = 340.0;
 /// How long a conversation has to stay open to count as read, when the user wants a moment.
@@ -166,7 +166,7 @@ pub fn inbox_filter_label(filter: InboxFilterMode) -> &'static str {
     match filter {
         InboxFilterMode::ActiveOnly => "Active",
         InboxFilterMode::DoneOnly => "Done",
-        InboxFilterMode::ActiveAndDoneInline => "Inline",
+        InboxFilterMode::ActiveAndDoneInline => "Both",
         InboxFilterMode::All => "All",
     }
 }
@@ -266,6 +266,8 @@ pub struct MailState {
     pub scroll: UniformListScrollHandle,
     pub(crate) exits: RowExits,
     pub(crate) pages: ThreadPages,
+    /// The open conversation, while the list would no longer have it.
+    pub(crate) kept_row: Option<ThreadId>,
     /// Where the list goes on when no conversation is open, after the open one was filed.
     pub(crate) resting_at: Option<usize>,
     /// Marks the open conversation read once the user has looked at it for a while.
@@ -278,10 +280,8 @@ impl MailState {
         window: &mut Window,
         cx: &mut Context<PigeonWorkspace>,
     ) -> Self {
-        let search_input = cx.new(|cx| {
-            TextInput::new("Search mail, from:, is:unread, has:attachment", window, cx)
-                .with_borderless(true)
-        });
+        let search_input =
+            cx.new(|cx| TextInput::new("Search mail", window, cx).with_borderless(true));
         Self {
             folder: MailFolder::Inbox,
             account_filter: None,
@@ -298,6 +298,7 @@ impl MailState {
             scroll: UniformListScrollHandle::new(),
             exits: RowExits::default(),
             pages: ThreadPages::default(),
+            kept_row: None,
             resting_at: None,
             reading: None,
         }
@@ -423,6 +424,7 @@ impl PigeonWorkspace {
             return;
         }
         self.mail.selected = Some(thread_id);
+        self.drop_kept_row();
         self.reload_detail(cx);
         self.note_reading(cx);
         self.scroll_to_selected();
@@ -715,10 +717,10 @@ impl PigeonWorkspace {
 
     fn render_no_mail_account(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.noon().colors;
-        let open_settings = Button::primary("open-account-settings", "Open Account Settings")
+        let add_account = Button::primary("add-mail-account", "Add Account…")
             .size(ButtonSize::Sm)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                show_settings(this.backend.clone(), SettingsTab::Accounts, cx)
+                show_add_account(this.backend.clone(), cx)
             }));
         div()
             .id("mail-view")
@@ -744,13 +746,12 @@ impl PigeonWorkspace {
                     .items_center()
                     .justify_center()
                     .child(
-                        EmptyBlock::new("No mail account connected")
+                        EmptyBlock::new("No mail account")
                             .icon(IconName::Mail)
-                            .description("Connect one to read and send email here.")
                             .action(
                                 div()
-                                    .debug_selector(|| "open-account-settings".to_string())
-                                    .child(open_settings),
+                                    .debug_selector(|| "add-mail-account".to_string())
+                                    .child(add_account),
                             ),
                     ),
             )
@@ -863,7 +864,7 @@ impl PigeonWorkspace {
                     .child(
                         toolbar_button("list-density", IconName::List)
                             .active(self.density == ThreadListDensity::UltraDense)
-                            .tooltip("Ultra-dense list")
+                            .tooltip("Dense list")
                             .shortcut("⇧⌘L")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.toggle_density(window, cx)
@@ -899,48 +900,8 @@ impl PigeonWorkspace {
     }
 
     fn render_thread_list(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.noon().colors;
         if self.mail.threads.is_empty() {
-            let (title, body) = if self.mail.search_query.is_empty() {
-                match (self.mail.folder, self.mail.inbox_filter) {
-                    (MailFolder::Inbox, InboxFilterMode::ActiveOnly) => {
-                        ("Inbox zero", "New mail appears here.")
-                    }
-                    _ => ("Nothing here", "No conversations in this view."),
-                }
-            } else {
-                (
-                    "No matches",
-                    "Try a sender, a subject, or an initial like ㄱㅁ.",
-                )
-            };
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .px(px(24.0))
-                .child(Icon::new(IconName::Inbox).size(20.0).color(colors.text_4))
-                .child(
-                    div()
-                        .text_size(px(TypeScale::SM))
-                        .font_weight(noon::FontWeight::MEDIUM)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(TypeScale::XS))
-                        .text_color(colors.text_3)
-                        .text_center()
-                        .child(body),
-                )
-                .fade_in(
-                    SharedString::from(format!("list-empty-{}", self.mail.filter_generation)),
-                    MotionDuration::SETTLE,
-                )
-                .into_any_element();
+            return self.render_empty_list(cx);
         }
 
         div()
@@ -974,16 +935,59 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
+    fn render_empty_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.mail.search_query.trim();
+        let is_active_inbox = self.mail.folder == MailFolder::Inbox
+            && self.mail.inbox_filter == InboxFilterMode::ActiveOnly;
+        let block = if !query.is_empty() {
+            let clear = Button::outline("clear-search", "Clear Search")
+                .size(ButtonSize::Sm)
+                .on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.close_search(window, cx)),
+                );
+            EmptyBlock::new(format!("No results for “{query}”"))
+                .icon(IconName::Search)
+                .action(
+                    div()
+                        .debug_selector(|| "clear-search".to_string())
+                        .child(clear),
+                )
+        } else if is_active_inbox {
+            EmptyBlock::new("Inbox zero").icon(IconName::Inbox)
+        } else {
+            EmptyBlock::new("No conversations").icon(self.mail.folder.icon())
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(block)
+            .fade_in(
+                SharedString::from(format!("list-empty-{}", self.mail.filter_generation)),
+                MotionDuration::SETTLE,
+            )
+            .into_any_element()
+    }
+
+    /// What a row says. On the row that is `is_open` even the faint text stays readable.
     pub(crate) fn render_row_content(
         &self,
         summary: &ThreadSummary,
         is_marked: bool,
+        is_open: bool,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let colors = cx.noon().colors;
         let tz = self.backend.display_timezone();
         let row = ThreadRowVm::from_summary(summary, Utc::now(), tz);
         let thread_id = row.id;
+        let note = if is_open {
+            colors.text_2
+        } else {
+            colors.text_3
+        };
         let show_done_badge = row.archived
             && self.mail.folder == MailFolder::Inbox
             && matches!(
@@ -1029,30 +1033,42 @@ impl PigeonWorkspace {
                 )
             });
         let status = div()
-            .size(px(6.0))
+            .size(px(STATUS_SLOT_PX))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
-            .when(row.unread && !is_marked, |el| el.bg(colors.accent))
+            .when(row.unread && !is_marked, |el| {
+                el.child(div().size(px(6.0)).rounded_full().bg(colors.accent))
+            })
             .when(is_marked, |el| {
                 el.child(
-                    div().flex_shrink_0().child(
-                        Icon::new(IconName::Check)
-                            .size(14.0)
-                            .color(colors.info.base),
-                    ),
+                    Icon::new(IconName::Check)
+                        .size(STATUS_SLOT_PX)
+                        .color(colors.info.base),
                 )
             });
+        let sender = |weight| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(weight)
+                        .child(row.sender.clone()),
+                )
+                .when(row.message_count > 1, |el| {
+                    el.child(message_count(thread_id, row.message_count, colors))
+                })
+        };
         let timestamp = div()
             .flex_shrink_0()
             .text_size(px(TypeScale::XS))
-            .text_color(if row.unread {
-                colors.text_2
-            } else {
-                colors.text_3
-            })
+            .text_color(if row.unread { colors.text_2 } else { note })
             .font_features(tabular_nums())
             .child(row.timestamp.clone());
         let sender_weight = if row.unread {
@@ -1071,10 +1087,11 @@ impl PigeonWorkspace {
                 .size_full()
                 .flex()
                 .items_start()
-                .gap(px(10.0))
-                .px(px(14.0))
+                .gap(px(6.0))
+                .pl(px(10.0))
+                .pr(px(14.0))
                 .py(px(14.0))
-                .child(div().pt(px(7.0)).child(status))
+                .child(div().pt(px(3.0)).child(status))
                 .child(
                     div()
                         .flex_1()
@@ -1087,15 +1104,7 @@ impl PigeonWorkspace {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(TypeScale::SM))
-                                        .font_weight(sender_weight)
-                                        .child(row.sender.clone()),
-                                )
+                                .child(sender(sender_weight).flex_1().text_size(px(TypeScale::SM)))
                                 .child(badges)
                                 .child(timestamp),
                         )
@@ -1121,7 +1130,7 @@ impl PigeonWorkspace {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_color(colors.text_3)
+                                        .text_color(note)
                                         .child(row.snippet.clone()),
                                 ),
                         ),
@@ -1130,17 +1139,16 @@ impl PigeonWorkspace {
                 .size_full()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
-                .px(px(12.0))
+                .gap(px(6.0))
+                .pl(px(8.0))
+                .pr(px(12.0))
                 .text_size(px(TypeScale::SM))
                 .child(status)
                 .child(
-                    div()
-                        .w(px(150.0))
+                    sender(sender_weight)
+                        .w(px(158.0))
                         .flex_shrink_0()
-                        .truncate()
-                        .font_weight(sender_weight)
-                        .child(row.sender.clone()),
+                        .pr(px(6.0)),
                 )
                 .child(
                     div()
@@ -1164,7 +1172,7 @@ impl PigeonWorkspace {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(colors.text_3)
+                                .text_color(note)
                                 .child(row.snippet.clone()),
                         ),
                 )
@@ -1186,9 +1194,16 @@ impl PigeonWorkspace {
         let thread_id = summary.id;
         let dragged = self.dragged_threads(summary);
         let is_marked = self.mail.selection.contains(thread_id);
-        let selected = is_marked || self.mail.selected == Some(thread_id);
+        let is_open = !is_marked && self.mail.selected == Some(thread_id);
         let is_menu_target = self.menu_thread() == Some(thread_id);
-        let content = self.render_row_content(summary, is_marked, cx);
+        let content = self.render_row_content(summary, is_marked, is_open, cx);
+        let fill = if is_marked {
+            Some(colors.info.soft)
+        } else if is_open {
+            Some(colors.row_open)
+        } else {
+            is_menu_target.then_some(colors.surface_2)
+        };
 
         let row = div()
             .id(SharedString::from(format!("thread-row-{thread_id}")))
@@ -1199,9 +1214,11 @@ impl PigeonWorkspace {
             .overflow_hidden()
             .border_b_1()
             .border_color(colors.border)
-            .when(is_marked, |el| el.bg(colors.info.soft))
-            .when(selected && !is_marked, |el| el.bg(colors.surface_2))
-            .when(!selected, |el| el.hover(|style| style.bg(colors.tint)))
+            .aria_selected(is_marked || is_open)
+            .map(|el| match fill {
+                Some(fill) => el.bg(fill),
+                None => el.hover(|style| style.bg(colors.tint)),
+            })
             .cursor_pointer()
             .on_drag(dragged, |dragged, _, _, cx| drag_label(dragged, cx))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1214,13 +1231,11 @@ impl PigeonWorkspace {
                 }),
             )
             .child(content)
-            .when(is_menu_target, |el| {
+            .when(is_open, |el| {
                 el.child(
                     div()
-                        .absolute()
-                        .inset_0()
-                        .border_2()
-                        .border_color(colors.info.base),
+                        .debug_selector(move || format!("open-thread-row-{thread_id}"))
+                        .size_0(),
                 )
             });
 
@@ -1230,6 +1245,27 @@ impl PigeonWorkspace {
             None => row,
         }
     }
+}
+
+/// Tells a conversation from a single message, and how long it is.
+fn message_count(thread_id: ThreadId, count: u32, colors: NoonColors) -> impl IntoElement {
+    div()
+        .debug_selector(move || format!("message-count-{thread_id}"))
+        .flex_shrink_0()
+        .h(px(16.0))
+        .min_w(px(18.0))
+        .px(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(Radius::FULL))
+        .border_1()
+        .border_color(colors.border_strong)
+        .text_size(px(TypeScale::XS2))
+        .font_weight(noon::FontWeight::MEDIUM)
+        .text_color(colors.text_2)
+        .font_features(tabular_nums())
+        .child(count.to_string())
 }
 
 fn invite_badge(status: Option<RsvpStatus>) -> Badge {

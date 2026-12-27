@@ -1510,6 +1510,7 @@ impl PimStore {
                     item.message.remote_id = imap_message_key(item.message.id);
                 }
 
+                let mut migrated_thread_id: Option<ThreadId> = None;
                 if let Some(known) = &identified
                     && !has_uids
                     && item.remote_thread_id.is_some()
@@ -1520,20 +1521,12 @@ impl PimStore {
                         known,
                         &mut item,
                     )?;
-                    let message_key = known.message_id.to_string();
-                    if takes_new_content_tx(tx, known, &item.message)? {
-                        let (rowid, persisted_msg_id) =
-                            upsert_message_tx(tx, canonical_thread_id, &item.message)?;
-                        index_message_tx(tx, rowid)?;
-                        let persisted_key = persisted_msg_id.to_string();
-                        tx.execute(
-                            "DELETE FROM message_collections WHERE message_id = ?1",
-                            [&persisted_key],
-                        )?;
-                        for (collection_id, _) in &item.collection_ids {
-                            add_membership_tx(tx, &persisted_key, &collection_id.to_string())?;
-                        }
-                    } else {
+                    if canonical_thread_id != known.thread_id {
+                        touched_threads.remove(&known.thread_id);
+                        muted_threads_to_suppress.remove(&known.thread_id);
+                    }
+                    if !takes_new_content_tx(tx, known, &item.message)? {
+                        let message_key = known.message_id.to_string();
                         tx.execute(
                             "UPDATE messages
                              SET remote_id = ?2,
@@ -1560,13 +1553,24 @@ impl PimStore {
                         for (collection_id, _) in &item.collection_ids {
                             add_membership_tx(tx, &message_key, &collection_id.to_string())?;
                         }
+                        if let Some(rfc_id) = &item.message.rfc_message_id {
+                            tx.execute(
+                                "INSERT INTO thread_references (account_id, rfc_message_id, thread_id)
+                                 VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(account_id, rfc_message_id) DO UPDATE SET thread_id = excluded.thread_id",
+                                params![account_id.to_string(), rfc_id, canonical_thread_id.to_string()],
+                            )?;
+                        }
+                        touched_threads.insert(canonical_thread_id);
+                        continue;
                     }
-                    touched_threads.remove(&known.thread_id);
-                    touched_threads.insert(canonical_thread_id);
-                    continue;
+                    item.message.is_optimistic_send = false;
+                    item.message.orphaned_at = None;
+                    migrated_thread_id = Some(canonical_thread_id);
                 }
 
-                if let Some(known) = &identified
+                if migrated_thread_id.is_none()
+                    && let Some(known) = &identified
                     && !takes_new_content_tx(tx, known, &item.message)?
                 {
                     let message_id = known.message_id.to_string();
@@ -1591,7 +1595,9 @@ impl PimStore {
                     is_unread: item.message.is_unread,
                     is_starred: item.message.is_starred,
                 };
-                let thread_id = if let Some(known) = &identified {
+                let thread_id = if let Some(canonical_thread_id) = migrated_thread_id {
+                    canonical_thread_id
+                } else if let Some(known) = &identified {
                     adopt_stored_identity_tx(tx, known, &mut item.message)?;
                     known.thread_id
                 } else if item.remote_thread_id.is_none() {
@@ -3384,6 +3390,100 @@ fn upsert_message_tx(
     thread_id: ThreadId,
     msg: &Message,
 ) -> StoreResult<(i64, MessageId)> {
+    let account_str = msg.account_id.to_string();
+    let msg_id_str = msg.id.to_string();
+    let thread_str = thread_id.to_string();
+    let references_json = serde_json::to_string(&msg.references)?;
+    let from_json = serde_json::to_string(&msg.from)?;
+    let to_json = serde_json::to_string(&msg.to)?;
+    let cc_json = serde_json::to_string(&msg.cc)?;
+    let bcc_json = serde_json::to_string(&msg.bcc)?;
+    let reply_to_json = serde_json::to_string(&msg.reply_to)?;
+
+    let existing_id: Option<String> = match tx
+        .query_row(
+            "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            params![&account_str, &msg.remote_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        Some(id) => Some(id),
+        None => tx
+            .query_row(
+                "SELECT id FROM messages WHERE id = ?1 AND account_id = ?2",
+                params![&msg_id_str, &account_str],
+                |r| r.get(0),
+            )
+            .optional()?,
+    };
+
+    if let Some(target_id) = existing_id {
+        let (rowid, id_str): (i64, String) = tx.query_row(
+            "UPDATE messages SET
+                thread_id = ?2,
+                remote_id = ?3,
+                rfc_message_id = COALESCE(?4, rfc_message_id),
+                header_fingerprint = ?5,
+                orphaned_at_ms = ?6,
+                in_reply_to = COALESCE(?7, in_reply_to),
+                references_json = ?8,
+                from_addr_json = ?9,
+                to_addrs_json = ?10,
+                cc_addrs_json = ?11,
+                bcc_addrs_json = ?12,
+                reply_to_json = ?13,
+                subject = ?14,
+                novel_snippet = ?15,
+                plain_search_text = CASE
+                    WHEN ?16 != '' THEN ?16
+                    ELSE plain_search_text
+                END,
+                sent_at_ms = ?17,
+                received_at_ms = ?18,
+                is_unread = ?19,
+                is_starred = ?20,
+                is_draft = ?21,
+                is_optimistic_send = ?22,
+                body_cache_state = MAX(body_cache_state, ?23),
+                sanitized_html_relpath = COALESCE(?24, sanitized_html_relpath),
+                quoted_html_relpath = COALESCE(?25, quoted_html_relpath),
+                raw_eml_relpath = COALESCE(?26, raw_eml_relpath)
+             WHERE id = ?1
+             RETURNING rowid, id",
+            params![
+                target_id,
+                thread_str,
+                msg.remote_id,
+                msg.rfc_message_id,
+                msg.header_fingerprint,
+                msg.orphaned_at.map(dt_to_ms),
+                msg.in_reply_to,
+                references_json,
+                from_json,
+                to_json,
+                cc_json,
+                bcc_json,
+                reply_to_json,
+                msg.subject,
+                msg.novel_snippet,
+                msg.plain_search_text,
+                dt_to_ms(msg.sent_at),
+                dt_to_ms(msg.received_at),
+                i64::from(msg.is_unread),
+                i64::from(msg.is_starred),
+                i64::from(msg.is_draft),
+                i64::from(msg.is_optimistic_send),
+                msg.body_cache_state.as_i64(),
+                msg.sanitized_html_relpath,
+                msg.quoted_html_relpath,
+                msg.raw_eml_relpath,
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        return Ok((rowid, parse_id(id_str)?));
+    }
+
     let (rowid, id_str): (i64, String) = tx.query_row(
         "INSERT INTO messages (
             id, thread_id, account_id, remote_id, rfc_message_id, header_fingerprint,
@@ -3400,50 +3500,22 @@ fn upsert_message_tx(
             ?22, ?23, ?24, ?25,
             ?26, ?27
          )
-         ON CONFLICT(account_id, remote_id) DO UPDATE SET
-            thread_id = excluded.thread_id,
-            rfc_message_id = COALESCE(excluded.rfc_message_id, messages.rfc_message_id),
-            header_fingerprint = excluded.header_fingerprint,
-            orphaned_at_ms = excluded.orphaned_at_ms,
-            in_reply_to = COALESCE(excluded.in_reply_to, messages.in_reply_to),
-            references_json = excluded.references_json,
-            from_addr_json = excluded.from_addr_json,
-            to_addrs_json = excluded.to_addrs_json,
-            cc_addrs_json = excluded.cc_addrs_json,
-            bcc_addrs_json = excluded.bcc_addrs_json,
-            reply_to_json = excluded.reply_to_json,
-            subject = excluded.subject,
-            novel_snippet = excluded.novel_snippet,
-            plain_search_text = CASE
-                WHEN excluded.plain_search_text != '' THEN excluded.plain_search_text
-                ELSE messages.plain_search_text
-            END,
-            sent_at_ms = excluded.sent_at_ms,
-            received_at_ms = excluded.received_at_ms,
-            is_unread = excluded.is_unread,
-            is_starred = excluded.is_starred,
-            is_draft = excluded.is_draft,
-            is_optimistic_send = excluded.is_optimistic_send,
-            body_cache_state = MAX(messages.body_cache_state, excluded.body_cache_state),
-            sanitized_html_relpath = COALESCE(excluded.sanitized_html_relpath, messages.sanitized_html_relpath),
-            quoted_html_relpath = COALESCE(excluded.quoted_html_relpath, messages.quoted_html_relpath),
-            raw_eml_relpath = COALESCE(excluded.raw_eml_relpath, messages.raw_eml_relpath)
          RETURNING rowid, id",
         params![
-            msg.id.to_string(),
-            thread_id.to_string(),
-            msg.account_id.to_string(),
+            msg_id_str,
+            thread_str,
+            account_str,
             msg.remote_id,
             msg.rfc_message_id,
             msg.header_fingerprint,
             msg.orphaned_at.map(dt_to_ms),
             msg.in_reply_to,
-            serde_json::to_string(&msg.references)?,
-            serde_json::to_string(&msg.from)?,
-            serde_json::to_string(&msg.to)?,
-            serde_json::to_string(&msg.cc)?,
-            serde_json::to_string(&msg.bcc)?,
-            serde_json::to_string(&msg.reply_to)?,
+            references_json,
+            from_json,
+            to_json,
+            cc_json,
+            bcc_json,
+            reply_to_json,
             msg.subject,
             msg.novel_snippet,
             msg.plain_search_text,

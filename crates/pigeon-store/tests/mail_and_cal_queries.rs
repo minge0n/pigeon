@@ -1223,3 +1223,243 @@ fn delete_account_and_delete_account_mail_remove_account_blobs_on_disk() {
         "delete_account removes entire blobs/<account_id> directory"
     );
 }
+
+#[test]
+fn google_api_migration_reconciles_imap_messages_without_unique_id_collision() {
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, archive_id) = seed_account(&store, "migrated@example.com");
+
+    let imap_header_only_id = MessageId::new_v7();
+    let imap_thread_a = ThreadId::new_v7();
+    let mut imap_msg_a = make_msg(
+        account_id,
+        imap_thread_a,
+        "unused-initial",
+        EmailAddress::new(Some("Sender".to_string()), "sender@example.com"),
+        vec![EmailAddress::new(None::<String>, "migrated@example.com")],
+        "Migrated Header Only",
+        "",
+        1_700_000_001_000,
+        true,
+        false,
+        vec![inbox_id],
+    );
+    imap_msg_a.message.id = imap_header_only_id;
+    imap_msg_a.message.rfc_message_id = Some("<mig-a@example.com>".to_string());
+    imap_msg_a.message.header_fingerprint = "fp-mig-a".to_string();
+    imap_msg_a.message.body_cache_state = BodyCacheState::HeadersOnly;
+    imap_msg_a.message.plain_search_text.clear();
+    imap_msg_a.collection_ids = vec![(inbox_id, Some(101))];
+
+    let imap_cached_id = MessageId::new_v7();
+    let imap_thread_b = ThreadId::new_v7();
+    let mut imap_msg_b = make_msg(
+        account_id,
+        imap_thread_b,
+        "unused-initial-b",
+        EmailAddress::new(Some("Sender".to_string()), "sender@example.com"),
+        vec![EmailAddress::new(None::<String>, "migrated@example.com")],
+        "Migrated Header Only",
+        "already cached body",
+        1_700_000_002_000,
+        false,
+        true,
+        vec![archive_id],
+    );
+    imap_msg_b.message.id = imap_cached_id;
+    imap_msg_b.message.rfc_message_id = Some("<mig-b@example.com>".to_string());
+    imap_msg_b.message.header_fingerprint = "fp-mig-b".to_string();
+    imap_msg_b.message.body_cache_state = BodyCacheState::BodyCached;
+    imap_msg_b.collection_ids = vec![(archive_id, Some(102))];
+
+    let imap_draft_id = MessageId::new_v7();
+    let imap_draft_thread = ThreadId::new_v7();
+    let mut imap_draft = make_msg(
+        account_id,
+        imap_draft_thread,
+        "unused-draft",
+        EmailAddress::new(None::<String>, "migrated@example.com"),
+        vec![EmailAddress::new(None::<String>, "recipient@example.com")],
+        "Draft Before Migration",
+        "old draft text",
+        1_700_000_003_000,
+        false,
+        false,
+        vec![inbox_id],
+    );
+    imap_draft.message.id = imap_draft_id;
+    imap_draft.message.rfc_message_id = Some("<mig-draft@example.com>".to_string());
+    imap_draft.message.header_fingerprint = "fp-mig-draft".to_string();
+    imap_draft.message.is_draft = true;
+    imap_draft.message.body_cache_state = BodyCacheState::BodyCached;
+    imap_draft.collection_ids = vec![(inbox_id, Some(103))];
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![imap_msg_a, imap_msg_b, imap_draft],
+                ..Default::default()
+            },
+        )
+        .expect("seed imap messages");
+
+    store
+        .migrate_account_to_google_api(account_id)
+        .expect("migrate account to google_api");
+
+    let mut gmail_msg_a = make_msg(
+        account_id,
+        ThreadId::new_v7(),
+        "19b36e0458abcdef",
+        EmailAddress::new(Some("Sender".to_string()), "sender@example.com"),
+        vec![EmailAddress::new(None::<String>, "migrated@example.com")],
+        "Migrated Header Only",
+        "hydrated gmail body text",
+        1_700_000_001_000,
+        false,
+        true,
+        vec![inbox_id],
+    );
+    gmail_msg_a.remote_thread_id = Some("19b36e0458thread".to_string());
+    gmail_msg_a.message.rfc_message_id = Some("<mig-a@example.com>".to_string());
+    gmail_msg_a.message.header_fingerprint = "fp-mig-a".to_string();
+    gmail_msg_a.message.body_cache_state = BodyCacheState::BodyCached;
+    gmail_msg_a.attachments = vec![AttachmentMeta {
+        id: AttachmentId::new_v7(),
+        message_id: gmail_msg_a.message.id,
+        thread_id: gmail_msg_a.message.thread_id,
+        remote_part_id: "att-1".to_string(),
+        filename: "report.pdf".to_string(),
+        mime_type: "application/pdf".to_string(),
+        byte_size: 2048,
+        content_id: None,
+        is_inline: false,
+        is_calendar_invite: false,
+        sha256_hex: None,
+        local_cache_relpath: None,
+    }];
+
+    let mut gmail_msg_b = make_msg(
+        account_id,
+        ThreadId::new_v7(),
+        "19b36e0458abcdf0",
+        EmailAddress::new(Some("Sender".to_string()), "sender@example.com"),
+        vec![EmailAddress::new(None::<String>, "migrated@example.com")],
+        "Migrated Header Only",
+        "",
+        1_700_000_002_000,
+        true,
+        false,
+        vec![inbox_id],
+    );
+    gmail_msg_b.remote_thread_id = Some("19b36e0458thread".to_string());
+    gmail_msg_b.message.rfc_message_id = Some("<mig-b@example.com>".to_string());
+    gmail_msg_b.message.header_fingerprint = "fp-mig-b".to_string();
+    gmail_msg_b.message.body_cache_state = BodyCacheState::HeadersOnly;
+    gmail_msg_b.message.plain_search_text.clear();
+
+    let mut gmail_draft = make_msg(
+        account_id,
+        ThreadId::new_v7(),
+        "19b36e0458draft1",
+        EmailAddress::new(None::<String>, "migrated@example.com"),
+        vec![EmailAddress::new(None::<String>, "recipient@example.com")],
+        "Draft After Migration",
+        "updated draft body",
+        1_700_000_004_000,
+        false,
+        false,
+        vec![inbox_id],
+    );
+    gmail_draft.remote_thread_id = Some("19b36e0458dthread".to_string());
+    gmail_draft.message.rfc_message_id = Some("<mig-draft@example.com>".to_string());
+    gmail_draft.message.header_fingerprint = "fp-mig-draft".to_string();
+    gmail_draft.message.is_draft = true;
+    gmail_draft.message.body_cache_state = BodyCacheState::BodyCached;
+
+    let touched = store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![
+                    gmail_msg_a.clone(),
+                    gmail_msg_b.clone(),
+                    gmail_draft.clone(),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("gmail sync batch reconciles migrated imap rows without unique id error");
+    assert_eq!(touched.len(), 2);
+
+    let canonical_thread_id = store
+        .get_message_thread_id(imap_header_only_id)
+        .expect("get msg a thread")
+        .expect("msg a keeps id");
+    let detail = store
+        .get_thread_detail(canonical_thread_id)
+        .expect("thread detail")
+        .expect("canonical thread exists");
+    assert_eq!(detail.messages.len(), 2);
+    let persisted_a = detail
+        .messages
+        .iter()
+        .find(|m| m.id == imap_header_only_id)
+        .expect("msg a preserved");
+    assert_eq!(persisted_a.remote_id, "19b36e0458abcdef");
+    assert_eq!(persisted_a.body_cache_state, BodyCacheState::BodyCached);
+    assert_eq!(persisted_a.plain_search_text, "hydrated gmail body text");
+    assert!(!persisted_a.is_unread);
+    assert!(persisted_a.is_starred);
+    assert_eq!(detail.attachments.len(), 1);
+    assert_eq!(detail.attachments[0].filename, "report.pdf");
+    assert_eq!(detail.attachments[0].message_id, imap_header_only_id);
+
+    let persisted_b = detail
+        .messages
+        .iter()
+        .find(|m| m.id == imap_cached_id)
+        .expect("msg b merged into canonical thread");
+    assert_eq!(persisted_b.remote_id, "19b36e0458abcdf0");
+    assert_eq!(persisted_b.body_cache_state, BodyCacheState::BodyCached);
+    assert_eq!(persisted_b.plain_search_text, "already cached body");
+
+    let draft_thread_id = store
+        .get_message_thread_id(imap_draft_id)
+        .expect("get draft thread")
+        .expect("draft preserved");
+    let draft_detail = store
+        .get_thread_detail(draft_thread_id)
+        .expect("draft detail")
+        .expect("draft thread exists");
+    let persisted_draft = draft_detail
+        .messages
+        .iter()
+        .find(|m| m.id == imap_draft_id)
+        .expect("draft message preserved");
+    assert_eq!(persisted_draft.remote_id, "19b36e0458draft1");
+    assert_eq!(persisted_draft.subject, "Draft After Migration");
+    assert_eq!(persisted_draft.plain_search_text, "updated draft body");
+
+    let hits = store
+        .search_threads(&parse_search_query("hydrated gmail body"), 10)
+        .expect("search hydrated body");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, canonical_thread_id);
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![gmail_msg_a, gmail_msg_b, gmail_draft],
+                ..Default::default()
+            },
+        )
+        .expect("re-applying the same gmail batch is idempotent");
+    let detail_after = store
+        .get_thread_detail(canonical_thread_id)
+        .expect("detail after")
+        .expect("thread still exists");
+    assert_eq!(detail_after.messages.len(), 2);
+}

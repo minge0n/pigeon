@@ -13,7 +13,8 @@ pub(crate) const MAX_DOM_NODES: usize = 524_288;
 const UNCAPPED_VERIFY_MAX_DOM_NODES: usize = MAX_DOM_NODES * 2;
 const TOKEN_DEPTH_CAP: usize = MAX_DOM_DEPTH - 2;
 const MAX_SVG_TEXT_PASSTHROUGH: usize = 2;
-const MAX_ACTIVE_FORMATTING: usize = 32;
+const MAX_ACTIVE_FORMATTING: usize = 16;
+const MAX_ACTIVE_FORMATTING_PER_TAG: usize = 3;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ElementData {
@@ -900,6 +901,19 @@ impl DepthCappedTokenSink {
             .count()
     }
 
+    fn active_formatting_same_tag_count(&self, name: &LocalName) -> usize {
+        let active = self.active_formatting.borrow();
+        let mut count = 0usize;
+        for entry in active.iter().rev() {
+            match entry {
+                FormattingEntry::Tag(tag) if tag == name => count += 1,
+                FormattingEntry::Marker(_) | FormattingEntry::Table => break,
+                FormattingEntry::Tag(_) => {}
+            }
+        }
+        count
+    }
+
     fn pop_formatting_tag(&self, name: &LocalName) {
         let mut active = self.active_formatting.borrow_mut();
         for idx in (0..active.len()).rev() {
@@ -1217,7 +1231,9 @@ impl TokenSink for DepthCappedTokenSink {
                 let checks_formatting_cap = is_stackable_html_formatting_tag(&tag.name)
                     && (!in_foreign || is_foreign_formatting_breakout(tag));
                 if checks_formatting_cap
-                    && self.active_formatting_tag_count() >= MAX_ACTIVE_FORMATTING
+                    && (self.active_formatting_tag_count() >= MAX_ACTIVE_FORMATTING
+                        || self.active_formatting_same_tag_count(&tag.name)
+                            >= MAX_ACTIVE_FORMATTING_PER_TAG)
                 {
                     return TokenSinkResult::Continue;
                 }

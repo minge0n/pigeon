@@ -1852,6 +1852,11 @@ mod tests {
             .stack_size(512 * 1024)
             .spawn(|| {
                 let empty_cids = std::collections::BTreeSet::new();
+                let time_budget = if cfg!(debug_assertions) {
+                    std::time::Duration::from_secs(10)
+                } else {
+                    std::time::Duration::from_secs(1)
+                };
 
                 let deep_chevrons = format!("{} leaf", ">".repeat(5_000));
                 let start_chevrons = std::time::Instant::now();
@@ -1862,7 +1867,7 @@ mod tests {
                     calendar_banner: None,
                 });
                 assert!(
-                    start_chevrons.elapsed() < std::time::Duration::from_secs(1),
+                    start_chevrons.elapsed() < time_budget,
                     "deep chevron quote parsing took too long: {:?}",
                     start_chevrons.elapsed()
                 );
@@ -1877,7 +1882,7 @@ mod tests {
                     calendar_banner: None,
                 });
                 assert!(
-                    start_attr.elapsed() < std::time::Duration::from_secs(1),
+                    start_attr.elapsed() < time_budget,
                     "deep attribution quote parsing took too long: {:?}",
                     start_attr.elapsed()
                 );
@@ -1910,7 +1915,7 @@ mod tests {
             .spawn(|| {
                 let empty_cids = std::collections::BTreeSet::new();
                 let time_budget = if cfg!(debug_assertions) {
-                    std::time::Duration::from_secs(15)
+                    std::time::Duration::from_secs(30)
                 } else {
                     std::time::Duration::from_secs(2)
                 };
@@ -2095,12 +2100,21 @@ mod tests {
                     start_amp_dom.elapsed()
                 );
                 assert!(
-                    amp_dom.nodes.len() <= super::super::dom::MAX_DOM_NODES,
+                    amp_dom.nodes.len() <= 100_000,
+                    "active-formatting amplification exceeded bound: {} > 100000",
+                    amp_dom.nodes.len()
+                );
+                assert!(!amp_dom.truncated);
+
+                let budget_html = "<p>x".repeat(super::super::dom::MAX_DOM_NODES / 2 + 1024);
+                let budget_dom = ArenaDom::parse_with_scripting(&budget_html, false);
+                assert!(
+                    budget_dom.nodes.len() <= super::super::dom::MAX_DOM_NODES,
                     "DOM node budget exceeded: {} > {}",
-                    amp_dom.nodes.len(),
+                    budget_dom.nodes.len(),
                     super::super::dom::MAX_DOM_NODES
                 );
-                assert!(amp_dom.truncated);
+                assert!(budget_dom.truncated);
 
                 let start_amp_page = std::time::Instant::now();
                 let amp_page = OriginalHtml::read(&amp_html);

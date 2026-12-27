@@ -2,35 +2,36 @@ schema = 1
 id = "TSK-042"
 type = "task"
 title = "Left-Sidebar Settings, WebView Body Copy/Selection, Full-Conversation Reader & App-Wide UI De-Slop"
-description = "Deliver the 0.0.2 UI overhaul across crates/noon and crates/pigeon-ui: move Settings tabs from the toolbar into a 9-section left sidebar (General, Mail, Calendar, Notifications, Privacy & Security, Accounts, Signatures, Shortcuts, and alpha Developer); restore WKWebView OriginalHtml body text selection and copy (Cmd+C, Cmd+A, Menu Bar, context menu, and dark-mode inline-override stripping); replace verbose reader view labels with quiet icon toggles and switch mail between dark and light colors in place without layout shift; render full scrollable conversations with per-message Shadow DOM Expand All / Collapse All while keeping and highlighting the open conversation and showing message count badges (message_count > 1); simplify Settings -> Accounts to plain service Switch toggles plus a single overflow menu; humanize user-facing error messages; and remove verbose/jargon copy across the app."
+description = "Deliver the 0.0.2 UI overhaul and polish wave across crates/noon, crates/pigeon-ui, crates/pigeon-store, and repo tooling: move Settings tabs from the toolbar into a 9-section left sidebar (General, Mail, Calendar, Notifications, Privacy & Security, Accounts, Signatures, Shortcuts, and alpha Developer); place New Mail / New Event at the top of the sidebar above the Mail / Calendar switcher; restore WKWebView OriginalHtml body text selection and copy (Cmd+C, Cmd+A, Menu Bar, context menu, and dark-mode inline-override stripping); isolate multi-message conversation frames in light-DOM containment wrappers; invert dark monochrome transparent images to light ink in dark mode while leaving photos, colored logos, and QR codes untouched (with Original colors toggling in place without layout shift); keep and highlight the open conversation with message count badges (message_count > 1); guard pending outbox mutations on cache clear with Settings confirmation; show plain-text updater release notes without raw Markdown; enforce the full locked .githooks/pre-push gate; and complete the native macOS wording pass plus Tab/Escape keyboard navigation polish."
 status = "resolved"
 created_at = 2026-12-28T07:32:00+09:00
-updated_at = 2026-12-28T07:32:00+09:00
+updated_at = 2026-12-28T08:38:00+09:00
 
 [metadata]
 acceptance = [
   "Settings uses a two-pane left-sidebar layout across 9 sections (General, Mail, Calendar, Notifications, Privacy & Security, Accounts, Signatures, Shortcuts, and alpha Developer) with keyboard and click navigation verified by settings_sidebar.rs.",
-  "WKWebView OriginalHtml body text selection and copy work via Cmd+C, Cmd+A, Menu Bar Edit -> Copy/Select All, and context menu, with dark-mode inline-override stripping verified by webview_sandbox.rs.",
+  "Sidebar places New Mail / New Event above the Mail / Calendar switcher, and Tab/Escape keyboard navigation reaches message rows, account buttons, and in-page confirmations cleanly.",
+  "WKWebView OriginalHtml body text selection and copy work via Cmd+C, Cmd+A, Menu Bar Edit -> Copy/Select All, and context menu, multi-message frames use light-DOM containment wrappers, and dark mode automatically inverts dark monochrome transparent images while preserving photos, colored logos, and QR codes (verified by webview_sandbox.rs).",
   "Reader header uses quiet icon-only toggles and switches mail between dark and light colors in place without layout shift.",
-  "Multi-message conversations scroll across all messages with per-message Shadow DOM Expand All / Collapse All, keep and highlight the open conversation in the list, and display message count badges when message_count > 1 (verified by open_conversation.rs).",
-  "Settings -> Accounts renders plain service Switch toggles and a single [...] overflow menu per account, asks before clearing trusted senders, and user-facing errors and copy avoid raw error chains, arrow glyphs, and internal jargon.",
-  "Full ./scripts/check.sh, pigeon-updater hygiene/signer tests, shellcheck, actionlint, and Conventional Commits checks pass with 0 spec-graph issues and 11/11 doctor checks.",
+  "Multi-message conversations scroll across all messages with Expand All / Collapse All, keep and highlight the open conversation in the list, and display message count badges when message_count > 1 (verified by open_conversation.rs).",
+  "Cache clearing guards pending outbox items in pigeon-store and asks for confirmation in Settings; updater release notes render as plain text without raw Markdown; and native macOS copy aligns labels across UI and README.md.",
+  "Full locked .githooks/pre-push gate (./scripts/check.sh, pigeon-updater hygiene/signer tests, shellcheck, actionlint, and Conventional Commits checks) passes with 0 spec-graph issues and 11/11 doctor checks.",
 ]
 instructions = [
-  "Linearly cherry-pick all 22 atomic UI commits from feat/ui-sidebar-settings-and-deslop onto main without squashing.",
-  "Map all new crates/pigeon-ui source, JS, and test files in .spec-graph/entities/{interface,test}/ so 100% of crates/**/*.rs files are tracked.",
-  "Align README.md with the 9-section Settings sidebar and in-place quiet icon reader toggle.",
-  "Run full ./scripts/check.sh, pigeon-updater public_repo_hygiene and release_signer tests, shellcheck, actionlint, and commit message lint, recording redacted evidence in .spec-graph/evidence/TSK-042.md.",
+  "Linearly integrate all atomic UI and backend commits onto main without squashing.",
+  "Map all crates/pigeon-ui source, JS (including webview_pictures.js), and test files in .spec-graph/entities/{interface,test}/ so 100% of crates/**/*.rs and crates/**/*.js files are tracked.",
+  "Align AGENTS.md (opus-5-6 preference over fable-5-2) and README.md (Comfortable/Compact density, Active/Done/Active & Done/All Mail filters, dark-mode image inversion, Original colors, and top-of-sidebar New Mail/New Event).",
+  "Run full locked .githooks/pre-push verification (./scripts/check.sh, pigeon-updater public_repo_hygiene and release_signer tests, shellcheck on scripts/*.sh and .githooks/*, actionlint, and commit message lint), recording redacted evidence in .spec-graph/evidence/TSK-042.md.",
 ]
 must_not = [
-  "Never squash-flatten the 22 atomic UI commits.",
+  "Never squash-flatten atomic commits.",
   "Never steal macOS focus during headless or WebView test runs (always set PIGEON_QA_BACKGROUND=1).",
   "Never embed local home directory paths or personal emails in code, tests, or evidence.",
 ]
 order = 9.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-042.md", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor checks, and 0 test failures"},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer && uvx --from shellcheck-py shellcheck scripts/*.sh && uvx --from actionlint-py actionlint .github/workflows/*.yml && ./scripts/check-commit-msg.sh --since-baseline", evidence = ".spec-graph/evidence/TSK-042.md", expected = "Repo hygiene, signer, shellcheck, actionlint, and Conventional Commits checks all pass"},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-042.md", expected = "Full locked pre-push gate passes (./scripts/check.sh, 0 spec-graph issues, 11/11 doctor checks, shellcheck, actionlint, commit lint, and 0 test failures)"},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = ".spec-graph/evidence/TSK-042.md", expected = "Repo hygiene and release signer tests pass"},
 ]
 references = [
   "crates/pigeon-ui/src/settings_sidebar.rs",
@@ -38,11 +39,17 @@ references = [
   "crates/pigeon-ui/src/conversation_page.rs",
   "crates/pigeon-ui/src/webview.rs",
   "crates/pigeon-ui/src/webview_conversation.js",
+  "crates/pigeon-ui/src/webview_dark.js",
+  "crates/pigeon-ui/src/webview_pictures.js",
   "crates/pigeon-ui/src/webview_selection.js",
   "crates/pigeon-ui/src/dark_rules.rs",
+  "crates/pigeon-ui/src/chrome.rs",
+  "crates/pigeon-ui/src/updater_ui.rs",
   "crates/pigeon-ui/tests/settings_sidebar.rs",
   "crates/pigeon-ui/tests/open_conversation.rs",
   "crates/pigeon-ui/tests/webview_sandbox.rs",
+  ".githooks/pre-push",
+  "AGENTS.md",
   "README.md",
 ]
 

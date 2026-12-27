@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pigeon_core::email_ast::OriginalHtml;
+use pigeon_core::email_ast::{EmailBlock, InlineSpan, OriginalHtml};
 use pigeon_core::model::MessageId;
 
+use crate::composer_draft::blocks_to_plain_text;
 use crate::remote_sources::{PictureOrigin, through_image_proxy};
 use crate::theme::ThemeMode;
 use crate::webview::{InlineCidResource, MessageCanvas, escape_html_text, page_html};
@@ -105,4 +106,41 @@ impl ConversationMessage {
 </template></div></section>"
         )
     }
+}
+
+/// A message that came without HTML, for a page that shows messages of both kinds.
+pub(crate) fn html_from_blocks(blocks: &[EmailBlock]) -> String {
+    blocks.iter().map(block_html).collect()
+}
+
+fn block_html(block: &EmailBlock) -> String {
+    match block {
+        EmailBlock::Heading { spans, .. } | EmailBlock::Paragraph { spans } => paragraph(
+            &spans
+                .iter()
+                .map(|span| match span {
+                    InlineSpan::Text { text, .. } | InlineSpan::Code { text } => {
+                        escape_html_text(text)
+                    }
+                    InlineSpan::Link { text, href, .. } => format!(
+                        "<a href=\"{}\">{}</a>",
+                        escape_html_text(href),
+                        escape_html_text(text)
+                    ),
+                })
+                .collect::<String>(),
+        ),
+        EmailBlock::Blockquote { blocks } | EmailBlock::CollapsedQuote { blocks, .. } => {
+            format!("<blockquote>{}</blockquote>", html_from_blocks(blocks))
+        }
+        EmailBlock::Signature { blocks } => html_from_blocks(blocks),
+        other => {
+            let text = blocks_to_plain_text(std::slice::from_ref(other));
+            paragraph(&escape_html_text(&text))
+        }
+    }
+}
+
+fn paragraph(html: &str) -> String {
+    format!("<p style=\"white-space:pre-wrap\">{html}</p>")
 }

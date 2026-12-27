@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Utc};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Window, div,
-    prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, Hsla, MouseButton, MouseDownEvent, ScrollHandle,
+    SharedString, Window, div, prelude::*, px, relative,
 };
 use noon::{
     Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconName, Kbd,
@@ -35,6 +35,7 @@ const COMPACT_READER_BELOW_PX: f32 = 520.0;
 const LABELED_ACTIONS_MIN_WIDTH_PX: f32 = 660.0;
 const TOOLBAR_INSET_PX: f32 = 8.0;
 const ACTION_GAP_PX: f32 = 2.0;
+const CONVERSATION_BAR_HEIGHT_PX: f32 = 40.0;
 const PARTICIPANT_PREVIEW_LIMIT: usize = 6;
 const RECIPIENT_PREVIEW_LIMIT: usize = 12;
 
@@ -52,7 +53,11 @@ pub struct ReaderState {
     pub(crate) original: OriginalView,
     /// Whether the user wants the colors of the sender in a dark theme.
     pub(crate) shows_light_page: bool,
-    pub(crate) lists_every_message: bool,
+    /// Whether every message of the conversation is open, one below the other.
+    pub(crate) expands_all: bool,
+    pub(crate) message_list: ScrollHandle,
+    /// The message that the list was scrolled to last.
+    pub(crate) listed_message: Option<MessageId>,
     pub(crate) failed_reply: Option<FailedReply>,
     pub(crate) downloads: AttachmentDownloads,
 }
@@ -81,7 +86,9 @@ impl ReaderState {
             .get(&message_id)
             .copied()
             .unwrap_or_else(|| {
-                newest == Some(message_id) || self.initially_expanded.contains(&message_id)
+                self.expands_all
+                    || newest == Some(message_id)
+                    || self.initially_expanded.contains(&message_id)
             })
     }
 }
@@ -185,6 +192,7 @@ pub(crate) fn previewable_attachments(
 impl PigeonWorkspace {
     pub(crate) fn render_reader(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         self.load_original(cx);
+        self.follow_open_message(cx);
         let colors = cx.noon().colors;
         let compact = width < COMPACT_READER_BELOW_PX;
 
@@ -221,20 +229,85 @@ impl PigeonWorkspace {
 
         let action_bar = self.render_reader_toolbar(detail, width, cx);
         let shows_page = self.reader.html_view && has_html_message(detail);
-        let shows_document = shows_page
-            && self
-                .page_message(detail, cx)
-                .is_some_and(|message| self.reader.original.document(message.message.id).is_some());
+        let page = shows_page
+            .then(|| self.sandboxed_page(detail, cx))
+            .flatten();
+        let shows_document = page.is_some();
         let body = if shows_page {
-            self.render_reader_page(detail, cx)
+            self.render_reader_page(detail, page, cx)
         } else {
             self.render_reader_column(detail, compact, cx)
         };
 
         root.child(action_bar)
             .child(body)
+            .children(self.render_conversation_bar(detail, cx))
             .when(!shows_document, |el| el.child(WebViewClearElement))
             .into_any_element()
+    }
+
+    /// Below a conversation: how long it is, and the switch between one open message and all.
+    fn render_conversation_bar(
+        &self,
+        detail: &ThreadDetail,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let count = self.shown_messages(detail, cx).len();
+        if count < 2 {
+            return None;
+        }
+        let colors = cx.noon().colors;
+        let (label, icon) = if self.reader.expands_all {
+            ("Collapse All", IconName::ChevronUp)
+        } else {
+            ("Expand All", IconName::ChevronDown)
+        };
+        let toggle = Button::ghost("toggle-conversation", label)
+            .size(ButtonSize::Xs)
+            .leading_icon(icon)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_conversation(cx)));
+        Some(
+            div()
+                .debug_selector(|| "conversation-bar".to_string())
+                .flex_shrink_0()
+                .h(px(CONVERSATION_BAR_HEIGHT_PX))
+                .pl(px(20.0))
+                .pr(px(20.0 - ButtonSize::Xs.padding_x_px()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_t_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .text_size(px(TypeScale::XS))
+                        .text_color(colors.text_3)
+                        .font_features(tabular_nums())
+                        .child(format!("{count} messages")),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "toggle-conversation".to_string())
+                        .child(toggle),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Opens every message, or goes back to the one that was open before.
+    pub(crate) fn toggle_conversation(&mut self, cx: &mut Context<Self>) {
+        self.reader.expands_all = !self.reader.expands_all;
+        self.reader.message_overrides.clear();
+        self.reader.initially_expanded.clear();
+        if !self.reader.expands_all
+            && let Some(focused) = self.reader.focused_message
+        {
+            let newest = self.mail.detail.as_ref().and_then(newest_message_id);
+            let overrides = newest.map(|id| (id, false)).into_iter();
+            self.reader.message_overrides = overrides.chain([(focused, true)]).collect();
+        }
+        self.reader.text.clear();
+        cx.notify();
     }
 
     fn render_reader_selection(&self, count: usize, colors: NoonColors) -> AnyElement {
@@ -615,16 +688,9 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    /// `None` when there is nothing to say about a single message.
-    pub(crate) fn render_thread_status(
-        &self,
-        detail: &ThreadDetail,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let colors = cx.noon().colors;
+    pub(crate) fn render_thread_status(&self, detail: &ThreadDetail) -> Option<AnyElement> {
         let summary = &detail.summary;
         let tz = self.backend.display_timezone();
-        let message_count = self.shown_messages(detail, cx).len();
         let mut badges: Vec<AnyElement> = Vec::new();
         if summary.is_pinned {
             badges.push(Badge::new("Pinned").icon(IconName::Pin).into_any_element());
@@ -654,30 +720,15 @@ impl PigeonWorkspace {
         if summary.is_done_archived {
             badges.push(Badge::new("Done").icon(IconName::Check).into_any_element());
         }
-        if badges.is_empty() && message_count == 1 {
-            return None;
-        }
-        let count = if message_count == 1 {
-            "1 message".to_string()
-        } else {
-            format!("{message_count} messages")
-        };
-        Some(
+        (!badges.is_empty()).then(|| {
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
                 .children(badges)
-                .child(
-                    div()
-                        .text_size(px(TypeScale::XS))
-                        .text_color(colors.text_3)
-                        .font_features(tabular_nums())
-                        .child(count),
-                )
-                .into_any_element(),
-        )
+                .into_any_element()
+        })
     }
 
     fn render_thread_header(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
@@ -706,7 +757,7 @@ impl PigeonWorkspace {
                         el.child(format!("+{}", people.len() - PARTICIPANT_PREVIEW_LIMIT))
                     }),
             )
-            .children(self.render_thread_status(detail, cx))
+            .children(self.render_thread_status(detail))
             .into_any_element()
     }
 
@@ -735,8 +786,10 @@ impl PigeonWorkspace {
         let mut list = div().flex().flex_col().min_w_0();
         for (index, message) in shown.into_iter().enumerate() {
             let expanded = !toggleable || self.reader.is_expanded(message.message.id, newest);
+            let state = if expanded { "open" } else { "closed" };
             list = list.child(
                 div()
+                    .debug_selector(move || format!("message-{index}-{state}"))
                     .min_w_0()
                     .when(index > 0, |el| el.border_t_1().border_color(colors.border))
                     .child(self.render_message(detail, message, expanded, toggleable, cx)),
@@ -777,11 +830,11 @@ impl PigeonWorkspace {
             .pb(px(20.0))
             .pl(px(if toggleable { 34.0 } else { 0.0 }))
             .children(self.render_draft_button(message, cx))
-            .children(self.render_image_banner(
-                message,
-                !message.ast.remote_image_urls.is_empty(),
-                cx,
-            ))
+            .children(
+                (!message.ast.remote_image_urls.is_empty())
+                    .then(|| self.render_image_banner(&[message], cx))
+                    .flatten(),
+            )
             .child(self.render_message_text(message, cx))
             .children(
                 self.render_attachments(detail, message_id, cx)
@@ -884,7 +937,9 @@ impl PigeonWorkspace {
         let content = if is_open {
             self.render_open_header(message, is_toggle, cx)
         } else {
-            self.render_closed_header(message, cx)
+            let chevron = self.render_chevron(message_id, false, cx);
+            let note = cx.noon().colors.text_3;
+            self.render_closed_header(message, note, Some(chevron), cx)
         };
         div()
             .id(SharedString::from(format!("message-header-{message_id}")))
@@ -935,14 +990,13 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    fn render_message_time(&self, message: &MessageDetail, cx: &mut Context<Self>) -> gpui::Div {
-        let colors = cx.noon().colors;
+    fn render_message_time(&self, message: &MessageDetail, color: Hsla) -> gpui::Div {
         let tz = self.backend.display_timezone();
         let time = format_message_time(message.message.sent_at, Utc::now(), tz);
         div()
             .flex_shrink_0()
             .text_size(px(TypeScale::XS))
-            .text_color(colors.text_3)
+            .text_color(color)
             .font_features(tabular_nums())
             .child(time)
     }
@@ -956,7 +1010,7 @@ impl PigeonWorkspace {
         let colors = cx.noon().colors;
         let message_id = message.message.id;
         let sender = sender_name(message);
-        let time_label = self.render_message_time(message, cx);
+        let time_label = self.render_message_time(message, colors.text_3);
         let chevron = is_toggle.then(|| self.render_chevron(message_id, true, cx));
         let email = message
             .message
@@ -1069,16 +1123,17 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    /// One line for a message that is not open.
+    /// One line for a message. `note` is the color of all but the sender.
     pub(crate) fn render_closed_header(
         &self,
         message: &MessageDetail,
+        note: Hsla,
+        chevron: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.noon().colors;
         let sender = sender_name(message);
-        let time_label = self.render_message_time(message, cx);
-        let chevron = Some(self.render_chevron(message.message.id, false, cx));
+        let time_label = self.render_message_time(message, note);
         let snippet = message
             .message
             .novel_snippet
@@ -1106,7 +1161,7 @@ impl PigeonWorkspace {
                     .min_w_0()
                     .truncate()
                     .text_size(px(TypeScale::SM))
-                    .text_color(colors.text_3)
+                    .text_color(note)
                     .child(snippet),
             )
             .child(time_label)
@@ -1149,65 +1204,67 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
+    /// Offers the images of `messages`, which all have some that only the network can fill in.
     pub(crate) fn render_image_banner(
         &self,
-        message: &MessageDetail,
-        has_remote_images: bool,
+        messages: &[&MessageDetail],
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let colors = cx.noon().colors;
-        let message_id = message.message.id;
-        if !has_remote_images || self.reader.images.allows_remote(message_id) {
-            return None;
-        }
-        let sender = sender_of(message).map(|address| address.email.clone());
+        let blocked: Vec<&MessageDetail> = messages
+            .iter()
+            .copied()
+            .filter(|message| !self.reader.images.allows_remote(message.message.id))
+            .collect();
+        let sender = sender_of(blocked.first()?).map(|address| address.email.clone());
+        let is_same_sender = blocked
+            .iter()
+            .all(|message| sender_of(message).map(|address| &address.email) == sender.as_ref());
+        let blocked: Vec<MessageId> = blocked.iter().map(|message| message.message.id).collect();
+        let always_allow = sender.filter(|_| is_same_sender).map(|sender| {
+            let hint = SharedString::from(format!("From {sender}"));
+            div()
+                .id("always-allow-images-tip")
+                .debug_selector(|| "always-allow-images".to_string())
+                .tooltip(move |_, cx| noon::tooltip_view(hint.clone(), None, cx))
+                .child(
+                    Button::ghost("always-allow-images", "Always Allow")
+                        .size(ButtonSize::Xs)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_sender_images_allowed(&sender, true, cx)
+                        })),
+                )
+        });
         Some(
             div()
                 .debug_selector(|| "remote-images-banner".to_string())
                 .flex()
-                .flex_wrap()
                 .items_center()
-                .gap_x(px(10.0))
-                .gap_y(px(4.0))
+                .gap(px(8.0))
                 .pl(px(12.0))
                 .pr(px(6.0))
                 .py(px(6.0))
                 .rounded(px(Radius::MD))
                 .bg(colors.callout)
                 .text_size(px(TypeScale::XS))
-                .line_height(relative(1.4))
                 .text_color(colors.text_2)
                 .child(Icon::new(IconName::EyeOff).size(14.0).color(colors.text_3))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
-                        .child("Remote images blocked to protect your privacy"),
+                        .min_w_0()
+                        .truncate()
+                        .child("Remote images blocked"),
                 )
+                .children(always_allow)
                 .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .child(
-                            div().debug_selector(|| "load-images".to_string()).child(
-                                Button::outline("load-images", "Load Images")
-                                    .size(ButtonSize::Xs)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.allow_images_once(message_id, cx)
-                                    })),
-                            ),
-                        )
-                        .when_some(sender, |el, sender| {
-                            let label = format!("Always Allow from {sender}");
-                            el.child(
-                                Button::ghost("always-allow-images", label)
-                                    .size(ButtonSize::Xs)
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.set_sender_images_allowed(&sender, true, cx)
-                                    })),
-                            )
-                        }),
+                    div().debug_selector(|| "load-images".to_string()).child(
+                        Button::outline("load-images", "Load")
+                            .size(ButtonSize::Xs)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.allow_images_once(&blocked, cx)
+                            })),
+                    ),
                 )
                 .into_any_element(),
         )
@@ -1258,7 +1315,8 @@ impl PigeonWorkspace {
         self.reader.text.start_over();
         self.reader.images.clear(cx);
         self.reader.shows_light_page = false;
-        self.reader.lists_every_message = false;
+        self.reader.expands_all = false;
+        self.reader.original = OriginalView::default();
         self.reader.html_view = Preferences::global(cx).message_view == MessageView::OriginalHtml;
         cx.notify();
     }

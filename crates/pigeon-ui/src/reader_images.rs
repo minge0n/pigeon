@@ -213,8 +213,8 @@ impl PigeonWorkspace {
         .detach();
     }
 
-    pub fn allow_images_once(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
-        self.reader.images.allowed_once.insert(message_id);
+    pub fn allow_images_once(&mut self, message_ids: &[MessageId], cx: &mut Context<Self>) {
+        self.reader.images.allowed_once.extend(message_ids);
         self.load_reader_images(cx);
         cx.notify();
     }

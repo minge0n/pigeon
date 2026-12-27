@@ -311,7 +311,7 @@ async fn remote_images_stay_blocked_until_the_user_allows_them(cx: &mut TestAppC
     assert!(app.cx.debug_bounds("remote-images-banner").is_some());
     assert_eq!(web_view_allows(&mut app), Some(false));
     app.workspace
-        .update(app.cx, |ws, cx| ws.allow_images_once(message_id, cx));
+        .update(app.cx, |ws, cx| ws.allow_images_once(&[message_id], cx));
     app.cx.run_until_parked();
     assert_eq!(web_view_allows(&mut app), Some(true));
     assert!(app.cx.debug_bounds("remote-images-banner").is_none());
@@ -365,8 +365,7 @@ async fn sender_and_message_menus_copy_and_compose(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn a_message_menu_answers_that_message_and_not_the_newest(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    let newest = app.cx.debug_bounds("message-header").expect("open message");
-    app.right_click(newest.origin + point(px(100.0), px(-12.0)));
+    app.right_click_on("message-row-0");
     app.choose("Reply");
     assert_eq!(app.recipients()[0].email, "alice@acme.dev");
 }

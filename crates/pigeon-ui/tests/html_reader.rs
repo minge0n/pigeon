@@ -45,9 +45,8 @@ fn letter(html: &str, minutes_ago: i64) -> Letter<'_> {
     }
 }
 
-#[gpui::test]
-fn any_message_of_a_conversation_opens_in_its_own_design(cx: &mut TestAppContext) {
-    let mailbox = Mailbox::open();
+/// Seven messages, of which the fifth has no HTML.
+fn long_conversation(mailbox: &Mailbox) {
     let pages: Vec<String> = (0..7)
         .map(|index| format!("<p>Reply {index}</p>"))
         .collect();
@@ -56,26 +55,47 @@ fn any_message_of_a_conversation_opens_in_its_own_design(cx: &mut TestAppContext
         .zip((10..=70).rev().step_by(10))
         .map(|(html, minutes_ago)| letter(html, minutes_ago))
         .collect();
-    letters[5].plain_text = Some("Only words");
+    letters[4].plain_text = Some("Only words");
     mailbox.deliver_conversation(letters);
+}
+
+/// The messages in the web view of a window, from top to bottom.
+fn all_on_the_page(cx: &mut VisualTestContext) -> Vec<MessageId> {
+    let slot = slot(cx).expect("a web view");
+    slot.read_with(cx, |slot, _| {
+        let messages = slot.loaded_messages().iter();
+        messages.map(|message| message.message_id).collect()
+    })
+}
+
+#[gpui::test]
+fn the_list_has_every_message_and_marks_the_open_one(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    long_conversation(&mailbox);
     let backend = mailbox.backend(cx);
     let (workspace, cx) = open_workspace(backend, cx);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     let all = messages(&workspace, cx);
-    assert_eq!(all.len(), 7);
-    assert_eq!(
-        on_the_page(cx),
-        Some(all[6]),
-        "the newest message comes first"
-    );
-    for part in ["reader-subject", "message-header", "message-row-5"] {
-        assert!(shows(cx, part), "{part}");
+    let row = |cx: &mut VisualTestContext, index: usize| {
+        let selector: &'static str = Box::leak(format!("message-row-{index}").into_boxed_str());
+        cx.debug_bounds(selector).expect("every message has a row")
+    };
+    assert_eq!(on_the_page(cx), Some(all[6]), "the newest message opens");
+    for index in 0..7 {
+        assert!(shows(cx, &format!("message-row-{index}")), "{index}");
+        let is_marked = shows(cx, &format!("open-message-row-{index}"));
+        assert_eq!(is_marked, index == 6, "{index}");
     }
+    let list = cx.debug_bounds("reader-message-list").expect("the list");
+    assert!(
+        row(cx, 6).bottom() <= list.bottom(),
+        "the open message is in view"
+    );
+    assert!(row(cx, 0).bottom() < row(cx, 1).bottom(), "oldest first");
 
-    assert!(!shows(cx, "message-row-0"));
-    click(cx, "earlier-messages");
-    click(cx, "message-row-0");
-    assert_eq!(on_the_page(cx), Some(all[0]));
+    click(cx, "message-row-3");
+    assert_eq!(on_the_page(cx), Some(all[3]));
+    assert!(shows(cx, "open-message-row-3") && !shows(cx, "open-message-row-6"));
 
     click(cx, "message-row-4");
     assert_eq!(
@@ -85,7 +105,60 @@ fn any_message_of_a_conversation_opens_in_its_own_design(cx: &mut TestAppContext
     );
     assert!(shows(cx, "body-text-0"), "its text is still there");
     click(cx, "message-row-5");
-    assert_eq!(on_the_page(cx), Some(all[6]), "and there is a way back");
+    assert_eq!(on_the_page(cx), Some(all[5]), "and there is a way back");
+}
+
+#[gpui::test]
+fn a_conversation_expands_onto_one_page_and_collapses_to_the_open_message(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    long_conversation(&mailbox);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    let all = messages(&workspace, cx);
+    click(cx, "message-row-3");
+
+    click(cx, "toggle-conversation");
+    assert_eq!(all_on_the_page(cx), all, "also the one without HTML");
+    assert!(
+        !shows(cx, "reader-message-list"),
+        "the page is the list now"
+    );
+    assert!(shows(cx, "conversation-bar"));
+
+    click(cx, "toggle-conversation");
+    assert_eq!(all_on_the_page(cx), [all[3]]);
+    assert!(shows(cx, "open-message-row-3"));
+
+    click(cx, "reader-view");
+    click(cx, "toggle-conversation");
+    for index in 0..7 {
+        assert!(shows(cx, &format!("message-{index}-open")), "{index}");
+    }
+    click(cx, "toggle-conversation");
+    for index in 0..7 {
+        let is_open = shows(cx, &format!("message-{index}-open"));
+        assert_eq!(is_open, index == 3, "{index}");
+    }
+
+    click(cx, "toggle-conversation");
+    mailbox.deliver(Letter {
+        subject: "Another one",
+        sent_at: Utc::now() + Duration::minutes(1),
+        ..Letter::default()
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("k");
+    assert!(
+        !shows(cx, "conversation-bar"),
+        "a single message has nothing to expand"
+    );
+    cx.simulate_keystrokes("j");
+    assert_eq!(
+        all_on_the_page(cx),
+        [all[6]],
+        "a conversation opens with one message again"
+    );
 }
 
 #[gpui::test]

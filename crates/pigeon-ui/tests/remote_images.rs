@@ -170,7 +170,7 @@ async fn the_reader_fetches_a_remote_image_only_after_the_user_allows_it(cx: &mu
     assert!(cx.debug_bounds("remote-images-banner").is_some());
     assert_eq!(requests(), 0, "opening the message contacts nobody");
 
-    workspace.update(cx, |ws, cx| ws.allow_images_once(message_id, cx));
+    workspace.update(cx, |ws, cx| ws.allow_images_once(&[message_id], cx));
     assert_eq!(wait_for_images(&workspace, cx), 1);
     assert_eq!(requests(), 1);
     assert!(cx.debug_bounds("remote-images-banner").is_none());

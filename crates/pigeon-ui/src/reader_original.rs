@@ -2,36 +2,40 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::{Either, select};
+use chrono::Utc;
+use futures::future::{Either, join_all, select};
 use gpui::{
     AnyElement, App, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Task, Window,
     div, prelude::*, px, relative,
 };
 use noon::{
     Button, ButtonSize, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, Radius,
-    Spinner, ToastTone, TypeScale,
+    Spinner, ToastTone,
 };
 use pigeon_core::email_ast::OriginalHtml;
 use pigeon_core::model::MessageId;
 
-use crate::bridge::{MessageDetail, ThreadDetail};
+use crate::bridge::{MailUiBackend, MessageDetail, ThreadDetail};
+use crate::conversation_page::{ConversationMessage, SandboxedConversation, html_from_blocks};
 use crate::preferences::Preferences;
 use crate::reader::{
-    HeaderState, READING_COLUMN_MAX_WIDTH_PX, has_html, has_html_message, sender_name,
+    HeaderState, READING_COLUMN_MAX_WIDTH_PX, format_message_time, has_html, has_html_message,
+    sender_name,
 };
 use crate::remote_sources::has_remote_images;
 use crate::theme::ThemeMode;
 use crate::webview::{
-    InlineCidResource, SandboxedMessageDocument, WebViewSlotElement, declares_dark_mode,
+    InlineCidResource, SandboxedMessageDocument, SandboxedPage, WebViewSlotElement,
+    declares_dark_mode,
 };
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
 /// The room that a message without a margin of its own gets on the page, so both line up.
 const PAGE_INSET: f32 = 20.0;
 const HEADER_MAX_SHARE: f32 = 0.6;
-const LISTED_MESSAGES: usize = 3;
 const MESSAGE_ROW_HEIGHT: f32 = 36.0;
-const MESSAGE_LIST_MAX_HEIGHT: f32 = 216.0;
+/// Half of the last row shows, so that a longer list looks like one that scrolls.
+const MESSAGE_LIST_MAX_HEIGHT: f32 = MESSAGE_ROW_HEIGHT * 5.5;
 /// Inline images can still be on the server. The text does not wait longer than this for them.
 const INLINE_IMAGE_PATIENCE: Duration = Duration::from_millis(300);
 
@@ -52,12 +56,14 @@ impl OriginalSource {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct OriginalDocument {
+struct OriginalDocument {
     source: OriginalSource,
     page: Arc<OriginalHtml>,
     is_dark_aware: bool,
     has_remote_images: bool,
     cid_resources: Arc<HashMap<String, InlineCidResource>>,
+    /// Whether the inline images arrived too.
+    is_complete: bool,
 }
 
 impl OriginalDocument {
@@ -69,6 +75,7 @@ impl OriginalDocument {
             is_dark_aware: declares_dark_mode(&page),
             page: Arc::new(page),
             cid_resources: Arc::default(),
+            is_complete: false,
         }
     }
 
@@ -79,24 +86,64 @@ impl OriginalDocument {
     }
 }
 
-/// The message on the page. It is read from disk away from the main thread.
+/// A message that still has to be read from disk.
+struct UnreadOriginal {
+    source: OriginalSource,
+    /// What the message says when its source is not on this Mac, or has no HTML.
+    fallback: String,
+    has_html: bool,
+}
+
+impl UnreadOriginal {
+    fn of(message: &MessageDetail) -> Self {
+        let has_html = has_html(message);
+        let cleaned = message.ast.sanitized_html.clone().filter(|_| has_html);
+        Self {
+            source: OriginalSource::of(message),
+            fallback: cleaned.unwrap_or_else(|| html_from_blocks(&message.ast.blocks)),
+            has_html,
+        }
+    }
+
+    fn read(self, backend: &dyn MailUiBackend) -> OriginalDocument {
+        let html = self
+            .has_html
+            .then(|| backend.load_original_html(self.source.message_id))
+            .flatten()
+            .unwrap_or(self.fallback);
+        OriginalDocument::read(self.source, &html)
+    }
+}
+
+/// The messages of the open conversation as they were sent. They are read from disk away from the
+/// main thread.
 #[derive(Debug, Default)]
 pub(crate) struct OriginalView {
-    document: Option<OriginalDocument>,
-    loading: Option<(OriginalSource, Task<()>)>,
+    documents: HashMap<MessageId, OriginalDocument>,
+    loading: Option<(Vec<OriginalSource>, Task<()>)>,
 }
 
 impl OriginalView {
-    pub(crate) fn document(&self, message_id: MessageId) -> Option<&OriginalDocument> {
-        self.document
-            .as_ref()
-            .filter(|document| document.source.message_id == message_id)
+    fn document(&self, message_id: MessageId) -> Option<&OriginalDocument> {
+        self.documents.get(&message_id)
     }
 
-    fn has(&self, source: OriginalSource) -> bool {
-        let shown = self.document.as_ref().map(|document| document.source);
-        let loading = self.loading.as_ref().map(|(source, _)| *source);
-        shown == Some(source) || loading == Some(source)
+    fn is_complete(&self, source: OriginalSource) -> bool {
+        self.document(source.message_id)
+            .is_some_and(|document| document.source == source && document.is_complete)
+    }
+
+    fn is_loading(&self, source: OriginalSource) -> bool {
+        let loading = self.loading.as_ref();
+        loading.is_some_and(|(sources, _)| sources.contains(&source))
+    }
+
+    fn show(&mut self, documents: Vec<OriginalDocument>) {
+        self.documents.extend(
+            documents
+                .into_iter()
+                .map(|document| (document.source.message_id, document)),
+        );
     }
 }
 
@@ -116,82 +163,141 @@ impl PigeonWorkspace {
             .copied()
     }
 
-    /// Reads the message on the page, unless that already happened.
+    /// What the page shows: one message, or all of them.
+    fn messages_on_page<'a>(&self, detail: &'a ThreadDetail, cx: &App) -> Vec<&'a MessageDetail> {
+        if self.reader.expands_all {
+            self.shown_messages(detail, cx)
+        } else {
+            self.page_message(detail, cx).into_iter().collect()
+        }
+    }
+
+    /// Reads the messages on the page, unless that already happened.
     pub(crate) fn load_original(&mut self, cx: &mut Context<Self>) {
-        let message = self
-            .mail
-            .detail
-            .as_ref()
-            .filter(|_| self.reader.html_view)
-            .and_then(|detail| self.page_message(detail, cx))
-            .filter(|message| has_html(message));
-        let Some(message) = message else {
+        let detail = self.mail.detail.as_ref();
+        let Some(detail) = detail.filter(|it| self.reader.html_view && has_html_message(it)) else {
             return;
         };
-        let source = OriginalSource::of(message);
-        if self.reader.original.has(source) {
+        let original = &self.reader.original;
+        let missing: Vec<&MessageDetail> = self
+            .messages_on_page(detail, cx)
+            .into_iter()
+            .filter(|message| self.reader.expands_all || has_html(message))
+            .filter(|message| !original.is_complete(OriginalSource::of(message)))
+            .collect();
+        let is_waited_for =
+            |message: &&MessageDetail| original.is_loading(OriginalSource::of(message));
+        if missing.iter().all(is_waited_for) {
             return;
         }
 
+        let sources = missing.iter().map(|it| OriginalSource::of(it)).collect();
+        let unread: Vec<UnreadOriginal> = missing.into_iter().map(UnreadOriginal::of).collect();
         let backend = self.backend.clone();
-        let cleaned = message.ast.sanitized_html.clone().unwrap_or_default();
         let read = cx.background_executor().spawn({
             let backend = backend.clone();
             async move {
-                let html = backend
-                    .load_original_html(source.message_id)
-                    .unwrap_or(cleaned);
-                OriginalDocument::read(source, &html)
+                let documents = unread.into_iter().map(|it| it.read(backend.as_ref()));
+                documents.collect::<Vec<_>>()
             }
         });
         let show = cx.spawn(async move |this, cx| {
-            let mut document = read.await;
-            if document.names_inline_images() {
-                let executor = cx.background_executor().clone();
-                let images = executor
-                    .spawn(async move { backend.load_message_cid_resources(source.message_id) });
-                let images = match select(images, executor.timer(INLINE_IMAGE_PATIENCE)).await {
-                    Either::Left((images, _)) => images,
-                    Either::Right((_, images)) => {
-                        let without_images = document.clone();
-                        this.update(cx, |this, cx| {
-                            this.reader.original.document = Some(without_images);
-                            cx.notify();
-                        })
-                        .ok();
-                        images.await
-                    }
-                };
-                document.cid_resources = Arc::new(images);
+            let mut documents = read.await;
+            let executor = cx.background_executor().clone();
+            let with_images = documents.iter().filter(|it| it.names_inline_images());
+            let images = join_all(with_images.map(|document| {
+                let (backend, id) = (backend.clone(), document.source.message_id);
+                executor.spawn(async move { (id, backend.load_message_cid_resources(id)) })
+            }));
+            let images = match select(images, executor.timer(INLINE_IMAGE_PATIENCE)).await {
+                Either::Left((images, _)) => images,
+                Either::Right((_, images)) => {
+                    let without_images = documents.clone();
+                    this.update(cx, |this, cx| {
+                        this.reader.original.show(without_images);
+                        cx.notify();
+                    })
+                    .ok();
+                    images.await
+                }
+            };
+            let mut images: HashMap<_, _> = images.into_iter().collect();
+            for document in &mut documents {
+                if let Some(images) = images.remove(&document.source.message_id) {
+                    document.cid_resources = Arc::new(images);
+                }
+                document.is_complete = true;
             }
             this.update(cx, |this, cx| {
-                this.reader.original.document = Some(document);
+                this.reader.original.show(documents);
                 this.reader.original.loading = None;
                 cx.notify();
             })
             .ok();
         });
-        self.reader.original.loading = Some((source, show));
+        self.reader.original.loading = Some((sources, show));
     }
 
-    /// One message in the design of its sender, below the same controls that every message has.
+    /// The web page for what is open. `None` while it is read, and for a message without HTML.
+    pub(crate) fn sandboxed_page(&self, detail: &ThreadDetail, cx: &App) -> Option<SandboxedPage> {
+        let theme = ThemeMode::current(cx);
+        let chosen_page =
+            (theme.is_dark() && self.reader.shows_light_page).then_some(ThemeMode::Light);
+        let strips_link_tracking = Preferences::global(cx).strip_link_tracking;
+        if !self.reader.expands_all {
+            let message_id = self.page_message(detail, cx)?.message.id;
+            let document = self.reader.original.document(message_id)?;
+            return Some(SandboxedPage::from(SandboxedMessageDocument {
+                message_id,
+                page: document.page.clone(),
+                cid_resources: document.cid_resources.clone(),
+                remote_images_allowed: self.reader.images.allows_remote(message_id),
+                strips_link_tracking,
+                theme,
+                is_dark_aware: document.is_dark_aware,
+                chosen_page,
+            }));
+        }
+        let (now, tz) = (Utc::now(), self.backend.display_timezone());
+        let messages = self.shown_messages(detail, cx).into_iter().map(|message| {
+            let message_id = message.message.id;
+            let document = self.reader.original.document(message_id)?;
+            Some(ConversationMessage {
+                message_id,
+                sender: sender_name(message),
+                sent_at: format_message_time(message.message.sent_at, now, tz),
+                page: document.page.clone(),
+                cid_resources: document.cid_resources.clone(),
+                remote_images_allowed: self.reader.images.allows_remote(message_id),
+                is_dark_aware: document.is_dark_aware,
+            })
+        });
+        Some(SandboxedPage::from(SandboxedConversation {
+            messages: messages.collect::<Option<Vec<_>>>()?,
+            strips_link_tracking,
+            theme,
+            chosen_page,
+        }))
+    }
+
+    /// Mail in the design of its sender, below the same controls that every message has.
     pub(crate) fn render_reader_page(
         &self,
         detail: &ThreadDetail,
+        page: Option<SandboxedPage>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.reader.text.texts.clear();
         let colors = cx.noon().colors;
-        let Some(message) = self.page_message(detail, cx) else {
+        let on_page = self.messages_on_page(detail, cx);
+        let Some(first) = on_page.first().copied() else {
             return div().flex_1().into_any_element();
         };
-        let message_id = message.message.id;
-        let original = self.reader.original.document(message_id);
-        let has_remote_images = original.is_some_and(|document| document.has_remote_images);
-        let content = if !has_html(message) {
-            self.render_page_text(message, cx)
-        } else if let Some(document) = original {
-            self.render_page(document, cx)
+        let expands_all = self.reader.expands_all;
+        let content = if let Some(page) = page {
+            self.render_page(page)
+        } else if !expands_all && !has_html(first) {
+            self.render_page_text(first, cx)
         } else {
             div()
                 .flex_1()
@@ -203,19 +309,39 @@ impl PigeonWorkspace {
                 .into_any_element()
         };
 
+        let with_remote_images: Vec<&MessageDetail> = on_page
+            .iter()
+            .copied()
+            .filter(|message| {
+                let document = self.reader.original.document(message.message.id);
+                document.is_some_and(|document| document.has_remote_images)
+            })
+            .collect();
         let invite = detail.correlated_invite.as_ref();
+        let draft = on_page.iter().find(|message| message.message.is_draft);
+        let attachments = on_page
+            .iter()
+            .filter_map(|message| self.render_attachments(detail, message.message.id, cx));
+        let attachments: Vec<AnyElement> = attachments.collect();
         let extras: Vec<AnyElement> = [
             invite.map(|invite| self.render_invite_card(invite, cx)),
-            self.render_draft_button(message, cx),
-            self.render_image_banner(message, has_remote_images, cx),
-            self.render_attachments(detail, message_id, cx),
+            draft.and_then(|message| self.render_draft_button(message, cx)),
+            self.render_image_banner(&with_remote_images, cx),
         ]
         .into_iter()
         .flatten()
+        .chain(attachments)
         .collect();
+        let message_header = (!expands_all).then(|| {
+            div()
+                .children(self.render_message_list(detail, first.message.id, cx))
+                .child(self.render_message_header(first, HeaderState::Alone, cx))
+        });
+        let has_extras = !extras.is_empty();
         let header = div()
             .id(SharedString::from(format!(
-                "reader-page-header-{message_id}"
+                "reader-page-header-{}",
+                first.message.id
             )))
             .debug_selector(|| "reader-page-header".to_string())
             .flex_shrink_0()
@@ -230,21 +356,22 @@ impl PigeonWorkspace {
                     .min_w_0()
                     .px(px(PAGE_INSET))
                     .pt(px(14.0))
+                    .when(expands_all, |el| el.pb(px(12.0)))
                     .child(self.render_subject(detail, true, cx))
                     .children(
-                        self.render_thread_status(detail, cx)
+                        self.render_thread_status(detail)
                             .map(|status| div().pt(px(4.0)).child(status)),
                     )
-                    .children(self.render_message_list(detail, message_id, cx))
-                    .child(self.render_message_header(message, HeaderState::Alone, cx))
-                    .when(!extras.is_empty(), |el| {
+                    .children(message_header)
+                    .when(has_extras, |el| {
                         el.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .min_w_0()
                                 .gap(px(10.0))
-                                .pb(px(12.0))
+                                .when(expands_all, |el| el.pt(px(12.0)))
+                                .when(!expands_all, |el| el.pb(px(12.0)))
                                 .children(extras),
                         )
                     }),
@@ -260,7 +387,8 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    /// The other messages of the conversation. A click puts one on the page.
+    /// Every message of the conversation in order. A click puts one on the page, and the one that
+    /// is there stands out.
     fn render_message_list(
         &self,
         detail: &ThreadDetail,
@@ -268,22 +396,26 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let colors = cx.noon().colors;
-        let mut others = self.shown_messages(detail, cx);
-        others.retain(|message| message.message.id != open_message);
-        if others.is_empty() {
+        let messages = self.shown_messages(detail, cx);
+        if messages.len() < 2 {
             return None;
         }
-        let earlier = others.len().saturating_sub(LISTED_MESSAGES);
-        // A row that hides one message takes as much room as the message.
-        let hidden = if self.reader.lists_every_message || earlier == 1 {
-            0
-        } else {
-            earlier
-        };
-        let row = |id: SharedString| {
+        let last = messages.len() - 1;
+        let corner = px(Radius::MD - 1.0);
+        let rows = messages.into_iter().enumerate().map(|(index, message)| {
+            let message_id = message.message.id;
+            let is_open = message_id == open_message;
+            let note = if is_open {
+                colors.text_2
+            } else {
+                colors.text_3
+            };
             div()
-                .id(id)
+                .id(SharedString::from(format!("message-row-{message_id}")))
+                .debug_selector(move || format!("message-row-{index}"))
                 .role(gpui::Role::Button)
+                .aria_label(format!("Open the message from {}", sender_name(message)))
+                .aria_selected(is_open)
                 .h(px(MESSAGE_ROW_HEIGHT))
                 .flex_shrink_0()
                 .flex()
@@ -291,67 +423,83 @@ impl PigeonWorkspace {
                 .min_w_0()
                 .px(px(10.0))
                 .cursor_pointer()
-                .hover(|style| style.bg(colors.surface_2))
-        };
-
-        let mut rows = Vec::new();
-        if hidden > 0 {
-            rows.push(
-                row("earlier-messages".into())
-                    .debug_selector(|| "earlier-messages".to_string())
-                    .text_size(px(TypeScale::XS))
-                    .text_color(colors.text_2)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.reader.lists_every_message = true;
-                        cx.notify();
-                    }))
-                    .child(format!("Show {hidden} earlier messages")),
-            );
-        }
-        for (index, message) in others.into_iter().enumerate().skip(hidden) {
-            let message_id = message.message.id;
-            rows.push(
-                row(format!("message-row-{message_id}").into())
-                    .debug_selector(move || format!("message-row-{index}"))
-                    .aria_label(format!("Open the message from {}", sender_name(message)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            this.open_message_menu(message_id, event.position, window, cx)
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.reader.focused_message = Some(message_id);
-                        this.reader.text.clear();
-                        cx.notify();
-                    }))
-                    .child(
+                .when(index == 0, |row| row.rounded_t(corner))
+                .when(index == last, |row| row.rounded_b(corner))
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(colors.border)
+                })
+                .map(|row| {
+                    if is_open {
+                        row.bg(colors.row_open)
+                    } else {
+                        row.hover(|style| style.bg(colors.tint))
+                    }
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.open_message_menu(message_id, event.position, window, cx)
+                    }),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.reader.focused_message = Some(message_id);
+                    this.reader.text.clear();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.render_closed_header(message, note, None, cx)),
+                )
+                .when(is_open, |row| {
+                    row.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.render_closed_header(message, cx)),
-                    ),
-            );
-        }
-        let rows = rows.into_iter().enumerate().map(|(index, row)| {
-            row.when(index > 0, |row| {
-                row.border_t_1().border_color(colors.border)
-            })
+                            .debug_selector(move || format!("open-message-row-{index}"))
+                            .size_0(),
+                    )
+                })
         });
+        // The border is not part of what scrolls, or the last row would not scroll into view.
         Some(
             div()
-                .id("reader-message-list")
+                .debug_selector(|| "reader-message-list".to_string())
                 .mt(px(10.0))
-                .max_h(px(MESSAGE_LIST_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
                 .rounded(px(Radius::MD))
                 .border_1()
                 .border_color(colors.border)
-                .children(rows)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("reader-message-list")
+                        .max_h(px(MESSAGE_LIST_MAX_HEIGHT))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.reader.message_list)
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
                 .into_any_element(),
         )
+    }
+
+    /// Brings the row of the open message into view when another message was opened.
+    pub(crate) fn follow_open_message(&mut self, cx: &App) {
+        let Some(detail) = self.mail.detail.as_ref() else {
+            return;
+        };
+        let open = self
+            .page_message(detail, cx)
+            .map(|message| message.message.id);
+        if self.reader.listed_message == open {
+            return;
+        }
+        let messages = self.shown_messages(detail, cx);
+        let index = messages.iter().position(|it| Some(it.message.id) == open);
+        self.reader.listed_message = open;
+        if let Some(index) = index {
+            self.reader.message_list.scroll_to_item(index);
+        }
     }
 
     /// A message without HTML in a conversation that has some.
@@ -382,27 +530,14 @@ impl PigeonWorkspace {
     }
 
     /// The page fills the reader in every color, so nothing moves when the color changes.
-    fn render_page(&self, document: &OriginalDocument, cx: &Context<Self>) -> AnyElement {
-        let theme = ThemeMode::current(cx);
-        let message_id = document.source.message_id;
-        let is_paper = theme.is_dark() && self.reader.shows_light_page;
-        let page = WebViewSlotElement::new(SandboxedMessageDocument {
-            message_id,
-            page: document.page.clone(),
-            cid_resources: document.cid_resources.clone(),
-            remote_images_allowed: self.reader.images.allows_remote(message_id),
-            strips_link_tracking: Preferences::global(cx).strip_link_tracking,
-            theme,
-            is_dark_aware: document.is_dark_aware,
-            chosen_page: is_paper.then_some(ThemeMode::Light),
-        });
+    fn render_page(&self, page: SandboxedPage) -> AnyElement {
         div()
             .debug_selector(|| "reader-page".to_string())
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(page)
+            .child(WebViewSlotElement::new(page))
             .into_any_element()
     }
 

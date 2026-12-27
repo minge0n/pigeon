@@ -3533,7 +3533,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .or_else(saved_client)
         else {
             return Box::pin(std::future::ready(Err(BackendError::Failed(
-                "Google OAuth client ID is not configured.".to_string(),
+                "This version of Pigeon can't sign in to Google.".to_string(),
             ))));
         };
         let tokio_handle = self.tokio_handle.clone();
@@ -3903,7 +3903,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .or_else(saved_client)
         else {
             return Box::pin(std::future::ready(Err(BackendError::Failed(
-                "Microsoft OAuth client ID is not configured.".to_string(),
+                "This version of Pigeon can't sign in to Microsoft.".to_string(),
             ))));
         };
         if client_config.graph_base_url.trim().is_empty() {

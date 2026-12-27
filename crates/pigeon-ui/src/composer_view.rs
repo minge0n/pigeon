@@ -609,7 +609,7 @@ impl Composer {
                 .text_size(px(TypeScale::SM))
                 .text_color(colors.danger.text)
                 .child(
-                    div().flex_shrink_0().pt(px(2.0)).child(
+                    div().flex_shrink_0().pt(px(3.0)).child(
                         Icon::new(IconName::AlertCircle)
                             .size(14.0)
                             .color(colors.danger.text),

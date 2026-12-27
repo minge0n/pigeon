@@ -1593,7 +1593,7 @@ pub(crate) fn reject_duplicate_account(
         .any(|account| account.primary_email.eq_ignore_ascii_case(email));
     if is_connected {
         return Err(BackendError::Failed(format!(
-            "{email} is already connected. Edit it in Settings → Accounts."
+            "{email} is already connected. Edit it in Settings, under Accounts."
         )));
     }
     Ok(())

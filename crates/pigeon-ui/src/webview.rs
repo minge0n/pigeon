@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::{
@@ -1526,25 +1527,37 @@ mod macos_webkit {
 #[cfg(target_os = "macos")]
 pub use macos_webkit::SandboxedWebView;
 
+/// What the web view shows. Drawing the window again loads a message only when this changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedDocumentFingerprint {
     message_id: MessageId,
-    html_len: usize,
     remote_images_allowed: bool,
     strips_link_tracking: bool,
-    cid_count: usize,
     canvas: MessageCanvas,
+    content: u64,
 }
 
 impl LoadedDocumentFingerprint {
     fn from_doc(doc: &SandboxedMessageDocument) -> Self {
+        let OriginalHtml {
+            title,
+            css,
+            html_attributes,
+            body_attributes,
+            body,
+            styles_colors: _,
+        } = &*doc.page;
+        let mut inline_images: Vec<&String> = doc.cid_resources.keys().collect();
+        inline_images.sort_unstable();
+        let mut content = DefaultHasher::new();
+        (title, css, html_attributes, body_attributes, body).hash(&mut content);
+        inline_images.hash(&mut content);
         Self {
             message_id: doc.message_id,
-            html_len: doc.page.body.len() + doc.page.css.len(),
             remote_images_allowed: doc.remote_images_allowed,
             strips_link_tracking: doc.strips_link_tracking,
-            cid_count: doc.cid_resources.len(),
             canvas: doc.canvas(),
+            content: content.finish(),
         }
     }
 }

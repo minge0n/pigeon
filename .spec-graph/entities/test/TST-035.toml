@@ -2,14 +2,14 @@ schema = 1
 id = "TST-035"
 type = "test"
 title = "WKWebView Dark-Mode Contrast Isolation Suite"
-description = "cargo test -p pigeon-ui --test webview_sandbox --test remote_images: the three color fixtures, the contrast assertion, and the unchanged sandbox checks."
+description = "cargo test -p pigeon-ui --test webview_sandbox --test remote_images --test html_reader: the three color fixtures, the contrast assertion, and the unchanged sandbox checks."
 status = "active"
 created_at = 2026-12-24T17:15:47+09:00
-updated_at = 2026-12-24T17:15:47+09:00
+updated_at = 2026-12-27T23:30:00+09:00
 
 [metadata]
-command = "cargo test -p pigeon-ui --test webview_sandbox --test remote_images"
-paths = ["crates/pigeon-ui/tests/webview_sandbox.rs", "crates/pigeon-ui/tests/remote_images.rs"]
+command = "cargo test -p pigeon-ui --test webview_sandbox --test remote_images --test html_reader"
+paths = ["crates/pigeon-ui/tests/webview_sandbox.rs", "crates/pigeon-ui/tests/remote_images.rs", "crates/pigeon-ui/tests/html_reader.rs"]
 
 [[relations]]
 to = "ACT-035"

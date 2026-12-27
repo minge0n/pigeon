@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{
     AnyWindowHandle, App, Entity, FocusHandle, Focusable, Global, IntoElement, NativeView,
-    RenderOnce, Rgba, Window, div, prelude::*, px,
+    RenderOnce, Rgba, Window, div, prelude::*,
 };
 use pigeon_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
 use pigeon_core::email_ast::OriginalHtml;
@@ -2283,7 +2283,7 @@ impl RenderOnce for WebViewSlotElement {
             .debug_selector(|| "sandboxed-webview-slot".to_string())
             .flex_1()
             .w_full()
-            .min_h(px(240.0))
+            .min_h_0()
             .bg(bg)
             .child(native_view)
     }

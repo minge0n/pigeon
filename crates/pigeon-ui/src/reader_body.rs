@@ -842,7 +842,7 @@ impl<'a> BodyRenderer<'a> {
             }
             BodyImage::Placeholder => (IconName::Image, "Image"),
             BodyImage::Blocked => (IconName::EyeOff, "Remote image blocked"),
-            BodyImage::Loading => (IconName::Image, "Loading image"),
+            BodyImage::Loading => (IconName::Image, "Loading image…"),
             BodyImage::Unavailable => (IconName::Image, "Image unavailable"),
         };
         let is_small = |side: Option<u32>| side.is_some_and(|side| side <= DECORATIVE_IMAGE_MAX_PX);

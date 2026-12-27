@@ -59,6 +59,24 @@ fn long_conversation(mailbox: &Mailbox) {
     mailbox.deliver_conversation(letters);
 }
 
+/// The web view is above everything that GPUI draws below it, so it may not reach under the bar.
+#[gpui::test]
+fn the_page_ends_above_the_bar_in_the_smallest_window(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    long_conversation(&mailbox);
+    let backend = mailbox.backend(cx);
+    let (_, cx) = open_workspace(backend, cx);
+    cx.simulate_keystrokes("cmd-o");
+    let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
+    viewer.simulate_resize(size(px(560.0), px(440.0)));
+    assert!(on_the_page(&mut viewer).is_some());
+    let mut place = |part| viewer.debug_bounds(part).expect(part);
+    let (page, bar) = (place("sandboxed-webview-slot"), place("conversation-bar"));
+    assert_eq!(page.bottom(), bar.top());
+    assert_eq!(bar.bottom(), px(440.0));
+    assert!(page.size.height > px(60.0), "{page:?}");
+}
+
 /// The messages in the web view of a window, from top to bottom.
 fn all_on_the_page(cx: &mut VisualTestContext) -> Vec<MessageId> {
     let slot = slot(cx).expect("a web view");
@@ -272,6 +290,28 @@ fn a_dark_theme_offers_the_original_colors_for_one_conversation(cx: &mut TestApp
         shows(cx, "reader-page-dark"),
         "the next conversation is dark again"
     );
+}
+
+#[gpui::test]
+fn the_header_and_the_buttons_stay_in_place_between_the_views(cx: &mut TestAppContext) {
+    let (_, cx) = open_demo(InMemoryDemoBackend::seeded(), WorkspaceMode::Mail, cx);
+    prefer(cx, |it| it.choose_appearance(ThemePreference::Dark));
+    for width in [1500.0, 1280.0, 1160.0, 1040.0] {
+        cx.simulate_resize(size(px(width), px(900.0)));
+        let places = |cx: &mut VisualTestContext| {
+            assert!(shows(cx, "reader-view"));
+            let last = cx.debug_bounds("toggle-my-day").expect("the last button");
+            assert!(last.right() <= px(width), "{width}: {last:?}");
+            ["reader-subject", "reader-view", "reader-more"]
+                .map(|part| cx.debug_bounds(part).expect(part))
+        };
+        let original = places(cx);
+        click(cx, "reader-view");
+        assert!(!shows(cx, "sandboxed-webview-slot"));
+        assert_eq!(places(cx), original, "{width}");
+        click(cx, "reader-view");
+        assert_eq!(places(cx), original, "{width}");
+    }
 }
 
 #[gpui::test]

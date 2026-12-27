@@ -136,7 +136,7 @@ impl PigeonWorkspace {
         let colors = cx.noon().colors;
         let mark = match availability {
             Availability::Downloading => Spinner::new().size(STATE_ICON_SIZE).into_any_element(),
-            Availability::OnServer => Icon::new(IconName::Download)
+            Availability::OnServer => Icon::new(IconName::Paperclip)
                 .size(STATE_ICON_SIZE)
                 .color(colors.text_2)
                 .into_any_element(),
@@ -194,7 +194,7 @@ impl PigeonWorkspace {
             .border_color(colors.border)
             .line_height(relative(1.2))
             .tooltip(move |_, cx| {
-                let keys = (availability == Availability::OnThisMac).then(|| "Space".into());
+                let keys = (availability == Availability::OnThisMac).then(|| "space".into());
                 noon::tooltip_view(availability.hint(), keys, cx)
             })
             .when(!is_downloading, |el| {
@@ -235,12 +235,12 @@ impl PigeonWorkspace {
             .child(
                 IconButton::new(
                     SharedString::from(format!("save-attachment-{attachment_id}")),
-                    IconName::Folder,
+                    IconName::Download,
                 )
                 .size(26.0)
                 .icon_size(14.0)
                 .disabled(is_downloading)
-                .tooltip("Save attachment as…")
+                .tooltip("Save as…")
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.save_attachment(&saved, window, cx)

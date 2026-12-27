@@ -23,7 +23,7 @@ use crate::preferences::{MessageView, Preferences};
 use crate::reader_attachments::AttachmentDownloads;
 use crate::reader_body::{BodyRenderer, QuoteKey};
 use crate::reader_images::{ReaderImages, sender_of};
-use crate::reader_original::OriginalView;
+use crate::reader_original::{OriginalView, view_control_slots};
 use crate::reader_selection::ReaderText;
 use crate::secondary_windows::is_being_written;
 use crate::webview::WebViewClearElement;
@@ -31,7 +31,9 @@ use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::MenuPlacement;
 
 pub(crate) const READING_COLUMN_MAX_WIDTH_PX: f32 = 760.0;
-const COMPACT_READER_BELOW_PX: f32 = 520.0;
+pub(crate) const READER_INSET_PX: f32 = 20.0;
+/// The text of a message starts below the name of its sender.
+const MESSAGE_TEXT_INSET_PX: f32 = 34.0;
 const LABELED_ACTIONS_MIN_WIDTH_PX: f32 = 660.0;
 const TOOLBAR_INSET_PX: f32 = 8.0;
 const ACTION_GAP_PX: f32 = 2.0;
@@ -194,7 +196,6 @@ impl PigeonWorkspace {
         self.load_original(cx);
         self.follow_open_message(cx);
         let colors = cx.noon().colors;
-        let compact = width < COMPACT_READER_BELOW_PX;
 
         let root = div()
             .id("reader")
@@ -236,7 +237,7 @@ impl PigeonWorkspace {
         let body = if shows_page {
             self.render_reader_page(detail, page, cx)
         } else {
-            self.render_reader_column(detail, compact, cx)
+            self.render_reader_column(detail, cx)
         };
 
         root.child(action_bar)
@@ -271,8 +272,8 @@ impl PigeonWorkspace {
                 .debug_selector(|| "conversation-bar".to_string())
                 .flex_shrink_0()
                 .h(px(CONVERSATION_BAR_HEIGHT_PX))
-                .pl(px(20.0))
-                .pr(px(20.0 - ButtonSize::Xs.padding_x_px()))
+                .pl(px(READER_INSET_PX))
+                .pr(px(READER_INSET_PX - ButtonSize::Xs.padding_x_px()))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -339,7 +340,7 @@ impl PigeonWorkspace {
                     .gap(px(6.0))
                     .text_size(px(TypeScale::XS))
                     .text_color(colors.text_3)
-                    .child(Kbd::new("Esc"))
+                    .child(Kbd::new("esc"))
                     .child("to clear"),
             )
             .into_any_element()
@@ -376,9 +377,9 @@ impl PigeonWorkspace {
                         .gap(px(6.0))
                         .text_size(px(TypeScale::XS))
                         .text_color(colors.text_3)
-                        .child(Kbd::new("j"))
+                        .child(Kbd::new("J"))
                         .child("/")
-                        .child(Kbd::new("k"))
+                        .child(Kbd::new("K"))
                         .child("to move"),
                 )
             })
@@ -488,17 +489,19 @@ impl PigeonWorkspace {
 
         let overflow_entries = self.menu_entries(MenuPlacement::ReaderOverflow, cx);
         let is_overflow_open = overflow_entries.is_some();
+        // The controls of the view keep their room, and the rest shares what is left.
+        let slot = TOOLBAR_BUTTON_SIZE + ACTION_GAP_PX;
+        let width = width - view_control_slots(detail, cx) as f32 * (slot + 4.0);
         let shows_labels = width >= LABELED_ACTIONS_MIN_WIDTH_PX;
         let icon_slots = if shows_labels {
             usize::MAX
         } else {
-            // Open in New Window, the palette and My Day, which has the last one while it is open.
+            // Open in new window, the palette and My Day, which has the last one while it is open.
             let trailing_buttons = match (self.viewed_thread, self.my_day.open) {
                 (Some(_), _) => 0.0,
                 (None, true) => 2.0,
                 (None, false) => 3.0,
             };
-            let slot = TOOLBAR_BUTTON_SIZE + ACTION_GAP_PX;
             let room = width - TOOLBAR_INSET_PX * 2.0 - trailing_buttons * (slot + 4.0);
             (room / slot).max(0.0) as usize
         };
@@ -567,17 +570,18 @@ impl PigeonWorkspace {
             .justify_between()
             .px(px(TOOLBAR_INSET_PX))
             .child(toolbar_group().gap(px(ACTION_GAP_PX)).children(actions))
-            .when(self.viewed_thread.is_none(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(self.render_open_window_button(cx))
-                        .child(self.render_trailing_toolbar(width, cx)),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(4.0))
+                    .children(self.render_view_controls(detail, cx))
+                    .when(self.viewed_thread.is_none(), |el| {
+                        el.child(self.render_open_window_button(cx))
+                            .child(self.render_trailing_toolbar(width, cx))
+                    }),
+            )
             .into_any_element()
     }
 
@@ -588,7 +592,7 @@ impl PigeonWorkspace {
                 .child(
                     toolbar_button("reader-open-window", IconName::External)
                         .icon_size(15.0)
-                        .tooltip("Open in New Window")
+                        .tooltip("Open in new window")
                         .shortcut("⌘O")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(thread_id) = this.mail.selected {
@@ -599,24 +603,20 @@ impl PigeonWorkspace {
         )
     }
 
-    fn render_reader_column(
-        &self,
-        detail: &ThreadDetail,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_reader_column(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
         let thread_id = detail.summary.id;
         let mut column = div()
             .max_w(px(READING_COLUMN_MAX_WIDTH_PX))
             .w_full()
             .min_w_0()
             .flex()
-            .flex_col()
-            .gap(px(20.0))
-            .child(self.render_thread_header(detail, cx));
-
+            .flex_col();
         if let Some(invite) = &detail.correlated_invite {
-            column = column.child(self.render_invite_card(invite, cx));
+            column = column.child(
+                div()
+                    .pt(px(16.0))
+                    .child(self.render_invite_card(invite, cx)),
+            );
         }
         column = column.child(self.render_messages(detail, cx));
 
@@ -628,10 +628,7 @@ impl PigeonWorkspace {
             .child(
                 div()
                     .w_full()
-                    .flex()
-                    .justify_center()
-                    .px(px(if compact { 16.0 } else { 40.0 }))
-                    .pt(px(if compact { 16.0 } else { 28.0 }))
+                    .px(px(READER_INSET_PX))
                     .pb(px(48.0))
                     .child(column.rise_in(
                         SharedString::from(format!("reader-{thread_id}-{}", self.mode_generation)),
@@ -639,52 +636,81 @@ impl PigeonWorkspace {
                         MotionDuration::SETTLE,
                     )),
             );
+        let header = div()
+            .flex_shrink_0()
+            .pb(px(12.0))
+            .border_b_1()
+            .border_color(cx.noon().colors.border)
+            .child(self.render_conversation_header(detail, cx));
         div()
-            .relative()
             .flex_1()
             .min_h_0()
-            .child(self.render_selection_layer(cx))
-            .child(message_area)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_selection_layer(cx))
+                    .child(message_area),
+            )
             .into_any_element()
     }
 
-    /// What the conversation is about, and the ways to look at it. `compact` leaves more room for
-    /// the page below.
-    pub(crate) fn render_subject(
+    /// What the conversation is about and who takes part. Both views start with it, so it stays in
+    /// its place when the user goes from one to the other.
+    pub(crate) fn render_conversation_header(
         &self,
         detail: &ThreadDetail,
-        compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.noon().colors;
-        let subject = detail.summary.subject.trim();
-        let subject = if subject.is_empty() {
-            "(no subject)"
-        } else {
-            subject
+        let subject = match detail.summary.subject.trim() {
+            "" => "(no subject)",
+            subject => subject,
         };
+        let people = participants(detail);
+        let hidden = people.len().saturating_sub(PARTICIPANT_PREVIEW_LIMIT);
+        let listed = &people[..people.len() - hidden];
         div()
-            .debug_selector(|| "reader-subject".to_string())
+            .px(px(READER_INSET_PX))
+            .pt(px(14.0))
             .flex()
-            .items_start()
-            .gap(px(12.0))
+            .flex_col()
+            .gap(px(4.0))
             .min_w_0()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(if compact {
-                        TypeScale::XL
-                    } else {
-                        TypeScale::XL2
-                    }))
-                    .when(compact, |el| el.line_clamp(2).text_ellipsis())
+                    .debug_selector(|| "reader-subject".to_string())
+                    .text_size(px(TypeScale::XL))
+                    .line_clamp(2)
+                    .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(relative(1.3))
                     .text_color(colors.text_1)
                     .child(subject.to_string()),
             )
-            .children(self.render_view_controls(detail, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(4.0))
+                    .text_size(px(TypeScale::SM))
+                    .text_color(colors.text_2)
+                    .child(self.render_people(
+                        format!("participants-{}", detail.summary.id),
+                        "",
+                        listed,
+                        cx,
+                    ))
+                    .when(hidden > 0, |el| el.child(format!("+{hidden}"))),
+            )
+            .children(
+                self.render_thread_status(detail)
+                    .map(|status| div().pt(px(4.0)).child(status)),
+            )
             .into_any_element()
     }
 
@@ -731,36 +757,6 @@ impl PigeonWorkspace {
         })
     }
 
-    fn render_thread_header(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
-        let colors = cx.noon().colors;
-        let people = participants(detail);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .min_w_0()
-            .child(self.render_subject(detail, false, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_x(px(4.0))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(colors.text_2)
-                    .child(self.render_people(
-                        format!("participants-{}", detail.summary.id),
-                        "",
-                        &people[..people.len().min(PARTICIPANT_PREVIEW_LIMIT)],
-                        cx,
-                    ))
-                    .when(people.len() > PARTICIPANT_PREVIEW_LIMIT, |el| {
-                        el.child(format!("+{}", people.len() - PARTICIPANT_PREVIEW_LIMIT))
-                    }),
-            )
-            .children(self.render_thread_status(detail))
-            .into_any_element()
-    }
-
     /// The drafts that are open in composers are not also listed as messages.
     pub(crate) fn shown_messages<'a>(
         &self,
@@ -795,12 +791,7 @@ impl PigeonWorkspace {
                     .child(self.render_message(detail, message, expanded, toggleable, cx)),
             );
         }
-        div()
-            .min_w_0()
-            .border_t_1()
-            .border_color(colors.border)
-            .child(list)
-            .into_any_element()
+        list.into_any_element()
     }
 
     fn render_message(
@@ -828,7 +819,7 @@ impl PigeonWorkspace {
             .gap(px(12.0))
             .min_w_0()
             .pb(px(20.0))
-            .pl(px(if toggleable { 34.0 } else { 0.0 }))
+            .pl(px(MESSAGE_TEXT_INSET_PX))
             .children(self.render_draft_button(message, cx))
             .children(
                 (!message.ast.remote_image_urls.is_empty())
@@ -895,7 +886,7 @@ impl PigeonWorkspace {
             div()
                 .flex()
                 .child(
-                    Button::outline("reader-edit-draft", "Edit draft")
+                    Button::outline("reader-edit-draft", "Edit Draft")
                         .size(ButtonSize::Sm)
                         .leading_icon(IconName::SquarePen)
                         .kbd("↵")
@@ -1222,13 +1213,13 @@ impl PigeonWorkspace {
             .all(|message| sender_of(message).map(|address| &address.email) == sender.as_ref());
         let blocked: Vec<MessageId> = blocked.iter().map(|message| message.message.id).collect();
         let always_allow = sender.filter(|_| is_same_sender).map(|sender| {
-            let hint = SharedString::from(format!("From {sender}"));
+            let hint = SharedString::from(format!("Always load images from {sender}"));
             div()
                 .id("always-allow-images-tip")
                 .debug_selector(|| "always-allow-images".to_string())
                 .tooltip(move |_, cx| noon::tooltip_view(hint.clone(), None, cx))
                 .child(
-                    Button::ghost("always-allow-images", "Always Allow")
+                    Button::ghost("always-allow-images", "Always Load")
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.set_sender_images_allowed(&sender, true, cx)
@@ -1259,7 +1250,7 @@ impl PigeonWorkspace {
                 .children(always_allow)
                 .child(
                     div().debug_selector(|| "load-images".to_string()).child(
-                        Button::outline("load-images", "Load")
+                        Button::outline("load-images", "Load Images")
                             .size(ButtonSize::Xs)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.allow_images_once(&blocked, cx)

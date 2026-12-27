@@ -22,7 +22,36 @@ fn formatted_address(address: &EmailAddress) -> String {
     }
 }
 
+/// The menu item for the quoted text of a message.
+struct QuotesCommand {
+    label: &'static str,
+    is_enabled: bool,
+}
+
+impl Default for QuotesCommand {
+    fn default() -> Self {
+        Self {
+            label: "Show Quoted Text",
+            is_enabled: false,
+        }
+    }
+}
+
 impl PigeonWorkspace {
+    fn quotes_command(&self, message: &MessageDetail) -> QuotesCommand {
+        let keys = outer_quote_keys(message.message.id, &message.ast.blocks);
+        let open_quotes = &self.reader.open_quotes;
+        let is_open = !self.reader.html_view && keys.iter().any(|key| open_quotes.contains(key));
+        QuotesCommand {
+            label: if is_open {
+                "Hide Quoted Text"
+            } else {
+                "Show Quoted Text"
+            },
+            is_enabled: !keys.is_empty(),
+        }
+    }
+
     pub(crate) fn message(&self, message_id: MessageId) -> Option<&MessageDetail> {
         let detail = self.mail.detail.as_ref()?;
         let mut messages = detail.messages.iter();
@@ -48,7 +77,7 @@ impl PigeonWorkspace {
                 this.copy_text(email.clone(), "Copied email address", cx)
             }),
             MenuSpec::item(
-                format!("Compose to {}…", address.display_label()),
+                format!("New Message to {}", address.display_label()),
                 IconName::SquarePen,
                 move |this, _, cx| this.compose_to(&recipient, cx),
             ),
@@ -107,7 +136,7 @@ impl PigeonWorkspace {
                 .flatten(),
         );
         let text = blocks_to_plain_text(&message.ast.blocks);
-        let has_quotes = !outer_quote_keys(message_id, &message.ast.blocks).is_empty();
+        let quotes = self.quotes_command(message);
         entries.extend([
             MenuSpec::item(
                 "Copy Message Text",
@@ -115,10 +144,10 @@ impl PigeonWorkspace {
                 move |this, _, cx| this.copy_text(text.clone(), "Copied message text", cx),
             ),
             MenuSpec::Separator,
-            MenuSpec::item("Toggle Quoted Text", IconName::Quote, move |this, _, cx| {
+            MenuSpec::item(quotes.label, IconName::Quote, move |this, _, cx| {
                 this.toggle_message_quotes(message_id, cx)
             })
-            .disabled(!has_quotes),
+            .disabled(!quotes.is_enabled),
             MenuSpec::item(
                 "Export Message…",
                 IconName::Download,
@@ -169,11 +198,10 @@ impl PigeonWorkspace {
         let summary = &detail.summary;
         let has_html = has_html_message(detail);
         let focused = self.reader.focused_message.or(newest_message_id(detail));
-        let has_quotes = focused
+        let quotes = focused
             .and_then(|id| self.message(id))
-            .is_some_and(|message| {
-                !outer_quote_keys(message.message.id, &message.ast.blocks).is_empty()
-            });
+            .map(|message| self.quotes_command(message))
+            .unwrap_or_default();
         let label = |is_on: bool, on: &'static str, off: &'static str| if is_on { off } else { on };
         let thread_id = summary.id;
         let mut entries = vec![
@@ -187,7 +215,7 @@ impl PigeonWorkspace {
             .keys("F"),
             MenuSpec::Separator,
             MenuSpec::item(
-                label(summary.unread_count == 0, "Mark Read", "Mark Unread"),
+                label(summary.unread_count == 0, "Mark as Read", "Mark as Unread"),
                 IconName::Mail,
                 Self::toggle_read,
             )
@@ -212,25 +240,17 @@ impl PigeonWorkspace {
             .keys("M"),
             MenuSpec::Separator,
             MenuSpec::item(
-                label(
-                    self.reader.html_view,
-                    "Show Original Design",
-                    "Show Simplified Text",
-                ),
+                label(self.reader.html_view, "Original View", "Simplified View"),
                 IconName::FileText,
                 Self::toggle_html_view,
             )
             .keys("⇧⌘O")
             .disabled(!has_html),
+            MenuSpec::item(quotes.label, IconName::Quote, Self::toggle_latest_quotes)
+                .keys("X")
+                .disabled(!quotes.is_enabled),
             MenuSpec::item(
-                "Toggle Quoted Text",
-                IconName::Quote,
-                Self::toggle_latest_quotes,
-            )
-            .keys("X")
-            .disabled(!has_quotes),
-            MenuSpec::item(
-                "Export .eml…",
+                "Export Message…",
                 IconName::Download,
                 Self::export_focused_message,
             )

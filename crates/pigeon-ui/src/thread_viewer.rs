@@ -5,7 +5,7 @@ use gpui::{
     px, size,
 };
 use noon::{NoonAppExt, ToastTone, TypeScale};
-use pigeon_core::model::ThreadId;
+use pigeon_core::model::{ThreadId, ThreadSummary};
 
 use crate::actions::{
     CTX_ROOT, CloseWindow, ComposeNew, CreateEvent, Dismiss, OpenSettings, SyncNow, UndoLastAction,
@@ -130,9 +130,12 @@ impl PigeonWorkspace {
             return;
         }
         let undo = self.undo_stack.pop();
+        let leaving: Vec<ThreadSummary> =
+            self.mail.selected_summary().cloned().into_iter().collect();
         if let Some(toast) = self.toasts.pop() {
             tell_main_window(
-                move |workspace, _, cx| {
+                move |workspace, window, cx| {
+                    workspace.advance_past(&leaving, window, cx);
                     let is_undoable = undo.is_some();
                     workspace.undo_stack.extend(undo);
                     workspace.push_toast(toast.message, ToastTone::Default, is_undoable, cx);

@@ -303,7 +303,11 @@ impl PigeonWorkspace {
                     .into_any_element()
             })
             .when(!self.my_day.open, |el| {
-                el.child(self.render_my_day_toggle(cx))
+                el.child(
+                    div()
+                        .debug_selector(|| "toggle-my-day".to_string())
+                        .child(self.render_my_day_toggle(cx)),
+                )
             })
     }
 

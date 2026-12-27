@@ -9,17 +9,18 @@ use gpui::{
     div, prelude::*, px, relative,
 };
 use noon::{
-    IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner, ToastTone,
+    FontWeight, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner, ToastTone,
 };
 use pigeon_core::email_ast::OriginalHtml;
 use pigeon_core::model::MessageId;
 
 use crate::bridge::{MailUiBackend, MessageDetail, ThreadDetail};
+use crate::chrome::{toolbar_button, toolbar_group};
 use crate::conversation_page::{ConversationMessage, SandboxedConversation, html_from_blocks};
 use crate::preferences::Preferences;
 use crate::reader::{
-    HeaderState, READING_COLUMN_MAX_WIDTH_PX, format_message_time, has_html, has_html_message,
-    sender_name,
+    HeaderState, READER_INSET_PX, READING_COLUMN_MAX_WIDTH_PX, format_message_time, has_html,
+    has_html_message, sender_name,
 };
 use crate::remote_sources::has_remote_images;
 use crate::theme::ThemeMode;
@@ -29,21 +30,22 @@ use crate::webview::{
 };
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
-/// The room that a message without a margin of its own gets on the page, so both line up.
-const PAGE_INSET: f32 = 20.0;
 const HEADER_MAX_SHARE: f32 = 0.6;
-const VIEW_BUTTON_SIZE: f32 = 26.0;
-const VIEW_ICON_SIZE: f32 = 14.0;
+const VIEW_ICON_SIZE: f32 = 15.0;
 const MESSAGE_ROW_HEIGHT: f32 = 36.0;
 /// Half of the last row shows, so that a longer list looks like one that scrolls.
-const MESSAGE_LIST_MAX_HEIGHT: f32 = MESSAGE_ROW_HEIGHT * 5.5;
+const MESSAGE_LIST_MAX_HEIGHT: f32 = MESSAGE_ROW_HEIGHT * 3.5;
 /// Inline images can still be on the server. The text does not wait longer than this for them.
 const INLINE_IMAGE_PATIENCE: Duration = Duration::from_millis(300);
 
-fn view_button(id: &'static str, icon: IconName) -> IconButton {
-    IconButton::new(id, icon)
-        .size(VIEW_BUTTON_SIZE)
-        .icon_size(VIEW_ICON_SIZE)
+/// How many buttons the controls of the view may take. The ones of a dark theme count also while
+/// they are hidden, so that the toolbar stays as it is.
+pub(crate) fn view_control_slots(detail: &ThreadDetail, cx: &App) -> usize {
+    match (has_html_message(detail), ThemeMode::current(cx).is_dark()) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    }
 }
 
 /// Which copy of a message a document came from. The download of a body makes a better one.
@@ -356,19 +358,14 @@ impl PigeonWorkspace {
             .overflow_y_scroll()
             .border_b_1()
             .border_color(colors.border)
+            .child(self.render_conversation_header(detail, cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .px(px(PAGE_INSET))
-                    .pt(px(14.0))
+                    .px(px(READER_INSET_PX))
                     .when(expands_all, |el| el.pb(px(12.0)))
-                    .child(self.render_subject(detail, true, cx))
-                    .children(
-                        self.render_thread_status(detail)
-                            .map(|status| div().pt(px(4.0)).child(status)),
-                    )
                     .children(message_header)
                     .when(has_extras, |el| {
                         el.child(
@@ -437,7 +434,7 @@ impl PigeonWorkspace {
                 })
                 .map(|row| {
                     if is_open {
-                        row.bg(colors.row_open)
+                        row.bg(colors.row_open).font_weight(FontWeight::MEDIUM)
                     } else {
                         row.hover(|style| style.bg(colors.tint))
                     }
@@ -529,7 +526,7 @@ impl PigeonWorkspace {
                         div()
                             .max_w(px(READING_COLUMN_MAX_WIDTH_PX))
                             .min_w_0()
-                            .p(px(PAGE_INSET))
+                            .p(px(READER_INSET_PX))
                             .child(self.render_message_text(message, cx)),
                     ),
             )
@@ -548,8 +545,8 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    /// The switches between light and dark colors in a dark theme, and between the design of the
-    /// sender and plain text. `None` for a conversation without HTML.
+    /// The switches for the original light colors in a dark theme, and for the simplified view.
+    /// `None` for a conversation without HTML.
     pub(crate) fn render_view_controls(
         &self,
         detail: &ThreadDetail,
@@ -562,53 +559,39 @@ impl PigeonWorkspace {
         let has_two_pages = shows_page
             && ThemeMode::current(cx).is_dark()
             && (self.reader.expands_all || self.page_message(detail, cx).is_some_and(has_html));
-        let hint = if shows_page {
-            "Show simplified text"
-        } else {
-            "Show original design"
-        };
-        let view_toggle = view_button("reader-view", IconName::FileText)
+        let light_page = has_two_pages.then(|| {
+            let shows_light_page = self.reader.shows_light_page;
+            let state = if shows_light_page { "light" } else { "dark" };
+            let button = toolbar_button("reader-page-toggle", IconName::Sun)
+                .icon_size(VIEW_ICON_SIZE)
+                .active(shows_light_page)
+                .tooltip("Original light colors")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.reader.shows_light_page = !this.reader.shows_light_page;
+                    cx.notify();
+                }));
+            div()
+                .debug_selector(move || format!("reader-page-{state}"))
+                .child(button)
+        });
+        let simplified = toolbar_button("reader-view", IconName::FileText)
+            .icon_size(VIEW_ICON_SIZE)
             .active(!shows_page)
-            .tooltip(hint)
+            .tooltip("Simplified view")
             .shortcut("⇧⌘O")
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_html_view(window, cx)),
             );
         Some(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(px(2.0))
-                // The icon ends where the text below it does.
-                .mr(px(-(VIEW_BUTTON_SIZE - VIEW_ICON_SIZE) / 2.0))
-                .children(has_two_pages.then(|| self.render_page_toggle(cx)))
+            toolbar_group()
+                .children(light_page)
                 .child(
                     div()
                         .debug_selector(|| "reader-view".to_string())
-                        .child(view_toggle),
+                        .child(simplified),
                 )
                 .into_any_element(),
         )
-    }
-
-    fn render_page_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (selector, icon, hint) = if self.reader.shows_light_page {
-            ("reader-page-light", IconName::Moon, "Dark background")
-        } else {
-            ("reader-page-dark", IconName::Sun, "Light background")
-        };
-        div()
-            .debug_selector(move || selector.to_string())
-            .child(
-                view_button("reader-page-toggle", icon)
-                    .tooltip(hint)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.reader.shows_light_page = !this.reader.shows_light_page;
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
     }
 
     pub(crate) fn toggle_html_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -617,7 +600,7 @@ impl PigeonWorkspace {
         }
         if !self.mail.detail.as_ref().is_some_and(has_html_message) {
             self.push_toast(
-                "This conversation has no design to show",
+                "This conversation has no original view",
                 ToastTone::Default,
                 false,
                 cx,

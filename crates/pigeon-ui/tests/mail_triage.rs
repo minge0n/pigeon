@@ -342,7 +342,7 @@ async fn sender_and_message_menus_copy_and_compose(cx: &mut TestAppContext) {
     assert!(app.toasts().contains(&"Copied email address".into()));
 
     app.right_click_on("message-sender");
-    app.choose("Compose to 김지수…");
+    app.choose("New Message to 김지수");
     let recipients = app.recipients();
     assert_eq!(recipients[0].email, "jisu@acme.dev");
     assert_eq!(recipients[0].name.as_deref(), Some("김지수"));
@@ -386,7 +386,7 @@ async fn attachments_and_messages_save_to_the_chosen_path(cx: &mut TestAppContex
 
     let more = app.cx.debug_bounds("reader-more").expect("More button");
     app.cx.simulate_click(more.center(), Modifiers::none());
-    app.choose("Export .eml…");
+    app.choose("Export Message…");
     let exported = dir.path().join("message.eml");
     let chosen = exported.clone();
     app.cx.simulate_new_path_selection(|_| Some(chosen));

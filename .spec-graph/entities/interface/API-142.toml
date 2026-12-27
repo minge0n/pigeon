@@ -2,16 +2,17 @@ schema = 1
 id = "API-142"
 type = "interface"
 title = "Pinned Privacy and Security Defaults"
-description = "Privacy preferences, the trusted sender list on MailUiBackend and PimStore, and link cleaning for the native reader and the sandboxed web view."
+description = "Privacy preferences, the trusted sender list on MailUiBackend and PimStore, and link cleaning for the native reader and the sandboxed web view. remote_sources points every remote picture of a message, also those in srcset, style sheets and legacy attributes, at the image proxy."
 status = "active"
 created_at = 2026-12-25T23:10:00+09:00
-updated_at = 2026-12-25T23:33:00+09:00
+updated_at = 2026-12-27T23:30:00+09:00
 
 [metadata]
 paths = [
   "crates/pigeon-ui/src/privacy_settings.rs",
   "crates/pigeon-ui/src/link_tracking.rs",
   "crates/pigeon-ui/src/reader_images.rs",
+  "crates/pigeon-ui/src/remote_sources.rs",
   "crates/pigeon-ui/src/reader_menus.rs",
   "crates/pigeon-ui/src/webview.rs",
   "crates/pigeon-ui/src/bridge.rs",

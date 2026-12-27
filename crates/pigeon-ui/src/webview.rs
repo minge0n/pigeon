@@ -20,6 +20,7 @@ use crate::actions::{
     ToggleStar, ToggleThreadListDensity, UndoLastAction,
 };
 use crate::bridge::TokioRuntime;
+use crate::remote_sources::through_image_proxy;
 use crate::theme::ThemeMode;
 
 pub const BRIDGE_CONTENT_WORLD_NAME: &str = "gpui-mail-bridge";
@@ -228,7 +229,6 @@ pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: MessageCanvas)
         .title
         .as_deref()
         .map_or_else(|| "Message".to_string(), escape_html_text);
-    let body = rewrite_remote_img_sources(&page.body);
     let bg_css = rgba_to_css(page_colors.card_bg);
     let fg_css = rgba_to_css(colors.text_primary);
     let link_css = rgba_to_css(colors.link);
@@ -247,8 +247,9 @@ pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: MessageCanvas)
         css,
         html_attributes,
         body_attributes,
+        body,
         ..
-    } = page;
+    } = through_image_proxy(page);
 
     format!(
         "<!doctype html>\
@@ -410,96 +411,6 @@ fn rgba_to_css(color: Rgba) -> String {
     } else {
         format!("rgba({r}, {g}, {b}, {a:.3})")
     }
-}
-
-fn rewrite_remote_img_sources(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut cursor = 0;
-
-    while cursor < html.len() {
-        let lower = html[cursor..].to_ascii_lowercase();
-        let Some(rel_img) = lower.find("<img") else {
-            out.push_str(&html[cursor..]);
-            break;
-        };
-        let after_name = rel_img + 4;
-        let boundary = matches!(
-            lower.as_bytes().get(after_name).copied(),
-            None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
-        );
-        if !boundary {
-            out.push_str(&html[cursor..cursor + after_name]);
-            cursor += after_name;
-            continue;
-        }
-
-        out.push_str(&html[cursor..cursor + rel_img]);
-        let rest = &html[cursor + rel_img..];
-        let Some(tag_end) = rest.find('>') else {
-            out.push_str(rest);
-            break;
-        };
-        let img_tag = &rest[..=tag_end];
-        out.push_str(&rewrite_single_img_tag(img_tag));
-        cursor += rel_img + tag_end + 1;
-    }
-
-    out
-}
-
-fn rewrite_single_img_tag(tag: &str) -> String {
-    let lower = tag.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut idx = 0;
-    while idx + 4 < bytes.len() {
-        let is_boundary = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
-        if is_boundary && lower[idx..].starts_with("src") {
-            let mut eq = idx + 3;
-            while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
-                eq += 1;
-            }
-            if eq < bytes.len() && bytes[eq] == b'=' {
-                let mut val_start = eq + 1;
-                while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
-                    val_start += 1;
-                }
-                if val_start >= bytes.len() {
-                    break;
-                }
-                let quote = bytes[val_start];
-                let (content_start, content_end) = if quote == b'"' || quote == b'\'' {
-                    let start = val_start + 1;
-                    let Some(rel_end) = tag[start..].find(quote as char) else {
-                        break;
-                    };
-                    (start, start + rel_end)
-                } else {
-                    let start = val_start;
-                    let end = tag[start..]
-                        .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
-                        .map(|r| start + r)
-                        .unwrap_or(tag.len());
-                    (start, end)
-                };
-
-                let raw_src = tag[content_start..content_end].trim();
-                let src_lower = raw_src.to_ascii_lowercase();
-                if src_lower.starts_with("http://") || src_lower.starts_with("https://") {
-                    let encoded: String =
-                        url::form_urlencoded::byte_serialize(raw_src.as_bytes()).collect();
-                    let proxied = format!("gpui-img://proxy?url={encoded}");
-                    let mut rewritten = String::with_capacity(tag.len() + proxied.len());
-                    rewritten.push_str(&tag[..content_start]);
-                    rewritten.push_str(&proxied);
-                    rewritten.push_str(&tag[content_end..]);
-                    return rewritten;
-                }
-                break;
-            }
-        }
-        idx += 1;
-    }
-    tag.to_string()
 }
 
 fn escape_html_text(text: &str) -> String {

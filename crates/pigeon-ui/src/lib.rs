@@ -69,6 +69,7 @@ mod reader_selection;
 mod reader_table;
 pub mod recipient_field;
 pub mod reminders;
+mod remote_sources;
 mod rsvp;
 mod secondary_windows;
 pub mod select;

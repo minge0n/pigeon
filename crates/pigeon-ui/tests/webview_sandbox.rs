@@ -96,17 +96,24 @@ mod macos_sandbox_tests {
         raw_html: &str,
         chosen_page: Option<ThemeMode>,
     ) {
+        load(
+            webview,
+            SandboxedMessageDocument {
+                message_id: MessageId::new_v7(),
+                page: page(raw_html),
+                cid_resources: Arc::default(),
+                remote_images_allowed: false,
+                strips_link_tracking: true,
+                theme: ThemeMode::Dark,
+                is_dark_aware: declares_dark_mode(raw_html),
+                chosen_page,
+            },
+        );
+    }
+
+    fn load(webview: &mut SandboxedWebView, document: SandboxedMessageDocument) {
         let finished = webview.last_finished_generation();
-        webview.load_message(SandboxedMessageDocument {
-            message_id: MessageId::new_v7(),
-            page: page(raw_html),
-            cid_resources: Arc::default(),
-            remote_images_allowed: false,
-            strips_link_tracking: true,
-            theme: ThemeMode::Dark,
-            is_dark_aware: declares_dark_mode(raw_html),
-            chosen_page,
-        });
+        webview.load_message(document);
         assert!(
             wait_until(Duration::from_secs(5), || {
                 webview.last_finished_generation() > finished
@@ -215,6 +222,61 @@ mod macos_sandbox_tests {
         assert!(contrast >= 4.5, "contrast is only {contrast:.1}");
     }
 
+    /// A `srcset`, a style sheet and an attribute can name pictures too. None of them may reach the
+    /// network before the user allows it, and all of them load afterwards.
+    fn verify_every_picture_waits_for_permission(
+        webview: &mut SandboxedWebView,
+        runtime: &tokio::runtime::Runtime,
+        server: &MockServer,
+    ) {
+        let base = server.uri();
+        let mut page = OriginalHtml::read(&format!(
+            "<style>#css{{background:url('{base}/css.png')}}</style>\
+             <div id=\"css\">x</div><div style=\"background-image:url({base}/style.png)\">x</div>\
+             <table><tr><td background=\"{base}/attribute.png\">x</td></tr></table>"
+        ));
+        page.body.push_str(&format!(
+            "<img srcset=\"{base}/set.png 1x, {base}/set.png 2x\">"
+        ));
+        let page = Arc::new(page);
+        let requested = || {
+            let requests = runtime.block_on(server.received_requests());
+            let requests = requests.expect("the request log").into_iter();
+            let mut paths: Vec<String> = requests.map(|it| it.url.path().to_string()).collect();
+            paths.sort();
+            paths
+        };
+        let before = requested();
+        let mut show = |remote_images_allowed| {
+            load(
+                webview,
+                SandboxedMessageDocument {
+                    message_id: MessageId::new_v7(),
+                    page: page.clone(),
+                    cid_resources: Arc::default(),
+                    remote_images_allowed,
+                    strips_link_tracking: true,
+                    theme: ThemeMode::Light,
+                    is_dark_aware: false,
+                    chosen_page: None,
+                },
+            );
+        };
+        show(false);
+        pump_main_run_loop(Duration::from_millis(300));
+        assert_eq!(requested(), before, "blocked pictures contact nobody");
+        show(true);
+        let expected = ["/attribute.png", "/css.png", "/set.png", "/style.png"];
+        let all_arrived = wait_until(Duration::from_secs(5), || {
+            requested()
+                .iter()
+                .filter(|it| expected.contains(&it.as_str()))
+                .count()
+                == expected.len()
+        });
+        assert!(all_arrived, "only {:?} loaded", requested());
+    }
+
     pub fn run_all() {
         let mtm = MainThreadMarker::new()
             .expect("webview_sandbox (harness = false) must execute on the macOS main thread");
@@ -235,6 +297,17 @@ mod macos_sandbox_tests {
                 )
                 .mount(&server)
                 .await;
+
+            for name in ["/css.png", "/style.png", "/attribute.png", "/set.png"] {
+                Mock::given(method("GET"))
+                    .and(path(name))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_raw(VALID_1X1_PNG.to_vec(), "image/png"),
+                    )
+                    .mount(&server)
+                    .await;
+            }
 
             Mock::given(method("GET"))
                 .and(path("/slow-hero.png"))
@@ -495,6 +568,8 @@ mod macos_sandbox_tests {
                 !registry.complete_if_active(0xCAFE_BABE, generation2),
                 "stale generation completion must be rejected"
             );
+
+            verify_every_picture_waits_for_permission(&mut webview, &runtime, &server);
 
             // 6. Navigation policy & mailto: / external URL routing
             let mailto_event = classify_navigation_url(

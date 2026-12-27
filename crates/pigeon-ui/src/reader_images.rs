@@ -103,17 +103,15 @@ impl PigeonWorkspace {
         self.reader.images.allows_all = Preferences::global(cx).always_load_remote_images;
         for message in &detail.messages {
             let id = message.message.id;
-            if !message.ast.remote_image_urls.is_empty() {
-                let is_allowed = sender_of(message).is_some_and(|sender| {
-                    let preference = self.backend.sender_preference(&sender.email);
-                    preference.allow_remote_images
-                });
-                if is_allowed {
-                    self.reader.images.allowed_by_sender.insert(id);
-                }
-                if self.reader.images.allows_remote(id) {
-                    remote.extend(message.ast.remote_image_urls.iter().cloned());
-                }
+            let is_allowed = sender_of(message).is_some_and(|sender| {
+                let preference = self.backend.sender_preference(&sender.email);
+                preference.allow_remote_images
+            });
+            if is_allowed {
+                self.reader.images.allowed_by_sender.insert(id);
+            }
+            if self.reader.images.allows_remote(id) {
+                remote.extend(message.ast.remote_image_urls.iter().cloned());
             }
             if !message.ast.cid_references.is_empty() {
                 inline.push((id, message.ast.cid_references.clone()));

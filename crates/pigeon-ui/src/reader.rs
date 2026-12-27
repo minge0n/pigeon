@@ -960,7 +960,11 @@ impl PigeonWorkspace {
                     ),
                 )
             })
-            .children(self.render_image_banner(message, cx))
+            .children(self.render_image_banner(
+                message,
+                !message.ast.remote_image_urls.is_empty(),
+                cx,
+            ))
             .children(blocks)
             .when(!attachments.is_empty(), |el| {
                 el.child(
@@ -1030,12 +1034,12 @@ impl PigeonWorkspace {
     pub(crate) fn render_image_banner(
         &self,
         message: &MessageDetail,
+        has_remote_images: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let colors = cx.noon().colors;
         let message_id = message.message.id;
-        if message.ast.remote_image_urls.is_empty() || self.reader.images.allows_remote(message_id)
-        {
+        if !has_remote_images || self.reader.images.allows_remote(message_id) {
             return None;
         }
         let sender = sender_of(message).map(|address| address.email.clone());

@@ -13,6 +13,7 @@ use pigeon_core::model::MessageId;
 use crate::bridge::MessageDetail;
 use crate::preferences::Preferences;
 use crate::reader::{format_message_time, newest_html_message, sender_name};
+use crate::remote_sources::has_remote_images;
 use crate::theme::ThemeMode;
 use crate::webview::{
     InlineCidResource, SandboxedMessageDocument, WebViewSlotElement, declares_dark_mode,
@@ -43,6 +44,7 @@ pub(crate) struct OriginalDocument {
     source: OriginalSource,
     page: Arc<OriginalHtml>,
     is_dark_aware: bool,
+    has_remote_images: bool,
     cid_resources: Arc<HashMap<String, InlineCidResource>>,
 }
 
@@ -91,9 +93,11 @@ impl PigeonWorkspace {
             let html = backend
                 .load_original_html(source.message_id)
                 .unwrap_or(cleaned);
+            let page = OriginalHtml::read(&html);
             OriginalDocument {
                 source,
-                page: Arc::new(OriginalHtml::read(&html)),
+                has_remote_images: has_remote_images(&page),
+                page: Arc::new(page),
                 is_dark_aware: declares_dark_mode(&html),
                 cid_resources: Arc::new(backend.load_message_cid_resources(source.message_id)),
             }
@@ -124,20 +128,18 @@ impl PigeonWorkspace {
             sender_name(message),
             format_message_time(message.message.sent_at, Utc::now(), tz)
         );
-        let document =
-            self.reader
-                .original
-                .document(message_id)
-                .map(|document| SandboxedMessageDocument {
-                    message_id,
-                    page: document.page.clone(),
-                    cid_resources: document.cid_resources.clone(),
-                    remote_images_allowed: self.reader.images.allows_remote(message_id),
-                    strips_link_tracking: Preferences::global(cx).strip_link_tracking,
-                    theme: ThemeMode::current(cx),
-                    is_dark_aware: document.is_dark_aware,
-                    chosen_page: self.reader.chosen_page,
-                });
+        let original = self.reader.original.document(message_id);
+        let has_remote_images = original.is_some_and(|document| document.has_remote_images);
+        let document = original.map(|document| SandboxedMessageDocument {
+            message_id,
+            page: document.page.clone(),
+            cid_resources: document.cid_resources.clone(),
+            remote_images_allowed: self.reader.images.allows_remote(message_id),
+            strips_link_tracking: Preferences::global(cx).strip_link_tracking,
+            theme: ThemeMode::current(cx),
+            is_dark_aware: document.is_dark_aware,
+            chosen_page: self.reader.chosen_page,
+        });
         let page = document.as_ref().map(|document| document.canvas().page);
         let content = match document {
             Some(document) => Self::render_page_frame(document, cx),
@@ -185,15 +187,18 @@ impl PigeonWorkspace {
                             })),
                     ),
             )
-            .children(self.render_image_banner(message, cx).map(|banner| {
-                div()
-                    .flex_shrink_0()
-                    .px(px(if compact { 8.0 } else { 16.0 }))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(banner)
-            }))
+            .children(
+                self.render_image_banner(message, has_remote_images, cx)
+                    .map(|banner| {
+                        div()
+                            .flex_shrink_0()
+                            .px(px(if compact { 8.0 } else { 16.0 }))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(colors.border)
+                            .child(banner)
+                    }),
+            )
             .child(content)
             .into_any_element()
     }

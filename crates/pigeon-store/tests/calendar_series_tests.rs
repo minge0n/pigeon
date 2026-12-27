@@ -568,3 +568,150 @@ fn occurrences_come_into_range_as_time_passes() {
         .expect("extend");
     assert_eq!(count_in(&after_a_year), 1, "a deleted series stays deleted");
 }
+
+#[test]
+fn rollback_after_deleted_calendar_clears_outbox_without_fk_error() {
+    let fixture = Fixture::with_synced_event();
+    fixture.edit(|series| {
+        let mut updated = draft(day(0));
+        updated.summary = "Offline Edit Before Calendar Deletion".to_string();
+        series.edit_series(Some(day(0)), &updated, day(0))
+    });
+    assert_eq!(fixture.pending(), 1);
+
+    let conn =
+        rusqlite::Connection::open(fixture._dir.path().join("pim.sqlite3")).expect("open db");
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("fk on");
+    conn.execute(
+        "DELETE FROM calendars WHERE id = ?1",
+        [fixture.key.calendar_id.to_string()],
+    )
+    .expect("delete calendar directly");
+    drop(conn);
+
+    let orphaned = fixture.claim();
+    fixture
+        .store
+        .rollback_calendar_mutation(orphaned.id, "calendar not found")
+        .expect("rollback must not fail with FOREIGN KEY constraint failed");
+
+    assert_eq!(fixture.pending(), 0);
+}
+
+#[test]
+fn sync_account_calendars_empty_list_preserves_existing_calendars_and_outbox() {
+    let fixture = Fixture::with_unsent_event();
+    let kept = fixture
+        .store
+        .sync_account_calendars(fixture.key.account_id, Vec::new())
+        .expect("empty calendar sync");
+
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].id, fixture.key.calendar_id);
+    assert_eq!(fixture.pending(), 1);
+}
+
+#[test]
+fn migrate_account_to_google_api_purges_outbox_for_deleted_calendars_only() {
+    let fixture = Fixture::with_unsent_event();
+    let account_id = fixture.key.account_id;
+    let keep_cal_id = CalendarId::new_v7();
+    let virtual_cal_id = CalendarId::new_v7();
+
+    fixture
+        .store
+        .apply_calendar_sync_batch(
+            account_id,
+            CalendarSyncBatch {
+                calendars: vec![
+                    Calendar {
+                        id: keep_cal_id,
+                        account_id,
+                        remote_id_or_href: "/caldav/v2/me%40example.com/events".to_string(),
+                        display_name: "Primary".to_string(),
+                        color_hex: 0x4285f4,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: true,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: Some("ctag-1".to_string()),
+                    },
+                    Calendar {
+                        id: virtual_cal_id,
+                        account_id,
+                        remote_id_or_href: "/caldav/v2/contacts%40virtual/events".to_string(),
+                        display_name: "Virtual Contacts".to_string(),
+                        color_hex: 0x0f9d58,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: false,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: Some("ctag-2".to_string()),
+                    },
+                ],
+                ..CalendarSyncBatch::default()
+            },
+        )
+        .expect("seed caldav calendars");
+
+    for (cal_id, summary) in [
+        (keep_cal_id, "Keep Event"),
+        (virtual_cal_id, "Virtual Event"),
+    ] {
+        let mut event_draft = draft(day(1));
+        event_draft.summary = summary.to_string();
+        event_draft.rrule = None;
+        let ids = NewEventIds {
+            event_id: EventId::new_v7(),
+            calendar_id: cal_id,
+            account_id,
+        };
+        let created = EventSeries::new_event(ids, &event_draft, day(0)).expect("draft");
+        let key = CalendarSeriesKey {
+            account_id,
+            calendar_id: cal_id,
+            ical_uid: created
+                .members()
+                .next()
+                .expect("master")
+                .event
+                .ical_uid
+                .clone(),
+        };
+        fixture
+            .store
+            .change_calendar_series(key, window(), move |_| Ok(created))
+            .expect("queue event");
+    }
+
+    fixture
+        .store
+        .migrate_account_to_google_api(account_id)
+        .expect("migrate account");
+
+    let remaining_cals = fixture
+        .store
+        .list_calendars(Some(account_id))
+        .expect("list calendars");
+    assert!(remaining_cals.iter().all(|c| c.id != virtual_cal_id));
+    assert!(
+        remaining_cals
+            .iter()
+            .any(|c| c.id == keep_cal_id && c.remote_id_or_href == "me@example.com")
+    );
+
+    let pending = fixture
+        .store
+        .list_pending_calendar_outbox(account_id)
+        .expect("pending outbox");
+    assert!(pending.iter().all(|m| match &m.op {
+        CalendarOutboxOp::UpsertEvent { calendar_id, .. }
+        | CalendarOutboxOp::DeleteEvent { calendar_id, .. }
+        | CalendarOutboxOp::RespondToInvite { calendar_id, .. } => *calendar_id != virtual_cal_id,
+    }));
+    assert!(pending.iter().any(|m| match &m.op {
+        CalendarOutboxOp::UpsertEvent { calendar_id, .. } => *calendar_id == keep_cal_id,
+        _ => false,
+    }));
+}

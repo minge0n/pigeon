@@ -26,7 +26,7 @@ use pigeon_core::model::{
     InboxFilterMode, ProviderCapabilities, ProviderKind, RecurrenceScope, RsvpStatus, SyncCursor,
     SyncState, SystemRole,
 };
-use pigeon_core::recurrence::{EventSeries, OccurrenceWindow};
+use pigeon_core::recurrence::{EventDraft, EventSeries, OccurrenceWindow};
 use pigeon_store::{
     CalendarRangeQuery, CalendarRsvpRequest, CalendarSeriesKey, CalendarSyncBatch,
     DraftSaveRequest, IngestCalendarEvent, MemoryCredentialVault, PimStore, SendHoldRequest,
@@ -3191,6 +3191,208 @@ async fn gcal_isolates_secondary_404_and_recovers_stale_sync_token_404() {
         store
             .get_calendar_event_by_remote(holiday.id, "ev-holiday-ok")
             .expect("holiday event")
+            .is_some()
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}
+
+#[tokio::test]
+async fn google_calendar_pruning_secondary_calendar_purges_queued_outbox_and_drains_cleanly() {
+    let server = MockServer::start().await;
+    let token = Arc::new(StaticToken("tok-prune-outbox".to_string()));
+    let secondary_id = "team@group.calendar.google.com";
+
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let list_calls_for_mock = list_calls.clone();
+    Mock::given(method("GET"))
+        .and(path("/users/me/calendarList"))
+        .respond_with(move |_req: &Request| {
+            let call = list_calls_for_mock.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "items": [
+                        {
+                            "id": "alice@example.test",
+                            "summary": "Alice Primary",
+                            "primary": true,
+                            "accessRole": "owner",
+                            "timeZone": "UTC",
+                            "backgroundColor": "#4285f4"
+                        },
+                        {
+                            "id": secondary_id,
+                            "summary": "Team Calendar",
+                            "primary": false,
+                            "accessRole": "writer",
+                            "timeZone": "UTC",
+                            "backgroundColor": "#0f9d58"
+                        }
+                    ]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "items": [
+                        {
+                            "id": "alice@example.test",
+                            "summary": "Alice Primary",
+                            "primary": true,
+                            "accessRole": "owner",
+                            "timeZone": "UTC",
+                            "backgroundColor": "#4285f4"
+                        }
+                    ]
+                }))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/calendars/alice%40example.test/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "timeZone": "UTC",
+            "nextSyncToken": "primary-tok-1",
+            "items": [
+                {
+                    "id": "ev-primary-1",
+                    "status": "confirmed",
+                    "summary": "Primary Event",
+                    "start": { "dateTime": "2026-06-01T10:00:00Z" },
+                    "end": { "dateTime": "2026-06-01T11:00:00Z" },
+                    "iCalUID": "primary-1@google.com"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/calendars/team%40group.calendar.google.com/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "timeZone": "UTC",
+            "nextSyncToken": "secondary-tok-1",
+            "items": [
+                {
+                    "id": "ev-secondary-1",
+                    "etag": "\"etag-sec-1\"",
+                    "status": "confirmed",
+                    "summary": "Team Sync",
+                    "start": { "dateTime": "2026-06-02T14:00:00Z" },
+                    "end": { "dateTime": "2026-06-02T15:00:00Z" },
+                    "iCalUID": "secondary-1@google.com"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let cal_adapter = Arc::new(PimStoreCalendarAdapter::new(store.clone()));
+    let gcal = GoogleCalendarConnector::new(
+        token,
+        GoogleCalendarApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+        account.id,
+        "alice@example.test",
+    )
+    .expect("gcal connector");
+
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: None,
+            calendar: Some(CoordinatorCalendar {
+                connector: Box::new(gcal),
+                store: cal_adapter,
+            }),
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let calendars = store.list_calendars(Some(account.id)).expect("calendars");
+    let secondary = calendars
+        .iter()
+        .find(|c| c.remote_id_or_href == secondary_id)
+        .expect("secondary calendar synced");
+    let secondary_event = store
+        .get_calendar_event_by_remote(secondary.id, "ev-secondary-1")
+        .expect("query secondary event")
+        .expect("secondary event synced");
+
+    let start = Utc.with_ymd_and_hms(2026, 6, 2, 15, 0, 0).single().unwrap();
+    let end = Utc.with_ymd_and_hms(2026, 6, 2, 16, 0, 0).single().unwrap();
+    let window = OccurrenceWindow {
+        start: Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).single().unwrap(),
+        end: Utc.with_ymd_and_hms(2026, 7, 1, 0, 0, 0).single().unwrap(),
+        display_tz: pigeon_core::ical::Tz::UTC,
+    };
+    let key = CalendarSeriesKey {
+        account_id: account.id,
+        calendar_id: secondary.id,
+        ical_uid: secondary_event.ical_uid.clone(),
+    };
+    let edited_draft = EventDraft {
+        summary: "Team Sync (Offline Edit)".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start,
+        end_utc: end,
+        is_all_day: false,
+        rrule: None,
+        guests: Vec::new(),
+        timezone: pigeon_core::ical::Tz::UTC,
+        self_address: EmailAddress::new(None::<String>, "alice@example.test"),
+    };
+    store
+        .change_calendar_series(key, window, move |mut series| {
+            series.edit_series(None, &edited_draft, start)?;
+            Ok(series)
+        })
+        .expect("queue offline edit on secondary calendar");
+    assert_eq!(
+        store
+            .list_pending_calendar_outbox(account.id)
+            .expect("pending outbox")
+            .len(),
+        1
+    );
+
+    handle
+        .sync_now()
+        .await
+        .expect("second sync prunes secondary");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain outbox cleanly");
+
+    let remaining = store.list_calendars(Some(account.id)).expect("remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].remote_id_or_href, "alice@example.test");
+    assert!(
+        store
+            .list_pending_calendar_outbox(account.id)
+            .expect("pending after prune")
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_calendar_event_by_remote(remaining[0].id, "ev-primary-1")
+            .expect("primary event")
             .is_some()
     );
 

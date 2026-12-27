@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use pigeon_core::model::{
@@ -2516,6 +2516,7 @@ pub(crate) fn apply_pending_calendar_overlays_tx(
             CalendarOutboxOp::UpsertEvent { .. } => {
                 if let UndoSnapshot::CalendarEvent(ev_snap) = snap
                     && let Some(pending_event) = ev_snap.pending_event
+                    && calendar_exists_tx(tx, pending_event.calendar_id)?
                 {
                     let item = crate::writer::IngestCalendarEvent {
                         event: pending_event,
@@ -2529,6 +2530,46 @@ pub(crate) fn apply_pending_calendar_overlays_tx(
     }
 
     Ok(())
+}
+
+fn calendar_exists_tx(tx: &Transaction<'_>, calendar_id: CalendarId) -> StoreResult<bool> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM calendars WHERE id = ?1)",
+        [calendar_id.to_string()],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+pub(crate) fn purge_calendar_outbox_for_calendars_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    deleted_calendar_ids: &HashSet<CalendarId>,
+) -> StoreResult<usize> {
+    if deleted_calendar_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let rows: Vec<(String, String)> = tx
+        .prepare("SELECT id, op_json FROM calendar_outbox WHERE account_id = ?1")?
+        .query_map([account_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+
+    let mut removed = 0;
+    for (row_id, op_json) in rows {
+        let op: CalendarOutboxOp = parse_json(&op_json)?;
+        let target_calendar_id = match op {
+            CalendarOutboxOp::UpsertEvent { calendar_id, .. }
+            | CalendarOutboxOp::DeleteEvent { calendar_id, .. }
+            | CalendarOutboxOp::RespondToInvite { calendar_id, .. } => calendar_id,
+        };
+        if deleted_calendar_ids.contains(&target_calendar_id) {
+            tx.execute("DELETE FROM calendar_outbox WHERE id = ?1", [&row_id])?;
+            removed += 1;
+        }
+    }
+
+    Ok(removed)
 }
 
 pub(crate) fn rollback_calendar_mutation_tx(
@@ -2600,14 +2641,16 @@ pub(crate) fn rollback_calendar_mutation_tx(
                     account_id,
                     calendar_id: parse_id(cal_id_str)?,
                 });
+                apply_pending_calendar_overlays_tx(tx, snap.event_id, &snap.ical_uid)?;
             }
-            apply_pending_calendar_overlays_tx(tx, snap.event_id, &snap.ical_uid)?;
         }
         UndoSnapshot::CalendarEvent(snap) => {
             let eid = snap.event_id.to_string();
             if snap.created_new {
                 tx.execute("DELETE FROM calendar_events WHERE id = ?1", [&eid])?;
-            } else if let Some(prior_event) = snap.prior_event {
+            } else if let Some(prior_event) = snap.prior_event
+                && calendar_exists_tx(tx, prior_event.calendar_id)?
+            {
                 let uid = prior_event.ical_uid.clone();
                 let item = crate::writer::IngestCalendarEvent {
                     event: prior_event,
@@ -2623,7 +2666,9 @@ pub(crate) fn rollback_calendar_mutation_tx(
             });
         }
         UndoSnapshot::CalendarSeries(snapshot) => {
-            rollback_series_op_tx(tx, account_id, parse_json(&op_json)?, &snapshot)?;
+            if calendar_exists_tx(tx, snapshot.calendar_id)? {
+                rollback_series_op_tx(tx, account_id, parse_json(&op_json)?, &snapshot)?;
+            }
             dirty.push(DirtyEvent::CalendarChanged {
                 account_id,
                 calendar_id: snapshot.calendar_id,

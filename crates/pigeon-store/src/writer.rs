@@ -48,10 +48,11 @@ use crate::outbox::{
     coalesce_pending_mail_outbox_tx, complete_mail_mutation_tx, delete_draft_tx,
     empty_collection_tx, enqueue_calendar_rsvp_tx, enqueue_send_once_tx,
     enqueue_send_with_hold_and_draft_tx, enqueue_send_with_hold_tx, enqueue_thread_op_tx,
-    flush_due_holds_tx, move_thread_to_trash_tx, record_contact_interaction_tx,
-    recover_outbox_on_startup_tx, rollback_calendar_mutation_tx, rollback_mail_mutation_tx,
-    save_draft_tx, set_thread_done_tx, set_thread_starred_tx, set_thread_unread_tx,
-    snooze_thread_tx, unsnooze_thread_tx, untrash_thread_tx, wake_due_snoozes_tx,
+    flush_due_holds_tx, move_thread_to_trash_tx, purge_calendar_outbox_for_calendars_tx,
+    record_contact_interaction_tx, recover_outbox_on_startup_tx, rollback_calendar_mutation_tx,
+    rollback_mail_mutation_tx, save_draft_tx, set_thread_done_tx, set_thread_starred_tx,
+    set_thread_unread_tx, snooze_thread_tx, unsnooze_thread_tx, untrash_thread_tx,
+    wake_due_snoozes_tx,
 };
 use crate::schema::{configure_reader_connection, configure_writer_connection, migrate};
 use crate::search::{index_message_tx, unindexed_messages};
@@ -1340,9 +1341,11 @@ impl PimStore {
                 .prepare("SELECT id, remote_id_or_href FROM calendars WHERE account_id = ?1")?
                 .query_map([&aid], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
+            let mut deleted_calendar_ids: HashSet<CalendarId> = HashSet::new();
             for (cal_id, remote_href) in calendars {
                 if let Some(decoded_cal_id) = extract_google_caldav_calendar_id(&remote_href) {
                     if decoded_cal_id.to_ascii_lowercase().ends_with("@virtual") {
+                        deleted_calendar_ids.insert(parse_id(cal_id.clone())?);
                         tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id])?;
                         continue;
                     }
@@ -1355,6 +1358,7 @@ impl PimStore {
                         |r| r.get(0),
                     )?;
                     if collision {
+                        deleted_calendar_ids.insert(parse_id(cal_id.clone())?);
                         tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id])?;
                     } else {
                         tx.execute(
@@ -1367,6 +1371,7 @@ impl PimStore {
                     continue;
                 }
                 if remote_href.to_ascii_lowercase().contains("/caldav/v2/") {
+                    deleted_calendar_ids.insert(parse_id(cal_id.clone())?);
                     tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id])?;
                     continue;
                 }
@@ -1375,7 +1380,15 @@ impl PimStore {
                     [&cal_id],
                 )?;
             }
-            Ok(((), vec![DirtyEvent::CollectionsChanged { account_id }]))
+            purge_calendar_outbox_for_calendars_tx(tx, account_id, &deleted_calendar_ids)?;
+            let mut dirty = vec![DirtyEvent::CollectionsChanged { account_id }];
+            for calendar_id in deleted_calendar_ids {
+                dirty.push(DirtyEvent::CalendarChanged {
+                    account_id,
+                    calendar_id,
+                });
+            }
+            Ok(((), dirty))
         })
     }
 
@@ -1897,14 +1910,24 @@ impl PimStore {
                 dirty_calendars.insert(cal.id);
             }
 
-            let existing_rows: Vec<(String, String)> = tx
-                .prepare("SELECT id, remote_id_or_href FROM calendars WHERE account_id = ?1")?
-                .query_map([&aid], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            for (cal_id_str, remote_id_or_href) in existing_rows {
-                if !active_remote_ids.contains(&remote_id_or_href) {
+            let mut deleted_calendar_ids: HashSet<CalendarId> = HashSet::new();
+            if !calendars.is_empty() {
+                let existing_rows: Vec<(String, String)> = tx
+                    .prepare("SELECT id, remote_id_or_href FROM calendars WHERE account_id = ?1")?
+                    .query_map([&aid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                let mut to_delete: Vec<(String, CalendarId)> = Vec::new();
+                for (cal_id_str, remote_id_or_href) in existing_rows {
+                    if !active_remote_ids.contains(&remote_id_or_href) {
+                        let cal_id = parse_id(cal_id_str.clone())?;
+                        deleted_calendar_ids.insert(cal_id);
+                        to_delete.push((cal_id_str, cal_id));
+                    }
+                }
+                purge_calendar_outbox_for_calendars_tx(tx, account_id, &deleted_calendar_ids)?;
+                for (cal_id_str, cal_id) in to_delete {
                     tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id_str])?;
-                    dirty_calendars.insert(parse_id(cal_id_str)?);
+                    dirty_calendars.insert(cal_id);
                 }
             }
 
@@ -1920,13 +1943,16 @@ impl PimStore {
                 rows.into_iter().collect::<StoreResult<Vec<_>>>()?
             };
 
-            let dirty = dirty_calendars
+            let mut dirty: Vec<DirtyEvent> = dirty_calendars
                 .into_iter()
                 .map(|calendar_id| DirtyEvent::CalendarChanged {
                     account_id,
                     calendar_id,
                 })
                 .collect();
+            if !deleted_calendar_ids.is_empty() {
+                dirty.push(DirtyEvent::CollectionsChanged { account_id });
+            }
             Ok((persisted, dirty))
         })
     }

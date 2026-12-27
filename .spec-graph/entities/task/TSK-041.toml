@@ -1,0 +1,112 @@
+schema = 1
+id = "TSK-041"
+type = "task"
+title = "GoogleApi Sync Healing: Migrated Message ID Reconciliation, Calendar Pruning, Outbox Cleanup & Secondary 404 Isolation"
+description = "Harden GoogleApi sync and migration in pigeon-store and pigeon-connector: reconcile migrated IMAP message IDs in place during upsert_message_tx instead of failing on UNIQUE(messages.id); prune stale CalDAV calendars during sync_account_calendars and migrate_account_to_google_api while purging queued calendar_outbox rows for deleted calendars and guarding rollback_calendar_mutation_tx against missing calendars; preserve local calendars on transient empty discovery responses; recover stale syncToken 404s; and isolate unrecoverable 404 errors on secondary calendars."
+status = "resolved"
+created_at = 2026-12-28T06:55:00+09:00
+updated_at = 2026-12-28T06:58:00+09:00
+
+[metadata]
+acceptance = [
+  "upsert_message_tx updates existing rows matched by (account_id, remote_id) or (id, account_id) in place and routes migrated content updates through the unified attachment, invite-link, reference, and FTS indexing path without UNIQUE constraint failed: messages.id.",
+  "sync_account_calendars and migrate_account_to_google_api prune calendars absent from remote discovery or obsolete CalDAV/virtual entries while atomically purging calendar_outbox rows targeting deleted calendars so pending counts drop to 0.",
+  "rollback_calendar_mutation_tx skips re-inserting event snapshots when the target calendar no longer exists, preventing SQLite FOREIGN KEY constraint failures (787) during drain_calendar_outbox.",
+  "sync_account_calendars skips pruning when remote_calendars is empty so transient empty discovery responses never wipe local calendars.",
+  "GoogleCalendarConnector URL-encodes calendar IDs containing # and /, recovers from stale syncToken 404s with a full sync, and isolates unrecoverable 404 errors on non-primary calendars without aborting the account sync.",
+  "Full ./scripts/check.sh, shellcheck, actionlint, pigeon-store tests, pigeon-connector google_api_tests, and pigeon-updater tests pass with 0 spec-graph issues and 11/11 doctor checks.",
+]
+instructions = [
+  "Reconcile migrated message IDs in place inside crates/pigeon-store/src/writer.rs upsert_message_tx and add regression coverage in crates/pigeon-store/tests/mail_and_cal_queries.rs.",
+  "Prune stale calendars in sync_account_calendars and migrate_account_to_google_api, purge targeting calendar_outbox rows before deletion, guard rollback_calendar_mutation_tx and apply_pending_calendar_overlays_tx against deleted calendars, and keep local calendars when sync_account_calendars receives an empty list.",
+  "Encode special characters in Google Calendar v3 paths, recover stale syncToken 404s, isolate non-primary 404 errors in crates/pigeon-connector/src/google_api/gcal.rs, and cover end-to-end pruning + outbox draining through AccountCoordinator in crates/pigeon-connector/tests/google_api_tests.rs.",
+  "Run shellcheck, actionlint, cargo test for pigeon-store/pigeon-connector/pigeon-updater, and full ./scripts/check.sh, saving redacted QA evidence to .spec-graph/evidence/TSK-041.md.",
+]
+must_not = [
+  "Never edit crates/pigeon-ui/ or crates/noon/ under this backend sync-healing task.",
+  "Never wipe local calendars when remote calendar discovery returns an empty list.",
+  "Never leave orphaned calendar_outbox mutations that trigger SQLite FOREIGN KEY failures on rollback.",
+  "Never embed local home directory paths or personal identities in code, tests, or evidence.",
+]
+order = 8.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test mail_and_cal_queries --test calendar_series_tests && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests", evidence = ".spec-graph/evidence/TSK-041.md", expected = "Migrated message ID reconciliation, stale calendar pruning, outbox cleanup, rollback FK guard, empty-list guard, and secondary 404 isolation tests pass with 0 failures"},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-041.md", expected = "Full workspace gate passes with 0 spec-graph issues and 11/11 doctor checks"},
+]
+references = [
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-connector/src/cal_store_adapter.rs",
+  "crates/pigeon-connector/src/google_api/gcal.rs",
+  "crates/pigeon-store/tests/mail_and_cal_queries.rs",
+  "crates/pigeon-store/tests/calendar_series_tests.rs",
+  "crates/pigeon-connector/tests/google_api_tests.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-091"
+type = "covers"
+
+[[relations]]
+to = "ACT-091"
+type = "covers"
+
+[[relations]]
+to = "API-091"
+type = "covers"
+
+[[relations]]
+to = "TST-091"
+type = "covers"
+
+[[relations]]
+to = "REQ-093"
+type = "covers"
+
+[[relations]]
+to = "ACT-093"
+type = "covers"
+
+[[relations]]
+to = "API-093"
+type = "covers"
+
+[[relations]]
+to = "TST-093"
+type = "covers"
+
+[[relations]]
+to = "REQ-091"
+type = "delivers"
+
+[[relations]]
+to = "ACT-091"
+type = "delivers"
+
+[[relations]]
+to = "API-091"
+type = "delivers"
+
+[[relations]]
+to = "TST-091"
+type = "delivers"
+
+[[relations]]
+to = "REQ-093"
+type = "delivers"
+
+[[relations]]
+to = "ACT-093"
+type = "delivers"
+
+[[relations]]
+to = "API-093"
+type = "delivers"
+
+[[relations]]
+to = "TST-093"
+type = "delivers"

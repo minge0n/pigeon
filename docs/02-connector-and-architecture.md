@@ -71,9 +71,9 @@ flowchart TB
 
 ## 6. Reading mail safely
 
-- The default reader turns HTML into a small document tree and draws it with native views. No script and no remote content can run there.
-- **Original HTML** uses one `WKWebView` with JavaScript off, a strict content security policy, no persistent storage, and no navigation. It keeps the styles of the mail, and takes out scripts, forms, and tracking pixels.
-- Mail that sets colors of its own is written for a white page, so Original HTML shows it on one, also in the dark theme. Mail without any colors follows the theme.
+- HTML mail opens in its original layout by default inside one sandboxed `WKWebView` with JavaScript off, a strict content security policy, no persistent storage, and no navigation. It keeps the sender's styles and safe inline SVGs while stripping scripts, forms, and tracking pixels.
+- In **Dark** (`#17171C`) and **True Black** (`#000000`) themes, messages that declare native dark styles (`@media (prefers-color-scheme: dark)` or `light-dark()`) use them directly; light-only mail is adapted non-destructively by mapping surfaces and text contrast without inverting images or brand colors, with an original-light toggle in the reader header.
+- Plain-text (`text/plain`) messages and the optional **Simplified** text view (`Cmd+Shift+O`) render natively with GPUI from `EmailAst`.
 - Remote images stay blocked until you allow them. Pigeon then fetches them itself, without cookies or a referrer, and refuses addresses inside private networks.
 
 ## 7. Around the windows

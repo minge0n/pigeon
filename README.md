@@ -31,7 +31,7 @@ After that, Pigeon [updates itself](#updates).
 - **Local data.** Mail, events and settings are in `~/Library/Application Support/me.mingeon.pigeon/`. To use another folder, set `PIGEON_DATA_DIR`.
 - **Passwords in the Keychain.** App passwords are only in the macOS Keychain, under the service `me.mingeon.pigeon.credentials`.
 - **Remote images are blocked** until you allow them for a message or a sender. Pigeon then fetches them without cookies or a referrer.
-- **No scripts in mail.** The default reader draws mail with native views. **Original HTML** (`Cmd+Shift+O`) uses a web view with JavaScript off, a strict content security policy, and no stored data.
+- **No scripts in mail.** HTML mail opens in its original layout inside a sandboxed `WKWebView` with JavaScript off, a strict content security policy, and no stored data. In **Dark** (`#17171C`) and **True Black** (`#000000`) themes, Pigeon adapts light-only mail non-destructively while keeping an original-light toggle. Plain-text messages and the optional **Simplified** view (`Cmd+Shift+O`) render natively from `EmailAst`.
 
 ---
 
@@ -298,7 +298,7 @@ The menu bar lists every command with its `Cmd` shortcut. The **Settings → Sho
 | `r` or `Cmd+Shift+R` | Reply |
 | `a` or `Cmd+Option+R` | Reply all |
 | `f` or `Cmd+Shift+F` | Forward |
-| `Cmd+Shift+O` | Native reader or sandboxed Original HTML |
+| `Cmd+Shift+O` | Switch between original HTML and Simplified text view |
 | `x` or `Cmd+Option+X` | Show or hide the quoted text of the newest message, or of the one you opened last |
 | `Space` or `Cmd+Y` | Quick Look the first attachment |
 | `Cmd+S` | Export the raw message as an `.eml` file |

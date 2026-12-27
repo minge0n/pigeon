@@ -250,6 +250,10 @@ const PUBLISH_ALPHA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/publish-alpha-release.sh"
 );
+const GENERATE_RELEASE_NOTES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/generate-release-notes.sh"
+);
 const RELEASE_WORKFLOW: &str = include_str!("../../../.github/workflows/release.yml");
 
 /// A repository whose only package is an empty `pigeon`, with the real version script.
@@ -357,33 +361,121 @@ fn an_alpha_version_is_refused_when_its_commit_count_or_base_is_wrong() {
     fail(repository.version("nightly"));
 }
 
-/// Stands in for the GitHub CLI. The assets of the alpha release are the files in `$STATE/assets`.
+/// Stands in for the GitHub CLI. Each release tag keeps its assets under `$STATE/releases/<tag>/assets`.
 const GH: &str = r#"#!/bin/sh
 echo "$*" >> "$STATE/calls"
-case "$*" in
-"api repos/owner/pigeon/releases/tags/alpha --jq .id")
-    if [ -f "$STATE/lookup-error" ]; then cat "$STATE/lookup-error" >&2; exit 1; fi
-    if [ ! -d "$STATE/assets" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
-    echo 7
-    ;;
-"api --paginate repos/owner/pigeon/releases/7/assets --jq .[].name") ls "$STATE/assets" ;;
-"release create alpha --prerelease "*) mkdir "$STATE/assets" ;;
-"release download alpha --pattern latest.json --dir "*) cp "$STATE/assets/latest.json" "$7" ;;
-"release upload alpha "*" --clobber")
-    shift 3
-    while [ "$#" -gt 1 ]; do
-        cp "$1" "$STATE/assets/"
+case "$1" in
+api)
+    shift
+    if [ "$1" = "--paginate" ]; then
         shift
-    done
+        case "$1" in
+        repos/owner/pigeon/releases/*/assets)
+            rel_id="${1#repos/owner/pigeon/releases/}"
+            rel_id="${rel_id%/assets}"
+            tag="$(cat "$STATE/id-$rel_id")"
+            ls "$STATE/releases/$tag/assets"
+            ;;
+        *) echo "unexpected: gh api --paginate $*" >&2; exit 64 ;;
+        esac
+    elif [ "$1" = "--method" ] && [ "$2" = "PATCH" ]; then
+        shift 2
+        case "$1" in
+        repos/owner/pigeon/git/refs/tags/alpha) ;;
+        *) echo "unexpected: gh api --method PATCH $*" >&2; exit 64 ;;
+        esac
+    else
+        case "$1" in
+        repos/owner/pigeon/releases/tags/*)
+            tag="${1#repos/owner/pigeon/releases/tags/}"
+            if [ "$tag" = "alpha" ] && [ -f "$STATE/lookup-error" ]; then
+                cat "$STATE/lookup-error" >&2
+                exit 1
+            fi
+            if [ ! -d "$STATE/releases/$tag/assets" ]; then
+                echo "gh: Not Found (HTTP 404)" >&2
+                exit 1
+            fi
+            cat "$STATE/releases/$tag/id"
+            ;;
+        *) echo "unexpected: gh api $*" >&2; exit 64 ;;
+        esac
+    fi
     ;;
-"release delete-asset alpha "*" --yes") rm "$STATE/assets/$4" ;;
-"api --method PATCH repos/owner/pigeon/git/refs/tags/alpha "*) ;;
-"release edit alpha --prerelease "*) ;;
+release)
+    shift
+    subcmd="$1"
+    shift
+    case "$subcmd" in
+    create)
+        tag="$1"
+        shift
+        mkdir -p "$STATE/releases/$tag/assets"
+        next_id=1
+        if [ -f "$STATE/next-id" ]; then
+            next_id="$(cat "$STATE/next-id")"
+        fi
+        echo "$next_id" > "$STATE/releases/$tag/id"
+        echo "$tag" > "$STATE/id-$next_id"
+        echo $((next_id + 1)) > "$STATE/next-id"
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+            --title) echo "$2" > "$STATE/releases/$tag/title"; shift 2 ;;
+            --notes-file) cp "$2" "$STATE/releases/$tag/notes"; shift 2 ;;
+            --notes) printf '%s' "$2" > "$STATE/releases/$tag/notes"; shift 2 ;;
+            --target) echo "$2" > "$STATE/releases/$tag/target"; shift 2 ;;
+            --prerelease) shift ;;
+            *) shift ;;
+            esac
+        done
+        ;;
+    edit)
+        tag="$1"
+        shift
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+            --title) echo "$2" > "$STATE/releases/$tag/title"; shift 2 ;;
+            --notes-file) cp "$2" "$STATE/releases/$tag/notes"; shift 2 ;;
+            --notes) printf '%s' "$2" > "$STATE/releases/$tag/notes"; shift 2 ;;
+            --prerelease) shift ;;
+            *) shift ;;
+            esac
+        done
+        ;;
+    download)
+        tag="$1"
+        shift
+        pattern=""
+        dir=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+            --pattern) pattern="$2"; shift 2 ;;
+            --dir) dir="$2"; shift 2 ;;
+            *) shift ;;
+            esac
+        done
+        cp "$STATE/releases/$tag/assets/$pattern" "$dir/"
+        ;;
+    upload)
+        tag="$1"
+        shift
+        while [ "$#" -gt 0 ]; do
+            if [ "$1" = "--clobber" ]; then
+                shift
+                continue
+            fi
+            cp "$1" "$STATE/releases/$tag/assets/"
+            shift
+        done
+        ;;
+    *) echo "unexpected: gh release $subcmd $*" >&2; exit 64 ;;
+    esac
+    ;;
 *) echo "unexpected: gh $*" >&2; exit 64 ;;
 esac
 "#;
 
-/// The `alpha` prerelease on GitHub, before and after a run of `publish-alpha-release.sh`.
+/// GitHub releases state before and after a run of `publish-alpha-release.sh`.
 struct AlphaRelease {
     state: TempDir,
 }
@@ -394,13 +486,26 @@ impl AlphaRelease {
         let gh = state.path().join("gh");
         fs::write(&gh, GH).expect("gh");
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::write(state.path().join("next-id"), "10\n").expect("next-id");
         Self { state }
+    }
+
+    fn seed_release(&self, tag: &str, id: &str) -> PathBuf {
+        let dir = self.state.path().join("releases").join(tag);
+        let assets = dir.join("assets");
+        fs::create_dir_all(&assets).expect("assets");
+        fs::write(dir.join("id"), format!("{id}\n")).expect("id");
+        fs::write(
+            self.state.path().join(format!("id-{id}")),
+            format!("{tag}\n"),
+        )
+        .expect("id map");
+        assets
     }
 
     fn with_manifest(manifest: &str) -> Self {
         let release = Self::missing();
-        let assets = release.state.path().join("assets");
-        fs::create_dir(&assets).expect("assets");
+        let assets = release.seed_release("alpha", "7");
         fs::write(assets.join("latest.json"), manifest).expect("latest.json");
         release
     }
@@ -410,14 +515,19 @@ impl AlphaRelease {
             r#"{{"version":"{version}","pub_date":"2026-12-24T09:00:00Z","artifacts":{{}}}}"#
         );
         let release = Self::with_manifest(&manifest);
-        let archive = format!("assets/Pigeon-{version}-macos-aarch64.zip");
-        let dmg = format!("assets/Pigeon-{version}-macos-aarch64.dmg");
-        fs::write(release.state.path().join(archive), "published").expect("archive");
-        fs::write(release.state.path().join(dmg), "published-dmg").expect("dmg");
+        let version_assets = release.seed_release(&format!("alpha-{version}"), "8");
+        let archive = format!("Pigeon-{version}-macos-aarch64.zip");
+        let dmg = format!("Pigeon-{version}-macos-aarch64.dmg");
+        fs::write(version_assets.join(archive), "published").expect("archive");
+        fs::write(version_assets.join(dmg), "published-dmg").expect("dmg");
         release
     }
 
     fn publish(&self, version: &str) -> Output {
+        self.publish_with_notes(version, None)
+    }
+
+    fn publish_with_notes(&self, version: &str, notes: Option<&str>) -> Output {
         let build = Release::new();
         succeed(build.sign(version, "macos-aarch64", &[]));
         let archive = format!("Pigeon-{version}-macos-aarch64.zip");
@@ -429,33 +539,51 @@ impl AlphaRelease {
         .expect("rename");
         fs::write(build.folder.path().join(dmg), "installer-dmg").expect("dmg");
         let path = std::env::var("PATH").expect("PATH");
-        Command::new("bash")
-            .arg(PUBLISH_ALPHA)
+        let mut cmd = Command::new("bash");
+        cmd.arg(PUBLISH_ALPHA)
             .env("PATH", format!("{}:{path}", self.state.path().display()))
             .env("STATE", self.state.path())
             .env("GH_REPO", "owner/pigeon")
             .env("PIGEON_RELEASE_COMMIT", "abc")
             .env("PIGEON_UPDATE_DIR", build.folder.path())
-            .env("PIGEON_RELEASE_SIGNER", SIGNER)
-            .output()
-            .expect("publish-alpha-release.sh")
+            .env("PIGEON_RELEASE_SIGNER", SIGNER);
+        if let Some(body) = notes {
+            let notes_file = build.folder.path().join("notes.md");
+            fs::write(&notes_file, body).expect("notes");
+            cmd.env("PIGEON_RELEASE_NOTES_FILE", notes_file);
+        }
+        cmd.output().expect("publish-alpha-release.sh")
     }
 
-    fn assets(&self) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(self.state.path().join("assets"))
-            .expect("assets")
-            .map(|entry| entry.expect("entry").file_name())
-            .map(|name| name.into_string().expect("UTF-8"))
-            .collect();
+    fn assets_for(&self, tag: &str) -> Vec<String> {
+        let mut names: Vec<_> =
+            fs::read_dir(self.state.path().join("releases").join(tag).join("assets"))
+                .expect("assets")
+                .map(|entry| entry.expect("entry").file_name())
+                .map(|name| name.into_string().expect("UTF-8"))
+                .collect();
         names.sort();
         names
     }
 
-    fn manifest(&self) -> String {
-        fs::read_to_string(self.state.path().join("assets/latest.json")).expect("latest.json")
+    fn title_for(&self, tag: &str) -> String {
+        fs::read_to_string(self.state.path().join("releases").join(tag).join("title"))
+            .expect("title")
+            .trim()
+            .to_string()
     }
 
-    /// The calls that change the release, in order.
+    fn notes_for(&self, tag: &str) -> String {
+        fs::read_to_string(self.state.path().join("releases").join(tag).join("notes"))
+            .expect("notes")
+    }
+
+    fn manifest(&self) -> String {
+        fs::read_to_string(self.state.path().join("releases/alpha/assets/latest.json"))
+            .expect("latest.json")
+    }
+
+    /// The calls that change GitHub releases or tags, in order.
     fn changes(&self) -> Vec<String> {
         let calls = fs::read_to_string(self.state.path().join("calls")).unwrap_or_default();
         calls
@@ -470,19 +598,48 @@ impl AlphaRelease {
 }
 
 #[test]
-fn a_newer_alpha_replaces_the_published_one_and_its_archive() {
+fn a_newer_alpha_preserves_previous_alpha_releases_and_updates_the_feed() {
     let published = AlphaRelease::with_version("1.0.1-alpha.99");
-    succeed(published.publish("1.0.1-alpha.100"));
+    succeed(published.publish_with_notes(
+        "1.0.1-alpha.100",
+        Some("1 commit since `1.0.1-alpha.99`.\n\n### Features\n\n- add immutable alpha\n"),
+    ));
 
     assert_eq!(
-        published.assets(),
+        published.assets_for("alpha-1.0.1-alpha.99"),
+        [
+            "Pigeon-1.0.1-alpha.99-macos-aarch64.dmg",
+            "Pigeon-1.0.1-alpha.99-macos-aarch64.zip",
+        ]
+    );
+    assert_eq!(
+        published.assets_for("alpha-1.0.1-alpha.100"),
         [
             "Pigeon-1.0.1-alpha.100-macos-aarch64.dmg",
             "Pigeon-1.0.1-alpha.100-macos-aarch64.zip",
-            "latest.json"
         ]
     );
+    assert_eq!(published.assets_for("alpha"), ["latest.json"]);
+    assert_eq!(
+        published.title_for("alpha-1.0.1-alpha.100"),
+        "Pigeon 1.0.1-alpha.100"
+    );
+    assert_eq!(
+        published.title_for("alpha"),
+        "Pigeon Alpha Channel (Latest: 1.0.1-alpha.100)"
+    );
+    assert!(
+        published
+            .notes_for("alpha-1.0.1-alpha.100")
+            .contains("<!-- pigeon-release-sha: abc -->")
+    );
+    assert!(
+        published
+            .notes_for("alpha")
+            .contains("releases/tag/alpha-1.0.1-alpha.100")
+    );
     assert!(published.manifest().contains("1.0.1-alpha.100"));
+
     let changes = published.changes();
     let position = |part: &str| {
         changes
@@ -490,29 +647,45 @@ fn a_newer_alpha_replaces_the_published_one_and_its_archive() {
             .position(|change| change.contains(part))
             .unwrap_or_else(|| panic!("no {part} in {changes:?}"))
     };
-    let installer_and_archive = position("alpha.100-macos-aarch64.dmg");
-    let manifest = position("latest.json --clobber");
-    let prune_dmg = position("delete-asset alpha Pigeon-1.0.1-alpha.99-macos-aarch64.dmg");
-    let prune_zip = position("delete-asset alpha Pigeon-1.0.1-alpha.99-macos-aarch64.zip");
+    let version_upload = position("upload alpha-1.0.1-alpha.100 ");
+    let manifest_upload = position("upload alpha ");
     assert!(
-        installer_and_archive < manifest && manifest < prune_dmg && manifest < prune_zip,
-        "{changes:?}"
+        version_upload < manifest_upload,
+        "binaries must upload to alpha-<version> before latest.json updates: {changes:?}"
+    );
+    assert!(
+        changes.iter().all(|call| !call.contains("delete-asset")),
+        "historical alpha assets must never be deleted: {changes:?}"
     );
     assert!(changes[position("PATCH")].contains("sha=abc"));
 }
 
 #[test]
-fn the_first_alpha_creates_the_prerelease() {
+fn the_first_alpha_creates_per_version_and_rolling_feed_prereleases() {
     let release = AlphaRelease::missing();
     succeed(release.publish("1.0.1-alpha.1"));
     assert_eq!(
-        release.assets(),
+        release.assets_for("alpha-1.0.1-alpha.1"),
         [
             "Pigeon-1.0.1-alpha.1-macos-aarch64.dmg",
             "Pigeon-1.0.1-alpha.1-macos-aarch64.zip",
-            "latest.json"
         ]
     );
+    assert_eq!(release.assets_for("alpha"), ["latest.json"]);
+    assert_eq!(
+        release.title_for("alpha"),
+        "Pigeon Alpha Channel (Latest: 1.0.1-alpha.1)"
+    );
+    let changes = release.changes();
+    let version_upload = changes
+        .iter()
+        .position(|call| call.contains("upload alpha-1.0.1-alpha.1 "))
+        .expect("version upload");
+    let feed_upload = changes
+        .iter()
+        .position(|call| call.contains("upload alpha "))
+        .expect("feed upload");
+    assert!(version_upload < feed_upload, "{changes:?}");
 }
 
 #[test]
@@ -547,6 +720,62 @@ fn an_alpha_is_not_published_while_the_published_version_is_unknown() {
 fn a_stable_version_never_reaches_the_alpha_release() {
     let published = AlphaRelease::with_version("1.0.1-alpha.100");
     fail(published.publish("1.0.1"));
+    assert_eq!(published.changes(), [""; 0]);
+}
+
+#[test]
+fn an_alpha_manifest_pointing_to_the_rolling_feed_tag_is_refused() {
+    let published = AlphaRelease::with_version("1.0.1-alpha.99");
+    let build = Release::new();
+    let version = "1.0.1-alpha.100";
+    succeed(
+        Command::new(SIGNER)
+            .current_dir(build.folder.path())
+            .args(["sign", "--archive", "Pigeon.zip", "--key"])
+            .arg(&build.key_file)
+            .args(["--version", version, "--target", "macos-aarch64"])
+            .args([
+                "--url",
+                &format!(
+                    "https://github.com/owner/pigeon/releases/download/alpha/Pigeon-{version}-macos-aarch64.zip"
+                ),
+            ])
+            .output()
+            .expect("sign"),
+    );
+    fs::rename(
+        build.folder.path().join("Pigeon.zip"),
+        build
+            .folder
+            .path()
+            .join(format!("Pigeon-{version}-macos-aarch64.zip")),
+    )
+    .expect("rename");
+    fs::write(
+        build
+            .folder
+            .path()
+            .join(format!("Pigeon-{version}-macos-aarch64.dmg")),
+        "installer-dmg",
+    )
+    .expect("dmg");
+    let path = std::env::var("PATH").expect("PATH");
+    let err = fail(
+        Command::new("bash")
+            .arg(PUBLISH_ALPHA)
+            .env(
+                "PATH",
+                format!("{}:{path}", published.state.path().display()),
+            )
+            .env("STATE", published.state.path())
+            .env("GH_REPO", "owner/pigeon")
+            .env("PIGEON_RELEASE_COMMIT", "abc")
+            .env("PIGEON_UPDATE_DIR", build.folder.path())
+            .env("PIGEON_RELEASE_SIGNER", SIGNER)
+            .output()
+            .expect("publish-alpha-release.sh"),
+    );
+    assert!(err.contains("rolling alpha release"), "{err}");
     assert_eq!(published.changes(), [""; 0]);
 }
 
@@ -1131,10 +1360,10 @@ fn package_update_release_produces_headless_udzo_dmg_alongside_zip_and_manifest(
     assert_eq!(manifest.version.to_string(), version);
     let artifact = manifest.artifacts.get(target).expect("target artifact");
     assert!(
-        artifact
-            .url
-            .ends_with(&format!("/Pigeon-{version}-{target}.zip")),
-        "manifest url must point to .zip, got {}",
+        artifact.url.ends_with(&format!(
+            "/releases/download/alpha-{version}/Pigeon-{version}-{target}.zip"
+        )),
+        "alpha manifest url must point to immutable alpha-<version> .zip, got {}",
         artifact.url
     );
 }
@@ -1383,5 +1612,204 @@ fn alpha_secrets_gate_accepts_app_store_connect_api_key_and_apple_id() {
     assert!(
         updater_only_stable.lines().any(|l| l == "proceed=true"),
         "{updater_only_stable}"
+    );
+}
+
+#[test]
+fn release_notes_include_every_commit_across_multi_commit_alpha_gap() {
+    let repo = TempDir::new().expect("repo");
+    let git = |args: &[&str]| -> String {
+        succeed(
+            Command::new("git")
+                .current_dir(repo.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git"),
+        )
+    };
+    let commit = |msg: &str| -> (String, String) {
+        git(&["commit", "--quiet", "--allow-empty", "--message", msg]);
+        let full = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let short = git(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+        (full, short)
+    };
+
+    git(&["init", "--quiet"]);
+    commit("Pigeon 0.0.1");
+    git(&["tag", "v0.0.1"]);
+
+    let (alpha2_sha, alpha2_short) = commit("feat: initial alpha.2 build");
+    let c_feat = commit("feat(reader): preserve inline SVG drawings");
+    let c_fix = commit("fix(imap): decode EUC-KR header subjects");
+    let c_perf = commit("perf(store): batch FTS index updates");
+    let c_refactor = commit("refactor(sync): simplify retry loop");
+    let c_docs = commit("docs: document dual-layer alpha releases");
+    let c_test = commit("test(updater): cover multi-commit changelog gaps");
+    let c_breaking = commit("feat(api)!: drop legacy v1 feed layout");
+    let c_footer_breaking =
+        commit("fix(store): tighten outbox schema\n\nBREAKING CHANGE: requires migration 5");
+    let c_other = commit("Merge branch 'release-prep'");
+
+    let stub_dir = TempDir::new().expect("stub");
+    let gh = stub_dir.path().join("gh");
+    let gh_stub = format!(
+        "#!/bin/sh\nprintf 'alpha\\037Pigeon Alpha Channel (Latest: 0.0.2-alpha.2)\\037{alpha2_sha}\\037{alpha2_sha}\\0370.0.2-alpha.2\\n'\n"
+    );
+    fs::write(&gh, gh_stub).expect("gh stub");
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let path = std::env::var("PATH").expect("PATH");
+    let notes = succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .env("PATH", format!("{}:{path}", stub_dir.path().display()))
+            .env_remove("PIGEON_RELEASE_NOTES_OFFLINE")
+            .args([
+                "--channel",
+                "alpha",
+                "--version",
+                "0.0.2-alpha.11",
+                "--repo",
+                "owner/pigeon",
+            ])
+            .output()
+            .expect("generate-release-notes.sh"),
+    );
+
+    assert!(
+        notes.starts_with(&format!(
+            "9 commits since `0.0.2-alpha.2` (`0.0.2-alpha.2` -> `0.0.2-alpha.11`, [compare](https://github.com/owner/pigeon/compare/{alpha2_short}...alpha-0.0.2-alpha.11))."
+        )),
+        "{notes}"
+    );
+    for section in [
+        "### Breaking Changes",
+        "### Features",
+        "### Bug Fixes",
+        "### Performance",
+        "### Refactoring",
+        "### Documentation",
+        "### Tests, Build & CI",
+        "### Other Changes",
+    ] {
+        assert!(notes.contains(section), "missing {section} in:\n{notes}");
+    }
+    for (full, short) in [
+        &c_feat,
+        &c_fix,
+        &c_perf,
+        &c_refactor,
+        &c_docs,
+        &c_test,
+        &c_breaking,
+        &c_footer_breaking,
+        &c_other,
+    ] {
+        let link = format!("([`{short}`](https://github.com/owner/pigeon/commit/{full}))");
+        assert!(notes.contains(&link), "missing commit {link} in:\n{notes}");
+    }
+    assert!(
+        notes.contains("- **reader**: preserve inline SVG drawings"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("- document dual-layer alpha releases"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("requires migration 5"),
+        "BREAKING CHANGE footer detail missing:\n{notes}"
+    );
+    assert!(
+        !notes.contains(&format!("/commit/{alpha2_sha}")),
+        "base commit itself must not be repeated:\n{notes}"
+    );
+    assert!(
+        notes.contains(&format!(
+            "**Full Changelog**: https://github.com/owner/pigeon/compare/{alpha2_short}...alpha-0.0.2-alpha.11"
+        )),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("<!-- pigeon-release-version: 0.0.2-alpha.11 -->"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(&format!("<!-- pigeon-release-sha: {} -->", c_other.0)),
+        "{notes}"
+    );
+}
+
+#[test]
+fn stable_release_notes_compare_against_previous_stable_tag_ignoring_alphas() {
+    let repo = TempDir::new().expect("repo");
+    let git = |args: &[&str]| -> String {
+        succeed(
+            Command::new("git")
+                .current_dir(repo.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git"),
+        )
+    };
+    let commit = |msg: &str| -> (String, String) {
+        git(&["commit", "--quiet", "--allow-empty", "--message", msg]);
+        let full = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let short = git(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+        (full, short)
+    };
+
+    git(&["init", "--quiet"]);
+    commit("Pigeon 0.0.1");
+    git(&["tag", "v0.0.1"]);
+
+    let c1 = commit("feat(mail): add unified inbox");
+    git(&["tag", "alpha-0.0.2-alpha.2"]);
+    let c2 = commit("fix(mail): preserve unread badge after sync");
+    git(&["tag", "v0.0.2"]);
+
+    let notes = succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .args([
+                "--channel",
+                "stable",
+                "--version",
+                "0.0.2",
+                "--repo",
+                "owner/pigeon",
+                "--offline",
+            ])
+            .output()
+            .expect("generate-release-notes.sh"),
+    );
+
+    assert!(
+        notes.starts_with(
+            "2 commits since `v0.0.1` (`v0.0.1` -> `0.0.2`, [compare](https://github.com/owner/pigeon/compare/v0.0.1...v0.0.2))."
+        ),
+        "{notes}"
+    );
+    assert!(notes.contains(&c1.0), "missing pre-alpha commit:\n{notes}");
+    assert!(notes.contains(&c2.0), "missing post-alpha commit:\n{notes}");
+    assert!(
+        !notes.contains("### Breaking Changes") && !notes.contains("### Documentation"),
+        "empty categories must be omitted:\n{notes}"
+    );
+    assert!(
+        notes.contains(
+            "**Full Changelog**: https://github.com/owner/pigeon/compare/v0.0.1...v0.0.2"
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(&format!("<!-- pigeon-release-sha: {} -->", c2.0)),
+        "{notes}"
     );
 }

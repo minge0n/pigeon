@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 #
 # Publishes target/release/update, which package-update-release.sh built with
-# PIGEON_RELEASE_CHANNEL=alpha, to the rolling GitHub prerelease with the tag alpha. Uploads nothing
-# unless the version is higher than the published one.
+# PIGEON_RELEASE_CHANNEL=alpha, using a non-destructive dual-layer GitHub Releases layout:
+#   1. Immutable per-version prerelease `alpha-<version>` holding the `.dmg` and `.zip` forever.
+#   2. Rolling `alpha` feed pointer prerelease hosting `latest.json` targeting `alpha-<version>`.
+# Uploads nothing unless the version is strictly newer than the published alpha feed.
 #
 # Required:
 #   GH_REPO                  owner/name of the repository
@@ -18,7 +20,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UPDATE_DIR="${PIGEON_UPDATE_DIR:-$ROOT_DIR/target/release/update}"
 SIGNER="${PIGEON_RELEASE_SIGNER:-$ROOT_DIR/target/release/pigeon-release-signer}"
 MANIFEST="$UPDATE_DIR/latest.json"
-TAG="alpha"
+FEED_TAG="alpha"
 
 fail() {
     echo "ERROR: $*" >&2
@@ -29,6 +31,12 @@ fail() {
 
 VERSION="$(plutil -extract version raw -o - "$MANIFEST")"
 [[ "$VERSION" == *-alpha.* ]] || fail "$VERSION is not an alpha version."
+VERSION_TAG="alpha-${VERSION}"
+
+if grep -qF "https://github.com/$GH_REPO/releases/download/$FEED_TAG/" "$MANIFEST"; then
+    fail "$MANIFEST points to the rolling $FEED_TAG release instead of $VERSION_TAG."
+fi
+
 ARCHIVES=("$UPDATE_DIR/Pigeon-$VERSION-"*.zip)
 [[ -f "${ARCHIVES[0]}" ]] || fail "$UPDATE_DIR has no archive of $VERSION."
 INSTALLERS=("$UPDATE_DIR/Pigeon-$VERSION-"*.dmg)
@@ -41,45 +49,73 @@ asset_names() {
     gh api --paginate "repos/$GH_REPO/releases/$1/assets" --jq '.[].name'
 }
 
-# Only a 404 means that there is no release yet. After any other error the published version is
-# unknown, and going on could replace a newer build.
-RELEASE_ID=""
-if RELEASE_ID="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id 2> "$WORK_DIR/error")"; then
-    PUBLISHED_ASSETS="$(asset_names "$RELEASE_ID")"
+# Only a 404 means no rolling alpha feed exists yet. After any other error the published version
+# is unknown, and continuing could replace a newer build.
+FEED_EXISTS=false
+if FEED_RELEASE_ID="$(gh api "repos/$GH_REPO/releases/tags/$FEED_TAG" --jq .id 2> "$WORK_DIR/error")"; then
+    FEED_EXISTS=true
+    PUBLISHED_ASSETS="$(asset_names "$FEED_RELEASE_ID")"
     if grep -qxF latest.json <<< "$PUBLISHED_ASSETS"; then
-        gh release download "$TAG" --pattern latest.json --dir "$WORK_DIR"
+        gh release download "$FEED_TAG" --pattern latest.json --dir "$WORK_DIR"
         IS_NEWER="$("$SIGNER" is-newer --version "$VERSION" --published "$WORK_DIR/latest.json")"
         if [[ "$IS_NEWER" != true ]]; then
             echo "::notice::The alpha release already has $VERSION or a newer build. Nothing was published."
             exit 0
         fi
     fi
-elif grep -qF "HTTP 404" "$WORK_DIR/error"; then
-    gh release create "$TAG" --prerelease --target "$PIGEON_RELEASE_COMMIT" \
-        --title "Pigeon $VERSION" --notes ""
-    RELEASE_ID="$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id)"
-else
+elif ! grep -qF "HTTP 404" "$WORK_DIR/error"; then
     cat "$WORK_DIR/error" >&2
     fail "Could not read the published alpha release."
 fi
 
-# latest.json goes last, so the feed never names an archive that is not there yet.
-gh release upload "$TAG" "${INSTALLERS[@]}" "${ARCHIVES[@]}" --clobber
-gh release upload "$TAG" "$MANIFEST" --clobber
-
-gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$TAG" \
-    -f sha="$PIGEON_RELEASE_COMMIT" -F force=true > /dev/null
-NOTES_OPTIONS=(--notes "")
+VERSION_NOTES="$WORK_DIR/version-notes.md"
+: > "$VERSION_NOTES"
 if [[ -n "${PIGEON_RELEASE_NOTES_FILE:-}" ]]; then
-    NOTES_OPTIONS=(--notes-file "$PIGEON_RELEASE_NOTES_FILE")
+    [[ -f "${PIGEON_RELEASE_NOTES_FILE}" ]] ||
+        fail "Release notes file not found: $PIGEON_RELEASE_NOTES_FILE"
+    cat "$PIGEON_RELEASE_NOTES_FILE" > "$VERSION_NOTES"
 fi
-gh release edit "$TAG" --prerelease --title "Pigeon $VERSION" "${NOTES_OPTIONS[@]}"
+if ! grep -q '^<!-- pigeon-release-version: ' "$VERSION_NOTES"; then
+    printf '\n<!-- pigeon-release-version: %s -->\n' "$VERSION" >> "$VERSION_NOTES"
+fi
+if ! grep -q '^<!-- pigeon-release-sha: ' "$VERSION_NOTES"; then
+    printf '<!-- pigeon-release-sha: %s -->\n' "$PIGEON_RELEASE_COMMIT" >> "$VERSION_NOTES"
+fi
 
-PUBLISHED_ASSETS="$(asset_names "$RELEASE_ID")"
-while IFS= read -r name; do
-    if [[ ( "$name" == Pigeon-*.zip || "$name" == Pigeon-*.dmg ) && "$name" != "Pigeon-$VERSION-"* ]]; then
-        gh release delete-asset "$TAG" "$name" --yes
-    fi
-done <<< "$PUBLISHED_ASSETS"
+# Publish the immutable per-version prerelease and its binaries before updating alpha/latest.json,
+# so the feed never references an archive that is not live yet.
+if gh api "repos/$GH_REPO/releases/tags/$VERSION_TAG" --jq .id > /dev/null 2> "$WORK_DIR/version-error"; then
+    gh release upload "$VERSION_TAG" "${INSTALLERS[@]}" "${ARCHIVES[@]}" --clobber
+    gh release edit "$VERSION_TAG" --prerelease --title "Pigeon $VERSION" --notes-file "$VERSION_NOTES"
+elif grep -qF "HTTP 404" "$WORK_DIR/version-error"; then
+    gh release create "$VERSION_TAG" --prerelease --target "$PIGEON_RELEASE_COMMIT" \
+        --title "Pigeon $VERSION" --notes-file "$VERSION_NOTES"
+    gh release upload "$VERSION_TAG" "${INSTALLERS[@]}" "${ARCHIVES[@]}" --clobber
+else
+    cat "$WORK_DIR/version-error" >&2
+    fail "Could not inspect per-version alpha release $VERSION_TAG."
+fi
 
-echo "==> Published Pigeon $VERSION to the $TAG prerelease."
+FEED_NOTES="$WORK_DIR/feed-notes.md"
+{
+    printf 'Rolling auto-updater feed for the Pigeon Alpha channel.\n\n'
+    printf 'Latest alpha build: [**Pigeon %s**](https://github.com/%s/releases/tag/%s)\n\n' \
+        "$VERSION" "$GH_REPO" "$VERSION_TAG"
+    cat "$VERSION_NOTES"
+} > "$FEED_NOTES"
+
+FEED_TITLE="Pigeon Alpha Channel (Latest: $VERSION)"
+if [[ "$FEED_EXISTS" != true ]]; then
+    gh release create "$FEED_TAG" --prerelease --target "$PIGEON_RELEASE_COMMIT" \
+        --title "$FEED_TITLE" --notes-file "$FEED_NOTES"
+fi
+
+gh release upload "$FEED_TAG" "$MANIFEST" --clobber
+
+if [[ "$FEED_EXISTS" == true ]]; then
+    gh api --method PATCH "repos/$GH_REPO/git/refs/tags/$FEED_TAG" \
+        -f sha="$PIGEON_RELEASE_COMMIT" -F force=true > /dev/null
+    gh release edit "$FEED_TAG" --prerelease --title "$FEED_TITLE" --notes-file "$FEED_NOTES"
+fi
+
+echo "==> Published Pigeon $VERSION to $VERSION_TAG and updated the $FEED_TAG feed."

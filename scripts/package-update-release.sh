@@ -16,7 +16,7 @@
 #                                    Default: DEFAULT_UPDATER_PUBLIC_KEY in
 #                                    crates/pigeon-updater/src/updater.rs
 #   PIGEON_RELEASE_DOWNLOAD_URL      Folder address for the archive. Default: the GitHub release
-#                                    for v<version>, or for the tag alpha.
+#                                    for v<version>, or for alpha-<version> on the alpha channel.
 #   PIGEON_RELEASE_NOTES_FILE        Text that Pigeon shows under "What's new".
 #   PIGEON_APP_BUNDLE                Path to a prebuilt Pigeon.app (skips package-macos-app.sh).
 #   PIGEON_RELEASE_SIGNER            Path to a prebuilt pigeon-release-signer binary.
@@ -94,7 +94,7 @@ DMG="$UPDATE_DIR/Pigeon-${VERSION}-${TARGET}.dmg"
 MANIFEST="$UPDATE_DIR/latest.json"
 RELEASE_TAG="v${VERSION}"
 if [[ "${PIGEON_RELEASE_CHANNEL:-stable}" == alpha ]]; then
-    RELEASE_TAG="alpha"
+    RELEASE_TAG="alpha-${VERSION}"
 fi
 DOWNLOAD_URL="${PIGEON_RELEASE_DOWNLOAD_URL:-https://github.com/minge0n/pigeon/releases/download/${RELEASE_TAG}}"
 
@@ -156,7 +156,11 @@ if grep -q '^Authority=Developer ID Application:' <<< "$APP_SIGNATURE"; then
     fi
 fi
 
-echo "==> Upload all files to ${DOWNLOAD_URL}, latest.json last:"
+if [[ "${PIGEON_RELEASE_CHANNEL:-stable}" == alpha ]]; then
+    echo "==> Upload installer and archive to ${DOWNLOAD_URL}, then latest.json to the rolling alpha prerelease:"
+else
+    echo "==> Upload all files to ${DOWNLOAD_URL}, latest.json last:"
+fi
 echo "    $DMG"
 echo "    $ARCHIVE"
 echo "    $MANIFEST"

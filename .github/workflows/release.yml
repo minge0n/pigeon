@@ -4,7 +4,8 @@ name: Release
 # Pigeon-<version>-macos-aarch64.zip, and latest.json (the feed that the built-in updater reads):
 #   Stable  A v* tag. https://github.com/minge0n/pigeon/releases/latest/download/latest.json
 #   Alpha   Every push to main that passes the zero-secret verify job.
-#           https://github.com/minge0n/pigeon/releases/download/alpha/latest.json
+#           Immutable per-version prerelease `alpha-<version>` holds .dmg and .zip permanently;
+#           rolling `alpha` prerelease hosts https://github.com/minge0n/pigeon/releases/download/alpha/latest.json.
 #
 # All release secrets live in the GitHub protected environment `release` (deployment branch/tag
 # policy restricted to `main` and `v*` tags), never as repository-wide secrets:
@@ -261,13 +262,43 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$TAG" > /dev/null 2>&1 ||
-            gh release create "$TAG" --draft --verify-tag --title "Pigeon ${TAG#v}" --generate-notes
-          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+            if [[ ! -s "$RUNNER_TEMP/notes.md" ]]; then
+              ./scripts/generate-release-notes.sh \
+                --channel stable \
+                --version "${TAG#v}" \
+                --head "$GITHUB_SHA" \
+                --repo "$GH_REPO" \
+                --out "$RUNNER_TEMP/notes.md"
+              gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+            fi
+          else
+            ./scripts/generate-release-notes.sh \
+              --channel stable \
+              --version "${TAG#v}" \
+              --head "$GITHUB_SHA" \
+              --repo "$GH_REPO" \
+              --out "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --draft --verify-tag \
+              --title "Pigeon ${TAG#v}" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
 
       - name: Write the alpha release notes
         if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL == 'alpha'
-        run: git log -1 --format='%s%n%nBuilt from commit %H.' > "$RUNNER_TEMP/notes.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(./scripts/release-version.sh alpha)"
+          ./scripts/generate-release-notes.sh \
+            --channel alpha \
+            --version "$version" \
+            --head "$GITHUB_SHA" \
+            --repo "$GH_REPO" \
+            --out "$RUNNER_TEMP/notes.md"
 
       - name: Sign, notarize, and package
         if: steps.secrets_check.outputs.proceed == 'true'
@@ -290,10 +321,15 @@ jobs:
               [[ -n "$line" ]] && echo "::add-mask::$line"
             done <<< "$APPLE_NOTARY_KEY_P8"
           fi
+          release_tag="$TAG"
+          if [[ "$PIGEON_RELEASE_CHANNEL" == alpha ]]; then
+            release_tag="alpha-$(./scripts/release-version.sh alpha)"
+          fi
+          sed '/^<!-- pigeon-release-/d' "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/updater-notes.md"
           export PIGEON_PREBUILT_BIN="$PWD/target/release/pigeon"
           export PIGEON_RELEASE_SIGNER="$PWD/target/release/pigeon-release-signer"
-          export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/notes.md"
-          export PIGEON_RELEASE_DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/updater-notes.md"
+          export PIGEON_RELEASE_DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$release_tag"
           ./scripts/package-update-release.sh
 
       # Judges the finished app and installer, not the secrets, so a wrong certificate cannot reach the feed.

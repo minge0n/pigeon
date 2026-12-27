@@ -90,7 +90,10 @@ use crate::calendar_split::{
 use crate::folder_tree::folder_name;
 use crate::mail_provider::{AddressDomain, MailProvider};
 use crate::reminders::OccurrenceAlarms;
-use crate::sync_problem::{google_connection_problem, google_sign_in_problem};
+use crate::sync_problem::{
+    google_connection_problem, google_sign_in_problem, microsoft_connection_problem,
+    microsoft_sign_in_problem,
+};
 use crate::webview::InlineCidResource;
 
 const THREAD_PAGE_SIZE: usize = 500;
@@ -1189,7 +1192,7 @@ impl SqliteMailUiBackend {
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, "Microsoft accepted sign-in, but a service check failed");
-            BackendError::Failed(err.to_string())
+            BackendError::Failed(microsoft_connection_problem(&err))
         })?;
 
         let credentials = MicrosoftOAuthCredentials {
@@ -4654,21 +4657,7 @@ fn google_connection_error(err: &ConnectionProbeError) -> BackendError {
 
 fn microsoft_sign_in_error(err: &ConnectorError) -> BackendError {
     tracing::warn!(error = %err, "Microsoft sign-in did not finish");
-    let detail = err.detail();
-    let lower = detail.to_ascii_lowercase();
-    let message = if lower.contains("cancelled") {
-        "Microsoft sign-in was cancelled".to_string()
-    } else if lower.contains("denied") {
-        "Pigeon did not get access. Sign in again and allow access in the browser.".to_string()
-    } else if lower.contains("timed out") {
-        "The sign-in in the browser took too long. Try again.".to_string()
-    } else if err.is_transient() {
-        "Pigeon could not reach Microsoft. Check your internet connection, then try again."
-            .to_string()
-    } else {
-        detail
-    };
-    BackendError::Failed(message)
+    BackendError::Failed(microsoft_sign_in_problem(err))
 }
 
 /// What the store reports is for the log. The user learns what it means for them.

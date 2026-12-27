@@ -153,69 +153,125 @@ pub(crate) fn is_calendar_sign_in(raw: &str) -> bool {
     lowercase.contains("caldav") || lowercase.contains("oauth")
 }
 
-/// Why the browser part of a Google sign-in did not finish, and what to do next.
-pub(crate) fn google_sign_in_problem(err: &ConnectorError) -> String {
-    let detail = err.detail();
-    let lowercase = detail.to_lowercase();
-    let says = |sign: &str| lowercase.contains(sign);
-    if says("cancelled") {
-        "Google sign-in was cancelled".to_string()
-    } else if says("denied") {
-        "Pigeon did not get access. Sign in again and allow access in the browser.".to_string()
-    } else if says("sign-in timed out") {
-        "The sign-in in the browser took too long. Try again.".to_string()
-    } else if says("invalid_client") || says("unauthorized_client") {
-        "Google does not know this OAuth client. Check its client ID and secret.".to_string()
-    } else if err.is_transient() {
-        "Pigeon could not reach Google. Check your internet connection, then try again.".to_string()
-    } else {
+/// A service that people sign in to in the browser, and what they call its two parts.
+struct SignInProvider {
+    name: &'static str,
+    mail: &'static str,
+    calendar: &'static str,
+}
+
+const GOOGLE: SignInProvider = SignInProvider {
+    name: "Google",
+    mail: "Gmail",
+    calendar: "Google Calendar",
+};
+const MICROSOFT: SignInProvider = SignInProvider {
+    name: "Microsoft",
+    mail: "Outlook mail",
+    calendar: "Outlook calendar",
+};
+
+impl SignInProvider {
+    /// Why the browser part of a sign-in did not finish, and what to do next.
+    fn sign_in_problem(&self, err: &ConnectorError) -> String {
+        let Self {
+            name,
+            mail,
+            calendar,
+        } = self;
+        let reason = err.detail().to_lowercase();
+        let says = |sign: &str| reason.contains(sign);
+        if says("cancelled") {
+            format!("{name} sign-in was cancelled")
+        } else if says("did not grant") {
+            let refused = match (says("mail"), says("calendar")) {
+                (true, true) => format!("{mail} and {calendar}"),
+                (false, true) => calendar.to_string(),
+                _ => mail.to_string(),
+            };
+            format!(
+                "Pigeon didn't get access to {refused}. Sign in again and allow every permission."
+            )
+        } else if says("denied") {
+            "Pigeon didn't get access. Sign in again and allow access in the browser.".to_string()
+        } else if says("sign-in timed out") {
+            "The sign-in in the browser took too long. Try again.".to_string()
+        } else if err.is_transient() {
+            self.unreachable()
+        } else {
+            format!("Couldn't sign in to {name}. Try again.")
+        }
+    }
+
+    fn unreachable(&self) -> String {
         format!(
-            "Google did not complete the sign-in: {}. Try again.",
-            plain_problem(&detail)
+            "Pigeon couldn't reach {}. Check your internet connection, then try again.",
+            self.name
         )
+    }
+
+    fn part(&self, service: ProbeService) -> &'static str {
+        match service {
+            ProbeService::CalDav => self.calendar,
+            ProbeService::Imap | ProbeService::Smtp => self.mail,
+        }
     }
 }
 
-pub(crate) fn google_connection_problem(err: &ConnectionProbeError) -> String {
-    let service_name = match err.service {
-        ProbeService::CalDav => "Google Calendar",
-        ProbeService::Imap | ProbeService::Smtp => "Gmail",
-    };
+pub(crate) fn google_sign_in_problem(err: &ConnectorError) -> String {
+    let reason = err.detail().to_lowercase();
+    if reason.contains("invalid_client") || reason.contains("unauthorized_client") {
+        return "Google doesn't know this OAuth client. Check its client ID and secret."
+            .to_string();
+    }
+    GOOGLE.sign_in_problem(err)
+}
 
-    match (err.service, &err.failure) {
-        (ProbeService::CalDav, ProbeFailure::SignInRejected { .. } | ProbeFailure::HttpStatus(401)) => {
-            "Google Calendar refused access. Sign in again, or ask your administrator to allow it."
-                .to_string()
+pub(crate) fn microsoft_sign_in_problem(err: &ConnectorError) -> String {
+    MICROSOFT.sign_in_problem(err)
+}
+
+pub(crate) fn google_connection_problem(err: &ConnectionProbeError) -> String {
+    let part = GOOGLE.part(err.service);
+    match &err.failure {
+        ProbeFailure::SignInRejected { .. } | ProbeFailure::HttpStatus(401) => {
+            format!("{part} refused access. Sign in again, or ask your administrator to allow it.")
         }
-        (ProbeService::CalDav, ProbeFailure::HttpStatus(403)) => {
-            "Google Calendar denied access (HTTP 403). Check that Google Calendar and CalDAV are enabled for this account."
-                .to_string()
+        ProbeFailure::HttpStatus(403) => {
+            format!("{part} denied access. Ask your administrator to allow it.")
         }
-        (ProbeService::Imap | ProbeService::Smtp, ProbeFailure::SignInRejected { .. } | ProbeFailure::HttpStatus(401)) => {
-            "Gmail refused access. Turn on IMAP in Gmail settings, or ask your administrator to allow it."
-                .to_string()
+        ProbeFailure::HttpStatus(code) => {
+            format!("{part} returned an unexpected response (HTTP {code}). Try again in a moment.")
         }
-        (ProbeService::Imap | ProbeService::Smtp, ProbeFailure::HttpStatus(403)) => {
-            "Gmail denied access (HTTP 403). Ask your administrator to allow it.".to_string()
+        ProbeFailure::NoCalendarService => {
+            "Google Calendar didn't return any calendars for this account.".to_string()
         }
-        (_, ProbeFailure::HttpStatus(code)) => {
-            format!("{service_name} returned an unexpected response (HTTP {code}). Try again in a moment.")
+        ProbeFailure::UntrustedCertificate { reason } => {
+            format!("Pigeon couldn't verify {part}'s security certificate because {reason}.")
         }
-        (_, ProbeFailure::NoCalendarService) => {
-            "Google Calendar did not return any calendars for this account.".to_string()
+        ProbeFailure::NoSecureConnection => {
+            format!("Pigeon couldn't start a secure connection to {part}.")
         }
-        (_, ProbeFailure::UntrustedCertificate { reason }) => {
-            format!("Pigeon could not verify {service_name}'s security certificate because {reason}.")
+        ProbeFailure::UnexpectedReply(reply) if !reply.is_empty() => {
+            format!("{part} returned an unexpected response: {reply}")
         }
-        (_, ProbeFailure::NoSecureConnection) => {
-            format!("Pigeon could not start a secure connection to {service_name}.")
-        }
-        (_, ProbeFailure::UnexpectedReply(reply)) if !reply.is_empty() => {
-            format!("{service_name} returned an unexpected response: {reply}")
-        }
-        (_, _) => {
-            format!("{service_name} did not answer. Check your internet connection, then try again.")
-        }
+        _ => format!("{part} didn't answer. Check your internet connection, then try again."),
+    }
+}
+
+/// Microsoft Graph needs no IMAP, app password or CalDAV, which the text of the check itself is
+/// about.
+pub(crate) fn microsoft_connection_problem(err: &ConnectionProbeError) -> String {
+    match &err.failure {
+        ProbeFailure::HostNotFound
+        | ProbeFailure::Refused
+        | ProbeFailure::Unreachable
+        | ProbeFailure::TimedOut
+        | ProbeFailure::Disconnected => MICROSOFT.unreachable(),
+        _ => format!(
+            "Couldn't open your {}. Try again, or ask your administrator to allow it.",
+            MICROSOFT.part(err.service)
+        ),
     }
 }
 
@@ -323,8 +379,18 @@ mod tests {
 
         let forbidden =
             google_connection_problem(&probe(ProbeService::CalDav, ProbeFailure::HttpStatus(403)));
-        assert!(forbidden.contains("HTTP 403"), "{forbidden}");
-        assert!(!forbidden.contains("internet connection"), "{forbidden}");
+        assert_eq!(
+            forbidden,
+            "Google Calendar denied access. Ask your administrator to allow it."
+        );
+        let refused = google_connection_problem(&probe(
+            ProbeService::Imap,
+            ProbeFailure::SignInRejected { server_reply: None },
+        ));
+        assert_eq!(
+            refused,
+            "Gmail refused access. Sign in again, or ask your administrator to allow it."
+        );
 
         let not_found =
             google_connection_problem(&probe(ProbeService::CalDav, ProbeFailure::HttpStatus(404)));
@@ -349,7 +415,83 @@ mod tests {
 
         let network =
             google_connection_problem(&probe(ProbeService::CalDav, ProbeFailure::TimedOut));
-        assert!(network.contains("did not answer"), "{network}");
+        assert!(network.contains("didn't answer"), "{network}");
         assert!(network.contains("internet connection"), "{network}");
+    }
+    #[test]
+    fn a_microsoft_check_never_talks_about_passwords_and_servers() {
+        let problem = |service, failure| {
+            microsoft_connection_problem(&ConnectionProbeError {
+                service,
+                endpoint: "https://graph.microsoft.com/v1.0".to_string(),
+                failure,
+            })
+        };
+        for failure in [
+            ProbeFailure::HttpStatus(403),
+            ProbeFailure::SignInRejected { server_reply: None },
+            ProbeFailure::UnexpectedReply("MailboxNotEnabledForRESTAPI".to_string()),
+        ] {
+            assert_eq!(
+                problem(ProbeService::Imap, failure.clone()),
+                "Couldn't open your Outlook mail. Try again, or ask your administrator to allow it."
+            );
+            assert_eq!(
+                problem(ProbeService::CalDav, failure),
+                "Couldn't open your Outlook calendar. Try again, or ask your administrator to allow it."
+            );
+        }
+        assert_eq!(
+            problem(ProbeService::Imap, ProbeFailure::TimedOut),
+            "Pigeon couldn't reach Microsoft. Check your internet connection, then try again."
+        );
+    }
+
+    #[test]
+    fn a_failed_sign_in_says_what_to_do_and_names_no_program_error() {
+        let revoked = |reason: &str| ConnectorError::AuthRevoked(reason.to_string());
+        let broken = || ConnectorError::Permanent("invalid OAuth token response JSON".to_string());
+        for (problem, expected) in [
+            (
+                google_sign_in_problem(&revoked(
+                    "Google sign-in did not grant Gmail access. Check the Gmail permission and try again.",
+                )),
+                "Pigeon didn't get access to Gmail. Sign in again and allow every permission.",
+            ),
+            (
+                google_sign_in_problem(&revoked(
+                    "Google sign-in did not grant Google Calendar access. Check the Google Calendar permission and try again.",
+                )),
+                "Pigeon didn't get access to Google Calendar. Sign in again and allow every permission.",
+            ),
+            (
+                google_sign_in_problem(&revoked(
+                    "Google sign-in did not grant Gmail or Google Calendar access. Check both permissions and try again.",
+                )),
+                "Pigeon didn't get access to Gmail and Google Calendar. Sign in again and allow every permission.",
+            ),
+            (
+                microsoft_sign_in_problem(&revoked(
+                    "Microsoft sign-in did not grant Calendar access. Allow Calendar permissions and try again.",
+                )),
+                "Pigeon didn't get access to Outlook calendar. Sign in again and allow every permission.",
+            ),
+            (
+                google_sign_in_problem(&broken()),
+                "Couldn't sign in to Google. Try again.",
+            ),
+            (
+                microsoft_sign_in_problem(&broken()),
+                "Couldn't sign in to Microsoft. Try again.",
+            ),
+            (
+                microsoft_sign_in_problem(&ConnectorError::Transient(
+                    "connection reset".to_string(),
+                )),
+                "Pigeon couldn't reach Microsoft. Check your internet connection, then try again.",
+            ),
+        ] {
+            assert_eq!(problem, expected);
+        }
     }
 }

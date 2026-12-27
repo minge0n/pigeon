@@ -150,11 +150,6 @@ pub(crate) fn signature_card(content: AnyElement, cx: &App) -> gpui::Div {
         .child(content)
 }
 
-/// Whether recipients see more than the preview shows.
-pub(crate) fn has_images(template: &SignatureTemplate) -> bool {
-    template.is_html && template.body.to_ascii_lowercase().contains("<img")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

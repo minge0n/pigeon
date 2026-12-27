@@ -99,6 +99,8 @@ fn trusted_senders_are_added_and_removed_in_settings(cx: &mut TestAppContext) {
     assert!(!allows(cx));
 
     click(&mut settings, "trusted-senders-clear");
+    assert_eq!(trusted(cx).len(), 1, "it asks first");
+    click(&mut settings, "trusted-senders-confirm");
     assert!(trusted(cx).is_empty());
     assert!(
         !backend

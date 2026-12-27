@@ -804,7 +804,7 @@ pub fn render_software_update_section(cx: &App) -> Option<AnyElement> {
                 .text_size(px(TypeScale::XS))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.noon().colors.text_3)
-                .child("Software Update"),
+                .child("Software update"),
         )
         .child(render_settings_update_card(&controller, cx));
     Some(section.into_any_element())
@@ -845,7 +845,7 @@ pub fn render_settings_update_card(controller: &Entity<UpdaterController>, cx: &
                     row.badge(
                         div()
                             .debug_selector(|| "update-alpha-badge".to_string())
-                            .child(Badge::new("ALPHA").tone(BadgeTone::Secondary)),
+                            .child(Badge::new("Alpha").tone(BadgeTone::Secondary)),
                     )
                 })
                 .description(state.summary())
@@ -901,7 +901,6 @@ pub fn render_settings_update_card(controller: &Entity<UpdaterController>, cx: &
             let is_automatic = state.settings.auto_check_updates;
             card.child(render_channel_row(state, cx)).child(
                 SettingRow::new("Check automatically")
-                    .description("At launch and every 6 hours.")
                     .hairline_top(true)
                     .control(
                         div()
@@ -934,7 +933,7 @@ fn render_channel_row(state: &UpdaterController, cx: &App) -> SettingRow {
         .tab_stop(true)
         .segment(segment("Stable", UpdateChannel::Stable))
         .segment(segment("Alpha", UpdateChannel::Alpha));
-    SettingRow::new("Update Channel")
+    SettingRow::new("Update channel")
         .description(match chosen {
             UpdateChannel::Stable => "Tested releases.",
             UpdateChannel::Alpha => "A build of every change. Expect bugs.",
@@ -954,11 +953,6 @@ fn render_release_notes(
 ) -> gpui::Div {
     let colors = cx.noon().colors;
     let is_open = controller.read(cx).release_notes.is_open();
-    let chevron = if is_open {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
     div()
         .py(px(10.0))
         .border_t_1()
@@ -978,8 +972,19 @@ fn render_release_notes(
                     controller.release_notes.toggle();
                     cx.notify();
                 }))
-                .child(Icon::new(chevron).size(14.0).color(colors.text_3))
-                .child(format!("What’s new in {}", update.version)),
+                .child(div().size(px(14.0)).spring_to(
+                    "update-release-notes-chevron",
+                    if is_open { 90.0 } else { 0.0 },
+                    move |el, degrees| {
+                        el.child(
+                            Icon::new(IconName::ChevronRight)
+                                .size(14.0)
+                                .color(colors.text_3)
+                                .rotate(degrees),
+                        )
+                    },
+                ))
+                .child(format!("What's new in {}", update.version)),
         )
         .when(is_open, |el| {
             el.child(

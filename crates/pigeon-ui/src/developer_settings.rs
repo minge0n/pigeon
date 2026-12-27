@@ -259,13 +259,11 @@ impl SettingsWindow {
     fn render_push_mode(&self, account: &AccountTransportDiagnostic, cx: &App) -> gpui::Div {
         let colors = cx.noon().colors;
         let (selector, dot, label, color) = match account.push_mode {
-            PushTransportMode::ImapIdleActive => {
-                ("push-idle", Dot::ok(), "IMAP IDLE", colors.ok.text)
-            }
+            PushTransportMode::ImapIdleActive => ("push-idle", Dot::ok(), "Push", colors.ok.text),
             PushTransportMode::ImapIdleConnecting => (
                 "push-connecting",
                 Dot::warn(),
-                "Connecting IDLE…",
+                "Connecting…",
                 colors.warn.text,
             ),
             PushTransportMode::PollingFallback => {
@@ -314,8 +312,8 @@ impl SettingsWindow {
                 };
                 let detail = match transport.push_mode {
                     PushTransportMode::ImapIdleActive => "New mail arrives at once",
-                    PushTransportMode::ImapIdleConnecting => "Polls until IDLE answers",
-                    PushTransportMode::PollingFallback => "Asks the server for changes",
+                    PushTransportMode::ImapIdleConnecting => "Checking until push connects",
+                    PushTransportMode::PollingFallback => "Checks on a timer",
                 };
                 SettingRow::new(email)
                     .description(format!(
@@ -333,7 +331,7 @@ impl SettingsWindow {
                     .py(px(14.0))
                     .text_color(colors.text_2)
                     .child(if self.developer.diagnostics.is_some() {
-                        "No account is connected."
+                        "No account is connected"
                     } else {
                         "Reading…"
                     })
@@ -351,17 +349,17 @@ impl SettingsWindow {
         let colors = cx.noon().colors;
         let numbers = [
             (
-                "SQLite DB",
+                "Database",
                 "developer-database-size",
                 human_size(diagnostics.sqlite_bytes),
             ),
             (
-                "Blob & Attachment Cache",
+                "Message files and attachments",
                 "developer-blobs-size",
                 human_size(diagnostics.blobs_bytes),
             ),
             (
-                "Hydrated bodies",
+                "Messages downloaded",
                 "developer-hydrated",
                 format!(
                     "{} of {}",
@@ -370,12 +368,12 @@ impl SettingsWindow {
                 ),
             ),
             (
-                "Header-only list items",
+                "Headers only",
                 "developer-header-only",
                 counted(diagnostics.header_only_messages),
             ),
             (
-                "Pending outbox items",
+                "Changes waiting to upload",
                 "developer-outbox",
                 counted(diagnostics.pending_outbox_mutations),
             ),
@@ -389,22 +387,15 @@ impl SettingsWindow {
             .into_iter()
             .enumerate()
             .map(|(index, (label, selector, value))| {
-                div()
-                    .min_h(px(40.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(16.0))
-                    .when(index > 0, |el| el.border_t_1().border_color(colors.border))
+                let value = div()
+                    .debug_selector(move || selector.to_string())
                     .text_size(px(TypeScale::SM))
-                    .child(label)
-                    .child(
-                        div()
-                            .debug_selector(move || selector.to_string())
-                            .text_color(colors.text_2)
-                            .font_features(tabular_nums())
-                            .child(value),
-                    )
+                    .text_color(colors.text_2)
+                    .font_features(tabular_nums())
+                    .child(value);
+                SettingRow::new(label)
+                    .control(value)
+                    .hairline_top(index > 0)
                     .into_any_element()
             })
             .collect();
@@ -443,9 +434,8 @@ impl SettingsWindow {
         let open_folder = div()
             .debug_selector(|| "developer-open-folder".to_string())
             .child(
-                Button::outline("developer-open-folder", "Reveal in Finder")
+                Button::outline("developer-open-folder", "Show in Finder")
                     .size(ButtonSize::Sm)
-                    .leading_icon(IconName::Folder)
                     .disabled(!has_folder)
                     .tab_stop(true)
                     .on_click(move |_, _, cx| {
@@ -469,16 +459,14 @@ impl SettingsWindow {
             cx,
         );
         let rows = vec![
-            SettingRow::new("Open Data Folder")
-                .description("The database, the message files and the settings of Pigeon.")
+            SettingRow::new("Data folder")
                 .control(open_folder)
                 .into_any_element(),
-            SettingRow::new("Rebuild Email Reader & Charset Cache")
-                .description("Reads every downloaded message again from its source.")
+            SettingRow::new("Rebuild message cache")
                 .control(rebuild)
                 .hairline_top(true)
                 .into_any_element(),
-            SettingRow::new("Clear Local Mail & Calendar Cache")
+            SettingRow::new("Clear local cache")
                 .description("Keeps your accounts and settings, then syncs everything again.")
                 .control(clear)
                 .hairline_top(true)
@@ -518,11 +506,7 @@ impl SettingsWindow {
             .rounded(px(Radius::LG))
             .border_1()
             .border_color(colors.danger.border)
-            .child(
-                SettingRow::new("Reset App Data")
-                    .description("Starts Pigeon over, as if it had just been installed.")
-                    .control(reset),
-            )
+            .child(SettingRow::new("Accounts, local mail, and settings").control(reset))
     }
 
     pub(crate) fn render_developer(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -573,13 +557,12 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(24.0))
-            .child(self.render_section("Live Sync & Push", transport, cx))
-            .children(storage.map(|storage| {
-                self.render_section("Storage & Two-Tier Sync", storage, cx)
-                    .children(folder)
-            }))
-            .child(self.render_section("Cache & Parser Maintenance", maintenance, cx))
-            .child(self.render_section("Danger Zone", danger, cx))
+            .child(self.render_section("Sync status", transport, cx))
+            .children(
+                storage.map(|storage| self.render_section("Storage", storage, cx).children(folder)),
+            )
+            .child(self.render_section("Maintenance", maintenance, cx))
+            .child(self.render_section("Reset", danger, cx))
             .into_any_element()
     }
 

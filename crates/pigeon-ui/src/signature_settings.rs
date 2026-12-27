@@ -14,9 +14,7 @@ use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::reader_body::{MessageBodyHost, QuoteKey};
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::settings::SettingsWindow;
-use crate::signatures::{
-    delete_template, has_images, render_signature, save_template, signature_card,
-};
+use crate::signatures::{delete_template, render_signature, save_template, signature_card};
 use crate::text_input::{TextInput, TextInputEvent};
 
 const LIST_WIDTH: f32 = 168.0;
@@ -459,15 +457,14 @@ impl SettingsWindow {
             .when(is_writing, |el| el.shadow(tokens.shadows.ring))
             .when(is_html, |el| el.font_family(FontTokens::MONO_FAMILY))
             .child(editor.body.clone());
-        let preview = if template.is_empty() {
-            div()
-                .text_size(px(TypeScale::SM))
-                .text_color(colors.text_3)
-                .child("Your signature appears here as you write it.")
-                .into_any_element()
-        } else {
-            render_signature(template, editor.preview_id, cx)
-        };
+        let preview = (!template.is_empty()).then(|| {
+            let signature = render_signature(template, editor.preview_id, cx);
+            Field::new().label(Label::new("Preview")).control(
+                div()
+                    .debug_selector(|| "signature-preview".to_string())
+                    .child(signature_card(signature, cx)),
+            )
+        });
         let delete = if editor.is_deleting {
             div()
                 .flex()
@@ -543,22 +540,7 @@ impl SettingsWindow {
                     .label(Label::new(if is_html { "HTML" } else { "Text" }))
                     .control(body),
             )
-            .child(
-                Field::new()
-                    .label(Label::new("Preview"))
-                    .control(
-                        div()
-                            .debug_selector(|| "signature-preview".to_string())
-                            .child(signature_card(preview, cx)),
-                    )
-                    .help(HelpText::new(if has_images(template) {
-                        "Recipients also see the images."
-                    } else if is_html {
-                        "Mail apps without HTML show the text alone."
-                    } else {
-                        "Added below your message."
-                    })),
-            )
+            .children(preview)
             .child(delete)
     }
 
@@ -646,7 +628,6 @@ impl SettingsWindow {
                 .child(
                     EmptyBlock::new("No signatures yet")
                         .icon(IconName::SquarePen)
-                        .description("A signature goes below your messages, as plain text or HTML.")
                         .action(
                             div()
                                 .debug_selector(|| "signature-add".to_string())

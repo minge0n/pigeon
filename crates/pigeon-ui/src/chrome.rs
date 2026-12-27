@@ -177,6 +177,15 @@ fn sync_state_label(state: Option<&SyncState>) -> &'static str {
     }
 }
 
+/// What the button that switches between light and dark shows, and what it says.
+pub(crate) fn appearance_switch(cx: &App) -> (IconName, &'static str) {
+    if ThemeMode::current(cx).is_dark() {
+        (IconName::Sun, "Switch to light appearance")
+    } else {
+        (IconName::Moon, "Switch to dark appearance")
+    }
+}
+
 impl PigeonWorkspace {
     pub(crate) fn content_width(&self, window: &Window) -> f32 {
         let mut width = window.viewport_size().width / px(1.0);
@@ -293,7 +302,7 @@ impl PigeonWorkspace {
                 self.render_palette_pill(cx)
             } else {
                 toolbar_button("palette-trigger", IconName::Search)
-                    .tooltip("Search or run a command")
+                    .tooltip("Run a command")
                     .shortcut("⌘K")
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -421,11 +430,7 @@ impl PigeonWorkspace {
 
     fn render_sidebar_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
-        let theme_icon = if ThemeMode::current(cx).is_dark() {
-            IconName::Sun
-        } else {
-            IconName::Moon
-        };
+        let (theme_icon, theme_hint) = appearance_switch(cx);
         div()
             .debug_selector(|| "sidebar-footer".to_string())
             .h(px(FOOTER_HEIGHT))
@@ -442,7 +447,7 @@ impl PigeonWorkspace {
             .child(
                 toolbar_button("toggle-theme", theme_icon)
                     .icon_size(14.0)
-                    .tooltip("Toggle appearance")
+                    .tooltip(theme_hint)
                     .shortcut("⇧⌘T")
                     .on_click(|_, _, cx| toggle_appearance(cx)),
             )

@@ -45,7 +45,7 @@ use crate::settings::SettingsTab;
 use crate::signatures;
 use crate::snooze_schedule::SnoozeSchedule;
 use crate::sync_problem::plain_problem;
-use crate::theme::toggle_appearance;
+use crate::theme::{ThemeMode, toggle_appearance};
 use crate::thread_list::{MailFolder, MailState, ThreadListDensity};
 use crate::updater_ui::UpdaterController;
 use crate::webview::{WebViewBridgeEvent, WindowWebViewRegistry};
@@ -128,16 +128,10 @@ pub(crate) enum Overlay {
 pub enum UndoEntry {
     Mutation(UndoReceipt),
     /// One command that changed several conversations.
-    Bulk {
-        label: SharedString,
-        receipts: Vec<UndoReceipt>,
-    },
+    Bulk(Vec<UndoReceipt>),
     Send(SendQueuedReceipt),
     DiscardedDraft(Box<ComposerDraftPayload>),
-    Calendar {
-        label: SharedString,
-        receipt: CalendarUndoReceipt,
-    },
+    Calendar(CalendarUndoReceipt),
 }
 
 /// How the user signs in again to an account that a server no longer lets in.
@@ -622,6 +616,30 @@ impl PigeonWorkspace {
         })
     }
 
+    /// Keeps the names of the commands in the menu bar true to the window in front.
+    pub(crate) fn name_menu_commands(&self, window: &Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        let thread = self.mail.selected_summary();
+        let is = |check: fn(&ThreadSummary) -> bool| thread.is_some_and(check);
+        let state = MenuState {
+            is_sidebar_open: self.sidebar.open,
+            is_my_day_open: self.my_day.open,
+            is_list_dense: self.density == ThreadListDensity::UltraDense,
+            is_simplified: !self.reader.html_view,
+            is_dark: ThemeMode::current(cx).is_dark(),
+            is_done: is(|thread| thread.is_done_archived),
+            is_unread: is(|thread| thread.unread_count > 0),
+            is_pinned: is(|thread| thread.is_pinned),
+            is_starred: is(|thread| thread.is_starred),
+            is_muted: is(|thread| thread.is_muted),
+            is_spam: self.is_showing(SystemRole::Spam),
+            shows_quotes: !self.reader.html_view && self.reader.has_open_quotes(),
+        };
+        cx.defer(move |cx| show_app_menus(state, cx));
+    }
+
     pub fn mode(&self) -> WorkspaceMode {
         self.mode
     }
@@ -905,9 +923,9 @@ impl PigeonWorkspace {
             UndoEntry::Mutation(receipt) => self
                 .backend
                 .undo_mutation(&receipt)
-                .map(|()| format!("Undid: {}", receipt.label))
+                .map(|()| "Undone".to_string())
                 .map_err(|err| err.to_string()),
-            UndoEntry::Bulk { label, receipts } => {
+            UndoEntry::Bulk(receipts) => {
                 let undone: Vec<_> = receipts
                     .iter()
                     .rev()
@@ -916,7 +934,7 @@ impl PigeonWorkspace {
                 undone
                     .into_iter()
                     .collect::<Result<(), _>>()
-                    .map(|()| format!("Undid: {label}"))
+                    .map(|()| "Undone".to_string())
                     .map_err(|err| err.to_string())
             }
             UndoEntry::DiscardedDraft(draft) => {
@@ -929,14 +947,14 @@ impl PigeonWorkspace {
                     self.open_composer(ComposeRequest::Restore(draft), cx);
                     Ok("Send cancelled".to_string())
                 }
-                Ok(false) => Ok("Too late to cancel, message already sent".to_string()),
+                Ok(false) => Ok("The message was already sent".to_string()),
                 Err(err) => Err(err),
             }
             .map_err(|err| err.to_string()),
-            UndoEntry::Calendar { label, receipt } => self
+            UndoEntry::Calendar(receipt) => self
                 .backend
                 .undo_calendar_change(&receipt)
-                .map(|()| format!("Undid: {label}"))
+                .map(|()| "Undone".to_string())
                 .map_err(calendar_error_message),
         };
         self.toasts.retain(|toast| !toast.undoable);
@@ -1180,8 +1198,8 @@ impl PigeonWorkspace {
         let account_id = refused.account_id;
         let (id, label) = match refused.renewal {
             SignInRenewal::Password => ("update-password", "Update Password…"),
-            SignInRenewal::Google => ("reconnect-google", "Reconnect Google…"),
-            SignInRenewal::Microsoft => ("reconnect-microsoft", "Reconnect Microsoft…"),
+            SignInRenewal::Google => ("reconnect-google", "Reconnect"),
+            SignInRenewal::Microsoft => ("reconnect-microsoft", "Reconnect"),
         };
         let renewal = refused.renewal;
         let button =
@@ -1401,6 +1419,7 @@ impl Focusable for PigeonWorkspace {
 
 impl Render for PigeonWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.name_menu_commands(window, cx);
         if self.viewed_thread.is_some() {
             return self.render_viewer(window, cx).into_any_element();
         }

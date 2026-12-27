@@ -219,13 +219,13 @@ async fn the_row_menu_acts_on_the_clicked_conversation(cx: &mut TestAppContext) 
     assert_eq!(
         app.menu().expect("row menu"),
         [
-            "Mark Done",
+            "Mark as Done",
             "Reply",
             "Reply All",
             "Forward",
             "Open in New Window",
             "Snooze…",
-            "Mark Read",
+            "Mark as Read",
             "Pin",
             "Star",
             "Mute",

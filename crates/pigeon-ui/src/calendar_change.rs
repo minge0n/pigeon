@@ -113,10 +113,7 @@ impl PigeonWorkspace {
         if let Some((ical_uid, reminder)) = &applied.reminder {
             remember_reminder(ical_uid, *reminder, cx);
         }
-        self.undo_stack.push(UndoEntry::Calendar {
-            label: applied.label.clone(),
-            receipt: applied.receipt,
-        });
+        self.undo_stack.push(UndoEntry::Calendar(applied.receipt));
         self.push_toast(applied.label, ToastTone::Success, true, cx);
         self.reload_snapshot(cx);
     }

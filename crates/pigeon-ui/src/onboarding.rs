@@ -12,9 +12,11 @@ use crate::actions::{
     CTX_ONBOARDING, CloseWindow, Dismiss, MinimizeWindow, SelectNextItem, ToggleTheme,
 };
 use crate::bridge::MailUiBackend;
-use crate::chrome::{TRAFFIC_LIGHT_SAFE_ZONE, toolbar, toolbar_button, toolbar_group};
+use crate::chrome::{
+    TRAFFIC_LIGHT_SAFE_ZONE, appearance_switch, toolbar, toolbar_button, toolbar_group,
+};
 use crate::lifecycle::follow_activation;
-use crate::theme::{ThemeMode, toggle_appearance};
+use crate::theme::toggle_appearance;
 use crate::windows::open_main_window_replacing;
 
 const GUTTER: f32 = 48.0;
@@ -87,11 +89,7 @@ impl OnboardingWindow {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
         let title = self.setup.read(cx).title(cx);
-        let theme_icon = if ThemeMode::current(cx).is_dark() {
-            IconName::Sun
-        } else {
-            IconName::Moon
-        };
+        let (theme_icon, theme_hint) = appearance_switch(cx);
         toolbar("onboarding-toolbar", colors)
             .border_color(if title.is_some() {
                 colors.border
@@ -127,7 +125,7 @@ impl OnboardingWindow {
                 toolbar_group().child(
                     toolbar_button("onboarding-theme", theme_icon)
                         .icon_size(14.0)
-                        .tooltip("Toggle appearance")
+                        .tooltip(theme_hint)
                         .shortcut("⇧⌘T")
                         .on_click(|_, _, cx| toggle_appearance(cx)),
                 ),

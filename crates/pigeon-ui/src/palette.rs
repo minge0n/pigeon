@@ -3,12 +3,15 @@ use gpui::{
     Focusable, Render, ScrollHandle, SharedString, Stateful, Subscription, Window, div, prelude::*,
     px,
 };
+use noon::utils::choseong::match_score;
 use noon::{Icon, IconName, Kbd, ModalSurface, NoonAppExt, TypeScale};
 
 use crate::actions::*;
 use crate::text_input::{TextInput, TextInputEvent};
 
 const LABEL_MATCH_BONUS: u32 = 10;
+/// Below every score of a whole phrase.
+const SCATTERED_WORDS_SCORE: u32 = 20;
 
 pub struct PaletteCommand {
     pub label: &'static str,
@@ -35,14 +38,26 @@ impl PaletteCommand {
         }
     }
 
+    /// Ranks a phrase found in the label first, then one in the keywords, then a query
+    /// whose words all appear somewhere: "mark done" finds "Mark as done".
     fn score(&self, query: &str) -> Option<u32> {
-        if query.trim().is_empty() {
+        let query = query.trim();
+        if query.is_empty() {
             return Some(0);
         }
-        let label = noon::utils::choseong::match_score(self.label, query.trim())
-            .map(|score| score.saturating_add(LABEL_MATCH_BONUS));
-        let keywords = noon::utils::choseong::match_score(self.keywords, query.trim());
-        label.max(keywords)
+        let label =
+            match_score(self.label, query).map(|score| score.saturating_add(LABEL_MATCH_BONUS));
+        let keywords = match_score(self.keywords, query);
+        label.max(keywords).or_else(|| {
+            query
+                .split_whitespace()
+                .all(|word| {
+                    match_score(self.label, word)
+                        .max(match_score(self.keywords, word))
+                        .is_some()
+                })
+                .then_some(SCATTERED_WORDS_SCORE)
+        })
     }
 }
 
@@ -85,7 +100,7 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             FocusSearch,
         ),
         C::new(
-            "Mark done",
+            "Mark as done",
             "archive 완료 보관",
             IconName::Check,
             Some("E"),
@@ -106,8 +121,8 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             MoveToFolder,
         ),
         C::new(
-            "Mark as spam / Not spam",
-            "junk 스팸 신고 해제",
+            "Mark as spam",
+            "not junk 스팸 신고 해제",
             IconName::AlertCircle,
             Some("!"),
             MarkAsSpam,
@@ -162,14 +177,14 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             ForwardThread,
         ),
         C::new(
-            "Toggle quoted text",
+            "Show or hide quoted text",
             "show hide quote 인용문 펼치기",
             IconName::Quote,
             Some("X"),
             ToggleQuotes,
         ),
         C::new(
-            "Toggle simplified text",
+            "Original or simplified view",
             "original html source design webview 원본 보기",
             IconName::FileText,
             Some("⇧⌘O"),
@@ -183,28 +198,28 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             ExportMessage,
         ),
         C::new(
-            "Cycle Active / Done / Inline / All",
-            "filter 필터 완료 전체",
+            "Next inbox filter",
+            "cycle active done both all 필터 완료 전체",
             IconName::Filter,
             Some("D"),
             CycleInboxFilter,
         ),
         C::new(
-            "Toggle sidebar",
+            "Show or hide sidebar",
             "folders panel 사이드바 폴더",
             IconName::PanelLeft,
             Some("⌘\\"),
             ToggleSidebar,
         ),
         C::new(
-            "Toggle My Day",
+            "Show or hide My Day",
             "today agenda 오늘 하루",
             IconName::CalendarClock,
             Some("⇧⌘D"),
             ToggleMyDayDrawer,
         ),
         C::new(
-            "Toggle ultra-dense list",
+            "Compact or dense list",
             "density compact 밀도 촘촘",
             IconName::List,
             Some("⇧⌘L"),
@@ -225,8 +240,8 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             UndoLastAction,
         ),
         C::new(
-            "Toggle theme",
-            "dark light appearance 테마 다크 라이트",
+            "Light or dark appearance",
+            "theme 테마 다크 라이트",
             IconName::Moon,
             Some("⇧⌘T"),
             ToggleTheme,
@@ -246,7 +261,7 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             AddAccount,
         ),
         C::new(
-            "Check for Updates",
+            "Check for updates",
             "software version upgrade 업데이트 확인 버전",
             IconName::Download,
             None,
@@ -260,36 +275,36 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             CreateEvent,
         ),
         C::new(
-            "Calendar: Today",
-            "now 오늘",
+            "Go to today",
+            "calendar now 오늘",
             IconName::Calendar,
             Some("T"),
             CalendarToday,
         ),
         C::new(
-            "Calendar: Day view",
-            "일간",
+            "Day view",
+            "calendar 일간",
             IconName::Calendar,
             Some("1"),
             CalendarDayView,
         ),
         C::new(
-            "Calendar: Work week view",
-            "평일 주간",
+            "Work week view",
+            "calendar 평일 주간",
             IconName::Calendar,
             Some("2"),
             CalendarWorkWeekView,
         ),
         C::new(
-            "Calendar: Week view",
-            "주간",
+            "Week view",
+            "calendar 주간",
             IconName::Calendar,
             Some("3"),
             CalendarWeekView,
         ),
         C::new(
-            "Calendar: Month view",
-            "월간",
+            "Month view",
+            "calendar 월간",
             IconName::Calendar,
             Some("4"),
             CalendarMonthView,
@@ -315,9 +330,7 @@ impl EventEmitter<PaletteEvent> for CommandPalette {}
 
 impl CommandPalette {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            TextInput::new("Type a command or search…", window, cx).with_borderless(true)
-        });
+        let input = cx.new(|cx| TextInput::new("Type a command", window, cx).with_borderless(true));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         let commands = palette_commands();
         let matches = (0..commands.len()).collect();

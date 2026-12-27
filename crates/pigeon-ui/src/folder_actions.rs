@@ -498,11 +498,11 @@ impl PigeonWorkspace {
         let is_gone = |receipt: &UndoReceipt| deleted.contains(&receipt.previous_summary.id);
         self.undo_stack.retain_mut(|entry| match entry {
             UndoEntry::Mutation(receipt) => !is_gone(receipt),
-            UndoEntry::Bulk { receipts, .. } => {
+            UndoEntry::Bulk(receipts) => {
                 receipts.retain(|receipt| !is_gone(receipt));
                 !receipts.is_empty()
             }
-            UndoEntry::Send(_) | UndoEntry::DiscardedDraft(_) | UndoEntry::Calendar { .. } => true,
+            UndoEntry::Send(_) | UndoEntry::DiscardedDraft(_) | UndoEntry::Calendar(_) => true,
         });
     }
 

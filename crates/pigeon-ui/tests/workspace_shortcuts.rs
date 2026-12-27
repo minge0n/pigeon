@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Entity, EntityInputHandler, KeybindingKeystroke, MenuItem, Modifiers, TestAppContext,
-    VisualTestContext, point, px,
+    Entity, EntityInputHandler, KeybindingKeystroke, MenuItem, Modifiers, OwnedMenuItem,
+    TestAppContext, VisualTestContext, point, px,
 };
 use pigeon_core::model::InboxFilterMode;
 use pigeon_ui::{
-    InMemoryDemoBackend, LaunchOptions, MailUiBackend, PigeonWorkspace, ThreadListDensity,
-    WorkspaceMode, app_menus,
+    InMemoryDemoBackend, LaunchOptions, MailUiBackend, MenuState, PigeonWorkspace,
+    ThreadListDensity, WorkspaceMode, app_menus,
 };
 
 fn open_workspace(
@@ -355,6 +355,40 @@ async fn original_html_answers_to_its_command_key_only(cx: &mut TestAppContext) 
     assert!(cx.debug_bounds("sandboxed-webview-slot").is_some());
 }
 
+fn menu_names(cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|_, cx| cx.get_menus())
+        .expect("a menu bar")
+        .into_iter()
+        .flat_map(|menu| menu.items)
+        .filter_map(|item| match item {
+            OwnedMenuItem::Action { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui::test]
+async fn the_menu_bar_names_what_each_command_will_do(cx: &mut TestAppContext) {
+    let (_workspace, cx) = open_workspace(cx, demo_backend);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_keystrokes("j");
+    let has = |name: &str, cx: &mut VisualTestContext| menu_names(cx).iter().any(|it| it == name);
+    for (keys, before, after) in [
+        ("s", "Star", "Unstar"),
+        ("cmd-\\", "Hide Sidebar", "Show Sidebar"),
+    ] {
+        let (first, second) = if has(before, cx) {
+            (before, after)
+        } else {
+            (after, before)
+        };
+        assert!(has(first, cx) && !has(second, cx), "{first} before {keys}");
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        assert!(has(second, cx) && !has(first, cx), "{second} after {keys}");
+    }
+}
+
 #[gpui::test]
 fn every_menu_shortcut_is_a_unique_command_key(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -362,7 +396,7 @@ fn every_menu_shortcut_is_a_unique_command_key(cx: &mut TestAppContext) {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
         let mut owners: HashMap<String, String> = HashMap::new();
-        for menu in app_menus() {
+        for menu in app_menus(MenuState::default()) {
             for item in menu.items {
                 let MenuItem::Action { name, action, .. } = item else {
                     continue;

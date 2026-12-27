@@ -1,4 +1,4 @@
-use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, actions};
+use gpui::{App, Global, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, actions};
 
 pub const CTX_ROOT: &str = "PigeonRoot";
 pub const CTX_ONBOARDING: &str = "OnboardingRoot";
@@ -444,7 +444,64 @@ pub fn register_app_actions(cx: &mut App) {
     cx.on_action(|_: &ShowMainWindow, cx| crate::windows::show_main_window(cx));
 }
 
-pub fn app_menus() -> Vec<Menu> {
+/// What the front window shows, which decides what the menu bar calls its commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MenuState {
+    pub is_sidebar_open: bool,
+    pub is_my_day_open: bool,
+    pub is_list_dense: bool,
+    pub is_simplified: bool,
+    pub is_dark: bool,
+    pub is_done: bool,
+    pub is_unread: bool,
+    pub is_pinned: bool,
+    pub is_starred: bool,
+    pub is_muted: bool,
+    pub is_spam: bool,
+    pub shows_quotes: bool,
+}
+
+impl Default for MenuState {
+    fn default() -> Self {
+        Self {
+            is_sidebar_open: true,
+            is_my_day_open: false,
+            is_list_dense: false,
+            is_simplified: false,
+            is_dark: true,
+            is_done: false,
+            is_unread: false,
+            is_pinned: false,
+            is_starred: false,
+            is_muted: false,
+            is_spam: false,
+            shows_quotes: false,
+        }
+    }
+}
+
+struct ShownMenus(MenuState);
+
+impl Global for ShownMenus {}
+
+pub fn app_menus(state: MenuState) -> Vec<Menu> {
+    let title = |is_on: bool, on: &'static str, off: &'static str| if is_on { on } else { off };
+    let sidebar = title(state.is_sidebar_open, "Hide Sidebar", "Show Sidebar");
+    let my_day = title(state.is_my_day_open, "Hide My Day", "Show My Day");
+    let density = title(state.is_list_dense, "Use Compact List", "Use Dense List");
+    let view = title(state.is_simplified, "Original View", "Simplified View");
+    let appearance = title(
+        state.is_dark,
+        "Switch to Light Appearance",
+        "Switch to Dark Appearance",
+    );
+    let done = title(state.is_done, "Reopen", "Mark as Done");
+    let read = title(state.is_unread, "Mark as Read", "Mark as Unread");
+    let pin = title(state.is_pinned, "Unpin", "Pin");
+    let star = title(state.is_starred, "Unstar", "Star");
+    let mute = title(state.is_muted, "Unmute", "Mute");
+    let spam = title(state.is_spam, "Not Spam", "Mark as Spam");
+    let quotes = title(state.shows_quotes, "Hide Quoted Text", "Show Quoted Text");
     vec![
         Menu::new("Pigeon").items([
             MenuItem::action("About Pigeon", ShowAbout),
@@ -488,32 +545,32 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Command Palette…", ToggleCommandPalette),
             MenuItem::separator(),
-            MenuItem::action("Toggle Sidebar", ToggleSidebar),
-            MenuItem::action("Toggle My Day", ToggleMyDayDrawer),
-            MenuItem::action("Toggle Ultra-Dense List", ToggleThreadListDensity),
-            MenuItem::action("Toggle Simplified Text", ToggleOriginalHtml),
-            MenuItem::action("Toggle Appearance", ToggleTheme),
+            MenuItem::action(sidebar, ToggleSidebar),
+            MenuItem::action(my_day, ToggleMyDayDrawer),
+            MenuItem::action(density, ToggleThreadListDensity),
+            MenuItem::action(view, ToggleOriginalHtml),
+            MenuItem::action(appearance, ToggleTheme),
         ]),
         Menu::new("Message").items([
             MenuItem::action("Reply", ReplyThread),
             MenuItem::action("Reply All", ReplyAllThread),
             MenuItem::action("Forward", ForwardThread),
             MenuItem::separator(),
-            MenuItem::action("Mark Done / Reopen", ToggleDone),
+            MenuItem::action(done, ToggleDone),
             MenuItem::action("Snooze…", SnoozeThread),
-            MenuItem::action("Cycle Inbox Filter", CycleInboxFilter),
+            MenuItem::action("Next Inbox Filter", CycleInboxFilter),
             MenuItem::separator(),
-            MenuItem::action("Toggle Read", ToggleRead),
-            MenuItem::action("Toggle Pin", TogglePin),
-            MenuItem::action("Toggle Star", ToggleStar),
-            MenuItem::action("Toggle Mute", ToggleMute),
+            MenuItem::action(read, ToggleRead),
+            MenuItem::action(pin, TogglePin),
+            MenuItem::action(star, ToggleStar),
+            MenuItem::action(mute, ToggleMute),
             MenuItem::separator(),
-            MenuItem::action("Toggle Quoted Text", ToggleQuotes),
+            MenuItem::action(quotes, ToggleQuotes),
             MenuItem::action("Quick Look Attachment", QuickLookAttachment),
             MenuItem::action("Export Message…", ExportMessage),
             MenuItem::separator(),
             MenuItem::action("Move to Folder…", MoveToFolder),
-            MenuItem::action("Mark as Spam / Not Spam", MarkAsSpam),
+            MenuItem::action(spam, MarkAsSpam),
             MenuItem::action("Move to Trash", MoveToTrash),
             MenuItem::action("Delete Forever…", DeleteForever),
             MenuItem::separator(),
@@ -530,5 +587,14 @@ pub fn app_menus() -> Vec<Menu> {
 }
 
 pub fn register_app_menus(cx: &mut App) {
-    cx.set_menus(app_menus());
+    show_app_menus(MenuState::default(), cx);
+}
+
+/// Names the commands of the menu bar for `state`, unless they have those names already.
+pub(crate) fn show_app_menus(state: MenuState, cx: &mut App) {
+    let shown = cx.try_global::<ShownMenus>();
+    if shown.is_none_or(|shown| shown.0 != state) {
+        cx.set_global(ShownMenus(state));
+        cx.set_menus(app_menus(state));
+    }
 }

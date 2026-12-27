@@ -107,7 +107,7 @@ pub use account_setup::{
     AccountField, AccountSetup, AccountSetupEvent, SetupStep, validate_account_servers,
     validate_imap_caldav_request,
 };
-pub use actions::{app_menus, bind_keys, register_app_actions, register_app_menus};
+pub use actions::{MenuState, app_menus, bind_keys, register_app_actions, register_app_menus};
 pub use bridge::{
     AccountServers, AccountServiceStatus, AccountSyncDetails, AccountTransportDiagnostic,
     AccountVerificationError, BackendError, BridgeError, CalendarConflictVm, CalendarEventCardVm,

@@ -2487,9 +2487,9 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(UndoReceipt {
             mutation_id: outcome.mutation_id,
             label: if is_done {
-                SharedString::from("Marked Done (Archived)")
+                SharedString::from("Marked done")
             } else {
-                SharedString::from("Reopened to Inbox")
+                SharedString::from("Reopened")
             },
             action: UndoAction::SetDone { is_done },
             op: OutboxOp::SetThreadsDone {
@@ -2513,9 +2513,9 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(UndoReceipt {
             mutation_id: MutationId::new_v7(),
             label: if is_pinned {
-                SharedString::from("Pinned thread")
+                SharedString::from("Pinned")
             } else {
-                SharedString::from("Unpinned thread")
+                SharedString::from("Unpinned")
             },
             action: UndoAction::SetPinned {
                 previous_pinned: previous_summary.is_pinned,
@@ -2545,9 +2545,9 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(UndoReceipt {
             mutation_id: outcome.mutation_id,
             label: if is_starred {
-                SharedString::from("Starred thread")
+                SharedString::from("Starred")
             } else {
-                SharedString::from("Removed star")
+                SharedString::from("Unstarred")
             },
             action: UndoAction::SetStarred { is_starred },
             op: OutboxOp::SetStarredState {
@@ -2574,9 +2574,9 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(UndoReceipt {
             mutation_id: outcome.mutation_id,
             label: if is_unread {
-                SharedString::from("Marked unread")
+                SharedString::from("Marked as unread")
             } else {
-                SharedString::from("Marked read")
+                SharedString::from("Marked as read")
             },
             action: UndoAction::SetUnread { is_unread },
             op: OutboxOp::SetReadState {
@@ -2615,7 +2615,7 @@ impl MailUiBackend for SqliteMailUiBackend {
 
         Ok(UndoReceipt {
             mutation_id: MutationId::new_v7(),
-            label: SharedString::from("Snoozed thread"),
+            label: SharedString::from("Snoozed"),
             action: UndoAction::Snooze,
             op: OutboxOp::MoveThreads {
                 thread_ids: vec![thread_id],
@@ -2644,9 +2644,9 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(UndoReceipt {
             mutation_id: MutationId::new_v7(),
             label: if is_muted {
-                SharedString::from("Muted thread (archived)")
+                SharedString::from("Muted")
             } else {
-                SharedString::from("Unmuted thread")
+                SharedString::from("Unmuted")
             },
             action: UndoAction::SetMuted {
                 previous_muted: previous_summary.is_muted,

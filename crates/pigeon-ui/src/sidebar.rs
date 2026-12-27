@@ -128,10 +128,10 @@ impl PigeonWorkspace {
             this.update(cx, |this, cx| {
                 match marked {
                     Ok(receipts) if receipts.is_empty() => {
-                        this.push_toast("Nothing unread here", ToastTone::Default, false, cx)
+                        this.push_toast("No unread mail here", ToastTone::Default, false, cx)
                     }
                     Ok(receipts) => {
-                        let label = format!("{} marked read", conversations(receipts.len()));
+                        let label = format!("{} marked as read", conversations(receipts.len()));
                         let results = receipts.into_iter().map(Ok).collect();
                         this.record_results(results, label.into(), cx);
                     }
@@ -441,7 +441,7 @@ impl PigeonWorkspace {
         if self.mail_accounts.is_empty() {
             return column.into_any_element();
         }
-        let mut column = column.child(self.render_section_label("Mailboxes", cx));
+        let mut column = column.child(self.render_section_label("Accounts", cx));
 
         let unified_active = current_account.is_none();
         column = column.child(

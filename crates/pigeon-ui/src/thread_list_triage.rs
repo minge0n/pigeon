@@ -39,8 +39,8 @@ impl Triage {
         let label = match (self, turns_on) {
             (Self::Done, true) => format!("{count} marked done"),
             (Self::Done, false) => format!("{count} reopened"),
-            (Self::Read, true) => format!("{count} marked read"),
-            (Self::Read, false) => format!("{count} marked unread"),
+            (Self::Read, true) => format!("{count} marked as read"),
+            (Self::Read, false) => format!("{count} marked as unread"),
             (Self::Pin, true) => format!("{count} pinned"),
             (Self::Pin, false) => format!("{count} unpinned"),
             (Self::Star, true) => format!("{count} starred"),
@@ -182,10 +182,7 @@ impl PigeonWorkspace {
             0 => {}
             1 => self.record_undo(receipts.remove(0), cx),
             _ => {
-                self.undo_stack.push(UndoEntry::Bulk {
-                    label: bulk_label.clone(),
-                    receipts,
-                });
+                self.undo_stack.push(UndoEntry::Bulk(receipts));
                 self.push_toast(bulk_label, ToastTone::Default, true, cx);
             }
         }
@@ -319,7 +316,7 @@ impl PigeonWorkspace {
         let mut entries = vec![
             toggle(
                 Triage::Done,
-                ("Mark Done", IconName::Check),
+                ("Mark as Done", IconName::Check),
                 ("Reopen", IconName::Undo),
             )
             .keys("E"),
@@ -361,8 +358,8 @@ impl PigeonWorkspace {
             .keys("H"),
             toggle(
                 Triage::Read,
-                ("Mark Read", IconName::Mail),
-                ("Mark Unread", IconName::Mail),
+                ("Mark as Read", IconName::Mail),
+                ("Mark as Unread", IconName::Mail),
             )
             .keys("U"),
             toggle(

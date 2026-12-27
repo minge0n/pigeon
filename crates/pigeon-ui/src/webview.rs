@@ -216,9 +216,22 @@ impl SchemeTaskRegistry {
     }
 }
 
-/// The colors sit on `html`, because a rule for `body` would win over the `bgcolor` and `text`
-/// attributes that mail still uses.
-pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: MessageCanvas) -> String {
+/// What a message looks like where its sender chose nothing. `:where` has no specificity, so every
+/// rule of the message wins. The attributes of old HTML lose even to that. A rule that would set
+/// the same thing as one of them therefore leaves out the elements that have it.
+const FALLBACK_STYLES: &str = r#"
+:where(html) { color: var(--gpui-fg); font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Apple SD Gothic Neo", sans-serif; overflow-wrap: break-word; }
+:where(body) { margin: 0; padding: 20px; min-height: 100vh; box-sizing: border-box; }
+:where(a:any-link) { text-decoration: underline; text-underline-offset: 2px; }
+:where(body:not([link]) a:any-link) { color: var(--gpui-link); }
+:where(img) { max-width: 100%; }
+:where(img[data-gpui-sized]) { height: auto; }
+:where(html[data-gpui-images="blocked"] img:not([data-gpui-sized])) { max-height: 120px; }
+:where(blockquote) { margin-left: 0; padding-left: 12px; border-left: 1px solid var(--gpui-border); }
+"#;
+
+pub fn build_sandboxed_html_document(document: &SandboxedMessageDocument) -> String {
+    let canvas = document.canvas();
     let page_colors = canvas.page.colors();
     // An inverted message starts from its light colors.
     let colors = if canvas.is_inverted {
@@ -226,7 +239,8 @@ pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: MessageCanvas)
     } else {
         page_colors
     };
-    let title = page
+    let title = document
+        .page
         .title
         .as_deref()
         .map_or_else(|| "Message".to_string(), escape_html_text);
@@ -244,30 +258,32 @@ pub fn build_sandboxed_html_document(page: &OriginalHtml, canvas: MessageCanvas)
     } else {
         String::new()
     };
+    let images = if document.remote_images_allowed {
+        "allowed"
+    } else {
+        "blocked"
+    };
     let OriginalHtml {
         css,
         html_attributes,
         body_attributes,
         body,
         ..
-    } = through_image_proxy(page);
+    } = through_image_proxy(&document.page);
 
     format!(
         "<!doctype html>\
-<html{html_attributes}>\
+<html data-gpui-images=\"{images}\"{html_attributes}>\
 <head>\
 <meta charset=\"utf-8\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{SANDBOX_CSP_HEADER}\">\
 <title>{title}</title>\
 <style>\
-:root {{ --gpui-bg: {bg_css}; --gpui-fg: {fg_css}; --gpui-link: {link_css}; --gpui-border: {border_css}; color-scheme: {color_scheme}; }}\
-html {{ background: var(--gpui-bg); color: var(--gpui-fg); font: 14px/1.6 -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Apple SD Gothic Neo\", sans-serif; overflow-wrap: anywhere; }}\
-body {{ margin: 0; padding: 20px; min-height: 100vh; box-sizing: border-box; }}\
-a {{ color: var(--gpui-link); text-decoration: underline; text-underline-offset: 2px; }}\
-img {{ max-width: 100%; height: auto; }}\
-table {{ max-width: 100%; }}\
-blockquote {{ border-left: 1px solid var(--gpui-border); margin-left: 0; padding-left: 12px; }}\
+:root {{ --gpui-bg: {bg_css}; --gpui-fg: {fg_css}; --gpui-link: {link_css}; --gpui-border: {border_css}; }}\
+:where(:root) {{ color-scheme: {color_scheme}; }}\
+{FALLBACK_STYLES}\
 </style>\
+<style id=\"gpui-canvas\">:where(html) {{ background: var(--gpui-bg); }}</style>\
 <style>{css}</style>\
 <style>{inversion}</style>\
 </head>\
@@ -477,6 +493,22 @@ mod macos_webkit {
     const BRIDGE_USER_SCRIPT: &str = r#"(function () {
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.gpuiMailBridge;
   if (!handler) return;
+
+  // Proportions of its own, or none while it is blocked, must not change the room an image gets.
+  for (const image of document.images) {
+    const width = Number(image.getAttribute("width"));
+    const height = Number(image.getAttribute("height"));
+    if (width > 0 && height > 0) {
+      image.style.aspectRatio = width + " / " + height;
+      image.dataset.gpuiSized = "";
+    }
+  }
+
+  // The background of a body is that of the whole page, unless html has one too.
+  const body = getComputedStyle(document.body);
+  if (body.backgroundColor !== "rgba(0, 0, 0, 0)" || body.backgroundImage !== "none") {
+    document.getElementById("gpui-canvas").disabled = true;
+  }
 
   let lastHeight = 0;
   let lastBg = null;
@@ -1276,9 +1308,8 @@ mod macos_webkit {
 
         pub fn load_message(&mut self, doc: SandboxedMessageDocument) {
             let generation = self.shared.registry.advance_generation();
-            let canvas = doc.canvas();
-            let wrapped_html = build_sandboxed_html_document(&doc.page, canvas);
-            self.set_appearance(canvas.page);
+            let wrapped_html = build_sandboxed_html_document(&doc);
+            self.set_appearance(doc.canvas().page);
             if let Ok(mut guard) = self.shared.document.lock() {
                 guard.message_id = Some(doc.message_id);
                 guard.wrapped_html = wrapped_html;

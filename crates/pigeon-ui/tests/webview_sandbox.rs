@@ -11,10 +11,10 @@ mod macos_sandbox_tests {
     use pigeon_core::model::MessageId;
     use pigeon_ui::theme::ThemeMode;
     use pigeon_ui::webview::{
-        InlineCidResource, MailtoTarget, MessageCanvas, SANDBOX_CSP_HEADER,
-        SandboxedMessageDocument, SandboxedWebView, SchemeTaskRegistry, TRANSPARENT_1X1_PNG,
-        WebViewBridgeEvent, WebViewSandboxConfig, build_sandboxed_html_document,
-        classify_navigation_url, declares_dark_mode, parse_mailto_url,
+        InlineCidResource, MailtoTarget, SANDBOX_CSP_HEADER, SandboxedMessageDocument,
+        SandboxedWebView, SchemeTaskRegistry, TRANSPARENT_1X1_PNG, WebViewBridgeEvent,
+        WebViewSandboxConfig, build_sandboxed_html_document, classify_navigation_url,
+        declares_dark_mode, parse_mailto_url,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -99,15 +99,84 @@ mod macos_sandbox_tests {
         load(
             webview,
             SandboxedMessageDocument {
-                message_id: MessageId::new_v7(),
-                page: page(raw_html),
-                cid_resources: Arc::default(),
-                remote_images_allowed: false,
-                strips_link_tracking: true,
-                theme: ThemeMode::Dark,
-                is_dark_aware: declares_dark_mode(raw_html),
                 chosen_page,
+                ..in_theme(ThemeMode::Dark, raw_html)
             },
+        );
+    }
+
+    fn in_theme(theme: ThemeMode, raw_html: &str) -> SandboxedMessageDocument {
+        SandboxedMessageDocument {
+            message_id: MessageId::new_v7(),
+            page: page(raw_html),
+            cid_resources: Arc::default(),
+            remote_images_allowed: false,
+            strips_link_tracking: true,
+            theme,
+            is_dark_aware: declares_dark_mode(raw_html),
+            chosen_page: None,
+        }
+    }
+
+    /// Runs `script` in the page. It answers with one line per value.
+    fn ask(webview: &SandboxedWebView, script: &str) -> Vec<String> {
+        let answer = webview
+            .eval_in_bridge_world_string(script, Duration::from_secs(3))
+            .expect("the page answers");
+        answer.lines().map(str::to_string).collect()
+    }
+
+    /// Mail still lays itself out with the attributes of HTML 3. They lose to any rule in a style
+    /// sheet, so the styles that Pigeon adds must stay clear of them.
+    fn verify_the_design_of_the_sender_wins(webview: &mut SandboxedWebView) {
+        load(
+            webview,
+            in_theme(
+                ThemeMode::Light,
+                r##"<html><head><style>.lead{letter-spacing:3px} blockquote{margin-left:7px}</style></head>
+                <body bgcolor="#f3f4f6" text="#112233" link="#aa0000" style="max-width:500px">
+                <table id="card" width="480" align="center" bgcolor="#ffffff" cellpadding="9"><tr>
+                <td id="cell" class="lead" align="right" valign="bottom" width="120" height="90">Hi
+                <a id="link" href="https://a.example">x</a></td>
+                <td><img id="banner" src="https://a.example/a.png" width="200" height="50">
+                <img id="fluid" src="https://a.example/b.png" width="200" height="50"
+                    style="width:100px;height:auto">
+                <img id="tall" src="https://a.example/c.png" width="300"></td>
+                </tr></table><blockquote id="quote">q</blockquote></body></html>"##,
+            ),
+        );
+        let drawn = ask(
+            webview,
+            r#"(function () {
+              const style = (id) => getComputedStyle(document.getElementById(id));
+              const size = (id) => style(id).width + " x " + style(id).height;
+              const page = getComputedStyle(document.documentElement).backgroundColor;
+              return [
+                style("card").backgroundColor, style("card").width,
+                style("cell").textAlign, style("cell").verticalAlign, style("cell").letterSpacing,
+                style("cell").paddingLeft, style("cell").color, style("link").color,
+                style("quote").marginLeft, size("banner"), size("fluid"), size("tall"), page,
+              ].join("\n");
+            })()"#,
+        );
+        assert_eq!(
+            drawn,
+            [
+                "rgb(255, 255, 255)",
+                "480px",
+                "-webkit-right",
+                "bottom",
+                "3px",
+                "9px",
+                "rgb(17, 34, 51)",
+                "rgb(170, 0, 0)",
+                "7px",
+                "200px x 50px",
+                "100px x 25px",
+                "300px x 120px",
+                "rgba(0, 0, 0, 0)",
+            ],
+            "the last one lets the background of the body reach the edges of the page"
         );
     }
 
@@ -356,15 +425,12 @@ mod macos_sandbox_tests {
 
             // 2. HTML wrapper injects strict CSP & rewrites remote img URLs to gpui-img:
             let tracker_url = format!("{}/tracker.png", server.uri());
-            let wrapped = build_sandboxed_html_document(
-                &OriginalHtml::read(&format!(
+            let wrapped = build_sandboxed_html_document(&in_theme(
+                ThemeMode::Dark,
+                &format!(
                     "<p>Hello</p><img src=\"{tracker_url}\" /><img src=\"cid:logo@acme\" /><script>window.__pwned = true;</script>"
-                )),
-                MessageCanvas {
-                    page: ThemeMode::Dark,
-                    is_inverted: false,
-                },
-            );
+                ),
+            ));
             assert!(wrapped.contains(SANDBOX_CSP_HEADER));
             assert!(wrapped.contains("gpui-img://proxy?url="));
             assert!(wrapped.contains("cid:logo@acme"));
@@ -375,13 +441,8 @@ mod macos_sandbox_tests {
             assert!(wrapped.contains("--gpui-link: #8cc4ff;"));
             assert!(wrapped.contains("text-decoration: underline;"));
 
-            let wrapped_light = build_sandboxed_html_document(
-                &OriginalHtml::read("<p>Light</p>"),
-                MessageCanvas {
-                    page: ThemeMode::Light,
-                    is_inverted: false,
-                },
-            );
+            let wrapped_light =
+                build_sandboxed_html_document(&in_theme(ThemeMode::Light, "<p>Light</p>"));
             assert!(wrapped_light.contains("--gpui-border: rgba(0, 0, 0, "));
             assert!(wrapped_light.contains("--gpui-link: #0051d6;"));
 
@@ -480,6 +541,7 @@ mod macos_sandbox_tests {
             );
             assert_eq!(TRANSPARENT_1X1_PNG.len(), 67);
 
+            verify_the_design_of_the_sender_wins(&mut webview);
             verify_dark_mode_contrast(&mut webview);
             verify_a_light_design_on_a_dark_page(&mut webview);
 

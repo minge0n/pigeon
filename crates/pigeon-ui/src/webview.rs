@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use gpui::{
     AnyWindowHandle, App, Entity, FocusHandle, Focusable, Global, IntoElement, NativeView,
@@ -21,6 +21,7 @@ use crate::actions::{
     ToggleStar, ToggleThreadListDensity, UndoLastAction,
 };
 use crate::bridge::TokioRuntime;
+pub use crate::dark_rules::declares_dark_mode;
 use crate::remote_sources::through_image_proxy;
 use crate::theme::{DarkPalette, ThemeMode};
 
@@ -106,17 +107,6 @@ impl SandboxedMessageDocument {
             is_adapted: page.is_dark() && !self.is_dark_aware,
         }
     }
-}
-
-/// Whether a message brings dark colors of its own. Many templates only announce them, in a
-/// `color-scheme`, and would stay dark text on a dark page if that counted.
-pub fn declares_dark_mode(html_or_css: &str) -> bool {
-    static DARK_COLORS: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)prefers-color-scheme\s*:\s*dark|\blight-dark\(").ok()
-    });
-    DARK_COLORS
-        .as_ref()
-        .is_some_and(|pattern| pattern.is_match(html_or_css))
 }
 
 #[derive(Clone)]

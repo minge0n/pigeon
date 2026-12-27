@@ -68,8 +68,8 @@ impl OriginalDocument {
         Self {
             source,
             has_remote_images: has_remote_images(&page),
+            is_dark_aware: declares_dark_mode(&page),
             page: Arc::new(page),
-            is_dark_aware: declares_dark_mode(html),
             cid_resources: Arc::default(),
         }
     }

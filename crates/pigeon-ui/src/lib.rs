@@ -29,6 +29,7 @@ mod composer_draft;
 pub mod composer_format;
 mod composer_view;
 pub mod composer_window;
+mod dark_rules;
 mod developer_settings;
 pub mod env_file;
 mod event_details;

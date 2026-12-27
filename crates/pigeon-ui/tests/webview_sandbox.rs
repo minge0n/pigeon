@@ -96,14 +96,15 @@ mod macos_sandbox_tests {
     }
 
     fn in_theme(theme: ThemeMode, raw_html: &str) -> SandboxedMessageDocument {
+        let page = page(raw_html);
         SandboxedMessageDocument {
             message_id: MessageId::new_v7(),
-            page: page(raw_html),
+            is_dark_aware: declares_dark_mode(&page),
+            page,
             cid_resources: Arc::default(),
             remote_images_allowed: false,
             strips_link_tracking: true,
             theme,
-            is_dark_aware: declares_dark_mode(raw_html),
             chosen_page: None,
         }
     }
@@ -495,6 +496,44 @@ mod macos_sandbox_tests {
                 "{theme:?}: contrast is only {:.1}",
                 contrast(text, background)
             );
+        }
+    }
+
+    /// A sender who only talks about dark mode, or swaps a logo in it, has a light design. Its rules
+    /// for dark appearances must stay off then, or the logo for a dark page appears as well.
+    fn verify_a_light_design_that_mentions_dark_mode_is_adapted(webview: &mut SandboxedWebView) {
+        const LIGHT_CELL: &str = r##"<table><tr><td id="text" bgcolor="#ffffff"
+            style="color:#222222">Hi</td></tr></table>"##;
+        const LOGOS: &str = r#"<p id="for-light" class="light-logo">L</p>
+            <p id="for-dark" class="dark-logo">D</p>"#;
+        for (name, html) in [
+            (
+                "a text about dark mode",
+                format!(
+                    "{LIGHT_CELL}{LOGOS}<style>.dark-logo{{display:none}}</style>\
+                     <pre>@media (prefers-color-scheme: dark) {{ p {{ background: #000; color: #fff }} }}</pre>"
+                ),
+            ),
+            (
+                "a logo for each appearance",
+                format!(
+                    "<style>.dark-logo{{display:none}} @media (prefers-color-scheme: dark){{\
+                     .dark-logo{{display:block}} .light-logo{{display:none}}}}</style>\
+                     {LIGHT_CELL}{LOGOS}"
+                ),
+            ),
+        ] {
+            load(webview, in_theme(ThemeMode::Dark, &html));
+            let drawn = ask(webview, TEXT_AND_BACKGROUND);
+            let (text, background) = drawn[0].split_once('|').expect("two colors");
+            assert_eq!(background, "rgb(23, 23, 28)", "{name}");
+            assert!(contrast(text, background) >= 4.5, "{name}: {text}");
+            let logos = ask(
+                webview,
+                r#"["for-light", "for-dark"]
+                    .map((id) => getComputedStyle(document.getElementById(id)).display).join("\n")"#,
+            );
+            assert_eq!(logos, ["block", "none"], "{name}");
         }
     }
 
@@ -1006,6 +1045,7 @@ mod macos_sandbox_tests {
             verify_drawings_and_shadow_trees(&mut webview);
             verify_the_user_can_see_the_original_colors(&mut webview);
             verify_a_dark_design_of_the_sender_is_left_alone(&mut webview);
+            verify_a_light_design_that_mentions_dark_mode_is_adapted(&mut webview);
 
             // 4. Authorize remote images on the SAME recycled WKWebView and verify proxy fetch succeeds
             webview.load_message(SandboxedMessageDocument {

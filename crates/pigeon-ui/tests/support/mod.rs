@@ -375,8 +375,8 @@ impl Mailbox {
         self.announce_changes();
     }
 
-    /// The writer thread answers a caller before it tells the subscribers what changed. It answers
-    /// a checkpoint only after both, so the app has heard of every earlier change by then.
+    /// The writer thread tells the subscribers what changed before it answers a caller. A checkpoint
+    /// waits for work that is still queued, so the app has heard of every earlier change by then.
     fn announce_changes(&self) {
         self.store.checkpoint_passive().expect("reach the writer");
     }

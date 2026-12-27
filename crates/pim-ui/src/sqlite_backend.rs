@@ -77,7 +77,7 @@ use crate::bridge::{
     MailboxScope, MessageDetail, MicrosoftOAuthOutcome, MicrosoftOAuthRequest,
     MicrosoftOAuthSession, SearchChip, SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail,
     ThreadListQuery, UndoAction, UndoReceipt, default_is_alpha_build, reject_duplicate_account,
-    rejected,
+    rejected, running_app_version,
 };
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
@@ -529,8 +529,23 @@ impl SqliteMailUiBackend {
     }
 
     pub fn register_coordinator(&self, account_id: AccountId, handle: CoordinatorHandle) {
-        if let Ok(mut guard) = self.coordinators.write() {
-            guard.insert(account_id, handle);
+        let previous = self
+            .coordinators
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.insert(account_id, handle));
+        if let Some(old_handle) = previous {
+            let old_join = self
+                .coordinator_joins
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.remove(&account_id));
+            self.tokio_handle.spawn(async move {
+                let _ = old_handle.shutdown().await;
+                if let Some(join) = old_join {
+                    let _ = join.await;
+                }
+            });
         }
         if let Ok(mut guard) = self.sync_states.write() {
             guard.entry(account_id).or_insert(SyncState::Idle);
@@ -717,10 +732,12 @@ impl SqliteMailUiBackend {
                 ) as Box<dyn AccountSyncDriver>)
             }
             Some(SavedMailConnection::GmailApi(token_source)) => {
-                let config = GmailApiConfig::default()
+                let mut config = GmailApiConfig::default()
                     .with_base_url(&self.gmail_api_base_url)
-                    .with_recent_full_body_count(connection.recent_full_body_count)
-                    .with_imap_idle(ImapIdleConfig::gmail(connection.email.clone()));
+                    .with_recent_full_body_count(connection.recent_full_body_count);
+                if self.gmail_api_base_url == DEFAULT_GMAIL_API_BASE_URL {
+                    config = config.with_imap_idle(ImapIdleConfig::gmail(connection.email.clone()));
+                }
                 let driver = GmailApiDriver::new(token_source, config)
                     .map_err(|err| BackendError::Failed(err.detail()))?
                     .with_sleep_wake_receiver(self.subscribe_sleep_wake());
@@ -4528,7 +4545,7 @@ impl MailUiBackend for SqliteMailUiBackend {
 
         DeveloperDiagnostics {
             is_alpha_build: default_is_alpha_build(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: running_app_version(),
             data_dir,
             sqlite_bytes: self.store.sqlite_bytes(),
             blobs_bytes: self.store.blobs().total_bytes(),
@@ -5990,6 +6007,90 @@ mod tests {
 
         rt.block_on(async {
             handle.shutdown().await.expect("shutdown");
+        });
+    }
+
+    #[test]
+    fn save_account_settings_shuts_down_replaced_coordinator() {
+        use pim_core::model::CalendarCapabilities;
+        use pim_store::{CalDavOAuthCredentials, StoreConfig};
+        use wiremock::MockServer;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let store = PimStore::open(
+            StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+            Arc::new(MemoryCredentialVault::new()),
+        )
+        .expect("open store");
+
+        let account_id = AccountId::new_v7();
+        let account = Account {
+            id: account_id,
+            provider: ProviderKind::GoogleApi,
+            primary_email: "replace@gmail.com".to_string(),
+            display_name: "Replace".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::google_api_default(),
+            cal_capabilities: CalendarCapabilities::google_api_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        };
+        store.upsert_account(&account).expect("account");
+        store
+            .vault()
+            .set_caldav_oauth(
+                account_id,
+                &CalDavOAuthCredentials {
+                    client_id: "test-client".to_string(),
+                    client_secret: Some("test-secret".to_string()),
+                    refresh_token: "1//refresh".to_string(),
+                    access_token: Some("ya29.replace".to_string()),
+                    expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                    mail_xoauth2: true,
+                },
+            )
+            .expect("oauth");
+        set_vault_json(
+            store.vault().as_ref(),
+            &endpoints_key(account_id),
+            &gmail_servers(),
+        )
+        .expect("save endpoints");
+
+        let server = rt.block_on(MockServer::start());
+        let backend = SqliteMailUiBackend::new(store.clone(), rt.handle().clone())
+            .with_google_api_endpoints(server.uri(), server.uri());
+
+        let old_handle = backend
+            .spawn_saved_imap_caldav_coordinator(&account, CoordinatorConfig::default())
+            .expect("spawn initial coordinator");
+
+        let mut updated_settings = account.settings.clone();
+        updated_settings.recent_full_body_count = 250;
+        let updated = backend
+            .save_account_settings(account_id, updated_settings)
+            .expect("save updated account settings");
+        assert_eq!(updated.settings.recent_full_body_count, 250);
+
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if old_handle.sync_now().await.is_err() {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "replaced coordinator must shut down promptly"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            backend.stop_all_coordinators().await;
         });
     }
 }

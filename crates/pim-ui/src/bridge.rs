@@ -796,8 +796,40 @@ pub struct DeveloperDiagnostics {
     pub accounts: Vec<AccountTransportDiagnostic>,
 }
 
+pub fn parse_info_plist_short_version(plist_bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(plist_bytes).ok()?;
+    let key_tag = "<key>CFBundleShortVersionString</key>";
+    let key_idx = text.find(key_tag)?;
+    let after_key = text[key_idx + key_tag.len()..].trim_start();
+    let after_open = after_key.strip_prefix("<string>")?;
+    let end_idx = after_open.find("</string>")?;
+    let version = after_open[..end_idx].trim();
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+pub fn running_app_version() -> String {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(contents_dir) = exe.parent().and_then(std::path::Path::parent)
+        && let Ok(bytes) = std::fs::read(contents_dir.join("Info.plist"))
+        && let Some(version) = parse_info_plist_short_version(&bytes)
+    {
+        return version;
+    }
+    if let Some(version) = option_env!("PIGEON_APP_VERSION")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return version.to_string();
+    }
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+pub fn is_alpha_version(version: &str) -> bool {
+    version.to_ascii_lowercase().contains("-alpha")
+}
+
 pub fn default_is_alpha_build() -> bool {
-    env!("CARGO_PKG_VERSION").contains("-alpha") || cfg!(debug_assertions)
+    is_alpha_version(&running_app_version()) || cfg!(debug_assertions)
 }
 
 pub trait MailUiBackend: Send + Sync + 'static {
@@ -1541,7 +1573,7 @@ pub trait MailUiBackend: Send + Sync + 'static {
             .collect();
         DeveloperDiagnostics {
             is_alpha_build: default_is_alpha_build(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: running_app_version(),
             data_dir: None,
             sqlite_bytes: 0,
             blobs_bytes: 0,
@@ -4719,7 +4751,7 @@ impl MailUiBackend for InMemoryDemoBackend {
         let Ok(guard) = self.state.read() else {
             return DeveloperDiagnostics {
                 is_alpha_build: default_is_alpha_build(),
-                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                app_version: running_app_version(),
                 data_dir: None,
                 sqlite_bytes: 0,
                 blobs_bytes: 0,
@@ -4757,7 +4789,7 @@ impl MailUiBackend for InMemoryDemoBackend {
             .collect();
         DeveloperDiagnostics {
             is_alpha_build: default_is_alpha_build(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: running_app_version(),
             data_dir: None,
             sqlite_bytes: 0,
             blobs_bytes: 0,
@@ -5033,4 +5065,38 @@ fn matches_search(rec: &DemoThreadRecord, chips: &[SearchChip], free_lower: &str
             .attachments
             .iter()
             .any(|a| a.filename.to_lowercase().contains(free_lower))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn parse_info_plist_short_version_detects_alpha_and_stable_versions() {
+        let alpha_plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.pigeon.mail</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.2-alpha.2</string>
+</dict>
+</plist>"#;
+        let alpha = parse_info_plist_short_version(alpha_plist).expect("alpha version");
+        assert_eq!(alpha, "0.0.2-alpha.2");
+        assert!(is_alpha_version(&alpha));
+
+        let stable_plist = br#"<plist version="1.0"><dict>
+            <key>CFBundleShortVersionString</key><string>0.0.1</string>
+        </dict></plist>"#;
+        let stable = parse_info_plist_short_version(stable_plist).expect("stable version");
+        assert_eq!(stable, "0.0.1");
+        assert!(!is_alpha_version(&stable));
+
+        assert_eq!(
+            parse_info_plist_short_version(b"<plist><dict></dict></plist>"),
+            None
+        );
+    }
 }

@@ -70,11 +70,11 @@ Remote images (`src`, `srcset`, and CSS `url(...)`) stay blocked until you click
 
 Plain-text messages and the optional Simplified view (`Cmd+Shift+O`) render natively in GPUI from `EmailAst`. Multi-message conversations scroll smoothly from top to bottom and include Expand All and Collapse All controls. Expand All shows every message on one page.
 
-Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black` (`#000000`), and `System`. In `Dark` and `True Black`, messages with native dark CSS use their own styles. Pigeon recolors light-only mail for dark mode and leaves photos and brand colors alone. A button in the toolbar switches any message between dark and light colors in place without shifting layout.
+Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black` (`#000000`), and `System`. In `Dark` and `True Black`, messages with native dark CSS use their own styles. Pigeon recolors light-only mail for dark mode, automatically inverting dark monochrome transparent logos and icons to light ink while leaving photos, colored brand logos, and QR codes untouched. The `Original colors` toggle in the toolbar restores the untouched email in place without shifting layout.
 
 ## Workspace, windows, and calendar
 
-Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail Conversation Viewer, and Calendar Event Viewer so you can reference conversations and events side by side.
+Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail Conversation Viewer, and Calendar Event Viewer so you can reference conversations and events side by side. `New Mail` (`Cmd+N`) and `New Event` (`Cmd+Shift+N`) sit at the top of the sidebar above the `Mail / Calendar` switcher.
 
 - Settings uses a two-pane layout with a left sidebar (`General`, `Accounts`, `Mail`, `Calendar`, `Notifications`, `Signatures`, `Privacy`, `Shortcuts`, plus `Developer` on alpha builds).
 - Command Palette (`Cmd+K`) matches English, Korean, and Hangul Choseong queries (such as `ㅋㄹㄷ`).
@@ -99,7 +99,7 @@ Single-key shortcuts stay active only when no text input, modal, palette, or com
 | `Cmd+1` / `Cmd+2` | Switch to Mail / Calendar |
 | `Cmd+\` | Show or hide the sidebar |
 | `Cmd+Shift+D` | Show or hide My Day |
-| `Cmd+Shift+L` | Switch between Compact and Dense conversation list |
+| `Cmd+Shift+L` | Switch between Comfortable and Compact conversation list |
 | `Cmd+Shift+T` | Switch between light and dark |
 | `Cmd+F` or `/` | Search mail (prefix, Hangul substring, and `from:`, `subject:`, `before:`, `after:`, `in:`, `is:done`, `is:unread`, `has:attachment`, `has:invite` operators) |
 | `Cmd+R` | Sync now |
@@ -117,7 +117,7 @@ Single-key shortcuts stay active only when no text input, modal, palette, or com
 | `Shift+j` / `Shift+k`, `Cmd+Click`, `Shift+Click`, `Cmd+A` | Extend or toggle multi-conversation selection |
 | `Enter` | Focus conversation list or resume selected draft |
 | `e` or `Cmd+Shift+E` | Mark Done (archive) or reopen |
-| `d` or `Cmd+Shift+I` | Cycle Active, Done, Both, and All views |
+| `d` or `Cmd+Shift+I` | Cycle Active, Done, Active & Done, and All Mail views |
 | `h` or `Cmd+Shift+H` | Snooze conversation |
 | `p` / `s` / `m` / `u` | Pin, star, mute, or toggle read/unread |
 | `v` or `Ctrl+Cmd+M` | Move conversation to folder |

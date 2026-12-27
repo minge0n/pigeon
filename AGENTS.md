@@ -24,6 +24,7 @@ Before writing implementation code for any feature, bugfix wave, or architectura
 - **Frontend UI -> Claude** (`claudeAgent`, e.g. `claude-opus-5-6`): all GPUI components, layout, styling, animations, design-system, and interaction work in `crates/noon`, `crates/pigeon-ui`, and windowing/menus/native chrome in `crates/pigeon`.
 - **All non-frontend work -> Gemini** (`antigravity` `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`): `crates/pigeon-core`, `crates/pigeon-store`, `crates/pigeon-connector`, `crates/pigeon-updater`, CLI/bootstrap, `.spec-graph/` planning and merges, CI workflows, `scripts/`, packaging/signing/notarization, GitHub/repo ops, and backend/protocol debugging. Never route ordinary non-frontend implementation or merge tasks to Claude Opus.
 - **Verification / Audit (`verifier`) -> Claude Opus 5.6** (`claudeAgent` `claude-opus-5-6`, `effort: "high"` or `"xhigh"` — do not use `claude-fable-5-2`): mandatory independent read-only verification and audit before any phase, milestone, or release is marked complete or shipped.
+- **Model replacement rule**: Anywhere `claude-fable-5-2` was previously used or specified, `claude-opus-5-6` can replace it and is preferred over `claude-fable-5-2`.
 
 ## 3. Linting & Verification Gates
 

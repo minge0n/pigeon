@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
@@ -21,6 +21,7 @@ use pigeon_updater::{
     MacOsVersion, RELEASES_PAGE_URL, StagedUpdate, UpdateChannel, UpdateCheck, UpdateError,
     Updater, UpdaterConfig, relaunch_installed_app, resolve_current_version,
 };
+use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -894,8 +895,9 @@ pub fn render_settings_update_card(controller: &Entity<UpdaterController>, cx: &
             state
                 .status
                 .update()
-                .filter(|update| !update.notes.is_empty())
-                .map(|update| render_release_notes(controller, update, cx)),
+                .map(|update| (update, plain_release_notes(&update.notes)))
+                .filter(|(_, notes)| !notes.is_empty())
+                .map(|(update, notes)| render_release_notes(controller, update, notes, cx)),
         )
         .when(state.updater.is_ok(), |card| {
             let is_automatic = state.settings.auto_check_updates;
@@ -946,9 +948,79 @@ fn render_channel_row(state: &UpdaterController, cx: &App) -> SettingRow {
         )
 }
 
+/// What GitHub shows of the notes of a release and the app leaves out, in this order.
+const NOTES_MARKUP: [(&str, &str); 8] = [
+    (r"(?s)<!--.*?(?:-->|\z)", ""),
+    // The links to commits behind each change, such as "([`1a2b3c4`](https://…))".
+    (r"[ \t]*\((?:\[[^\]\n]*\]\([^)\s]*\)[, ]*)+\)", ""),
+    (r"(?m)^\d+ commits? (?:since|in) .*$", ""),
+    (r"(?m)^Built from commit .*$", ""),
+    (r"(?m)^\**Full Changelog.*$", ""),
+    (r"\[([^\]\n]*)\]\([^)\s]*\)", "$1"),
+    (r"<?https?://[^\s>]+>?", ""),
+    // The part of the code that a change is about, such as "**imap**:".
+    (
+        r"(?m)^([-*+•]\s+)\*\*[a-z0-9][a-z0-9._/-]*(?:\*\*:|:\*\*)\s*",
+        "$1",
+    ),
+];
+/// Sections about work on Pigeon that changes nothing for the people who use it.
+const INTERNAL_NOTES: [&str; 3] = ["Refactoring", "Documentation", "Tests, Build & CI"];
+
+/// The notes of a release as plain lines. Older releases carry the Markdown of their GitHub page.
+fn plain_release_notes(notes: &str) -> String {
+    static MARKUP: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+        let rules = NOTES_MARKUP.into_iter();
+        rules
+            .filter_map(|(pattern, kept)| Some((Regex::new(pattern).ok()?, kept)))
+            .collect()
+    });
+    let text = MARKUP
+        .iter()
+        .fold(notes.replace("\r\n", "\n"), |text, (markup, kept)| {
+            markup.replace_all(&text, *kept).into_owned()
+        });
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut is_internal = false;
+    for line in text.lines() {
+        let line = line.trim().replace("**", "").replace('`', "");
+        let line = line.replace("&lt;", "<");
+        if let Some(heading) = line.strip_prefix('#') {
+            let heading = heading.trim_start_matches('#').trim();
+            is_internal = INTERNAL_NOTES.contains(&heading);
+            if !is_internal && !lines.is_empty() {
+                lines.push(String::new());
+            }
+            if !is_internal {
+                lines.push(heading.to_string());
+            }
+            continue;
+        }
+        let item = ["- ", "* ", "+ ", "• "]
+            .into_iter()
+            .find_map(|mark| line.strip_prefix(mark));
+        let words = item.unwrap_or(&line).trim();
+        if is_internal || words.is_empty() {
+            continue;
+        }
+        let bullet = if item.is_some() { "• " } else { "" };
+        lines.push(format!("{bullet}{}", capitalized(words)));
+    }
+    lines.join("\n")
+}
+
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    letters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(letters).collect()
+    })
+}
+
 fn render_release_notes(
     controller: &Entity<UpdaterController>,
     update: &AvailableUpdate,
+    notes: String,
     cx: &App,
 ) -> gpui::Div {
     let colors = cx.noon().colors;
@@ -997,7 +1069,7 @@ fn render_release_notes(
                     .overflow_y_scroll()
                     .text_size(px(TypeScale::SM))
                     .text_color(colors.text_2)
-                    .child(update.notes.clone()),
+                    .child(notes),
             )
         })
 }
@@ -1071,4 +1143,53 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
         )
         .fade_in("update-banner", MotionDuration::SETTLE);
     Some(banner.into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_of_an_older_release_lose_their_markdown() {
+        let markdown = "\
+14 commits since `v0.0.1` (`v0.0.1` -> `0.0.2`, [compare](https://github.com/o/r/compare/a...b)).
+
+### Features
+
+- **sidebar**: place New Mail above the switcher ([`632a474`](https://github.com/o/r/commit/632a474a))
+- **Quick Look**: open `.heic` files ([`1`](https://github.com/o/r/1), [`2`](https://github.com/o/r/2))
+
+### Bug Fixes
+
+- **imap/idle:** keep a \\* flag, see [the guide](https://example.com/guide)
+* a change without a scope
+
+### Tests, Build & CI
+
+- **spec**: record evidence ([`79f28bc`](https://github.com/o/r/commit/79f28bc8))
+
+**Full Changelog**: https://github.com/o/r/compare/a...b
+
+<!-- pigeon-release-version: 0.0.2 -->
+<!-- pigeon-release-sha: 0f29b7118730a73635f9e2f6df381f992ff91029 -->
+";
+        assert_eq!(
+            plain_release_notes(markdown),
+            "\
+Features
+• Place New Mail above the switcher
+• Quick Look: open .heic files
+
+Bug Fixes
+• Keep a \\* flag, see the guide
+• A change without a scope"
+        );
+    }
+
+    #[test]
+    fn plain_notes_stay_as_they_are() {
+        let plain = "• Search finds mail in every folder\n• Fix a crash when a draft is sent";
+        assert_eq!(plain_release_notes(plain), plain);
+        assert_eq!(plain_release_notes("<!-- pigeon-release-sha: 1 -->\n"), "");
+    }
 }

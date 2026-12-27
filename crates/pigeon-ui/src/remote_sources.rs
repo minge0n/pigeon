@@ -5,21 +5,31 @@ use pigeon_core::email_ast::OriginalHtml;
 use regex::{Captures, Regex};
 
 const PROXY_URL: &str = "gpui-img://proxy?";
+const CID_SCHEME: &str = "cid:";
 
 fn compiled(pattern: &str) -> Option<Regex> {
     Regex::new(pattern).ok()
 }
 
+/// Who asks for a picture: a load of the page and, where the page shows several messages, one of
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PictureOrigin<'a> {
+    pub(crate) generation: u64,
+    pub(crate) message_key: Option<&'a str>,
+}
+
 /// Points every picture that a message loads from the network at the image proxy, which asks
-/// whether it may. `generation` names the load that asks. The rest of the message stays as its
+/// whether `origin` may. With a message key also the pictures that come with the message name it,
+/// because two messages can call different pictures the same. The rest of the message stays as its
 /// sender wrote it.
-pub(crate) fn through_image_proxy(page: &OriginalHtml, generation: u64) -> OriginalHtml {
+pub(crate) fn through_image_proxy(page: &OriginalHtml, origin: PictureOrigin<'_>) -> OriginalHtml {
     OriginalHtml {
         title: page.title.clone(),
-        css: proxied_css(&page.css, generation).into_owned(),
-        html_attributes: proxied_attributes(&page.html_attributes, generation).into_owned(),
-        body_attributes: proxied_attributes(&page.body_attributes, generation).into_owned(),
-        body: proxied_markup(&page.body, generation).into_owned(),
+        css: proxied_css(&page.css, origin).into_owned(),
+        html_attributes: proxied_attributes(&page.html_attributes, origin).into_owned(),
+        body_attributes: proxied_attributes(&page.body_attributes, origin).into_owned(),
+        body: proxied_markup(&page.body, origin).into_owned(),
         styles_colors: page.styles_colors,
     }
 }
@@ -27,7 +37,10 @@ pub(crate) fn through_image_proxy(page: &OriginalHtml, generation: u64) -> Origi
 /// Whether a message has pictures that only the network can fill in. Unlike the simplified text,
 /// it also has them in style sheets.
 pub(crate) fn has_remote_images(page: &OriginalHtml) -> bool {
-    const NEVER_LOADED: u64 = 0;
+    const NEVER_LOADED: PictureOrigin<'_> = PictureOrigin {
+        generation: 0,
+        message_key: None,
+    };
     let has_proxied =
         |text: Cow<'_, str>| matches!(text, Cow::Owned(_)) && text.contains(PROXY_URL);
     has_proxied(proxied_markup(&page.body, NEVER_LOADED))
@@ -36,19 +49,19 @@ pub(crate) fn has_remote_images(page: &OriginalHtml) -> bool {
         || has_proxied(proxied_attributes(&page.html_attributes, NEVER_LOADED))
 }
 
-fn proxied_markup(html: &str, generation: u64) -> Cow<'_, str> {
+fn proxied_markup<'t>(html: &'t str, origin: PictureOrigin<'_>) -> Cow<'t, str> {
     static TAG: LazyLock<Option<Regex>> =
         LazyLock::new(|| compiled(r#"<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>"#));
     match TAG.as_ref() {
         Some(tag) => replace_all(tag, html, |found| {
-            proxied_attributes(&found[0], generation).into_owned()
+            proxied_attributes(&found[0], origin).into_owned()
         }),
         None => Cow::Borrowed(html),
     }
 }
 
 /// `text` is a tag, or only the attributes of one.
-fn proxied_attributes(text: &str, generation: u64) -> Cow<'_, str> {
+fn proxied_attributes<'t>(text: &'t str, origin: PictureOrigin<'_>) -> Cow<'t, str> {
     static ATTRIBUTE: LazyLock<Option<Regex>> =
         LazyLock::new(|| compiled(r#"([^\s"'<>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#));
     let Some(attribute) = ATTRIBUTE.as_ref() else {
@@ -59,9 +72,9 @@ fn proxied_attributes(text: &str, generation: u64) -> Cow<'_, str> {
         let value = (2..=4).find_map(|group| found.get(group));
         let value = decoded(value.map_or("", |value| value.as_str()));
         let proxied = match name.to_ascii_lowercase().as_str() {
-            "src" | "background" => proxied_url(&value, generation),
-            "srcset" => proxied_candidates(&value, generation),
-            "style" => match proxied_css(&value, generation) {
+            "src" | "background" => proxied_url(&value, origin),
+            "srcset" => proxied_candidates(&value, origin),
+            "style" => match proxied_css(&value, origin) {
                 Cow::Owned(css) => Some(css),
                 Cow::Borrowed(_) => None,
             },
@@ -78,7 +91,7 @@ fn proxied_attributes(text: &str, generation: u64) -> Cow<'_, str> {
 }
 
 /// Rules for fonts and further style sheets stay as they are. The page may not load either.
-fn proxied_css(css: &str, generation: u64) -> Cow<'_, str> {
+fn proxied_css<'t>(css: &'t str, origin: PictureOrigin<'_>) -> Cow<'t, str> {
     static URL: LazyLock<Option<Regex>> = LazyLock::new(|| {
         compiled(
             r#"(?i)@import[^;]*|@font-face\s*\{[^}]*\}|url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s"')]+))\s*\)"#,
@@ -90,13 +103,13 @@ fn proxied_css(css: &str, generation: u64) -> Cow<'_, str> {
     replace_all(url, css, |found| {
         (1..=3)
             .find_map(|group| found.get(group))
-            .and_then(|url| proxied_url(url.as_str(), generation))
+            .and_then(|url| proxied_url(url.as_str(), origin))
             .map_or_else(|| found[0].to_string(), |url| format!("url({url})"))
     })
 }
 
 /// Reads a `srcset` as HTML defines it. A comma inside an address does not end the candidate.
-fn proxied_candidates(srcset: &str, generation: u64) -> Option<String> {
+fn proxied_candidates(srcset: &str, origin: PictureOrigin<'_>) -> Option<String> {
     let is_separator = |letter: char| letter.is_ascii_whitespace() || letter == ',';
     let mut rest = srcset.trim_start_matches(is_separator);
     let mut candidates = Vec::new();
@@ -110,7 +123,7 @@ fn proxied_candidates(srcset: &str, generation: u64) -> Option<String> {
         } else {
             after.split_once(',').unwrap_or((after, ""))
         };
-        let proxied = proxied_url(url, generation);
+        let proxied = proxied_url(url, origin);
         has_remote |= proxied.is_some();
         let url = proxied.unwrap_or_else(|| url.to_string());
         candidates.push(
@@ -123,8 +136,8 @@ fn proxied_candidates(srcset: &str, generation: u64) -> Option<String> {
     has_remote.then(|| candidates.join(", "))
 }
 
-/// `None` for a picture that comes with the message.
-fn proxied_url(raw: &str, generation: u64) -> Option<String> {
+/// `None` for an address that stays as it is.
+fn proxied_url(raw: &str, origin: PictureOrigin<'_>) -> Option<String> {
     let url = raw.trim();
     let starts_with = |prefix: &str| {
         url.get(..prefix.len())
@@ -134,11 +147,20 @@ fn proxied_url(raw: &str, generation: u64) -> Option<String> {
         Cow::Borrowed(url)
     } else if starts_with("//") {
         Cow::Owned(format!("https:{url}"))
+    } else if starts_with(CID_SCHEME) {
+        let content_id = &url[CID_SCHEME.len()..];
+        return origin
+            .message_key
+            .map(|key| format!("{CID_SCHEME}{key}.{content_id}"));
     } else {
         return None;
     };
     let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
-    Some(format!("{PROXY_URL}gen={generation}&url={encoded}"))
+    let generation = origin.generation;
+    let key = origin
+        .message_key
+        .map_or_else(String::new, |key| format!("&key={key}"));
+    Some(format!("{PROXY_URL}gen={generation}{key}&url={encoded}"))
 }
 
 /// The character references that writers of HTML need in addresses and in quoted CSS.
@@ -193,6 +215,10 @@ fn replace_all<'t>(
 mod tests {
     use super::*;
 
+    const LOAD: PictureOrigin<'_> = PictureOrigin {
+        generation: 7,
+        message_key: None,
+    };
     const HERO: &str = "gpui-img://proxy?gen=7&url=https%3A%2F%2Fcdn.example%2Fhero.png";
 
     #[test]
@@ -225,7 +251,7 @@ mod tests {
                 format!(r#"<td style="color:red;background:url({quoted}) top">"#),
             ),
         ] {
-            assert_eq!(proxied_markup(html, 7), expected, "{html}");
+            assert_eq!(proxied_markup(html, LOAD), expected, "{html}");
         }
         let css = "@import url(https://x.example/a.css); @font-face{src:url(https://x.example/a.woff)} \
                    .hero{background:URL( 'https://cdn.example/hero.png' )}";
@@ -233,7 +259,7 @@ mod tests {
             "@import url(https://x.example/a.css); @font-face{{src:url(https://x.example/a.woff)}} \
              .hero{{background:url({HERO})}}"
         );
-        assert_eq!(proxied_css(css, 7), expected);
+        assert_eq!(proxied_css(css, LOAD), expected);
     }
 
     #[test]
@@ -257,16 +283,35 @@ mod tests {
                 format!("{HERO}, {HERO} 2x"),
             ),
         ] {
-            assert_eq!(proxied_candidates(srcset, 7), Some(expected), "{srcset}");
+            assert_eq!(proxied_candidates(srcset, LOAD), Some(expected), "{srcset}");
         }
-        assert_eq!(proxied_candidates("cid:a 1x, data:image/png,x 2x", 7), None);
+        assert_eq!(
+            proxied_candidates("cid:a 1x, data:image/png,x 2x", LOAD),
+            None
+        );
+    }
+
+    #[test]
+    fn in_a_conversation_every_picture_names_its_message() {
+        let page = OriginalHtml::read(
+            r#"<style>.a{background:url(cid:Paper)}</style>
+            <img src="cid:Logo@acme"><img src="https://cdn.example/hero.png">"#,
+        );
+        let origin = PictureOrigin {
+            message_key: Some("k1"),
+            ..LOAD
+        };
+        let OriginalHtml { css, body, .. } = through_image_proxy(&page, origin);
+        assert!(css.contains("url(cid:k1.Paper)"), "{css}");
+        assert!(body.contains(r#"src="cid:k1.Logo@acme""#), "{body}");
+        assert!(body.contains("gen=7&amp;key=k1&amp;url="), "{body}");
     }
 
     #[test]
     fn a_message_without_remote_pictures_is_left_alone() {
         let html = r#"<p title="src=https://x.example">See https://cdn.example/hero.png</p>
             <img src="cid:logo"><a href="https://x.example">x</a><td style='margin:0;color:#333'>"#;
-        assert!(matches!(proxied_markup(html, 7), Cow::Borrowed(_)));
+        assert!(matches!(proxied_markup(html, LOAD), Cow::Borrowed(_)));
         assert!(!has_remote_images(&OriginalHtml::read(html)));
         let fonts = "<style>@import url(https://fonts.example/a.css);</style><p>Hi</p>";
         assert!(!has_remote_images(&OriginalHtml::read(fonts)));

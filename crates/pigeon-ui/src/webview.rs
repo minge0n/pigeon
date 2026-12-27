@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use gpui::{
@@ -21,8 +20,9 @@ use crate::actions::{
     ToggleStar, ToggleThreadListDensity, UndoLastAction,
 };
 use crate::bridge::TokioRuntime;
+use crate::conversation_page::{ConversationMessage, SandboxedConversation};
 pub use crate::dark_rules::declares_dark_mode;
-use crate::remote_sources::through_image_proxy;
+use crate::remote_sources::{PictureOrigin, through_image_proxy};
 use crate::theme::ThemeMode;
 
 pub const BRIDGE_CONTENT_WORLD_NAME: &str = "gpui-mail-bridge";
@@ -86,6 +86,13 @@ pub struct MessageCanvas {
 }
 
 impl MessageCanvas {
+    pub(crate) fn new(page: ThemeMode, is_dark_aware: bool) -> Self {
+        Self {
+            page,
+            is_adapted: page.is_dark() && !is_dark_aware,
+        }
+    }
+
     /// The colors that the message is written for. The script that adapts a light design has to
     /// see it the way its sender did.
     fn design(self) -> ThemeMode {
@@ -101,10 +108,56 @@ impl SandboxedMessageDocument {
     /// Every message follows the theme, unless the user asked for another page. The colors of a
     /// sender who designed a dark version are never touched.
     pub fn canvas(&self) -> MessageCanvas {
-        let page = self.chosen_page.unwrap_or(self.theme);
-        MessageCanvas {
-            page,
-            is_adapted: page.is_dark() && !self.is_dark_aware,
+        MessageCanvas::new(self.chosen_page.unwrap_or(self.theme), self.is_dark_aware)
+    }
+}
+
+/// What the web view draws: one message that fills the page, or a conversation.
+#[derive(Debug, Clone)]
+pub enum SandboxedPage {
+    Message(SandboxedMessageDocument),
+    Conversation(SandboxedConversation),
+}
+
+impl From<SandboxedMessageDocument> for SandboxedPage {
+    fn from(document: SandboxedMessageDocument) -> Self {
+        Self::Message(document)
+    }
+}
+
+impl From<SandboxedConversation> for SandboxedPage {
+    fn from(conversation: SandboxedConversation) -> Self {
+        Self::Conversation(conversation)
+    }
+}
+
+impl SandboxedPage {
+    fn canvas(&self) -> MessageCanvas {
+        match self {
+            Self::Message(document) => document.canvas(),
+            Self::Conversation(conversation) => conversation.canvas(),
+        }
+    }
+
+    fn messages(&self) -> Vec<ConversationMessage> {
+        match self {
+            Self::Message(document) => vec![ConversationMessage {
+                message_id: document.message_id,
+                sender: String::new(),
+                sent_at: String::new(),
+                page: document.page.clone(),
+                cid_resources: document.cid_resources.clone(),
+                remote_images_allowed: document.remote_images_allowed,
+                is_dark_aware: document.is_dark_aware,
+            }],
+            Self::Conversation(conversation) => conversation.messages.clone(),
+        }
+    }
+
+    fn strips_link_tracking(&self) -> bool {
+        match self {
+            Self::Message(document) => document.strips_link_tracking,
+            Self::Conversation(conversation) => conversation.strips_link_tracking,
         }
     }
 }
@@ -216,7 +269,7 @@ impl SchemeTaskRegistry {
 /// What a message looks like where its sender chose nothing. `:where` has no specificity, so every
 /// rule of the message wins. The attributes of old HTML lose even to that. A rule that would set
 /// the same thing as one of them therefore leaves out the elements that have it.
-const FALLBACK_STYLES: &str = r#"
+const DEFAULT_STYLES: &str = r#"
 ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 140ms; }
 html[data-gpui-adapt] *, html[data-gpui-restyling] * { transition: none !important; }
 html[data-gpui-adapt]:not([data-gpui-adapted]) body { visibility: hidden; }
@@ -240,6 +293,7 @@ fn theme_styles(canvas: MessageCanvas) -> String {
     let mut variables = vec![
         ("bg", canvas.page.colors().card_bg),
         ("fg", colors.text_primary),
+        ("note", colors.text_note),
         ("link", colors.link),
         ("border", colors.border),
     ];
@@ -266,9 +320,23 @@ pub fn build_sandboxed_html_document(
     document: &SandboxedMessageDocument,
     generation: u64,
 ) -> String {
-    let canvas = document.canvas();
-    let title = document
-        .page
+    let origin = PictureOrigin {
+        generation,
+        message_key: None,
+    };
+    page_html(
+        document.canvas(),
+        document.remote_images_allowed,
+        &through_image_proxy(&document.page, origin),
+    )
+}
+
+pub(crate) fn page_html(
+    canvas: MessageCanvas,
+    remote_images_allowed: bool,
+    page: &OriginalHtml,
+) -> String {
+    let title = page
         .title
         .as_deref()
         .map_or_else(|| "Message".to_string(), escape_html_text);
@@ -278,7 +346,7 @@ pub fn build_sandboxed_html_document(
     } else {
         ""
     };
-    let images = if document.remote_images_allowed {
+    let images = if remote_images_allowed {
         "allowed"
     } else {
         "blocked"
@@ -289,7 +357,7 @@ pub fn build_sandboxed_html_document(
         body_attributes,
         body,
         ..
-    } = through_image_proxy(&document.page, generation);
+    } = page;
     let css = css.replace("</", "<\\/");
 
     format!(
@@ -300,7 +368,7 @@ pub fn build_sandboxed_html_document(
 <meta http-equiv=\"Content-Security-Policy\" content=\"{SANDBOX_CSP_HEADER}\">\
 <title>{title}</title>\
 <style id=\"gpui-theme\">{theme}</style>\
-<style>{FALLBACK_STYLES}</style>\
+<style id=\"gpui-defaults\">{DEFAULT_STYLES}</style>\
 <style id=\"gpui-canvas\">:where(html) {{ background: var(--gpui-bg); }}</style>\
 <style>{css}</style>\
 </head>\
@@ -436,7 +504,7 @@ fn rgba_to_css(color: Rgba) -> String {
     }
 }
 
-fn escape_html_text(text: &str) -> String {
+pub(crate) fn escape_html_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -486,16 +554,18 @@ mod macos_webkit {
     use pigeon_connector::image_proxy::{CachedImage, RemoteImageProxy};
     use pigeon_core::model::MessageId;
     use url::Url;
+    use uuid::Uuid;
 
     use crate::link_tracking::without_tracking;
 
     use super::{
         BRIDGE_CONTENT_WORLD_NAME, BRIDGE_MESSAGE_HANDLER_NAME, InlineCidResource,
-        SANDBOX_CSP_HEADER, SandboxedMessageDocument, SchemeHandlerStats, SchemeTaskRegistry,
+        SANDBOX_CSP_HEADER, SandboxedPage, SchemeHandlerStats, SchemeTaskRegistry,
         TRANSPARENT_1X1_PNG, ThemeMode, WebViewBridgeEvent, WebViewSandboxConfig,
         build_sandboxed_html_document, classify_navigation_url, parse_css_rgb_color, theme_styles,
     };
 
+    const CONVERSATION_USER_SCRIPT: &str = include_str!("webview_conversation.js");
     const DARK_MODE_USER_SCRIPT: &str = include_str!("webview_dark.js");
 
     const BRIDGE_USER_SCRIPT: &str = r#"(function () {
@@ -503,7 +573,9 @@ mod macos_webkit {
   if (!handler) return;
 
   // Proportions of its own, or none while it is blocked, must not change the room an image gets.
-  for (const image of document.images) {
+  const letters = [...document.querySelectorAll(".gpui-letter")].map((it) => it.shadowRoot);
+  const trees = [document, ...letters.filter(Boolean)];
+  for (const image of trees.flatMap((tree) => [...tree.querySelectorAll("img")])) {
     const width = Number(image.getAttribute("width"));
     const height = Number(image.getAttribute("height"));
     if (width > 0 && height > 0) {
@@ -537,7 +609,7 @@ mod macos_webkit {
 
   document.addEventListener("keydown", function (event) {
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    const target = event.target;
+    const [target] = event.composedPath();
     if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) {
       return;
     }
@@ -549,7 +621,8 @@ mod macos_webkit {
   }, true);
 
   document.addEventListener("click", function (event) {
-    const anchor = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+    const [target] = event.composedPath();
+    const anchor = target && target.closest ? target.closest("a[href]") : null;
     if (!anchor) return;
     const href = anchor.getAttribute("href");
     if (!href) return;
@@ -577,6 +650,53 @@ mod macos_webkit {
         static MAIN_THREAD_SCHEME_TASKS: RefCell<SchemeTaskMap> = RefCell::new(HashMap::new());
     }
 
+    /// The pictures that one message on the page may show. On a page with several messages each has
+    /// a key, which its pictures ask with.
+    struct MessagePictures {
+        key: Option<String>,
+        cid_resources: Arc<HashMap<String, InlineCidResource>>,
+        remote_images_allowed: bool,
+    }
+
+    impl MessagePictures {
+        fn of(page: &SandboxedPage) -> Vec<Self> {
+            match page {
+                SandboxedPage::Message(document) => vec![Self {
+                    key: None,
+                    cid_resources: document.cid_resources.clone(),
+                    remote_images_allowed: document.remote_images_allowed,
+                }],
+                SandboxedPage::Conversation(conversation) => conversation
+                    .messages
+                    .iter()
+                    .map(|message| Self {
+                        key: Some(Uuid::now_v7().simple().to_string()),
+                        cid_resources: message.cid_resources.clone(),
+                        remote_images_allowed: message.remote_images_allowed,
+                    })
+                    .collect(),
+            }
+        }
+
+        fn inline(&self, content_id: &str) -> Option<&InlineCidResource> {
+            let content_id = match &self.key {
+                Some(key) => content_id.strip_prefix(key.as_str())?.strip_prefix('.')?,
+                None => content_id,
+            };
+            self.cid_resources.get(content_id)
+        }
+    }
+
+    fn html_of(page: &SandboxedPage, generation: u64, pictures: &[MessagePictures]) -> String {
+        match page {
+            SandboxedPage::Message(document) => build_sandboxed_html_document(document, generation),
+            SandboxedPage::Conversation(conversation) => {
+                let keys: Vec<String> = pictures.iter().filter_map(|it| it.key.clone()).collect();
+                conversation.html(generation, &keys)
+            }
+        }
+    }
+
     struct ActiveDocumentState {
         message_id: Option<MessageId>,
         generation: u64,
@@ -584,8 +704,7 @@ mod macos_webkit {
         is_ready: bool,
         has_reloaded_after_crash: bool,
         wrapped_html: String,
-        cid_resources: Arc<HashMap<String, InlineCidResource>>,
-        remote_images_allowed: bool,
+        pictures: Vec<MessagePictures>,
         strips_link_tracking: bool,
     }
 
@@ -597,8 +716,7 @@ mod macos_webkit {
                 is_ready: false,
                 has_reloaded_after_crash: false,
                 wrapped_html: "<!doctype html><html><body></body></html>".to_string(),
-                cid_resources: Arc::default(),
-                remote_images_allowed: false,
+                pictures: Vec::new(),
                 strips_link_tracking: true,
             }
         }
@@ -799,7 +917,10 @@ mod macos_webkit {
                         .lock()
                         .ok()
                         .filter(|doc| page_generation == Some(doc.generation))
-                        .and_then(|doc| doc.cid_resources.get(&raw_cid).cloned());
+                        .and_then(|doc| {
+                            let mut pictures = doc.pictures.iter();
+                            pictures.find_map(|it| it.inline(&raw_cid).cloned())
+                        });
 
                     if let Some(resource) = found {
                         if let Ok(mut stats) = shared.stats.lock() {
@@ -832,11 +953,13 @@ mod macos_webkit {
                     if let Ok(mut stats) = shared.stats.lock() {
                         stats.remote_started += 1;
                     }
+                    let key = query_value(&url_string, "key");
                     let allowed = shared
                         .document
                         .lock()
                         .map(|doc| {
-                            doc.remote_images_allowed
+                            let mut pictures = doc.pictures.iter();
+                            pictures.any(|it| it.remote_images_allowed && it.key == key)
                                 && page_generation == Some(doc.generation)
                                 && url_generation == Some(doc.generation)
                         })
@@ -1254,7 +1377,11 @@ mod macos_webkit {
                     mtm,
                 );
                 let user_content = wk_config.userContentController();
-                for source in [DARK_MODE_USER_SCRIPT, BRIDGE_USER_SCRIPT] {
+                for source in [
+                    CONVERSATION_USER_SCRIPT,
+                    DARK_MODE_USER_SCRIPT,
+                    BRIDGE_USER_SCRIPT,
+                ] {
                     let script =
                         WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
                             mtm.alloc::<WKUserScript>(),
@@ -1360,18 +1487,19 @@ mod macos_webkit {
                 .setAppearance(NSAppearance::appearanceNamed(name).as_deref());
         }
 
-        pub fn load_message(&mut self, doc: SandboxedMessageDocument) {
+        pub fn load_message(&mut self, page: impl Into<SandboxedPage>) {
+            let page = page.into();
             let generation = self.shared.registry.advance_generation();
-            self.set_appearance(doc.canvas().design());
+            self.set_appearance(page.canvas().design());
+            let pictures = MessagePictures::of(&page);
             let document = ActiveDocumentState {
-                message_id: Some(doc.message_id),
+                message_id: page.messages().first().map(|message| message.message_id),
                 generation,
                 is_ready: false,
                 has_reloaded_after_crash: false,
-                wrapped_html: build_sandboxed_html_document(&doc, generation),
-                cid_resources: doc.cid_resources,
-                remote_images_allowed: doc.remote_images_allowed,
-                strips_link_tracking: doc.strips_link_tracking,
+                wrapped_html: html_of(&page, generation, &pictures),
+                pictures,
+                strips_link_tracking: page.strips_link_tracking(),
             };
             let url = document.url();
             if let Ok(mut guard) = self.shared.document.lock() {
@@ -1388,9 +1516,9 @@ mod macos_webkit {
             }
         }
 
-        /// Changes only the colors of the message on the page, which stays where the reader left it.
-        /// Returns false while the page is still loading.
-        fn show_theme(&mut self, doc: &SandboxedMessageDocument) -> bool {
+        /// Changes only the colors of the page, which stays where the reader left it. Returns false
+        /// while the page is still loading.
+        fn show_theme(&mut self, page: &SandboxedPage) -> bool {
             let Ok(mut active) = self.shared.document.lock() else {
                 return false;
             };
@@ -1398,10 +1526,10 @@ mod macos_webkit {
                 return false;
             }
             // A page that WebKit loads again after a crash comes back in the new colors.
-            active.wrapped_html = build_sandboxed_html_document(doc, active.generation);
+            active.wrapped_html = html_of(page, active.generation, &active.pictures);
             drop(active);
 
-            let canvas = doc.canvas();
+            let canvas = page.canvas();
             self.set_appearance(canvas.design());
             let styles = serde_json::Value::from(theme_styles(canvas));
             let script = format!("window.gpuiShowTheme({styles}, {});", canvas.is_adapted);
@@ -1418,10 +1546,11 @@ mod macos_webkit {
             true
         }
 
-        /// Shows `doc`, which differs from the message on the page at most in its colors.
-        pub fn restyle_message(&mut self, doc: SandboxedMessageDocument) {
-            if !self.show_theme(&doc) {
-                self.load_message(doc);
+        /// Shows `page`, which differs from what is drawn at most in its colors.
+        pub fn restyle_message(&mut self, page: impl Into<SandboxedPage>) {
+            let page = page.into();
+            if !self.show_theme(&page) {
+                self.load_message(page);
             }
         }
 
@@ -1561,23 +1690,18 @@ mod macos_webkit {
         }
     }
 
-    fn generation_of(scheme_url: &str) -> Option<u64> {
+    fn query_value(scheme_url: &str, name: &str) -> Option<String> {
         let parsed = Url::parse(scheme_url).ok()?;
-        let (_, generation) = parsed.query_pairs().find(|(key, _)| key == "gen")?;
-        generation.parse().ok()
+        let mut pairs = parsed.query_pairs();
+        pairs.find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+    }
+
+    fn generation_of(scheme_url: &str) -> Option<u64> {
+        query_value(scheme_url, "gen")?.parse().ok()
     }
 
     fn extract_proxy_target_url(scheme_url: &str) -> Option<String> {
-        let parsed = Url::parse(scheme_url).ok()?;
-        for (key, value) in parsed.query_pairs() {
-            if key == "url" {
-                let candidate = value.into_owned();
-                if !candidate.is_empty() {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
+        query_value(scheme_url, "url").filter(|url| !url.is_empty())
     }
 
     fn deliver_http_response(
@@ -1665,34 +1789,19 @@ pub use macos_webkit::SandboxedWebView;
 /// What the web view shows. Drawing the window again changes the page only when this changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedDocumentFingerprint {
-    message_id: MessageId,
-    remote_images_allowed: bool,
+    messages: Vec<ConversationMessage>,
+    is_conversation: bool,
     strips_link_tracking: bool,
     canvas: MessageCanvas,
-    content: u64,
 }
 
 impl LoadedDocumentFingerprint {
-    fn from_doc(doc: &SandboxedMessageDocument) -> Self {
-        let OriginalHtml {
-            title,
-            css,
-            html_attributes,
-            body_attributes,
-            body,
-            styles_colors: _,
-        } = &*doc.page;
-        let mut inline_images: Vec<&String> = doc.cid_resources.keys().collect();
-        inline_images.sort_unstable();
-        let mut content = DefaultHasher::new();
-        (title, css, html_attributes, body_attributes, body).hash(&mut content);
-        inline_images.hash(&mut content);
+    fn of(page: &SandboxedPage) -> Self {
         Self {
-            message_id: doc.message_id,
-            remote_images_allowed: doc.remote_images_allowed,
-            strips_link_tracking: doc.strips_link_tracking,
-            canvas: doc.canvas(),
-            content: content.finish(),
+            messages: page.messages(),
+            is_conversation: matches!(page, SandboxedPage::Conversation(_)),
+            strips_link_tracking: page.strips_link_tracking(),
+            canvas: page.canvas(),
         }
     }
 
@@ -1779,8 +1888,9 @@ impl WebViewSlot {
         &self.native_view
     }
 
-    pub fn sync_document(&mut self, doc: SandboxedMessageDocument, cx: &mut App) {
-        let fingerprint = LoadedDocumentFingerprint::from_doc(&doc);
+    pub fn sync_document(&mut self, page: impl Into<SandboxedPage>, cx: &mut App) {
+        let page = page.into();
+        let fingerprint = LoadedDocumentFingerprint::of(&page);
         if self.loaded.as_ref() == Some(&fingerprint) {
             return;
         }
@@ -1788,14 +1898,14 @@ impl WebViewSlot {
             .loaded
             .as_ref()
             .is_some_and(|loaded| loaded.differs_only_in_colors(&fingerprint));
-        let page_color = doc.canvas().page.colors().card_bg;
+        let page_color = page.canvas().page.colors().card_bg;
         self.native_view.set_background(page_color, cx);
         #[cfg(target_os = "macos")]
         if let Some(sandbox) = &mut self.sandbox {
             if is_same_message {
-                sandbox.restyle_message(doc);
+                sandbox.restyle_message(page);
             } else {
-                sandbox.load_message(doc);
+                sandbox.load_message(page);
             }
         }
         self.loaded = Some(fingerprint);
@@ -1820,12 +1930,25 @@ impl WebViewSlot {
         self.loaded.is_none()
     }
 
+    /// The messages on the page, in the order they are drawn.
+    pub fn loaded_messages(&self) -> &[ConversationMessage] {
+        self.loaded
+            .as_ref()
+            .map_or(&[], |loaded| loaded.messages.as_slice())
+    }
+
+    /// The message that fills the page. `None` for a conversation.
     pub fn loaded_message_id(&self) -> Option<MessageId> {
-        self.loaded.as_ref().map(|fp| fp.message_id)
+        match self.loaded_messages() {
+            [message] => Some(message.message_id),
+            _ => None,
+        }
     }
 
     pub fn loaded_remote_images_allowed(&self) -> Option<bool> {
-        self.loaded.as_ref().map(|fp| fp.remote_images_allowed)
+        let messages = self.loaded_messages();
+        let is_allowed = messages.iter().all(|it| it.remote_images_allowed);
+        (!messages.is_empty()).then_some(is_allowed)
     }
 
     /// How often a page was loaded from scratch. New colors for the same message do not count.
@@ -1984,18 +2107,18 @@ impl WindowWebViewRegistry {
 
 #[derive(IntoElement)]
 pub struct WebViewSlotElement {
-    document: SandboxedMessageDocument,
+    page: SandboxedPage,
 }
 
 impl WebViewSlotElement {
-    pub fn new(document: SandboxedMessageDocument) -> Self {
-        Self { document }
+    pub fn new(page: impl Into<SandboxedPage>) -> Self {
+        Self { page: page.into() }
     }
 }
 
 impl RenderOnce for WebViewSlotElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let bg = self.document.canvas().page.colors().card_bg;
+        let bg = self.page.canvas().page.colors().card_bg;
         let Some(slot_entity) = WindowWebViewRegistry::get_or_create_for_window(window, cx) else {
             return div()
                 .id("sandboxed-webview-unavailable")
@@ -2006,9 +2129,8 @@ impl RenderOnce for WebViewSlotElement {
                 .child("Sandboxed WebView is unavailable on this platform.");
         };
 
-        let doc = self.document;
         let native_view = slot_entity.update(cx, |slot, cx| {
-            slot.sync_document(doc, cx);
+            slot.sync_document(self.page, cx);
             slot.native_view().clone()
         });
 

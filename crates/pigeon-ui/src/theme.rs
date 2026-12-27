@@ -58,6 +58,7 @@ impl ThemeMode {
         ThemeColors {
             card_bg: noon.bg.into(),
             text_primary: noon.text_1.into(),
+            text_note: noon.text_3.into(),
             link: noon.info.text.into(),
             border: noon.border.into(),
         }
@@ -122,6 +123,7 @@ pub struct DarkPalette {
 pub struct ThemeColors {
     pub card_bg: Rgba,
     pub text_primary: Rgba,
+    pub text_note: Rgba,
     pub link: Rgba,
     pub border: Rgba,
 }

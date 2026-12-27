@@ -12,7 +12,6 @@
   const PICTURES = new Set(["IMG", "PICTURE", "SOURCE", "VIDEO", "CANVAS"]);
 
   let surfaces, text, muted, hairline, link, darkLink;
-  const blocksImages = root.dataset.gpuiImages === "blocked";
 
   function readPalette() {
     const variables = getComputedStyle(root);
@@ -150,7 +149,8 @@
   // Old mail draws its rules as cells that are one pixel high.
   const isRule = (node) => node.isThin && luminance(node.background.rgb) > 0.45;
 
-  const hasPicture = (css) => css !== "none" && !(blocksImages && !/gradient\(|data:|cid:/.test(css));
+  const hasPicture = (css, isBlocked) =>
+    css !== "none" && !(isBlocked && !/gradient\(|data:|cid:/.test(css));
 
   // Everything is read before anything is painted. A color that a parent passes on would
   // otherwise already be the new one, and each change would lay the page out again.
@@ -158,10 +158,14 @@
     const style = getComputedStyle(element);
     const isDrawing = element.namespaceURI !== root.namespaceURI;
     const background = parsed(style.backgroundColor);
-    const picture = hasPicture(style.backgroundImage);
+    // In a conversation every message has an html element, which says whether its images may load.
+    const blocksImages =
+      element.tagName === "HTML" ? element.dataset.gpuiImages === "blocked" : parent.blocksImages;
+    const picture = hasPicture(style.backgroundImage, blocksImages);
     const node = {
       element,
       parent,
+      blocksImages,
       picture,
       background: background && background.alpha > 0 ? background : null,
       color: parsed(style.color),

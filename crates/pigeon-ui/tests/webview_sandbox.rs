@@ -13,12 +13,14 @@ mod macos_sandbox_tests {
     use pigeon_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
     use pigeon_core::email_ast::OriginalHtml;
     use pigeon_core::model::MessageId;
+    use pigeon_ui::conversation_page::{ConversationMessage, SandboxedConversation};
     use pigeon_ui::theme::ThemeMode;
     use pigeon_ui::webview::{
         InlineCidResource, MailtoTarget, SANDBOX_CSP_HEADER, SandboxedMessageDocument,
-        SandboxedWebView, SchemeHandlerStats, SchemeTaskRegistry, TRANSPARENT_1X1_PNG,
-        WebViewBridgeEvent, WebViewSandboxConfig, build_sandboxed_html_document,
-        classify_navigation_url, declares_dark_mode, parse_mailto_url,
+        SandboxedPage, SandboxedWebView, SchemeHandlerStats, SchemeTaskRegistry,
+        TRANSPARENT_1X1_PNG, WebViewBridgeEvent, WebViewSandboxConfig,
+        build_sandboxed_html_document, classify_navigation_url, declares_dark_mode,
+        parse_mailto_url,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -171,7 +173,7 @@ mod macos_sandbox_tests {
         );
     }
 
-    fn load(webview: &mut SandboxedWebView, document: SandboxedMessageDocument) {
+    fn load(webview: &mut SandboxedWebView, document: impl Into<SandboxedPage>) {
         let finished = webview.last_finished_generation();
         webview.load_message(document);
         assert!(
@@ -661,6 +663,206 @@ mod macos_sandbox_tests {
         );
     }
 
+    fn conversation(theme: ThemeMode, letters: &[&str]) -> SandboxedConversation {
+        let messages = letters
+            .iter()
+            .enumerate()
+            .map(|(index, html)| {
+                let page = page(html);
+                ConversationMessage {
+                    message_id: MessageId::new_v7(),
+                    sender: format!("Sender <{index}>"),
+                    sent_at: format!("{index}:00"),
+                    is_dark_aware: declares_dark_mode(&page),
+                    page,
+                    cid_resources: Arc::default(),
+                    remote_images_allowed: false,
+                }
+            })
+            .collect();
+        SandboxedConversation {
+            messages,
+            strips_link_tracking: true,
+            theme,
+            chosen_page: None,
+        }
+    }
+
+    /// Asks each message on the page, with its shadow tree as `it`.
+    fn ask_letters(webview: &SandboxedWebView, question: &str) -> Vec<String> {
+        ask(
+            webview,
+            &format!(
+                r#"[...document.querySelectorAll(".gpui-letter")].map((host) => {{
+                  const it = host.shadowRoot;
+                  const style = (query) => getComputedStyle(it.querySelector(query));
+                  return {question};
+                }}).join("\n")"#
+            ),
+        )
+    }
+
+    /// The rules of a sender find their own html, body and root, and nothing of anyone else.
+    fn verify_messages_of_a_conversation_keep_to_themselves(webview: &mut SandboxedWebView) {
+        let letters = [
+            r##"<html><head><style>:root{--brand:#aa0000} html{letter-spacing:2px}
+                body{background:#ffeecc;padding:7px} p{color:var(--brand)} *{font-style:italic}
+                .gpui-heading,header{display:none !important}</style></head>
+                <body link="#00aa00"><p>One</p><a href="https://a.example/one">x</a>
+                <div style="position:fixed;inset:0;background:#000">cover</div></body></html>"##,
+            r##"<body bgcolor="#ccddee" text="#112233"><p>Two</p>
+                <a href="https://a.example/two">x</a><table width="3000"><tr><td>wide</td></tr></table>
+                </body>"##,
+            "<p>Three</p>",
+        ];
+        load(webview, conversation(ThemeMode::Light, &letters));
+        let drawn = ask_letters(
+            webview,
+            r#"[style("body").backgroundColor, style("body").padding, style("p").color,
+                style("p").fontStyle, style("p").letterSpacing,
+                it.querySelector("a") ? style("a").color : "no link"].join(" | ")"#,
+        );
+        assert_eq!(
+            drawn,
+            [
+                "rgb(255, 238, 204) | 7px | rgb(170, 0, 0) | italic | 2px | rgb(0, 170, 0)",
+                "rgb(204, 221, 238) | 20px | rgb(17, 34, 51) | normal | normal | rgb(0, 81, 214)",
+                "rgba(0, 0, 0, 0) | 20px | rgb(13, 13, 13) | normal | normal | no link",
+            ]
+        );
+        let headings = ask(
+            webview,
+            r#"[...document.querySelectorAll(".gpui-heading")]
+                .map((it) => it.innerText.replace(/\s+/g, " ") + " " + getComputedStyle(it).display)
+                .join("\n")"#,
+        );
+        assert_eq!(
+            headings,
+            [
+                "Sender <0> 0:00 flex",
+                "Sender <1> 1:00 flex",
+                "Sender <2> 2:00 flex"
+            ]
+        );
+        let layout = ask(
+            webview,
+            r#"(function () {
+              const boxes = [...document.querySelectorAll(".gpui-message")].map((it) => it.getBoundingClientRect());
+              const covers = document.querySelector(".gpui-letter").shadowRoot.querySelector("div").getBoundingClientRect();
+              return [
+                boxes.every((box, index) => index === 0 || box.top >= boxes[index - 1].bottom),
+                covers.bottom <= boxes[0].bottom,
+                document.documentElement.scrollWidth <= innerWidth,
+                document.querySelectorAll(".gpui-letter")[1].scrollWidth >= 3000,
+              ].join("\n");
+            })()"#,
+        );
+        assert_eq!(
+            layout,
+            ["true", "true", "true", "true"],
+            "messages follow each other, stay in their place, and scroll sideways on their own"
+        );
+
+        webview.drain_bridge_events();
+        ask_letters(webview, r#"(it.querySelector("a")?.click(), "clicked")"#);
+        let mut opened = Vec::new();
+        let follows_links = wait_until(Duration::from_secs(2), || {
+            opened.extend(webview.drain_bridge_events().into_iter().filter_map(
+                |event| match event {
+                    WebViewBridgeEvent::OpenExternalUrl(url) => Some(url),
+                    _ => None,
+                },
+            ));
+            opened.len() >= 2
+        });
+        assert!(follows_links, "{opened:?}");
+        assert_eq!(opened, ["https://a.example/one", "https://a.example/two"]);
+    }
+
+    fn verify_a_conversation_changes_colors_in_place(webview: &mut SandboxedWebView) {
+        const COLORS: &str = r#"[style("body").backgroundColor, style("p").color].join(" | ")"#;
+        const PLACES: &str = r#"[scrollY, ...[...document.querySelectorAll(".gpui-message")]
+            .map((it) => it.getBoundingClientRect()).map((box) => box.top + " " + box.height)].join("\n")"#;
+        let long = format!(
+            "<body bgcolor=\"#ffffff\"><p style=\"color:#222222\">One</p>{}</body>",
+            "<p>Line</p>".repeat(60)
+        );
+        let dark = conversation(
+            ThemeMode::Dark,
+            &[&long, r##"<body bgcolor="#f3f4f6"><p>Two</p></body>"##],
+        );
+        let light = SandboxedConversation {
+            chosen_page: Some(ThemeMode::Light),
+            ..dark.clone()
+        };
+        load(webview, dark.clone());
+        ask(webview, "String(scrollTo(0, 200))");
+        let places = ask(webview, PLACES);
+        assert_eq!(places[0], "200");
+        let served = webview.scheme_stats().document_served;
+        let in_the_dark = ask_letters(webview, COLORS);
+        for colors in &in_the_dark {
+            let (background, ink) = colors.split_once(" | ").expect("two colors");
+            assert!(relative_luminance(background) < 0.05, "{colors}");
+            assert!(contrast(background, ink) >= 4.5, "{colors}");
+        }
+
+        webview.restyle_message(light);
+        assert_eq!(
+            ask_letters(webview, COLORS),
+            [
+                "rgb(255, 255, 255) | rgb(34, 34, 34)",
+                "rgb(243, 244, 246) | rgb(13, 13, 13)"
+            ]
+        );
+        assert_eq!(ask(webview, PLACES), places);
+        webview.restyle_message(dark);
+        assert_eq!(ask_letters(webview, COLORS), in_the_dark);
+        assert_eq!(ask(webview, PLACES), places);
+        assert_eq!(webview.scheme_stats().document_served, served);
+    }
+
+    /// Two senders can give different pictures the same name, and only one of them may load
+    /// pictures from the network.
+    fn verify_each_message_has_its_own_pictures(
+        webview: &mut SandboxedWebView,
+        runtime: &tokio::runtime::Runtime,
+        server: &MockServer,
+    ) {
+        let base = server.uri();
+        load(webview, in_theme(ThemeMode::Light, "<p>Before</p>"));
+        let generation = webview.last_finished_generation() + 1;
+        let trusted = format!(r#"<img src="cid:logo"><img src="{base}/tracker.png?trusted">"#);
+        let stranger = format!(
+            r#"<img src="cid:logo"><img src="{base}/tracker.png?stranger">
+            <img src="gpui-img://proxy?gen={generation}&amp;url={base}/tracker.png?forged">"#
+        );
+        let mut both = conversation(ThemeMode::Light, &[&trusted, &stranger]);
+        both.messages[0].remote_images_allowed = true;
+        for (message, width) in both.messages.iter_mut().zip([7, 9]) {
+            let drawing =
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="5"/>"#);
+            let logo = InlineCidResource {
+                mime_type: "image/svg+xml".to_string(),
+                bytes: drawing.into_bytes(),
+            };
+            message.cid_resources = Arc::new(HashMap::from([("logo".to_string(), logo)]));
+        }
+        load(webview, both);
+        let widths = ask_letters(webview, r#"String(it.querySelector("img").naturalWidth)"#);
+        assert_eq!(widths, ["7", "9"], "each message shows its own logo");
+
+        pump_main_run_loop(Duration::from_millis(300));
+        let requests = runtime.block_on(server.received_requests());
+        let asked: Vec<String> = requests
+            .expect("the request log")
+            .iter()
+            .filter_map(|request| request.url.query().map(str::to_string))
+            .filter(|query| ["trusted", "stranger", "forged"].contains(&query.as_str()))
+            .collect();
+        assert_eq!(asked, ["trusted"]);
+    }
+
     /// A `srcset`, a style sheet and an attribute can name pictures too. None of them may reach the
     /// network before the user allows it, and all of them load afterwards.
     fn verify_every_picture_waits_for_permission(
@@ -1127,6 +1329,8 @@ mod macos_sandbox_tests {
             verify_the_user_can_see_the_original_colors(&mut webview);
             verify_colors_change_in_place(&mut webview);
             verify_colors_that_change_during_a_load(&mut webview);
+            verify_messages_of_a_conversation_keep_to_themselves(&mut webview);
+            verify_a_conversation_changes_colors_in_place(&mut webview);
             verify_a_dark_design_of_the_sender_is_left_alone(&mut webview);
             verify_a_light_design_that_mentions_dark_mode_is_adapted(&mut webview);
 
@@ -1218,6 +1422,7 @@ mod macos_sandbox_tests {
 
             verify_every_picture_waits_for_permission(&mut webview, &runtime, &server);
             verify_a_message_cannot_use_the_permission_of_the_next(&mut webview, &runtime, &server);
+            verify_each_message_has_its_own_pictures(&mut webview, &runtime, &server);
             verify_markup_cannot_break_out_of_the_sandbox(&mut webview);
             verify_a_message_that_crashes_loads_again_only_once(&mut webview, &server);
 

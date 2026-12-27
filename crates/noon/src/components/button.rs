@@ -332,6 +332,7 @@ pub struct IconButton {
     icon_size_px: f32,
     active: bool,
     disabled: bool,
+    tab_stop: bool,
     tooltip: Option<SharedString>,
     shortcut: Option<SharedString>,
     on_click: Option<ClickHandler>,
@@ -346,6 +347,7 @@ impl IconButton {
             icon_size_px: 16.0,
             active: false,
             disabled: false,
+            tab_stop: false,
             tooltip: None,
             shortcut: None,
             on_click: None,
@@ -372,6 +374,12 @@ impl IconButton {
         self
     }
 
+    /// Lets Tab reach the button, and Space or Enter press it.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
     pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
         self.tooltip = Some(text.into());
         self
@@ -393,7 +401,9 @@ impl IconButton {
 
 impl RenderOnce for IconButton {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = cx.noon().colors;
+        let tokens = cx.noon();
+        let colors = tokens.colors;
+        let focus_ring = tokens.shadows.focus_ring;
         let Self {
             id,
             icon,
@@ -416,6 +426,11 @@ impl RenderOnce for IconButton {
             el = el.opacity(0.5).cursor(CursorStyle::OperationNotAllowed);
         } else {
             el = el.cursor_pointer();
+            if self.tab_stop {
+                el = el
+                    .tab_index(0)
+                    .focus_visible(move |style| style.shadow(focus_ring));
+            }
             if let Some(handler) = self.on_click {
                 el = el.on_click(move |event, window, cx| handler(event, window, cx));
             }

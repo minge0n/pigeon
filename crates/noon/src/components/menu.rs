@@ -201,8 +201,10 @@ impl RenderOnce for MenuItem {
         } else {
             (ControlHeight::MD, 6.0, TypeScale::BASE)
         };
+        let selector = format!("menu-item-{}", self.label);
         let mut el = div()
             .id(self.id)
+            .debug_selector(move || selector)
             .flex()
             .flex_shrink_0()
             .items_center()

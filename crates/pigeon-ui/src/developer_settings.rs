@@ -22,6 +22,16 @@ const RESET_WARNING: &str = "This removes all accounts from this Mac, clears Key
                              deletes local mail, calendar caches, and settings. Nothing on your \
                              Gmail, Microsoft, or IMAP servers will be deleted.";
 
+const CLEAR_CACHE_WARNING: &str = "Deletes downloaded mail, unsent messages, and snoozes from \
+                                   this Mac, then syncs again.";
+
+/// What the Developer tab asks before it deletes something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeveloperQuestion {
+    ClearCache,
+    Reset,
+}
+
 /// The maintenance job that is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Job {
@@ -43,7 +53,7 @@ pub(crate) struct DeveloperPanel {
     reading: Option<Task<()>>,
     running: Option<Job>,
     outcome: Option<JobOutcome>,
-    is_confirming_reset: bool,
+    question: Option<DeveloperQuestion>,
     question_focus: FocusHandle,
 }
 
@@ -54,7 +64,7 @@ impl DeveloperPanel {
             reading: None,
             running: None,
             outcome: None,
-            is_confirming_reset: false,
+            question: None,
             question_focus: cx.focus_handle(),
         }
     }
@@ -100,7 +110,7 @@ impl SettingsWindow {
     }
 
     pub fn is_confirming_reset(&self) -> bool {
-        self.developer.is_confirming_reset
+        self.developer.question == Some(DeveloperQuestion::Reset)
     }
 
     /// Reads the numbers away from the main thread, because they walk the files of the mailbox.
@@ -183,6 +193,7 @@ impl SettingsWindow {
     }
 
     fn clear_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_developer_question(window, cx);
         if !self.start_job(Job::ClearCache, cx) {
             return;
         }
@@ -190,8 +201,11 @@ impl SettingsWindow {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = match clear.await {
                 Ok(Ok(())) => Ok("Cleared the local cache. Pigeon is syncing again.".to_string()),
-                Ok(Err(err)) => Err(format!("Couldn't clear the cache: {err}")),
-                Err(err) => Err(format!("Couldn't clear the cache: {err}")),
+                Ok(Err(err)) => Err(err.message().to_string()),
+                Err(err) => {
+                    tracing::warn!(error = %err, "clearing the local cache did not finish");
+                    Err("Couldn't clear the cache. Try again.".to_string())
+                }
             };
             this.update_in(cx, |this, window, cx| {
                 update_readers(|reader, cx| reader.reload_snapshot(cx), cx);
@@ -202,17 +216,26 @@ impl SettingsWindow {
         .detach();
     }
 
-    fn ask_to_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_developer(
+        &mut self,
+        question: DeveloperQuestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.developer.running.is_none() {
-            self.developer.is_confirming_reset = true;
+            self.developer.question = Some(question);
             self.developer.question_focus.focus(window, cx);
             cx.notify();
         }
     }
 
     /// Returns whether the question was open.
-    pub(crate) fn cancel_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let was_asking = std::mem::take(&mut self.developer.is_confirming_reset);
+    pub(crate) fn cancel_developer_question(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let was_asking = self.developer.question.take().is_some();
         if was_asking {
             self.root_focus.focus(window, cx);
             cx.notify();
@@ -223,7 +246,7 @@ impl SettingsWindow {
     /// Erases everything on this Mac. The main window can close Settings before the end, because
     /// it notices that the accounts are gone, so the rest does not depend on this window.
     fn reset_app_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_reset(window, cx);
+        self.cancel_developer_question(window, cx);
         if !self.start_job(Job::Reset, cx) {
             return;
         }
@@ -453,9 +476,9 @@ impl SettingsWindow {
         );
         let clear = self.job_button(
             "developer-clear-cache",
-            "Clear",
+            "Clear…",
             Job::ClearCache,
-            Self::clear_cache,
+            |this, window, cx| this.ask_developer(DeveloperQuestion::ClearCache, window, cx),
             cx,
         );
         let rows = vec![
@@ -498,7 +521,7 @@ impl SettingsWindow {
                     .loading(is_resetting)
                     .tab_stop(true)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.ask_to_reset(window, cx)
+                        this.ask_developer(DeveloperQuestion::Reset, window, cx)
                     })),
             );
         div()
@@ -566,33 +589,46 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    pub(crate) fn render_reset_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.developer.is_confirming_reset {
-            return None;
-        }
-        let question = div()
-            .debug_selector(|| "reset-question".to_string())
+    pub(crate) fn render_developer_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let question = self.developer.question?;
+        let (title, consequence, action) = match question {
+            DeveloperQuestion::ClearCache => (
+                "Clear Local Cache?",
+                CLEAR_CACHE_WARNING,
+                "Clear Local Cache",
+            ),
+            DeveloperQuestion::Reset => ("Reset App Data?", RESET_WARNING, "Reset App Data"),
+        };
+        let selector = match question {
+            DeveloperQuestion::ClearCache => "clear-cache-question",
+            DeveloperQuestion::Reset => "reset-question",
+        };
+        let modal = div()
+            .debug_selector(move || selector.to_string())
             .key_context(CTX_POPOVER)
             .track_focus(&self.developer.question_focus)
             .w_full()
             .flex()
             .justify_center()
             .child(
-                ConfirmModal::new("Reset App Data?", RESET_WARNING, "Reset App Data")
+                ConfirmModal::new(title, consequence, action)
                     .destructive(true)
-                    .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.reset_app_data(window, cx)
-                    }))
+                    .on_confirm(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| match question {
+                            DeveloperQuestion::ClearCache => this.clear_cache(window, cx),
+                            DeveloperQuestion::Reset => this.reset_app_data(window, cx),
+                        },
+                    ))
                     .on_cancel(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.cancel_reset(window, cx);
+                        this.cancel_developer_question(window, cx);
                     })),
             );
         Some(
-            ModalOverlay::new("reset-question-overlay")
+            ModalOverlay::new("developer-question-overlay")
                 .on_dismiss(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.cancel_reset(window, cx);
+                    this.cancel_developer_question(window, cx);
                 }))
-                .child(question)
+                .child(modal)
                 .into_deferred()
                 .into_any_element(),
         )

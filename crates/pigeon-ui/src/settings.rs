@@ -632,7 +632,7 @@ impl Render for SettingsWindow {
             SettingsTab::Shortcuts => self.render_shortcuts(cx),
             SettingsTab::Developer => self.render_developer(cx),
         };
-        let reset_question = self.render_reset_question(cx);
+        let developer_question = self.render_developer_question(cx);
 
         div()
             .id("settings-root")
@@ -645,7 +645,7 @@ impl Render for SettingsWindow {
             .text_color(colors.text_1)
             .text_size(px(TypeScale::SM))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if !this.cancel_reset(window, cx) {
+                if !this.cancel_developer_question(window, cx) {
                     window.remove_window();
                 }
             }))
@@ -699,6 +699,6 @@ impl Render for SettingsWindow {
                     }),
             )
             .children(self.render_account_menu_scrim(cx))
-            .children(reset_question)
+            .children(developer_question)
     }
 }

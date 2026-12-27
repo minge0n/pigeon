@@ -15,7 +15,7 @@ use pigeon_ui::{
     SettingsTab, SettingsWindow, ThreadViewerWindow, WorkspaceMode,
 };
 use pigeon_updater::UpdateChannel;
-use windows::{click, only_window, open_demo, open_settings, prefer, shows, windows_of};
+use windows::{click, front, only_window, open_demo, open_settings, prefer, shows, windows_of};
 
 fn diagnostics(backend: &InMemoryDemoBackend, is_alpha_build: bool) -> DeveloperDiagnostics {
     let modes = [
@@ -140,7 +140,7 @@ fn it_reports_the_transport_of_each_account_and_rebuilds_the_reader(cx: &mut Tes
 }
 
 #[gpui::test]
-fn clearing_the_cache_keeps_accounts_and_settings(cx: &mut TestAppContext) {
+fn clearing_the_cache_asks_first_and_keeps_accounts_and_settings(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let backend = backend(true);
     let (workspace, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
@@ -148,12 +148,44 @@ fn clearing_the_cache_keeps_accounts_and_settings(cx: &mut TestAppContext) {
     let accounts = backend.accounts().len();
     let shared: Arc<dyn MailUiBackend> = Arc::new(backend.clone());
     let (_, mut window) = open_settings(shared, SettingsTab::Developer, cx);
-    click(&mut window, "developer-clear-cache");
-    eventually(cx, "an empty mailbox", |cx| {
+    let is_empty = |cx: &mut TestAppContext| {
         workspace.read_with(cx, |workspace, _| workspace.threads().is_empty())
-    });
+    };
+    click(&mut window, "developer-clear-cache");
+    assert!(shows(&mut window, "clear-cache-question"));
+    window.simulate_keystrokes("escape");
+    assert!(!shows(&mut window, "clear-cache-question"));
+    assert!(!is_empty(cx), "Escape clears nothing");
+
+    click(&mut window, "developer-clear-cache");
+    click(&mut window, "confirm-ok");
+    eventually(cx, "an empty mailbox", is_empty);
     assert_eq!(backend.accounts().len(), accounts);
     assert_eq!(windows::preferences(cx).undo_send_delay_secs, 30);
+}
+
+#[gpui::test]
+fn a_refused_clear_says_only_what_to_do(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let backend = backend(true);
+    let (_, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
+    cx.simulate_keystrokes("c");
+    let mut message = front(cx);
+    message.simulate_input("minji@example.com");
+    message.simulate_keystrokes("tab");
+    message.simulate_input("Lunch?");
+    message.simulate_keystrokes("cmd-enter");
+    assert!(backend.has_pending_hold_sends());
+
+    let (settings, mut window) = open_settings(Arc::new(backend), SettingsTab::Developer, cx);
+    click(&mut window, "developer-clear-cache");
+    click(&mut window, "confirm-ok");
+    let outcome = |cx: &mut TestAppContext| settings.read_with(cx, |it, _| it.developer_outcome());
+    eventually(cx, "an answer", |cx| outcome(cx).is_some());
+    assert_eq!(
+        outcome(cx).as_deref(),
+        Some("Finish sending or syncing pending changes before clearing the local cache.")
+    );
 }
 
 #[gpui::test]

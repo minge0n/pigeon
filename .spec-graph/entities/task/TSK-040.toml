@@ -1,0 +1,111 @@
+schema = 1
+id = "TSK-040"
+type = "task"
+title = "Non-Destructive Dual-Layer Alpha Releases & Full-Range Smart Conventional-Commits Changelogs"
+description = "Replace destructive single-release alpha asset pruning with an immutable per-version alpha-<version> prerelease plus rolling alpha feed pointer architecture, and add a full-range Conventional Commits 1.0.0 changelog generator wired into both Alpha and Stable release flows so zero historical alphas disappear and zero intermediate commits are skipped."
+status = "resolved"
+created_at = 2026-12-28T06:10:00+09:00
+updated_at = 2026-12-28T06:15:00+09:00
+
+[metadata]
+acceptance = [
+  "ACT-040: publish-alpha-release.sh publishes .dmg and .zip permanently to an immutable alpha-<version> prerelease (outside refs/tags/v* ruleset 30440061 and release.yml's v* stable trigger) before updating latest.json on the rolling alpha prerelease, never deleting older alpha releases or assets.",
+  "ACT-048: package-update-release.sh signs latest.json with an artifact url pointing directly to the immutable alpha-<version> .zip asset on alpha builds (v<version> on stable builds), and pigeon-updater accepts it without changes.",
+  "scripts/generate-release-notes.sh discovers the exact previous published release SHA via <!-- pigeon-release-sha: ... --> markers, legacy body fallback, and git tags, and renders categorized Conventional Commits 1.0.0 Markdown covering 100% of commits in <prev_sha>..HEAD (including non-conventional commits under Other Changes) with commit links, compare URL, and release SHA markers for both Alpha and Stable releases.",
+  "shellcheck, actionlint, public_repo_hygiene, release_signer, update_flow, and full ./scripts/check.sh pass with 0 spec-graph issues and 11/11 doctor checks.",
+]
+instructions = [
+  "Create scripts/generate-release-notes.sh supporting auto-discovery of previous published release SHA, Conventional Commits 1.0.0 grouping (Breaking Changes, Features, Bug Fixes, Performance, Refactoring, Documentation, Tests/Build/CI, Other Changes), commit links, compare URL, and hidden release metadata markers.",
+  "Update scripts/package-update-release.sh, scripts/publish-alpha-release.sh, and .github/workflows/release.yml to implement the non-destructive dual-layer alpha architecture (immutable alpha-<version> prerelease + rolling alpha latest.json feed pointer) and wire scripts/generate-release-notes.sh into both Alpha and Stable release jobs.",
+  "Update README.md, docs/02-connector-and-architecture.md, and crates/pigeon-updater/tests/release_signer.rs to document and verify non-destructive alpha preservation and full-range multi-commit changelog generation.",
+  "Run shellcheck, actionlint, cargo test -p pigeon-updater --test release_signer --test update_flow --test public_repo_hygiene, and full ./scripts/check.sh, saving redacted QA evidence to .spec-graph/evidence/TSK-040.md.",
+]
+must_not = [
+  "Never delete older alpha prereleases or their .dmg/.zip assets during alpha publishing.",
+  "Never use v* tags for alpha releases where ruleset 30440061 or the stable v* workflow trigger would collide.",
+  "Never weaken release.yml supply-chain isolation, 40-hex action SHA pinning, or zero-secret PR verification.",
+  "Never embed local home directory paths or personal identities in scripts, tests, or evidence.",
+]
+order = 7.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 uvx --from shellcheck-py shellcheck scripts/*.sh && uvx --from actionlint-py actionlint .github/workflows/release.yml .github/workflows/ci.yml", evidence = ".spec-graph/evidence/TSK-040.md", expected = "All shell scripts and GitHub workflows pass shellcheck and actionlint with 0 findings"},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test release_signer --test update_flow --test public_repo_hygiene", evidence = ".spec-graph/evidence/TSK-040.md", expected = "Dual-layer alpha publishing, full-range changelog generation, updater verification, and public repo hygiene tests pass with 0 failures"},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-040.md", expected = "Full workspace gate passes with 0 spec-graph issues and 11/11 doctor checks"},
+]
+references = [
+  "scripts/generate-release-notes.sh",
+  "scripts/package-update-release.sh",
+  "scripts/publish-alpha-release.sh",
+  ".github/workflows/release.yml",
+  "crates/pigeon-updater/tests/release_signer.rs",
+  "README.md",
+  "docs/02-connector-and-architecture.md",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-040"
+type = "covers"
+
+[[relations]]
+to = "ACT-040"
+type = "covers"
+
+[[relations]]
+to = "API-048"
+type = "covers"
+
+[[relations]]
+to = "TST-040"
+type = "covers"
+
+[[relations]]
+to = "REQ-048"
+type = "covers"
+
+[[relations]]
+to = "ACT-048"
+type = "covers"
+
+[[relations]]
+to = "API-056"
+type = "covers"
+
+[[relations]]
+to = "TST-048"
+type = "covers"
+
+[[relations]]
+to = "REQ-040"
+type = "delivers"
+
+[[relations]]
+to = "ACT-040"
+type = "delivers"
+
+[[relations]]
+to = "API-048"
+type = "delivers"
+
+[[relations]]
+to = "TST-040"
+type = "delivers"
+
+[[relations]]
+to = "REQ-048"
+type = "delivers"
+
+[[relations]]
+to = "ACT-048"
+type = "delivers"
+
+[[relations]]
+to = "API-056"
+type = "delivers"
+
+[[relations]]
+to = "TST-048"
+type = "delivers"

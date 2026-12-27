@@ -14,9 +14,7 @@ use pigeon_connector::{
 };
 use pigeon_core::model::Account;
 
-use crate::account_identity::{
-    ACCOUNT_LABEL_HELP, ACCOUNT_LABEL_PLACEHOLDER, SEND_AS_HELP, SEND_AS_PLACEHOLDER,
-};
+use crate::account_identity::{ACCOUNT_LABEL_PLACEHOLDER, SEND_AS_PLACEHOLDER};
 use crate::actions::{
     CTX_ACCOUNT_SETUP, ConfirmItem, Dismiss, InputSelectAll, SelectNextItem, SelectPrevItem,
 };
@@ -1386,13 +1384,11 @@ impl AccountSetup {
     pub(crate) fn render_name_fields(&self) -> [Field; 2] {
         [
             Field::new()
-                .label(Label::new("Account label (optional)"))
-                .control(self.form.display_name.clone())
-                .help(HelpText::new(ACCOUNT_LABEL_HELP)),
+                .label(Label::new("Account name (optional)"))
+                .control(self.form.display_name.clone()),
             Field::new()
-                .label(Label::new("Send-as name (optional)"))
-                .control(self.form.send_as_name.clone())
-                .help(HelpText::new(SEND_AS_HELP)),
+                .label(Label::new("Sender name (optional)"))
+                .control(self.form.send_as_name.clone()),
         ]
     }
 

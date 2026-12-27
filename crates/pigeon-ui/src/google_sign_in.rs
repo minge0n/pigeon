@@ -40,7 +40,14 @@ impl GoogleService {
         }
     }
 
-    pub(crate) fn icon(self) -> IconName {
+    pub(crate) fn product(self) -> &'static str {
+        match self {
+            Self::Mail => "Gmail",
+            Self::Calendar => "Google Calendar",
+        }
+    }
+
+    fn icon(self) -> IconName {
         match self {
             Self::Mail => IconName::Mail,
             Self::Calendar => IconName::Calendar,

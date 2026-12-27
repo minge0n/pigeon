@@ -526,14 +526,12 @@ fn mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings(cx: &mut Test
     assert_eq!(mode(workspace, cx), WorkspaceMode::Mail);
 
     let settings = open_account_settings(&app, cx);
-    assert!(shows(settings, "Outlook Mail-connected-0", cx));
-    assert!(shows(settings, "Outlook Calendar-not-connected-0", cx));
     assert!(
-        !shows(settings, "disconnect-mail-0", cx),
+        shows(settings, "mail-switch-locked-0", cx),
         "nothing would be left"
     );
     let first = cx.opened_url();
-    click(settings, "connect-outlook-calendar-0", cx);
+    click(settings, "calendar-switch-off-0", cx);
     let page = app.browser(first, cx);
     assert_eq!(
         page.asks_for(),
@@ -541,15 +539,14 @@ fn mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings(cx: &mut Test
         "the new sign-in replaces the one that mail uses"
     );
     app.approve(&page, "min@outlook.com");
-    wait_to_see(settings, "disconnect-calendar-0", cx);
+    wait_to_see(settings, "calendar-switch-on-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::ALL);
-    assert!(shows(settings, "Outlook Calendar-connected-0", cx));
 
-    click(settings, "disconnect-calendar-0", cx);
+    click(settings, "calendar-switch-on-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::ALL, "it asks first");
     click(settings, "account-confirm-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::MAIL_ONLY);
-    assert!(shows(settings, "connect-outlook-calendar-0", cx));
+    assert!(shows(settings, "calendar-switch-off-0", cx));
 }
 
 #[gpui::test]
@@ -568,18 +565,18 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
 
     let settings = open_account_settings(&app, cx);
     assert!(
-        !shows(settings, "disconnect-calendar-0", cx),
+        shows(settings, "calendar-switch-locked-0", cx),
         "nothing would be left"
     );
     let first = cx.opened_url();
-    click(settings, "connect-outlook-mail-0", cx);
+    click(settings, "mail-switch-off-0", cx);
     let page = app.browser(first, cx);
     assert_eq!(page.asks_for(), GoogleSignInServices::ALL);
     app.approve(&page, "min@outlook.com");
-    wait_to_see(settings, "disconnect-mail-0", cx);
+    wait_to_see(settings, "mail-switch-on-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::ALL);
 
-    click(settings, "disconnect-mail-0", cx);
+    click(settings, "mail-switch-on-0", cx);
     click(settings, "account-confirm-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
     keys(workspace, "cmd-1", cx);
@@ -628,12 +625,6 @@ fn an_expired_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestAppConte
     );
     app.launch(cx);
     let settings = open_account_settings(&app, cx);
-    assert!(!shows(settings, "account-google-0", cx));
-    assert!(
-        !shows(settings, "reconnect-microsoft-0", cx),
-        "one button is enough"
-    );
-
     click(settings, "account-sign-in-0", cx);
     let page = app.browser(None, cx);
     app.approve(&page, "someone.else@outlook.com");
@@ -653,8 +644,8 @@ fn an_expired_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestAppConte
     });
     let states = app.backend.sync_states();
     assert_eq!(states.get(&account.id), Some(&SyncState::Idle));
-    wait_to_see(settings, "account-microsoft-0", cx);
-    assert!(shows(settings, "reconnect-microsoft-0", cx));
+    wait_to_see(settings, "account-card-0", cx);
+    assert!(!shows(settings, "account-problem-0", cx));
 }
 
 #[gpui::test]
@@ -664,7 +655,11 @@ fn a_microsoft_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext)
     app.launch(cx);
     let settings = open_account_settings(&app, cx);
 
-    click(settings, "account-edit-0", cx);
+    settings
+        .update(cx, |settings, window, cx| {
+            settings.start_editing_account(account.id, window, cx)
+        })
+        .expect("Settings is open");
     keys(settings, "cmd-a", cx);
     type_text(settings, "Min at work", cx);
     keys(settings, "enter", cx);

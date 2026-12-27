@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod account_card;
 mod account_identity;
 mod account_settings;
 pub mod account_setup;

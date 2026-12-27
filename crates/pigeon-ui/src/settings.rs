@@ -11,6 +11,7 @@ use noon::{
 };
 use pigeon_core::model::{Account, AccountId, Collection, InboxFilterMode, SyncState};
 
+use crate::account_card::AccountMenu;
 use crate::account_identity::IdentityForm;
 use crate::account_settings::{
     AccountForm, AccountQuestion, AccountSignIn, SYNC_AGE_REFRESH_INTERVAL,
@@ -185,6 +186,7 @@ pub struct SettingsWindow {
     pub(crate) trusted_senders: TrustedSenders,
     pub(crate) developer: DeveloperPanel,
     pub(crate) confirming: Option<(AccountId, AccountQuestion)>,
+    pub(crate) account_menu: Option<AccountMenu>,
     pub(crate) error: Option<SharedString>,
     _preferences: Subscription,
     _tasks: [Task<()>; 2],
@@ -237,6 +239,7 @@ impl SettingsWindow {
             trusted_senders: TrustedSenders::new(window, cx),
             developer: DeveloperPanel::new(cx),
             confirming: None,
+            account_menu: None,
             error: None,
             _preferences: cx.observe_global_in::<PreferenceStore>(window, |this, window, cx| {
                 this.work_hours.refresh(cx);
@@ -265,6 +268,7 @@ impl SettingsWindow {
         self.tab = tab;
         self.form = None;
         self.confirming = None;
+        self.account_menu = None;
         if tab == SettingsTab::Developer {
             self.refresh_diagnostics(window, cx);
         }
@@ -634,6 +638,7 @@ impl Render for SettingsWindow {
             .id("settings-root")
             .key_context(CTX_SETTINGS)
             .track_focus(&self.root_focus)
+            .relative()
             .size_full()
             .flex()
             .bg(colors.bg)
@@ -693,6 +698,7 @@ impl Render for SettingsWindow {
                             .into_any_element(),
                     }),
             )
+            .children(self.render_account_menu_scrim(cx))
             .children(reset_question)
     }
 }

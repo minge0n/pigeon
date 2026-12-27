@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, SharedString, Subscription, Window, div,
     prelude::*, px,
 };
-use noon::{Button, ButtonSize, Field, HelpText, Label, NoonAppExt, TypeScale};
+use noon::{Button, ButtonSize, Field, HelpText, Label};
 use pigeon_core::model::{Account, AccountId, EmailAddress};
 
 use crate::settings::SettingsWindow;
@@ -11,9 +11,6 @@ use crate::windows::{AccountChange, announce_account_change};
 
 pub(crate) const ACCOUNT_LABEL_PLACEHOLDER: &str = "Work";
 pub(crate) const SEND_AS_PLACEHOLDER: &str = "Alex Kim";
-pub(crate) const ACCOUNT_LABEL_HELP: &str = "Shown only in Pigeon.";
-pub(crate) const SEND_AS_HELP: &str =
-    "Shown to people you write to. Leave blank to show only your address.";
 
 /// `Alex Kim <alex@example.com>`, or the address alone.
 pub(crate) fn mailbox_text(address: &EmailAddress) -> String {
@@ -214,24 +211,16 @@ impl SettingsWindow {
     ) -> Option<AnyElement> {
         let account_id = account.id;
         let form = self.identities.get(&account_id)?;
-        let colors = cx.noon().colors;
-        let (_, send_as) = form.typed(cx);
-        let sender = mailbox_text(&EmailAddress::new(Some(send_as), &account.primary_email));
-        let field = |label: &'static str, input: &Entity<TextInput>, help: &'static str| {
-            div().flex_1().min_w_0().child(
-                Field::new()
-                    .label(Label::new(label))
-                    .control(input.clone())
-                    .help(HelpText::new(help)),
-            )
+        let field = |label: &'static str, input: &Entity<TextInput>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Field::new().label(Label::new(label)).control(input.clone()))
         };
-        let note = match &form.problem {
-            Some(problem) => div().text_color(colors.danger.text).child(problem.clone()),
-            None => div()
-                .debug_selector(move || format!("account-sender-{index}"))
-                .text_color(colors.text_2)
-                .child(format!("Recipients see {sender}")),
-        };
+        let problem = form
+            .problem
+            .clone()
+            .map(|problem| HelpText::new(problem).danger(true));
         let actions = form.is_changed(cx).then(|| {
             div()
                 .flex()
@@ -256,29 +245,29 @@ impl SettingsWindow {
                         ),
                 )
         });
+        let has_footer = actions.is_some() || problem.is_some();
+        let footer = has_footer.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().children(problem))
+                .children(actions)
+        });
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(
                     div()
                         .flex()
                         .items_start()
-                        .gap(px(16.0))
-                        .child(field("Account label", &form.label, ACCOUNT_LABEL_HELP))
-                        .child(field("Send-as name", &form.send_as, SEND_AS_HELP)),
+                        .gap(px(12.0))
+                        .child(field("Account name", &form.label))
+                        .child(field("Sender name", &form.send_as)),
                 )
-                .child(
-                    div()
-                        .min_h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(TypeScale::XS))
-                        .child(note.flex_1().min_w_0().truncate())
-                        .children(actions),
-                )
+                .children(footer)
                 .into_any_element(),
         )
     }

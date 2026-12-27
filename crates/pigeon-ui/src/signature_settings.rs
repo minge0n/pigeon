@@ -5,7 +5,7 @@ use gpui::{
     prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, EmptyBlock, Field, FontTokens, FontWeight, HelpText, Icon, IconName, Label,
+    Button, ButtonSize, EmptyBlock, Field, FontTokens, FontWeight, HelpText, IconName, Label,
     NoonAppExt, Radius, Segment, SegmentedControl, SegmentedSize, TypeScale,
 };
 use pigeon_core::model::{Account, AccountId, MessageId, SignatureTemplate};
@@ -13,7 +13,7 @@ use pigeon_core::model::{Account, AccountId, MessageId, SignatureTemplate};
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::reader_body::{MessageBodyHost, QuoteKey};
 use crate::select::{Select, SelectEvent, SelectOption};
-use crate::settings::{SettingsTab, SettingsWindow};
+use crate::settings::SettingsWindow;
 use crate::signatures::{
     delete_template, has_images, render_signature, save_template, signature_card,
 };
@@ -673,54 +673,6 @@ impl SettingsWindow {
             .children(error)
             .child(self.render_section("Defaults", self.render_card(defaults, cx), cx))
             .into_any_element()
-    }
-
-    /// Which signatures the account uses, and the way to change that.
-    pub(crate) fn render_account_signature_line(
-        &self,
-        account: &Account,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let colors = cx.noon().colors;
-        let name_of = |id: &Option<String>| {
-            let mut templates = self.signatures.templates.iter();
-            templates
-                .find(|template| Some(&template.id) == id.as_ref())
-                .map(|template| template.name.clone())
-        };
-        let settings = &account.settings;
-        let text = match (
-            name_of(&settings.default_new_signature_id),
-            name_of(&settings.default_reply_signature_id),
-        ) {
-            (None, None) => "No signature".to_string(),
-            (Some(new), Some(reply)) if new == reply => format!("Signature: {new}"),
-            (Some(new), None) => format!("Signature: {new} for new messages"),
-            (None, Some(reply)) => format!("Signature: {reply} for replies"),
-            (Some(new), Some(reply)) => {
-                format!("Signature: {new} for new messages, {reply} for replies")
-            }
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .text_size(px(TypeScale::XS))
-            .text_color(colors.text_2)
-            .child(
-                Icon::new(IconName::SquarePen)
-                    .size(12.0)
-                    .color(colors.text_3),
-            )
-            .child(div().flex_1().min_w_0().truncate().child(text))
-            .child(
-                Button::outline(("edit-signatures", index), "Edit Signatures…")
-                    .size(ButtonSize::Xs)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.select_tab(SettingsTab::Signatures, window, cx)
-                    })),
-            )
     }
 }
 

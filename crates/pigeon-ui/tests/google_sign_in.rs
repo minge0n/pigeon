@@ -222,6 +222,24 @@ fn open_account_settings(app: &App, cx: &mut TestAppContext) -> WindowHandle<Set
     find::<SettingsWindow>(cx).expect("Settings opens")
 }
 
+/// Runs a command from the menu of the first account.
+fn choose(settings: WindowHandle<SettingsWindow>, item: &'static str, cx: &mut TestAppContext) {
+    click(settings, "account-menu-0", cx);
+    click(settings, item, cx);
+}
+
+/// Whether the menu of the first account has a command.
+fn offers(
+    settings: WindowHandle<SettingsWindow>,
+    item: &'static str,
+    cx: &mut TestAppContext,
+) -> bool {
+    click(settings, "account-menu-0", cx);
+    let is_offered = shows(settings, item, cx);
+    keys(settings, "escape", cx);
+    is_offered
+}
+
 fn setup_problem(
     settings: WindowHandle<SettingsWindow>,
     cx: &mut TestAppContext,
@@ -359,9 +377,9 @@ fn an_app_password_account_adds_google_calendar_later(cx: &mut TestAppContext) {
     let account = app.add_password_account();
     app.launch(cx);
     let settings = open_account_settings(&app, cx);
-    assert!(!shows(settings, "reconnect-google-0", cx));
+    assert!(!offers(settings, "menu-item-Reconnect…", cx));
 
-    click(settings, "connect-google-calendar-0", cx);
+    click(settings, "calendar-switch-off-0", cx);
     let page = app.browser(None, cx);
     assert!(page.param("scope").contains(GOOGLE_CALENDAR_OAUTH_SCOPE));
     assert!(!page.param("scope").contains(GOOGLE_GMAIL_MODIFY_SCOPE));
@@ -372,14 +390,14 @@ fn an_app_password_account_adds_google_calendar_later(cx: &mut TestAppContext) {
         backend.has_google_calendar_oauth(account.id)
     });
     assert!(!app.backend.has_google_mail_oauth(account.id));
-    assert!(shows(settings, "reconnect-google-0", cx));
-    assert!(!shows(settings, "connect-google-calendar-0", cx));
+    assert!(offers(settings, "menu-item-Reconnect…", cx));
+    assert!(shows(settings, "calendar-switch-on-0", cx));
 
     // Google Calendar refuses passwords, so a new one is only checked for mail.
-    click(settings, "account-edit-0", cx);
+    choose(settings, "menu-item-Edit Account…", cx);
     type_text(settings, "abcd efgh ijkl mnop", cx);
     keys(settings, "enter", cx);
-    wait_to_see(settings, "account-google-0", cx);
+    wait_to_see(settings, "account-card-0", cx);
     assert!(app.backend.has_google_calendar_oauth(account.id));
 }
 
@@ -415,7 +433,7 @@ fn an_expired_google_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestA
     let states = app.backend.sync_states();
     assert_eq!(states.get(&account.id), Some(&SyncState::Idle));
     assert!(!shows(workspace, "sign-in-alert", cx));
-    assert!(shows(settings, "account-google-0", cx), "the form closes");
+    assert!(shows(settings, "account-card-0", cx), "the form closes");
 }
 
 #[gpui::test]
@@ -425,7 +443,7 @@ fn a_google_account_switches_to_an_app_password_and_keeps_its_calendar(cx: &mut 
     app.launch(cx);
     let settings = open_account_settings(&app, cx);
 
-    click(settings, "switch-to-app-password-0", cx);
+    choose(settings, "menu-item-Use App Password…", cx);
     keys(settings, "enter", cx);
     assert_eq!(
         setup_problem(settings, cx).as_deref(),
@@ -446,11 +464,15 @@ fn a_google_account_switches_to_an_app_password_and_keeps_its_calendar(cx: &mut 
 #[gpui::test]
 fn a_google_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext) {
     let app = App::start(cx);
-    app.add_google_account();
+    let account = app.add_google_account();
     app.launch(cx);
     let settings = open_account_settings(&app, cx);
 
-    click(settings, "account-edit-0", cx);
+    settings
+        .update(cx, |settings, window, cx| {
+            settings.start_editing_account(account.id, window, cx)
+        })
+        .expect("Settings is open");
     keys(settings, "cmd-a", cx);
     type_text(settings, "Min at work", cx);
     keys(settings, "enter", cx);
@@ -481,12 +503,13 @@ fn mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings(cx: &mut Test
     assert_eq!(mode(workspace, cx), WorkspaceMode::Mail);
 
     let settings = open_account_settings(&app, cx);
+    click(settings, "mail-switch-locked-0", cx);
     assert!(
-        !shows(settings, "disconnect-mail-0", cx),
+        !shows(settings, "account-confirm-0", cx),
         "nothing would be left"
     );
     let first = cx.opened_url();
-    click(settings, "connect-google-calendar-0", cx);
+    click(settings, "calendar-switch-off-0", cx);
     let page = app.browser(first, cx);
     assert_eq!(
         asks_for(&page),
@@ -494,14 +517,14 @@ fn mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings(cx: &mut Test
         "the new sign-in replaces the one that Gmail uses"
     );
     app.approve(&page, "min@gmail.com");
-    wait_to_see(settings, "disconnect-calendar-0", cx);
+    wait_to_see(settings, "calendar-switch-on-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::ALL);
 
-    click(settings, "disconnect-calendar-0", cx);
+    click(settings, "calendar-switch-on-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::ALL, "it asks first");
     click(settings, "account-confirm-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::MAIL_ONLY);
-    assert!(shows(settings, "connect-google-calendar-0", cx));
+    assert!(shows(settings, "calendar-switch-off-0", cx));
 }
 
 #[gpui::test]
@@ -548,11 +571,11 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
     click(workspace, "open-account-settings", cx);
     let settings = find::<SettingsWindow>(cx).expect("Settings opens");
     assert!(
-        !shows(settings, "disconnect-calendar-0", cx),
+        shows(settings, "calendar-switch-locked-0", cx),
         "nothing would be left"
     );
     let first = cx.opened_url();
-    click(settings, "connect-gmail-0", cx);
+    click(settings, "mail-switch-off-0", cx);
     let page = app.browser(first, cx);
     assert_eq!(
         asks_for(&page),
@@ -560,12 +583,12 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
         "the new sign-in replaces the one that the calendar uses"
     );
     app.approve(&page, "min@gmail.com");
-    wait_to_see(settings, "disconnect-mail-0", cx);
+    wait_to_see(settings, "mail-switch-on-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::ALL);
     assert!(!shows(workspace, "no-mail-account", cx));
     assert!(shows(workspace, "account-unified", cx));
 
-    click(settings, "disconnect-mail-0", cx);
+    click(settings, "mail-switch-on-0", cx);
     click(settings, "account-confirm-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
     assert!(shows(workspace, "no-mail-account", cx));
@@ -600,4 +623,47 @@ fn signing_in_again_asks_only_for_the_connected_service(cx: &mut TestAppContext)
         app.refresh_token(&account).as_deref() == Some("refresh-1")
     });
     assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
+}
+
+/// The card names the provider, never one of its servers, and explains a failure in a sentence.
+#[gpui::test]
+fn an_account_card_says_who_runs_it_and_what_went_wrong(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let account = app.add_google_account();
+    app.launch(cx);
+    let settings = open_account_settings(&app, cx);
+    assert!(shows(
+        settings,
+        "min@gmail.com · Google · Mail & Calendar",
+        cx
+    ));
+    assert!(!shows(settings, "account-problem-0", cx));
+
+    app.backend.require_sign_in(
+        account.id,
+        "local store error: storage error: SQLite error: UNIQUE constraint failed: messages.id",
+    );
+    cx.run_until_parked();
+    let problem = "Pigeon couldn't save new mail on this Mac";
+    wait_to_see(settings, problem, cx);
+    assert!(shows(settings, "account-sign-in-0", cx));
+}
+
+#[gpui::test]
+fn the_account_menu_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    app.add_google_account();
+    app.launch(cx);
+    let settings = open_account_settings(&app, cx);
+    click(settings, "account-menu-0", cx);
+    keys(settings, "up enter", cx);
+    assert!(
+        shows(settings, "account-confirm-0", cx),
+        "the last command asks before it removes the account"
+    );
+    assert!(
+        !shows(settings, "menu-item-Sync Now", cx),
+        "the menu is closed"
+    );
+    assert_eq!(app.backend.accounts().len(), 1);
 }

@@ -126,7 +126,7 @@ impl MicrosoftService {
         }
     }
 
-    pub(crate) fn icon(self) -> IconName {
+    fn icon(self) -> IconName {
         match self {
             Self::Mail => IconName::Mail,
             Self::Calendar => IconName::Calendar,

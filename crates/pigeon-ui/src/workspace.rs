@@ -18,7 +18,7 @@ use pigeon_core::model::{
 use pigeon_store::MailboxFolderCounts;
 
 use crate::LaunchOptions;
-use crate::account_settings::needs_google;
+use crate::account_card::needs_google;
 use crate::actions::*;
 use crate::bridge::{
     ComposerDraftPayload, MailUiBackend, OAuthProviderKind, SendQueuedReceipt, UndoReceipt,

@@ -454,10 +454,11 @@ mod macos_sandbox_tests {
             webview,
             in_theme(
                 ThemeMode::Dark,
-                "<style>body{background:#ffffff;color:#111111} .box{background:#eeeeee}\
+                "<html><head><meta name=\"color-scheme\" content=\"light dark\">\
+                 <style>body{background:#ffffff;color:#111111} .box{background:#eeeeee}\
                  @media (prefers-color-scheme: dark){body{background:#0b2030;color:#fafafa}\
-                 .box{background:#ddddcc;color:#101010}}</style>\
-                 <p id=\"text\">Hi</p><p id=\"box\" class=\"box\">x</p>",
+                 .box{background:#ddddcc;color:#101010}}</style></head>\
+                 <body><p id=\"text\">Hi</p><p id=\"box\" class=\"box\">x</p></body></html>",
             ),
         );
         let colors = drawn(webview, &["body", "text", "box"]);
@@ -468,19 +469,44 @@ mod macos_sandbox_tests {
             "also where it is light"
         );
         assert_eq!(ask(webview, STYLED_BY_PIGEON), ["0"]);
+
+        for (theme, expected_canvas) in [
+            (ThemeMode::Dark, "rgb(23, 23, 28)"),
+            (ThemeMode::TrueBlack, "rgb(0, 0, 0)"),
+        ] {
+            load(
+                webview,
+                in_theme(
+                    theme,
+                    r##"<html><head><meta name="color-scheme" content="light dark"></head>
+                        <body bgcolor="#ffffff"><table bgcolor="#ffffff"><tr>
+                        <td id="text" style="color:#222222">Hi</td></tr></table></body></html>"##,
+                ),
+            );
+            let drawn = ask(webview, TEXT_AND_BACKGROUND);
+            let (text, background) = drawn[0].split_once('|').expect("two colors");
+            assert_eq!(background, expected_canvas, "{theme:?}");
+            assert!(
+                contrast(text, background) >= 4.5,
+                "{theme:?}: contrast is only {:.1}",
+                contrast(text, background)
+            );
+        }
     }
 
     /// Drawings in one dark color are text in disguise. Any other drawing is a picture.
     fn verify_drawings_and_shadow_trees(webview: &mut SandboxedWebView) {
-        let mut page = OriginalHtml::read("<p>Hi</p>");
-        page.body.push_str(
-            r##"<svg id="icon"><path id="stroke" d="M0 0h9v9z" fill="#111111"/></svg>
+        let mut page = OriginalHtml::read(
+            r##"<p>Hi</p>
+            <svg id="icon"><path id="stroke" d="M0 0h9v9z" fill="#111111"/></svg>
             <svg id="logo"><path id="red" d="M0 0h9v9z" fill="#ea4335"/>
                 <path id="black" d="M0 0h9v9z" fill="#111111"/></svg>
             <svg><linearGradient id="glow"><stop stop-color="#ea4335"/></linearGradient>
                 <path d="M0 0h9v9z" fill="url(#glow)"/>
-                <path id="beside-glow" d="M0 0h9v9z" fill="#111111"/></svg>
-            <div id="host"><template shadowrootmode="open">
+                <path id="beside-glow" d="M0 0h9v9z" fill="#111111"/></svg>"##,
+        );
+        page.body.push_str(
+            r##"<div id="host"><template shadowrootmode="open">
                 <p style="background:#ffffff;color:#222222">Inside</p></template></div>"##,
         );
         load(
@@ -519,15 +545,12 @@ mod macos_sandbox_tests {
         server: &MockServer,
     ) {
         let base = server.uri();
-        let mut page = OriginalHtml::read(&format!(
+        let page = Arc::new(OriginalHtml::read(&format!(
             "<style>#css{{background:url('{base}/css.png')}}</style>\
              <div id=\"css\">x</div><div style=\"background-image:url({base}/style.png)\">x</div>\
-             <table><tr><td background=\"{base}/attribute.png\">x</td></tr></table>"
-        ));
-        page.body.push_str(&format!(
-            "<img srcset=\"{base}/set.png 1x, {base}/set.png 2x\">"
-        ));
-        let page = Arc::new(page);
+             <table><tr><td background=\"{base}/attribute.png\">x</td></tr></table>\
+             <img srcset=\"{base}/set.png 1x, {base}/set.png 2x\">"
+        )));
         let requested = || {
             let requests = runtime.block_on(server.received_requests());
             let requests = requests.expect("the request log").into_iter();

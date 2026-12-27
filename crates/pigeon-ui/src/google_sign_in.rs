@@ -14,10 +14,12 @@ use crate::account_setup::{
 use crate::actions::ConfirmItem;
 use crate::bridge::{
     AccountServiceStatus, BackendError, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
+    default_is_alpha_build,
 };
 use crate::mail_provider::MailProvider;
 
 const SERVICE_TILE_HEIGHT: f32 = 44.0;
+const APP_PASSWORD_HELP: &str = "App passwords connect mail only.";
 
 /// Whether an account has no password, so only Google can let it in again.
 pub(crate) fn signs_in_only_with_google(status: AccountServiceStatus) -> bool {
@@ -91,20 +93,6 @@ impl GoogleService {
             Self::Mail => GoogleOAuthScopes::MailOnly,
             Self::Calendar if connected.mail => GoogleOAuthScopes::MailAndCalendar,
             Self::Calendar => GoogleOAuthScopes::CalendarOnly,
-        }
-    }
-}
-
-fn new_account_help(scopes: GoogleOAuthScopes) -> &'static str {
-    match scopes {
-        GoogleOAuthScopes::MailAndCalendar => {
-            "Google sign-in connects Gmail and Google Calendar. An app password connects Gmail only."
-        }
-        GoogleOAuthScopes::MailOnly => {
-            "Google sign-in connects Gmail only. You can add Google Calendar anytime in Settings."
-        }
-        GoogleOAuthScopes::CalendarOnly => {
-            "Google sign-in connects Google Calendar only. You can add Gmail anytime in Settings."
         }
     }
 }
@@ -253,6 +241,15 @@ impl AccountSetup {
         };
         let client_id = text(AccountField::GoogleClientId, cx);
         let client_secret = text(AccountField::GoogleClientSecret, cx);
+        if client_id.is_none() && self.needs_own_client() && !default_is_alpha_build() {
+            self.problem = Some(SetupProblem {
+                title: Some("This version of Pigeon can't sign in to Google"),
+                message: "Use an app password, or install the latest version.".into(),
+                mail_only_request: None,
+            });
+            cx.notify();
+            return;
+        }
         if client_id.is_none() && self.needs_own_client() {
             let message = match self.google.goal {
                 GoogleGoal::Connect(_) => "Enter a client ID",
@@ -336,7 +333,7 @@ impl AccountSetup {
                 .debug_selector(|| "back-to-google".to_string())
                 .flex()
                 .child(
-                    Button::outline("back-to-google", "Sign in with Google instead")
+                    Button::outline("back-to-google", "Sign in with Google Instead")
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.choose_google_method(GoogleMethod::Browser, window, cx)
@@ -447,35 +444,32 @@ impl AccountSetup {
                 let services = Field::new()
                     .label(Label::new("Services"))
                     .control(div().flex().gap(px(8.0)).children(tiles));
-                let app_password_label = if scopes.includes_mail() {
-                    "Use App Password instead"
-                } else {
-                    "Use App Password for Gmail instead"
-                };
-                let help = new_account_help(scopes);
                 choices
                     .child(div().pb(px(8.0)).child(services))
                     .child(choice(
                         "sign-in-with-google",
                         sign_in("sign-in-with-google", "Sign in with Google"),
                     ))
-                    .child(choice("use-app-password", app_password(app_password_label)))
+                    .child(choice(
+                        "use-app-password",
+                        app_password("Use an App Password Instead"),
+                    ))
                     .child(
                         div()
-                            .debug_selector(move || help.to_string())
-                            .child(HelpText::new(help)),
+                            .debug_selector(|| APP_PASSWORD_HELP.to_string())
+                            .child(HelpText::new(APP_PASSWORD_HELP)),
                     )
             }
             GoogleGoal::Reconnect => choices
                 .children(self.render_name_fields())
                 .child(choice(
                     "reconnect-google",
-                    sign_in("reconnect-google", "Reconnect Google…"),
+                    sign_in("reconnect-google", "Reconnect Google"),
                 ))
                 .when(scopes.includes_mail(), |el| {
                     el.child(choice(
                         "use-app-password",
-                        app_password("Switch to App Password…"),
+                        app_password("Use an App Password Instead"),
                     ))
                 }),
             GoogleGoal::Connect(service) => {
@@ -485,14 +479,7 @@ impl AccountSetup {
                         ("connect-google-calendar", "Connect Google Calendar")
                     }
                 };
-                let help = if scopes == GoogleOAuthScopes::MailAndCalendar {
-                    "Google asks about Gmail and Google Calendar together, so both stay connected."
-                } else {
-                    "Mail keeps using your app password."
-                };
-                choices
-                    .child(choice(id, sign_in(id, label)))
-                    .child(HelpText::new(help))
+                choices.child(choice(id, sign_in(id, label)))
             }
         }
         .into_any_element()
@@ -500,7 +487,8 @@ impl AccountSetup {
 
     /// Lets a build without an OAuth client use one that the user created.
     pub(crate) fn render_google_client(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.needs_own_client() {
+        // Making a client of one's own is a job for testers.
+        if !self.needs_own_client() || !default_is_alpha_build() {
             return div().into_any_element();
         }
         let colors = cx.noon().colors;

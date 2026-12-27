@@ -30,20 +30,17 @@ fn onboarding_starts_with_the_words_of_the_owner(cx: &mut TestAppContext) {
     });
     let onboarding = window::<OnboardingWindow>(cx);
     let mut cx = VisualTestContext::from_window(onboarding.into(), cx);
+    let help = "Pigeon automatically tries to find the servers for your email.";
     let subtitle = cx
         .debug_bounds("Enter your email address to start.")
         .expect("the subtitle");
-    let help = cx
-        .debug_bounds("Pigeon automatically tries to find the servers for your email.")
-        .expect("the help below the email field");
-    assert!(subtitle.bottom() < help.top());
+    assert!(cx.debug_bounds(help).is_none(), "one sentence at a time");
 
     cx.simulate_input("ceo@acme.example");
-    assert!(
-        cx.debug_bounds("Pigeon automatically tries to find the servers for your email.")
-            .is_some(),
-        "it stays while an unknown domain is typed"
-    );
+    let help = cx
+        .debug_bounds(help)
+        .expect("the help below the email field, while an unknown domain is typed");
+    assert!(subtitle.bottom() < help.top());
 }
 
 /// A title that says it all needs no sentence below it.

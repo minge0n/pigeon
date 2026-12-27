@@ -174,23 +174,6 @@ impl MicrosoftService {
     }
 }
 
-fn new_account_help(scopes: MicrosoftOAuthScopes, offers_password: bool) -> &'static str {
-    match scopes {
-        MicrosoftOAuthScopes::MailAndCalendar if offers_password => {
-            "Microsoft sign-in connects Outlook Mail and Outlook Calendar. IMAP connects mail only."
-        }
-        MicrosoftOAuthScopes::MailAndCalendar => {
-            "Microsoft sign-in connects Outlook Mail and Outlook Calendar."
-        }
-        MicrosoftOAuthScopes::MailOnly => {
-            "Microsoft sign-in connects Outlook Mail only. You can add Outlook Calendar anytime in Settings."
-        }
-        MicrosoftOAuthScopes::CalendarOnly => {
-            "Microsoft sign-in connects Outlook Calendar only. You can add Outlook Mail anytime in Settings."
-        }
-    }
-}
-
 fn waiting_status(scopes: MicrosoftOAuthScopes) -> &'static str {
     match scopes {
         MicrosoftOAuthScopes::MailAndCalendar => "Connect Outlook in your browser…",
@@ -419,7 +402,7 @@ impl AccountSetup {
                 .debug_selector(|| "back-to-microsoft".to_string())
                 .flex()
                 .child(
-                    Button::outline("back-to-microsoft", "Sign in with Microsoft instead")
+                    Button::outline("back-to-microsoft", "Sign in with Microsoft Instead")
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.choose_microsoft_method(MicrosoftMethod::Browser, window, cx)
@@ -527,12 +510,6 @@ impl AccountSetup {
                     .control(div().flex().gap(px(8.0)).children(tiles));
                 // Microsoft refuses every password for the addresses it owns.
                 let offers_password = !needs_oauth(&self.email(cx));
-                let password_label = if scopes.includes_mail() {
-                    "Use IMAP / App Password instead"
-                } else {
-                    "Use IMAP / App Password for Mail instead"
-                };
-                let help = new_account_help(scopes, offers_password);
                 choices
                     .child(div().pb(px(8.0)).child(services))
                     .child(sign_in(
@@ -545,7 +522,7 @@ impl AccountSetup {
                             div()
                                 .debug_selector(|| "use-imap-password".to_string())
                                 .child(
-                                    Button::outline("use-imap-password", password_label)
+                                    Button::outline("use-imap-password", "Use a Password Instead")
                                         .block(true)
                                         .tab_stop(true)
                                         .on_click(cx.listener(
@@ -560,19 +537,15 @@ impl AccountSetup {
                                 ),
                         )
                     })
-                    .child(
-                        div()
-                            .debug_selector(move || help.to_string())
-                            .child(HelpText::new(help)),
-                    )
+                    .when(offers_password, |el| {
+                        el.child(HelpText::new("IMAP connects mail only."))
+                    })
             }
-            MicrosoftGoal::Reconnect => {
-                choices.children(self.render_name_fields()).child(sign_in(
-                    "reconnect-microsoft",
-                    "Reconnect Microsoft…",
-                    ButtonVariant::Outline,
-                ))
-            }
+            MicrosoftGoal::Reconnect => choices.children(self.render_name_fields()).child(sign_in(
+                "reconnect-microsoft",
+                "Reconnect Microsoft",
+                ButtonVariant::Outline,
+            )),
             MicrosoftGoal::Connect(service) => {
                 let (id, label) = match service {
                     MicrosoftService::Mail => ("connect-outlook-mail", "Connect Outlook Mail"),
@@ -580,13 +553,7 @@ impl AccountSetup {
                         ("connect-outlook-calendar", "Connect Outlook Calendar")
                     }
                 };
-                choices
-                    .child(sign_in(id, label, ButtonVariant::Primary))
-                    .when(scopes == MicrosoftOAuthScopes::MailAndCalendar, |el| {
-                        el.child(HelpText::new(
-                            "Microsoft asks about Outlook Mail and Outlook Calendar together, so both stay connected.",
-                        ))
-                    })
+                choices.child(sign_in(id, label, ButtonVariant::Primary))
             }
         }
         .into_any_element()

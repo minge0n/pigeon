@@ -511,15 +511,16 @@ fn microsoft_can_be_chosen_for_an_address_that_dns_does_not_explain(cx: &mut Tes
 fn mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings(cx: &mut TestAppContext) {
     let app = App::start(cx);
     let onboarding = app.onboard("min@outlook.com", cx);
-    let help = "Microsoft sign-in connects Outlook Mail only. You can add Outlook Calendar anytime in Settings.";
     click(onboarding, "microsoft-service-calendar", cx);
-    assert!(shows(onboarding, help, cx));
     click(onboarding, "microsoft-service-mail", cx);
-    assert!(shows(onboarding, help, cx), "the last service stays chosen");
 
     click(onboarding, "sign-in-with-microsoft", cx);
     let page = app.browser(None, cx);
-    assert_eq!(page.asks_for(), GoogleSignInServices::MAIL_ONLY);
+    assert_eq!(
+        page.asks_for(),
+        GoogleSignInServices::MAIL_ONLY,
+        "the last service stays chosen"
+    );
     app.approve(&page, "min@outlook.com");
     let workspace = eventually(cx, "the workspace", find::<PigeonWorkspace>);
     assert_eq!(app.services(), GoogleSignInServices::MAIL_ONLY);

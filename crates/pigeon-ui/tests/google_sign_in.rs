@@ -484,19 +484,18 @@ fn a_google_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext) {
 fn mail_alone_signs_in_and_the_calendar_comes_and_goes_in_settings(cx: &mut TestAppContext) {
     let app = App::start(cx);
     let onboarding = app.onboard("min@gmail.com", cx);
-    let both =
-        "Google sign-in connects Gmail and Google Calendar. An app password connects Gmail only.";
-    let mail =
-        "Google sign-in connects Gmail only. You can add Google Calendar anytime in Settings.";
-    assert!(shows(onboarding, both, cx));
+    let help = "App passwords connect mail only.";
+    assert!(shows(onboarding, help, cx));
     click(onboarding, "google-service-calendar", cx);
-    assert!(shows(onboarding, mail, cx));
     click(onboarding, "google-service-mail", cx);
-    assert!(shows(onboarding, mail, cx), "the last service stays chosen");
 
     click(onboarding, "sign-in-with-google", cx);
     let page = app.browser(None, cx);
-    assert_eq!(asks_for(&page), GoogleSignInServices::MAIL_ONLY);
+    assert_eq!(
+        asks_for(&page),
+        GoogleSignInServices::MAIL_ONLY,
+        "the last service stays chosen"
+    );
     app.approve(&page, "min@gmail.com");
     let workspace = eventually(cx, "the workspace", find::<PigeonWorkspace>);
     assert_eq!(app.services(), GoogleSignInServices::MAIL_ONLY);
@@ -533,9 +532,6 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
     let onboarding = app.onboard("min@gmail.com", cx);
     keys(onboarding, "tab", cx);
     press(onboarding, "space", cx);
-    let help =
-        "Google sign-in connects Google Calendar only. You can add Gmail anytime in Settings.";
-    assert!(shows(onboarding, help, cx));
     keys(onboarding, "enter", cx);
     let page = app.browser(None, cx);
     assert_eq!(asks_for(&page), GoogleSignInServices::CALENDAR_ONLY);

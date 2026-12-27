@@ -20,7 +20,7 @@ use crate::actions::{
 };
 use crate::bridge::{
     AccountServers, AccountVerificationError, BackendError, ImapCalDavAccountRequest,
-    MailUiBackend, reject_duplicate_account,
+    MailUiBackend, default_is_alpha_build, reject_duplicate_account,
 };
 use crate::google_sign_in::{
     GoogleGoal, GoogleMethod, GoogleService, GoogleSignIn, signs_in_only_with_google,
@@ -796,9 +796,9 @@ impl AccountSetup {
 
         let existing = self.editing.as_ref().map(|account| account.id);
         let status = if request.caldav_url.is_some() && !self.google.connected.calendar {
-            "Verifying IMAP, SMTP & CalDAV…"
+            "Checking mail and calendar…"
         } else {
-            "Verifying IMAP & SMTP…"
+            "Checking mail…"
         };
         let probe = self
             .backend
@@ -1035,6 +1035,7 @@ impl AccountSetup {
                     MotionDuration::SETTLE,
                 )
                 .into_any_element(),
+            None if email.trim().is_empty() => div().into_any_element(),
             None => div()
                 .debug_selector(|| EMAIL_HELP.to_string())
                 .child(HelpText::new(EMAIL_HELP))
@@ -1043,15 +1044,20 @@ impl AccountSetup {
     }
 
     fn render_oauth_notice(&self) -> AnyElement {
+        let setup = if default_is_alpha_build() {
+            " To use it, set PIGEON_MICROSOFT_CLIENT_ID and open Pigeon again."
+        } else {
+            ""
+        };
         div()
             .debug_selector(|| "oauth-only-notice".to_string())
             .child(
                 Alert::new(AlertTone::Warn)
-                    .title("This build of Pigeon has no Microsoft client")
-                    .description(
-                        "Outlook.com, Hotmail, Live, and MSN accept only Microsoft's own sign-in. \
-                         To use it, set PIGEON_MICROSOFT_CLIENT_ID and open Pigeon again.",
-                    ),
+                    .title("This version of Pigeon can't sign in to Microsoft")
+                    .description(format!(
+                        "Outlook.com, Hotmail, Live, and MSN accept only Microsoft's own sign-in.\
+                         {setup}"
+                    )),
             )
             .fade_in("oauth-only-notice", MotionDuration::SETTLE)
             .into_any_element()
@@ -1238,7 +1244,7 @@ impl AccountSetup {
             .py(px(20.0))
             .child(heading("Mail services"))
             .children(presets)
-            .child(heading("Another host").pt(px(16.0)))
+            .child(heading("Other").pt(px(16.0)))
             .child(manual)
             .fade_in("setup-hosts", MotionDuration::SETTLE)
             .into_any_element()
@@ -1269,7 +1275,7 @@ impl AccountSetup {
             })
             .child(div().flex_1())
             .when(self.editing.is_none(), |el| {
-                let change = Button::ghost("change-provider", "Change provider…")
+                let change = Button::ghost("change-provider", "Change Provider…")
                     .size(ButtonSize::Xs)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.show_hosts(window, cx)),

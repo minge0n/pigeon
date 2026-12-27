@@ -115,7 +115,7 @@ There are two channels:
 
 A build follows the channel it came from until the user chooses another one in Settings. The choice is `update_channel` in `preferences.json`. A new choice drops what the old channel offered and checks again at once.
 
-CI builds an alpha from each green commit on `main`. Its version is `<major>.<minor>.<patch + 1>-alpha.<number of commits>`, so it is higher than the last Stable release and lower than the next one. The running version comes from `CFBundleShortVersionString`, because the program itself only knows the version in `Cargo.toml`.
+CI builds an alpha from each green commit on `main`. Its version is `<major>.<minor>.<patch + 1>-alpha.<number of commits>`, so it is higher than the last Stable release and lower than the next one. Each published alpha stores its `.dmg` and `.zip` permanently on an immutable `alpha-<version>` prerelease with a full-range Conventional Commits changelog covering every commit since the previous published release, while the rolling `alpha` prerelease hosts `latest.json` targeting that immutable `.zip` URL. The running version comes from `CFBundleShortVersionString`, because the program itself only knows the version in `Cargo.toml`.
 
 An update replaces the app only when all of these are true:
 

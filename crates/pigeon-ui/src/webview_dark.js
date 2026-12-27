@@ -1,5 +1,6 @@
 // Draws a message that was designed for white paper on a dark page. Only colors change, each one
-// for a color of the same role, so pictures, brand colors and the layout stay as they were sent.
+// for a color of the same role, so photos, brand colors and the layout stay as they were sent. A
+// picture that is nothing but dark ink is drawn in light ink, as text is.
 (function () {
   const root = document.documentElement;
   const canvas = document.getElementById("gpui-canvas");
@@ -10,6 +11,8 @@
   const VISIBLE = 3;
   const SIDES = ["top", "right", "bottom", "left"];
   const PICTURES = new Set(["IMG", "PICTURE", "SOURCE", "VIDEO", "CANVAS"]);
+  // Black turns into a gray as light as the text of Pigeon, and a slight cast keeps its hue.
+  const LIGHT_INK = "invert(0.92) hue-rotate(180deg)";
 
   let surfaces, text, muted, hairline, link, darkLink;
 
@@ -152,6 +155,13 @@
   const hasPicture = (css, isBlocked) =>
     css !== "none" && !(isBlocked && !/gradient\(|data:|cid:/.test(css));
 
+  // A picture on a color of its own does not need the one of the page.
+  function isBare(image) {
+    const { filter, backgroundColor, backgroundImage } = getComputedStyle(image);
+    const background = parsed(backgroundColor);
+    return filter === "none" && backgroundImage === "none" && !(background?.alpha > 0);
+  }
+
   // Everything is read before anything is painted. A color that a parent passes on would
   // otherwise already be the new one, and each change would lay the page out again.
   function read(element, parent, nodes) {
@@ -177,6 +187,7 @@
         Math.min(element.offsetHeight, element.offsetWidth) <= 3 &&
         !element.querySelector("img"),
       shapes: null,
+      images: [],
     };
     nodes.push(node);
     if (isDrawing) {
@@ -190,15 +201,44 @@
     const children = [...element.children, ...(element.shadowRoot?.children ?? [])];
     for (const child of children) {
       if (!PICTURES.has(child.tagName)) read(child, node, nodes);
+      const images = child.tagName === "PICTURE" ? child.querySelectorAll("img") : [child];
+      node.images.push(...[...images].filter((it) => it.tagName === "IMG" && isBare(it)));
     }
   }
 
   const original = new Map();
 
-  function paint(element, property, rgb) {
+  function restyle(element, property, value) {
     if (!original.has(element)) original.set(element, element.getAttribute("style"));
-    const color = `rgb(${rgb.map(Math.round).join(", ")})`;
-    element.style.setProperty(property, color, "important");
+    element.style.setProperty(property, value, "important");
+  }
+
+  const paint = (element, property, rgb) =>
+    restyle(element, property, `rgb(${rgb.map(Math.round).join(", ")})`);
+
+  // The pictures that now have a dark surface behind them, and whether each address is dark ink.
+  let onDark = [];
+  const inks = new Map();
+
+  function lighten(address) {
+    if (!inks.get(address)) return;
+    for (const image of onDark) {
+      if (image.currentSrc === address) restyle(image, "filter", LIGHT_INK);
+    }
+  }
+
+  async function examine(image) {
+    try {
+      if (!image.complete) await image.decode();
+      const address = image.currentSrc;
+      if (address !== "" && !inks.has(address)) {
+        inks.set(address, false);
+        inks.set(address, await window.gpuiIsDarkInk(image));
+      }
+      lighten(address);
+    } catch {
+      // A picture that cannot be read stays as it was sent.
+    }
   }
 
   function restore() {
@@ -207,6 +247,7 @@
       else element.setAttribute("style", style);
     }
     original.clear();
+    onDark = [];
   }
 
   function placed(node, behind) {
@@ -247,7 +288,7 @@
     paint(root, "background-color", sheet.now);
 
     for (const node of nodes) {
-      const { element, parent, color, borders, shapes } = node;
+      const { element, parent, color, borders, shapes, images } = node;
       node.surface = placed(node, parent ? parent.surface : sheet);
       const { was, now, isKept } = node.surface;
 
@@ -261,6 +302,7 @@
         }
       }
       if (isKept) continue;
+      onDark.push(...images);
       for (const [side, border] of borders) {
         const drawn = over(border, was);
         const isDivider = element.tagName === "HR" && !isTinted(drawn);
@@ -272,6 +314,8 @@
       }
     }
     root.style.setProperty("color-scheme", "dark", "important");
+    for (const address of new Set(onDark.map((image) => image.currentSrc))) lighten(address);
+    for (const image of onDark) if (!inks.has(image.currentSrc)) examine(image);
   }
 
   // The background of a body is that of the whole page, unless html has one too.

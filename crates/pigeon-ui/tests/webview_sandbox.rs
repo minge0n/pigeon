@@ -9,6 +9,8 @@ mod macos_sandbox_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use gpui::{
         AnyWindowHandle, AppContext, ClipboardItem, Focusable, HeadlessAppContext, Keystroke, px,
         size,
@@ -897,6 +899,287 @@ mod macos_sandbox_tests {
         assert_eq!(asked, ["trusted"]);
     }
 
+    /// A PNG without compression, which every reader has to accept.
+    fn png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let body = [kind.as_slice(), data].concat();
+            let crc = !body.iter().fold(u32::MAX, |crc, byte| {
+                (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                    (crc >> 1) ^ (0xEDB8_8320 * (crc & 1))
+                })
+            });
+            let length = u32::try_from(data.len()).expect("a small picture");
+            [&length.to_be_bytes(), &body[..], &crc.to_be_bytes()].concat()
+        }
+
+        let rows = (0..height).flat_map(|y| {
+            let pixels = (0..width).flat_map(|x| pixel(x, y)).collect::<Vec<u8>>();
+            std::iter::once(0).chain(pixels)
+        });
+        let rows: Vec<u8> = rows.collect();
+        let mut data = vec![0x78, 0x01];
+        let blocks = rows.chunks(0xFFFF);
+        let last = blocks.len() - 1;
+        for (index, block) in blocks.enumerate() {
+            let length = u16::try_from(block.len()).expect("a block");
+            data.push(u8::from(index == last));
+            data.extend(length.to_le_bytes());
+            data.extend((!length).to_le_bytes());
+            data.extend(block);
+        }
+        let (a, b) = rows.iter().fold((1_u32, 0_u32), |(a, b), byte| {
+            let a = (a + u32::from(*byte)) % 65_521;
+            (a, (a + b) % 65_521)
+        });
+        data.extend(((b << 16) | a).to_be_bytes());
+
+        let size = [width.to_be_bytes(), height.to_be_bytes()].concat();
+        let header = [&size[..], &[8, 6, 0, 0, 0]].concat();
+        [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &header),
+            chunk(b"IDAT", &data),
+            chunk(b"IEND", &[]),
+        ]
+        .concat()
+    }
+
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
+
+    /// The letter E, six times.
+    fn is_letter(x: u32, y: u32) -> bool {
+        let (x, y) = (x % 20, y % 40);
+        (3..17).contains(&x) && (6..34).contains(&y) && (x < 7 || y % 12 >= 6)
+    }
+
+    fn wordmark(ink: impl Fn(u32) -> [u8; 4], paper: [u8; 4]) -> Vec<u8> {
+        png(120, 40, |x, y| if is_letter(x, y) { ink(x) } else { paper })
+    }
+
+    /// Each picture by its name, and whether it turns light on a dark page.
+    fn pictures() -> Vec<(&'static str, bool, Vec<u8>)> {
+        const BLACK: [u8; 4] = [10, 10, 12, 255];
+        let circle = |x: u32, y: u32| (x.abs_diff(40)).pow(2) + (y.abs_diff(40)).pow(2) < 38 * 38;
+        vec![
+            ("wordmark", true, wordmark(|_| BLACK, CLEAR)),
+            (
+                "icon",
+                true,
+                png(80, 80, |x, y| {
+                    let is_hole = x.abs_diff(40) < 12 && y.abs_diff(40) < 12;
+                    if circle(x, y) && !is_hole {
+                        BLACK
+                    } else {
+                        CLEAR
+                    }
+                }),
+            ),
+            (
+                "photo",
+                false,
+                png(80, 60, |x, y| [(x * 3) as u8, (y * 4) as u8, 40, 255]),
+            ),
+            ("paper", false, wordmark(|_| BLACK, [255; 4])),
+            (
+                "brand",
+                false,
+                wordmark(|x| if x < 20 { [230, 80, 20, 255] } else { BLACK }, CLEAR),
+            ),
+            ("white", false, wordmark(|_| [250, 250, 250, 255], CLEAR)),
+            (
+                "code",
+                false,
+                png(84, 84, |x, y| {
+                    let (column, row) = (x / 4, y / 4);
+                    if (column * 7 + row * 5 + column * row) % 3 == 0 {
+                        BLACK
+                    } else {
+                        CLEAR
+                    }
+                }),
+            ),
+            (
+                "checkerboard",
+                false,
+                png(64, 64, |x, y| {
+                    if (x / 4 + y / 4) % 2 == 0 {
+                        BLACK
+                    } else {
+                        CLEAR
+                    }
+                }),
+            ),
+            (
+                "barcode",
+                false,
+                png(190, 60, |x, y| {
+                    let bar = x / 2;
+                    let is_bar = bar * bar % 7 < 3 || bar % 11 == 0;
+                    if is_bar && y < 50 { BLACK } else { CLEAR }
+                }),
+            ),
+            (
+                "shadow",
+                false,
+                png(120, 40, |_, y| {
+                    [0, 0, 0, (100_u32.saturating_sub(y * 5)) as u8]
+                }),
+            ),
+            (
+                "portrait",
+                false,
+                png(80, 80, |x, y| {
+                    let shade = ((x * 5 + y * 3) % 120) as u8;
+                    if circle(x, y) {
+                        [shade, shade, shade, 255]
+                    } else {
+                        CLEAR
+                    }
+                }),
+            ),
+        ]
+    }
+
+    /// Black logos would disappear on a dark page. Every other picture looks as it was sent, and so
+    /// does every picture in the original colors.
+    fn verify_only_dark_ink_turns_light(
+        webview: &mut SandboxedWebView,
+        runtime: &tokio::runtime::Runtime,
+        server: &MockServer,
+    ) {
+        const LIGHT_INK: &str = "invert(0.92) hue-rotate(180deg)";
+        const FILTERS: &str = r#"[document, ...[...document.querySelectorAll(".gpui-letter")]
+              .map((it) => it.shadowRoot)]
+            .flatMap((tree) => [...tree.querySelectorAll("img")])
+            .map((it) => [it.alt, it.naturalWidth > 1, getComputedStyle(it).filter].join("|"))
+            .join("\n")"#;
+        let pictures = pictures();
+        let mut cid_resources = HashMap::new();
+        let mut html = String::new();
+        let mut expected = Vec::new();
+        for (name, is_ink, bytes) in &pictures {
+            let route = format!("/{name}.png");
+            let answer = ResponseTemplate::new(200).set_body_raw(bytes.clone(), "image/png");
+            let mock = Mock::given(method("GET")).and(path(route.clone()));
+            runtime.block_on(mock.respond_with(answer).mount(server));
+            let resource = InlineCidResource {
+                mime_type: "image/png".to_string(),
+                bytes: bytes.clone(),
+            };
+            cid_resources.insert(name.to_string(), resource);
+            for (kind, source) in [
+                (
+                    "data",
+                    format!("data:image/png;base64,{}", STANDARD.encode(bytes)),
+                ),
+                ("cid", format!("cid:{name}")),
+                ("remote", format!("{}{route}", server.uri())),
+            ] {
+                html.push_str(&format!(r#"<img alt="{kind} {name}" src="{source}">"#));
+                expected.push((format!("{kind} {name}"), *is_ink));
+            }
+        }
+        // What is behind a black logo decides too.
+        for (name, style) in [
+            ("on a button", "background:#2563eb"),
+            (
+                "on a picture",
+                "background-image:linear-gradient(#fff,#eee)",
+            ),
+        ] {
+            html.push_str(&format!(
+                r#"<p style="{style}"><img alt="{name}" src="cid:wordmark"></p>"#
+            ));
+            expected.push((name.to_string(), false));
+        }
+        for (name, style) in [
+            ("on its own paper", "background:#fff"),
+            ("with a filter of its own", "filter:opacity(0.5)"),
+        ] {
+            html.push_str(&format!(
+                r#"<img alt="{name}" style="{style}" src="cid:wordmark">"#
+            ));
+        }
+        let own = |name: &str, filter: &str| format!("{name}|true|{filter}");
+        let lines = |is_dark: bool| -> Vec<String> {
+            let lines = expected.iter().map(|(name, is_ink)| {
+                own(
+                    name,
+                    if is_dark && *is_ink {
+                        LIGHT_INK
+                    } else {
+                        "none"
+                    },
+                )
+            });
+            lines
+                .chain([
+                    own("on its own paper", "none"),
+                    own("with a filter of its own", "opacity(0.5)"),
+                ])
+                .collect()
+        };
+        let cid_resources = Arc::new(cid_resources);
+
+        for theme in [ThemeMode::Dark, ThemeMode::TrueBlack] {
+            let alone = SandboxedMessageDocument {
+                cid_resources: cid_resources.clone(),
+                remote_images_allowed: true,
+                ..in_theme(theme, &html)
+            };
+            let mut both = conversation(theme, &["<p>One</p>", &html]);
+            both.messages[1].cid_resources = cid_resources.clone();
+            both.messages[1].remote_images_allowed = true;
+            let original = (
+                SandboxedMessageDocument {
+                    chosen_page: Some(ThemeMode::Light),
+                    ..alone.clone()
+                },
+                SandboxedConversation {
+                    chosen_page: Some(ThemeMode::Light),
+                    ..both.clone()
+                },
+            );
+            for (dark, light) in [
+                (SandboxedPage::from(alone), SandboxedPage::from(original.0)),
+                (SandboxedPage::from(both), SandboxedPage::from(original.1)),
+            ] {
+                load(webview, dark.clone());
+                let has_settled = wait_until(Duration::from_secs(5), || {
+                    ask(webview, FILTERS) == lines(true)
+                });
+                assert!(has_settled, "{theme:?}: {:#?}", ask(webview, FILTERS));
+                pump_main_run_loop(Duration::from_millis(200));
+                assert_eq!(ask(webview, FILTERS), lines(true), "{theme:?}: it stays so");
+
+                let served = webview.scheme_stats();
+                webview.restyle_message(light);
+                assert_eq!(ask(webview, FILTERS), lines(false), "{theme:?}");
+                webview.restyle_message(dark);
+                assert_eq!(ask(webview, FILTERS), lines(true), "{theme:?}: at once");
+                assert_eq!(webview.scheme_stats(), served, "nothing is read again");
+            }
+        }
+
+        let with_a_dark_version = format!(
+            "<style>@media (prefers-color-scheme: dark){{body{{background:#111;color:#eee}}}}</style>{html}"
+        );
+        load(
+            webview,
+            SandboxedMessageDocument {
+                cid_resources,
+                remote_images_allowed: true,
+                ..in_theme(ThemeMode::Dark, &with_a_dark_version)
+            },
+        );
+        pump_main_run_loop(Duration::from_millis(500));
+        assert_eq!(
+            ask(webview, FILTERS),
+            lines(false),
+            "the sender chose what a dark page looks like"
+        );
+    }
+
     /// A `srcset`, a style sheet and an attribute can name pictures too. None of them may reach the
     /// network before the user allows it, and all of them load afterwards.
     fn verify_every_picture_waits_for_permission(
@@ -1756,6 +2039,7 @@ mod macos_sandbox_tests {
 
             verify_every_picture_waits_for_permission(&mut webview, &runtime, &server);
             verify_a_message_cannot_use_the_permission_of_the_next(&mut webview, &runtime, &server);
+            verify_only_dark_ink_turns_light(&mut webview, &runtime, &server);
             verify_each_message_has_its_own_pictures(&mut webview, &runtime, &server);
             verify_markup_cannot_break_out_of_the_sandbox(&mut webview);
             verify_a_message_that_crashes_loads_again_only_once(&mut webview, &server);

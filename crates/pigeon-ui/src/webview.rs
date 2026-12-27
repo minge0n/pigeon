@@ -575,6 +575,7 @@ mod macos_webkit {
     };
 
     const CONVERSATION_USER_SCRIPT: &str = include_str!("webview_conversation.js");
+    const PICTURES_USER_SCRIPT: &str = include_str!("webview_pictures.js");
     const DARK_MODE_USER_SCRIPT: &str = include_str!("webview_dark.js");
     const SELECTION_USER_SCRIPT: &str = include_str!("webview_selection.js");
 
@@ -795,6 +796,10 @@ mod macos_webkit {
         }
     }
 
+    /// Lets `webview_pictures.js` look at the pixels of a picture. The scripts of Pigeon are the only
+    /// ones that run on the page, so nobody else can.
+    const READABLE_BY_THE_BRIDGE: (&str, &str) = ("Access-Control-Allow-Origin", "*");
+
     struct SchemeHandlerIvars {
         shared: Weak<SharedWebViewState>,
     }
@@ -937,10 +942,14 @@ mod macos_webkit {
                             stats.cid_served += 1;
                         }
                         if shared.registry.complete_if_active(task_ptr, generation) {
-                            deliver_simple_response(
+                            deliver_http_response(
                                 task,
                                 &ns_url,
-                                &resource.mime_type,
+                                200,
+                                &[
+                                    ("Content-Type", resource.mime_type.as_str()),
+                                    READABLE_BY_THE_BRIDGE,
+                                ],
                                 &resource.bytes,
                             );
                         }
@@ -1023,6 +1032,7 @@ mod macos_webkit {
                                     ("Content-Type", cached.content_type.as_str()),
                                     ("Cache-Control", "private, max-age=3600"),
                                     ("X-Gpui-Image-Policy", "allowed-cached"),
+                                    READABLE_BY_THE_BRIDGE,
                                 ],
                                 &cached.bytes,
                             );
@@ -1114,6 +1124,7 @@ mod macos_webkit {
                                             ("Content-Type", image.content_type.as_str()),
                                             ("Cache-Control", "private, max-age=3600"),
                                             ("X-Gpui-Image-Policy", "allowed"),
+                                            READABLE_BY_THE_BRIDGE,
                                         ],
                                         &image.bytes,
                                     );
@@ -1468,6 +1479,7 @@ mod macos_webkit {
                 let user_content = wk_config.userContentController();
                 for source in [
                     CONVERSATION_USER_SCRIPT,
+                    PICTURES_USER_SCRIPT,
                     DARK_MODE_USER_SCRIPT,
                     SELECTION_USER_SCRIPT,
                     BRIDGE_USER_SCRIPT,
@@ -1855,28 +1867,6 @@ mod macos_webkit {
                     );
                 task.didReceiveResponse(&fallback);
             }
-            task.didReceiveData(&data);
-            task.didFinish();
-        }
-    }
-
-    fn deliver_simple_response(
-        task: &ProtocolObject<dyn WKURLSchemeTask>,
-        url: &NSURL,
-        mime_type: &str,
-        body: &[u8],
-    ) {
-        let response = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
-            NSURLResponse::alloc(),
-            url,
-            Some(&NSString::from_str(mime_type)),
-            body.len() as isize,
-            None,
-        );
-        let data = NSData::with_bytes(body);
-        // SAFETY: Caller verified task is still active via SchemeTaskRegistry::complete_if_active on main thread.
-        unsafe {
-            task.didReceiveResponse(&response);
             task.didReceiveData(&data);
             task.didFinish();
         }

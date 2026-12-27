@@ -174,47 +174,73 @@ pub fn html_to_plain_text(raw_html: &str) -> String {
     lines.join("\n")
 }
 
-fn collect_structured_plain_text(dom: &ArenaDom, id: usize, out: &mut String) {
-    match &dom.node(id).kind {
-        DomNodeKind::Text(t) => out.push_str(t),
-        DomNodeKind::Comment => {}
-        DomNodeKind::Document => {
-            for &child in &dom.node(id).children {
-                collect_structured_plain_text(dom, child, out);
+fn collect_structured_plain_text(dom: &ArenaDom, root: usize, out: &mut String) {
+    enum Step {
+        Enter(usize),
+        TrChild { id: usize, idx: usize },
+        BlockEnd,
+    }
+
+    let mut stack = vec![Step::Enter(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::BlockEnd => {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
             }
-        }
-        DomNodeKind::Element(el) => {
-            let tag = &*el.name.local;
-            if tag == "br" {
-                out.push('\n');
-                return;
-            }
-            let is_block = matches!(
-                tag,
-                "p" | "div"
-                    | "li"
-                    | "tr"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "blockquote"
-                    | "hr"
-            );
-            if is_block && !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            for (idx, &child) in dom.node(id).children.iter().enumerate() {
-                if tag == "tr" && idx > 0 && !out.ends_with([' ', '\n']) {
+            Step::TrChild { id, idx } => {
+                if idx > 0 && !out.ends_with([' ', '\n']) {
                     out.push(' ');
                 }
-                collect_structured_plain_text(dom, child, out);
+                stack.push(Step::Enter(id));
             }
-            if is_block && !out.ends_with('\n') {
-                out.push('\n');
-            }
+            Step::Enter(id) => match &dom.node(id).kind {
+                DomNodeKind::Text(t) => out.push_str(t),
+                DomNodeKind::Comment => {}
+                DomNodeKind::Document => {
+                    for &child in dom.node(id).children.iter().rev() {
+                        stack.push(Step::Enter(child));
+                    }
+                }
+                DomNodeKind::Element(el) => {
+                    let tag = &*el.name.local;
+                    if tag == "br" {
+                        out.push('\n');
+                        continue;
+                    }
+                    let is_block = matches!(
+                        tag,
+                        "p" | "div"
+                            | "li"
+                            | "tr"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "blockquote"
+                            | "hr"
+                    );
+                    if is_block {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        stack.push(Step::BlockEnd);
+                    }
+                    let children = &dom.node(id).children;
+                    if tag == "tr" {
+                        for (idx, &child) in children.iter().enumerate().rev() {
+                            stack.push(Step::TrChild { id: child, idx });
+                        }
+                    } else {
+                        for &child in children.iter().rev() {
+                            stack.push(Step::Enter(child));
+                        }
+                    }
+                }
+            },
         }
     }
 }
@@ -324,230 +350,339 @@ fn build_from_html(
     }
 }
 
+enum BlockFrameKind {
+    Root,
+    Transparent,
+    Blockquote,
+    Quote { prev_in_quote: bool },
+    Signature,
+    List { ordered: bool },
+    ListItem,
+}
+
+enum BlockWorkItem {
+    Node(usize),
+    TableCell(usize),
+    ReadyBlock(EmailBlock),
+}
+
+struct BlockFrame {
+    kind: BlockFrameKind,
+    queue: Vec<BlockWorkItem>,
+    blocks: Vec<EmailBlock>,
+    list_items: Vec<Vec<EmailBlock>>,
+    inline_buf: Vec<InlineSpan>,
+}
+
+impl BlockFrame {
+    fn from_children(kind: BlockFrameKind, dom: &ArenaDom, container_id: usize) -> Self {
+        let queue = dom
+            .node(container_id)
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .map(BlockWorkItem::Node)
+            .collect();
+        Self {
+            kind,
+            queue,
+            blocks: Vec::new(),
+            list_items: Vec::new(),
+            inline_buf: Vec::new(),
+        }
+    }
+
+    fn from_list(ordered: bool, dom: &ArenaDom, list_id: usize) -> Self {
+        let queue = dom
+            .node(list_id)
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&c| dom.tag_name(c) == Some("li"))
+            .map(BlockWorkItem::Node)
+            .collect();
+        Self {
+            kind: BlockFrameKind::List { ordered },
+            queue,
+            blocks: Vec::new(),
+            list_items: Vec::new(),
+            inline_buf: Vec::new(),
+        }
+    }
+
+    fn from_work(kind: BlockFrameKind, mut work: Vec<BlockWorkItem>) -> Self {
+        work.reverse();
+        Self {
+            kind,
+            queue: work,
+            blocks: Vec::new(),
+            list_items: Vec::new(),
+            inline_buf: Vec::new(),
+        }
+    }
+}
+
 fn convert_children_to_blocks(
     ctx: &mut AstBuildContext<'_>,
     container_id: usize,
 ) -> Vec<EmailBlock> {
-    let children = ctx.dom.node(container_id).children.clone();
-    let mut blocks = Vec::new();
-    let mut inline_buf: Vec<InlineSpan> = Vec::new();
+    let mut frames = vec![BlockFrame::from_children(
+        BlockFrameKind::Root,
+        ctx.dom,
+        container_id,
+    )];
 
-    let mut idx = 0;
-    while idx < children.len() {
-        let child_id = children[idx];
-        match &ctx.dom.node(child_id).kind {
-            DomNodeKind::Comment => {
-                idx += 1;
-                continue;
+    while let Some(frame) = frames.last_mut() {
+        let Some(item) = frame.queue.pop() else {
+            flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+            let finished = frames.pop().expect("frame exists");
+            match finished.kind {
+                BlockFrameKind::Root => return finished.blocks,
+                BlockFrameKind::Transparent => {
+                    if let Some(parent) = frames.last_mut() {
+                        parent.blocks.extend(finished.blocks);
+                    }
+                }
+                BlockFrameKind::Blockquote => {
+                    if !finished.blocks.is_empty()
+                        && let Some(parent) = frames.last_mut()
+                    {
+                        parent.blocks.push(EmailBlock::Blockquote {
+                            blocks: finished.blocks,
+                        });
+                    }
+                }
+                BlockFrameKind::Quote { prev_in_quote } => {
+                    ctx.in_quote = prev_in_quote;
+                    let mut quoted = finished.blocks;
+                    while matches!(quoted.first(), Some(EmailBlock::Divider)) {
+                        quoted.remove(0);
+                    }
+                    let attribution = extract_leading_attribution(&mut quoted);
+                    if (!quoted.is_empty() || attribution.is_some())
+                        && let Some(parent) = frames.last_mut()
+                    {
+                        parent.blocks.push(EmailBlock::CollapsedQuote {
+                            attribution,
+                            blocks: quoted,
+                        });
+                    }
+                }
+                BlockFrameKind::Signature => {
+                    if !finished.blocks.is_empty()
+                        && let Some(parent) = frames.last_mut()
+                    {
+                        parent.blocks.push(EmailBlock::Signature {
+                            blocks: finished.blocks,
+                        });
+                    }
+                }
+                BlockFrameKind::ListItem => {
+                    if !finished.blocks.is_empty()
+                        && let Some(parent) = frames.last_mut()
+                    {
+                        parent.list_items.push(finished.blocks);
+                    }
+                }
+                BlockFrameKind::List { ordered } => {
+                    if !finished.list_items.is_empty()
+                        && let Some(parent) = frames.last_mut()
+                    {
+                        parent.blocks.push(EmailBlock::List {
+                            ordered,
+                            items: finished.list_items,
+                        });
+                    }
+                }
             }
-            DomNodeKind::Text(_) => {
-                collect_inline_spans(ctx, child_id, InlineStyle::default(), &mut inline_buf);
-                idx += 1;
-                continue;
-            }
-            DomNodeKind::Element(_) => {}
-            DomNodeKind::Document => {
-                flush_inline_paragraph(&mut inline_buf, &mut blocks);
-                blocks.extend(convert_children_to_blocks(ctx, child_id));
-                idx += 1;
-                continue;
-            }
-        }
+            continue;
+        };
 
-        let role = ctx.dom.attr(child_id, "data-pim-role");
-        if !ctx.in_quote && (role == Some("quote-boundary") || role == Some("quote-header")) {
-            flush_inline_paragraph(&mut inline_buf, &mut blocks);
-            let prev_in_quote = ctx.in_quote;
-            ctx.in_quote = true;
-            let mut quoted = Vec::new();
-            if role == Some("quote-header") {
-                quoted.extend(convert_node_to_blocks(ctx, child_id));
+        if matches!(frame.kind, BlockFrameKind::List { .. }) {
+            if let BlockWorkItem::Node(li_id) = item {
+                frames.push(BlockFrame::from_children(
+                    BlockFrameKind::ListItem,
+                    ctx.dom,
+                    li_id,
+                ));
             }
-            for &tail_id in &children[idx + 1..] {
-                quoted.extend(convert_node_to_blocks(ctx, tail_id));
-            }
-            ctx.in_quote = prev_in_quote;
-            while matches!(quoted.first(), Some(EmailBlock::Divider)) {
-                quoted.remove(0);
-            }
-            let attribution = extract_leading_attribution(&mut quoted);
-            if !quoted.is_empty() || attribution.is_some() {
-                blocks.push(EmailBlock::CollapsedQuote {
-                    attribution,
-                    blocks: quoted,
-                });
-            }
-            break;
-        }
-
-        if !ctx.in_quote && role == Some("quote") {
-            flush_inline_paragraph(&mut inline_buf, &mut blocks);
-            let prev_in_quote = ctx.in_quote;
-            ctx.in_quote = true;
-            let mut quoted = convert_children_to_blocks(ctx, child_id);
-            ctx.in_quote = prev_in_quote;
-            while matches!(quoted.first(), Some(EmailBlock::Divider)) {
-                quoted.remove(0);
-            }
-            let attribution = extract_leading_attribution(&mut quoted);
-            if !quoted.is_empty() || attribution.is_some() {
-                blocks.push(EmailBlock::CollapsedQuote {
-                    attribution,
-                    blocks: quoted,
-                });
-            }
-            idx += 1;
             continue;
         }
 
-        if role == Some("signature") {
-            flush_inline_paragraph(&mut inline_buf, &mut blocks);
-            let sig_blocks = convert_children_to_blocks(ctx, child_id);
-            if !sig_blocks.is_empty() {
-                blocks.push(EmailBlock::Signature { blocks: sig_blocks });
+        match item {
+            BlockWorkItem::ReadyBlock(block) => {
+                flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                frame.blocks.push(block);
             }
-            idx += 1;
-            continue;
-        }
-
-        let tag = ctx.dom.tag_name(child_id).unwrap_or_default();
-        if is_inline_tag(tag) {
-            if tag == "a" {
-                if ctx.dom.attr(child_id, "data-pim-cta") == Some("1")
-                    && let Some(href) = safe_href(ctx.dom.attr(child_id, "href"))
-                {
-                    let label = link_visible_label(ctx.dom, child_id);
-                    if !label.is_empty() {
-                        flush_inline_paragraph(&mut inline_buf, &mut blocks);
-                        blocks.push(EmailBlock::ActionButton { label, href });
-                        idx += 1;
+            BlockWorkItem::TableCell(cell_id) => {
+                flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                frames.push(BlockFrame::from_children(
+                    BlockFrameKind::Transparent,
+                    ctx.dom,
+                    cell_id,
+                ));
+            }
+            BlockWorkItem::Node(child_id) => {
+                match &ctx.dom.node(child_id).kind {
+                    DomNodeKind::Comment => continue,
+                    DomNodeKind::Text(_) => {
+                        collect_inline_spans(
+                            ctx,
+                            child_id,
+                            InlineStyle::default(),
+                            &mut frame.inline_buf,
+                        );
                         continue;
                     }
-                }
-                if let Some(img_id) = standalone_unlabeled_block_image_in_link(ctx.dom, child_id) {
-                    flush_inline_paragraph(&mut inline_buf, &mut blocks);
-                    if let Some(img_block) = build_image_block(ctx, img_id) {
-                        blocks.push(img_block);
+                    DomNodeKind::Document => {
+                        flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                        frames.push(BlockFrame::from_children(
+                            BlockFrameKind::Transparent,
+                            ctx.dom,
+                            child_id,
+                        ));
+                        continue;
                     }
-                    idx += 1;
+                    DomNodeKind::Element(_) => {}
+                }
+
+                let role = ctx.dom.attr(child_id, "data-pim-role");
+                if !ctx.in_quote && (role == Some("quote-boundary") || role == Some("quote-header"))
+                {
+                    flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                    let mut remaining = std::mem::take(&mut frame.queue);
+                    if role == Some("quote-header") {
+                        remaining.push(BlockWorkItem::Node(child_id));
+                    }
+                    let prev_in_quote = ctx.in_quote;
+                    ctx.in_quote = true;
+                    frames.push(BlockFrame {
+                        kind: BlockFrameKind::Quote { prev_in_quote },
+                        queue: remaining,
+                        blocks: Vec::new(),
+                        list_items: Vec::new(),
+                        inline_buf: Vec::new(),
+                    });
                     continue;
                 }
-            }
-            collect_inline_spans(ctx, child_id, InlineStyle::default(), &mut inline_buf);
-        } else {
-            flush_inline_paragraph(&mut inline_buf, &mut blocks);
-            blocks.extend(convert_node_to_blocks(ctx, child_id));
-        }
 
-        idx += 1;
-    }
-
-    flush_inline_paragraph(&mut inline_buf, &mut blocks);
-    blocks
-}
-
-fn convert_node_to_blocks(ctx: &mut AstBuildContext<'_>, id: usize) -> Vec<EmailBlock> {
-    let Some(tag) = ctx.dom.tag_name(id) else {
-        let mut inline_buf = Vec::new();
-        collect_inline_spans(ctx, id, InlineStyle::default(), &mut inline_buf);
-        let mut blocks = Vec::new();
-        flush_inline_paragraph(&mut inline_buf, &mut blocks);
-        return blocks;
-    };
-
-    if let Some(role) = ctx.dom.attr(id, "data-pim-role") {
-        match role {
-            "quote" if !ctx.in_quote => {
-                let prev_in_quote = ctx.in_quote;
-                ctx.in_quote = true;
-                let mut quoted = convert_children_to_blocks(ctx, id);
-                ctx.in_quote = prev_in_quote;
-                while matches!(quoted.first(), Some(EmailBlock::Divider)) {
-                    quoted.remove(0);
+                if !ctx.in_quote && role == Some("quote") {
+                    flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                    let prev_in_quote = ctx.in_quote;
+                    ctx.in_quote = true;
+                    frames.push(BlockFrame::from_children(
+                        BlockFrameKind::Quote { prev_in_quote },
+                        ctx.dom,
+                        child_id,
+                    ));
+                    continue;
                 }
-                let attribution = extract_leading_attribution(&mut quoted);
-                return if !quoted.is_empty() || attribution.is_some() {
-                    vec![EmailBlock::CollapsedQuote {
-                        attribution,
-                        blocks: quoted,
-                    }]
-                } else {
-                    Vec::new()
-                };
+
+                if role == Some("signature") {
+                    flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                    frames.push(BlockFrame::from_children(
+                        BlockFrameKind::Signature,
+                        ctx.dom,
+                        child_id,
+                    ));
+                    continue;
+                }
+
+                let tag = ctx.dom.tag_name(child_id).unwrap_or_default();
+                if is_inline_tag(tag) {
+                    if tag == "a" {
+                        if ctx.dom.attr(child_id, "data-pim-cta") == Some("1")
+                            && let Some(href) = safe_href(ctx.dom.attr(child_id, "href"))
+                        {
+                            let label = link_visible_label(ctx.dom, child_id);
+                            if !label.is_empty() {
+                                flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                                frame.blocks.push(EmailBlock::ActionButton { label, href });
+                                continue;
+                            }
+                        }
+                        if let Some(img_id) =
+                            standalone_unlabeled_block_image_in_link(ctx.dom, child_id)
+                        {
+                            flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                            if let Some(img_block) = build_image_block(ctx, img_id) {
+                                frame.blocks.push(img_block);
+                            }
+                            continue;
+                        }
+                    }
+                    collect_inline_spans(
+                        ctx,
+                        child_id,
+                        InlineStyle::default(),
+                        &mut frame.inline_buf,
+                    );
+                    continue;
+                }
+
+                flush_inline_paragraph(&mut frame.inline_buf, &mut frame.blocks);
+                match tag {
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
+                        let mut spans = Vec::new();
+                        for &grand in &ctx.dom.node(child_id).children {
+                            collect_inline_spans(ctx, grand, InlineStyle::default(), &mut spans);
+                        }
+                        let spans = finalize_spans(spans);
+                        if !spans.is_empty() {
+                            frame.blocks.push(EmailBlock::Heading { level, spans });
+                        }
+                    }
+                    "hr" => frame.blocks.push(EmailBlock::Divider),
+                    "img" => {
+                        if let Some(block) = build_image_block(ctx, child_id) {
+                            frame.blocks.push(block);
+                        }
+                    }
+                    "pre" => {
+                        let (language, code) = extract_code_block(ctx.dom, child_id);
+                        if !code.trim().is_empty() {
+                            frame.blocks.push(EmailBlock::CodeBlock { language, code });
+                        }
+                    }
+                    "blockquote" => {
+                        frames.push(BlockFrame::from_children(
+                            BlockFrameKind::Blockquote,
+                            ctx.dom,
+                            child_id,
+                        ));
+                    }
+                    "ul" | "ol" => {
+                        frames.push(BlockFrame::from_list(tag == "ol", ctx.dom, child_id));
+                    }
+                    "table" => {
+                        let work = expand_table_to_work(ctx, child_id);
+                        if !work.is_empty() {
+                            frames.push(BlockFrame::from_work(BlockFrameKind::Transparent, work));
+                        }
+                    }
+                    _ => {
+                        frames.push(BlockFrame::from_children(
+                            BlockFrameKind::Transparent,
+                            ctx.dom,
+                            child_id,
+                        ));
+                    }
+                }
             }
-            "signature" => {
-                let sig = convert_children_to_blocks(ctx, id);
-                return if sig.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![EmailBlock::Signature { blocks: sig }]
-                };
-            }
-            _ => {}
         }
     }
 
-    match tag {
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
-            let mut spans = Vec::new();
-            for &child in &ctx.dom.node(id).children {
-                collect_inline_spans(ctx, child, InlineStyle::default(), &mut spans);
-            }
-            let spans = finalize_spans(spans);
-            if spans.is_empty() {
-                Vec::new()
-            } else {
-                vec![EmailBlock::Heading { level, spans }]
-            }
-        }
-        "p" | "div" => convert_children_to_blocks(ctx, id),
-        "hr" => vec![EmailBlock::Divider],
-        "img" => build_image_block(ctx, id).into_iter().collect(),
-        "pre" => {
-            let (language, code) = extract_code_block(ctx.dom, id);
-            if code.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![EmailBlock::CodeBlock { language, code }]
-            }
-        }
-        "blockquote" => {
-            let inner = convert_children_to_blocks(ctx, id);
-            if inner.is_empty() {
-                Vec::new()
-            } else {
-                vec![EmailBlock::Blockquote { blocks: inner }]
-            }
-        }
-        "ul" | "ol" => {
-            let ordered = tag == "ol";
-            let items: Vec<Vec<EmailBlock>> = ctx
-                .dom
-                .node(id)
-                .children
-                .iter()
-                .copied()
-                .filter(|&c| ctx.dom.tag_name(c) == Some("li"))
-                .map(|li| convert_children_to_blocks(ctx, li))
-                .filter(|item| !item.is_empty())
-                .collect();
-            if items.is_empty() {
-                Vec::new()
-            } else {
-                vec![EmailBlock::List { ordered, items }]
-            }
-        }
-        "table" => convert_table_to_blocks(ctx, id),
-        _ => convert_children_to_blocks(ctx, id),
-    }
+    Vec::new()
 }
 
 const SMALL_ICON_MAX_PX: u32 = 36;
 const KV_LABEL_MAX_CHARS: usize = 32;
 const CTA_LABEL_MAX_CHARS: usize = 80;
 
-fn convert_table_to_blocks(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Vec<EmailBlock> {
+fn expand_table_to_work(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Vec<BlockWorkItem> {
     let rows = direct_table_rows(ctx.dom, table_id);
     if rows.is_empty() {
         return Vec::new();
@@ -566,7 +701,7 @@ fn convert_table_to_blocks(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Ve
     if rows.len() == 1
         && let Some(buttons) = detect_row_cta_buttons(ctx.dom, &row_active_cells[0])
     {
-        return buttons;
+        return buttons.into_iter().map(BlockWorkItem::ReadyBlock).collect();
     }
 
     let is_single_column_wrapper = row_active_cells
@@ -577,9 +712,9 @@ fn convert_table_to_blocks(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Ve
         for cells in row_active_cells {
             for cell_id in cells {
                 if let Some(cta) = detect_cell_cta_button(ctx.dom, cell_id) {
-                    unwrapped.push(cta);
+                    unwrapped.push(BlockWorkItem::ReadyBlock(cta));
                 } else {
-                    unwrapped.extend(convert_children_to_blocks(ctx, cell_id));
+                    unwrapped.push(BlockWorkItem::TableCell(cell_id));
                 }
             }
         }
@@ -593,7 +728,7 @@ fn convert_table_to_blocks(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Ve
     });
 
     if !has_complex && let Some(simple_table) = build_simple_table_if_data(ctx.dom, &rows) {
-        return vec![simple_table];
+        return vec![BlockWorkItem::ReadyBlock(simple_table)];
     }
 
     let mut out = Vec::new();
@@ -602,7 +737,7 @@ fn convert_table_to_blocks(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Ve
             continue;
         }
         if let Some(buttons) = detect_row_cta_buttons(ctx.dom, &cells) {
-            out.extend(buttons);
+            out.extend(buttons.into_iter().map(BlockWorkItem::ReadyBlock));
             continue;
         }
 
@@ -610,20 +745,20 @@ fn convert_table_to_blocks(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Ve
         match effective {
             [only_cell] => {
                 if let Some(cta) = detect_cell_cta_button(ctx.dom, *only_cell) {
-                    out.push(cta);
+                    out.push(BlockWorkItem::ReadyBlock(cta));
                 } else {
-                    out.extend(convert_children_to_blocks(ctx, *only_cell));
+                    out.push(BlockWorkItem::TableCell(*only_cell));
                 }
             }
             [label_cell, value_cell] => {
                 if let Some(kv_blocks) = try_convert_kv_row(ctx, *label_cell, *value_cell) {
-                    out.extend(kv_blocks);
+                    out.extend(kv_blocks.into_iter().map(BlockWorkItem::ReadyBlock));
                 } else {
                     for &cell_id in effective {
                         if let Some(cta) = detect_cell_cta_button(ctx.dom, cell_id) {
-                            out.push(cta);
+                            out.push(BlockWorkItem::ReadyBlock(cta));
                         } else {
-                            out.extend(convert_children_to_blocks(ctx, cell_id));
+                            out.push(BlockWorkItem::TableCell(cell_id));
                         }
                     }
                 }
@@ -631,9 +766,9 @@ fn convert_table_to_blocks(ctx: &mut AstBuildContext<'_>, table_id: usize) -> Ve
             _ => {
                 for &cell_id in effective {
                     if let Some(cta) = detect_cell_cta_button(ctx.dom, cell_id) {
-                        out.push(cta);
+                        out.push(BlockWorkItem::ReadyBlock(cta));
                     } else {
-                        out.extend(convert_children_to_blocks(ctx, cell_id));
+                        out.push(BlockWorkItem::TableCell(cell_id));
                     }
                 }
             }
@@ -754,31 +889,33 @@ fn detect_cell_cta_button(dom: &ArenaDom, cell_id: usize) -> Option<EmailBlock> 
     })
 }
 
-fn has_descendant_cta_td(dom: &ArenaDom, id: usize) -> bool {
-    for &child in &dom.node(id).children {
-        if (dom.tag_name(child) == Some("td") && dom.attr(child, "data-pim-cta") == Some("1"))
-            || has_descendant_cta_td(dom, child)
-        {
+fn has_descendant_cta_td(dom: &ArenaDom, root: usize) -> bool {
+    let mut stack: Vec<usize> = dom.node(root).children.to_vec();
+    while let Some(id) = stack.pop() {
+        if dom.tag_name(id) == Some("td") && dom.attr(id, "data-pim-cta") == Some("1") {
             return true;
         }
+        stack.extend(dom.node(id).children.iter().copied());
     }
     false
 }
 
-fn collect_descendant_links(dom: &ArenaDom, id: usize, out: &mut Vec<usize>) {
-    for &child in &dom.node(id).children {
-        if dom.tag_name(child) == Some("a") {
-            out.push(child);
+fn collect_descendant_links(dom: &ArenaDom, root: usize, out: &mut Vec<usize>) {
+    let mut stack: Vec<usize> = dom.node(root).children.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if dom.tag_name(id) == Some("a") {
+            out.push(id);
         } else {
-            collect_descendant_links(dom, child, out);
+            stack.extend(dom.node(id).children.iter().rev().copied());
         }
     }
 }
 
 fn cell_has_complex_children(dom: &ArenaDom, cell_id: usize) -> bool {
-    for &child in &dom.node(cell_id).children {
+    let mut stack: Vec<usize> = dom.node(cell_id).children.to_vec();
+    while let Some(id) = stack.pop() {
         if matches!(
-            dom.tag_name(child),
+            dom.tag_name(id),
             Some(
                 "table"
                     | "img"
@@ -793,11 +930,11 @@ fn cell_has_complex_children(dom: &ArenaDom, cell_id: usize) -> bool {
                     | "h5"
                     | "h6"
             )
-        ) || (dom.tag_name(child) == Some("a") && dom.attr(child, "href").is_some())
-            || cell_has_complex_children(dom, child)
+        ) || (dom.tag_name(id) == Some("a") && dom.attr(id, "href").is_some())
         {
             return true;
         }
+        stack.extend(dom.node(id).children.iter().copied());
     }
     false
 }
@@ -810,28 +947,27 @@ fn is_empty_spacer_cell(dom: &ArenaDom, cell_id: usize) -> bool {
         && !has_labeled_empty_link(dom, cell_id)
 }
 
-fn has_labeled_empty_link(dom: &ArenaDom, id: usize) -> bool {
-    for &child in &dom.node(id).children {
-        if dom.tag_name(child) == Some("a")
-            && safe_href(dom.attr(child, "href")).is_some()
-            && !link_fallback_label(dom, child).is_empty()
+fn has_labeled_empty_link(dom: &ArenaDom, root: usize) -> bool {
+    let mut stack: Vec<usize> = dom.node(root).children.to_vec();
+    while let Some(id) = stack.pop() {
+        if dom.tag_name(id) == Some("a")
+            && safe_href(dom.attr(id, "href")).is_some()
+            && !link_fallback_label(dom, id).is_empty()
         {
             return true;
         }
-        if has_labeled_empty_link(dom, child) {
-            return true;
-        }
+        stack.extend(dom.node(id).children.iter().copied());
     }
     false
 }
 
-fn has_descendant_tag(dom: &ArenaDom, id: usize, tags: &[&str]) -> bool {
-    for &child in &dom.node(id).children {
-        if dom.tag_name(child).is_some_and(|t| tags.contains(&t))
-            || has_descendant_tag(dom, child, tags)
-        {
+fn has_descendant_tag(dom: &ArenaDom, root: usize, tags: &[&str]) -> bool {
+    let mut stack: Vec<usize> = dom.node(root).children.to_vec();
+    while let Some(id) = stack.pop() {
+        if dom.tag_name(id).is_some_and(|t| tags.contains(&t)) {
             return true;
         }
+        stack.extend(dom.node(id).children.iter().copied());
     }
     false
 }
@@ -856,12 +992,13 @@ fn is_small_icon_cell(dom: &ArenaDom, cell_id: usize) -> bool {
     !imgs.is_empty() && imgs.iter().all(|&img_id| is_small_icon_img(dom, img_id))
 }
 
-fn collect_descendant_imgs(dom: &ArenaDom, id: usize, out: &mut Vec<usize>) {
-    for &child in &dom.node(id).children {
-        if dom.tag_name(child) == Some("img") {
-            out.push(child);
+fn collect_descendant_imgs(dom: &ArenaDom, root: usize, out: &mut Vec<usize>) {
+    let mut stack: Vec<usize> = dom.node(root).children.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if dom.tag_name(id) == Some("img") {
+            out.push(id);
         } else {
-            collect_descendant_imgs(dom, child, out);
+            stack.extend(dom.node(id).children.iter().rev().copied());
         }
     }
 }
@@ -899,8 +1036,9 @@ fn single_inline_table_cell(dom: &ArenaDom, table_id: usize) -> Option<usize> {
     }
 }
 
-fn is_kv_value_cell(dom: &ArenaDom, cell_id: usize) -> bool {
-    for &child in &dom.node(cell_id).children {
+fn is_kv_value_cell(dom: &ArenaDom, root: usize) -> bool {
+    let mut stack: Vec<usize> = dom.node(root).children.to_vec();
+    while let Some(child) = stack.pop() {
         match dom.tag_name(child) {
             Some("pre" | "blockquote" | "h1" | "h2" | "h3") => return false,
             Some("img") if !is_small_icon_img(dom, child) => return false,
@@ -908,14 +1046,10 @@ fn is_kv_value_cell(dom: &ArenaDom, cell_id: usize) -> bool {
                 let Some(inner_cell) = single_inline_table_cell(dom, child) else {
                     return false;
                 };
-                if !is_kv_value_cell(dom, inner_cell) {
-                    return false;
-                }
+                stack.extend(dom.node(inner_cell).children.iter().copied());
             }
             _ => {
-                if !is_kv_value_cell(dom, child) {
-                    return false;
-                }
+                stack.extend(dom.node(child).children.iter().copied());
             }
         }
     }
@@ -1049,75 +1183,162 @@ fn format_kv_label(label: &str) -> String {
 
 fn collect_kv_value_spans(
     ctx: &mut AstBuildContext<'_>,
-    container_id: usize,
-    out: &mut Vec<InlineSpan>,
-    starts_with_list: &mut bool,
+    root_container: usize,
+    root_out: &mut Vec<InlineSpan>,
+    root_starts_with_list: &mut bool,
 ) {
-    let children = ctx.dom.node(container_id).children.clone();
-    for child_id in children {
+    enum KvFrameKind {
+        Root,
+        List { ordered: bool, item_num: usize },
+        ListItem { ordered: bool },
+    }
+
+    struct KvFrame {
+        kind: KvFrameKind,
+        stack: Vec<usize>,
+        out: Vec<InlineSpan>,
+        starts_with_list: bool,
+    }
+
+    let initial_children: Vec<usize> = ctx
+        .dom
+        .node(root_container)
+        .children
+        .iter()
+        .rev()
+        .copied()
+        .collect();
+    let mut frames = vec![KvFrame {
+        kind: KvFrameKind::Root,
+        stack: initial_children,
+        out: std::mem::take(root_out),
+        starts_with_list: *root_starts_with_list,
+    }];
+
+    while let Some(frame) = frames.last_mut() {
+        let Some(child_id) = frame.stack.pop() else {
+            let finished = frames.pop().expect("kv frame exists");
+            match finished.kind {
+                KvFrameKind::Root => {
+                    *root_out = finished.out;
+                    *root_starts_with_list = finished.starts_with_list;
+                    return;
+                }
+                KvFrameKind::List { .. } => {
+                    if let Some(parent) = frames.last_mut() {
+                        for span in finished.out {
+                            append_span(&mut parent.out, span);
+                        }
+                    }
+                }
+                KvFrameKind::ListItem { ordered } => {
+                    let item_spans = finalize_spans(finished.out);
+                    if item_spans.is_empty() {
+                        continue;
+                    }
+                    if let Some(parent) = frames.last_mut() {
+                        let item_num = match &mut parent.kind {
+                            KvFrameKind::List { item_num, .. } => {
+                                *item_num += 1;
+                                *item_num
+                            }
+                            _ => 1,
+                        };
+                        if !spans_are_blank(&parent.out) && !spans_end_with_newline(&parent.out) {
+                            push_hard_break(&mut parent.out, InlineStyle::default());
+                        }
+                        let bullet = if ordered {
+                            format!("{item_num}. ")
+                        } else {
+                            "• ".to_string()
+                        };
+                        push_text_span(&mut parent.out, &bullet, InlineStyle::default());
+                        for span in item_spans {
+                            append_span(&mut parent.out, span);
+                        }
+                    }
+                }
+            }
+            continue;
+        };
+
+        if let KvFrameKind::List { ordered, .. } = frame.kind {
+            let li_children: Vec<usize> = ctx
+                .dom
+                .node(child_id)
+                .children
+                .iter()
+                .rev()
+                .copied()
+                .collect();
+            frames.push(KvFrame {
+                kind: KvFrameKind::ListItem { ordered },
+                stack: li_children,
+                out: Vec::new(),
+                starts_with_list: false,
+            });
+            continue;
+        }
+
         match &ctx.dom.node(child_id).kind {
             DomNodeKind::Comment | DomNodeKind::Document => {}
             DomNodeKind::Text(_) => {
-                collect_inline_spans(ctx, child_id, InlineStyle::default(), out);
+                collect_inline_spans(ctx, child_id, InlineStyle::default(), &mut frame.out);
             }
             DomNodeKind::Element(el) => {
                 let tag = el.name.local.as_ref();
                 match tag {
                     "img" => {}
                     "div" | "p" => {
-                        if !spans_are_blank(out) && !spans_end_with_newline(out) {
-                            push_hard_break(out, InlineStyle::default());
+                        if !spans_are_blank(&frame.out) && !spans_end_with_newline(&frame.out) {
+                            push_hard_break(&mut frame.out, InlineStyle::default());
                         }
-                        collect_kv_value_spans(ctx, child_id, out, starts_with_list);
+                        frame
+                            .stack
+                            .extend(ctx.dom.node(child_id).children.iter().rev().copied());
                     }
                     "ul" | "ol" => {
                         let ordered = tag == "ol";
-                        if spans_are_blank(out) {
-                            out.clear();
-                            *starts_with_list = true;
+                        if spans_are_blank(&frame.out) {
+                            frame.out.clear();
+                            frame.starts_with_list = true;
                         }
                         let list_items: Vec<usize> = ctx
                             .dom
                             .node(child_id)
                             .children
                             .iter()
+                            .rev()
                             .copied()
                             .filter(|&c| ctx.dom.tag_name(c) == Some("li"))
                             .collect();
-                        let mut item_num = 0usize;
-                        for li_id in list_items {
-                            let mut item_spans = Vec::new();
-                            let mut ignored_flag = false;
-                            collect_kv_value_spans(ctx, li_id, &mut item_spans, &mut ignored_flag);
-                            let item_spans = finalize_spans(item_spans);
-                            if item_spans.is_empty() {
-                                continue;
+                        if !list_items.is_empty() {
+                            if !spans_are_blank(&frame.out) && !spans_end_with_newline(&frame.out) {
+                                push_hard_break(&mut frame.out, InlineStyle::default());
                             }
-                            item_num += 1;
-                            if !spans_are_blank(out) && !spans_end_with_newline(out) {
-                                push_hard_break(out, InlineStyle::default());
-                            }
-                            let bullet = if ordered {
-                                format!("{item_num}. ")
-                            } else {
-                                "• ".to_string()
-                            };
-                            push_text_span(out, &bullet, InlineStyle::default());
-                            for span in item_spans {
-                                append_span(out, span);
-                            }
+                            frames.push(KvFrame {
+                                kind: KvFrameKind::List {
+                                    ordered,
+                                    item_num: 0,
+                                },
+                                stack: list_items,
+                                out: Vec::new(),
+                                starts_with_list: false,
+                            });
                         }
                     }
                     "table" => {
                         if let Some(inner_cell) = single_inline_table_cell(ctx.dom, child_id) {
-                            if !spans_are_blank(out) && !spans_end_with_newline(out) {
-                                push_hard_break(out, InlineStyle::default());
+                            if !spans_are_blank(&frame.out) && !spans_end_with_newline(&frame.out) {
+                                push_hard_break(&mut frame.out, InlineStyle::default());
                             }
-                            collect_kv_value_spans(ctx, inner_cell, out, starts_with_list);
+                            frame
+                                .stack
+                                .extend(ctx.dom.node(inner_cell).children.iter().rev().copied());
                         }
                     }
                     _ => {
-                        collect_inline_spans(ctx, child_id, InlineStyle::default(), out);
+                        collect_inline_spans(ctx, child_id, InlineStyle::default(), &mut frame.out);
                     }
                 }
             }
@@ -1179,20 +1400,19 @@ fn link_fallback_label(dom: &ArenaDom, link_id: usize) -> String {
     find_descendant_img_alt(dom, link_id).unwrap_or_default()
 }
 
-fn find_descendant_img_alt(dom: &ArenaDom, id: usize) -> Option<String> {
-    for &child in &dom.node(id).children {
-        if dom.tag_name(child) == Some("img")
+fn find_descendant_img_alt(dom: &ArenaDom, root: usize) -> Option<String> {
+    let mut stack: Vec<usize> = dom.node(root).children.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        if dom.tag_name(id) == Some("img")
             && let Some(alt) = dom
-                .attr(child, "alt")
-                .or_else(|| dom.attr(child, "title"))
+                .attr(id, "alt")
+                .or_else(|| dom.attr(id, "title"))
                 .map(normalize_inline_whitespace)
                 .filter(|s| !s.is_empty())
         {
             return Some(alt);
         }
-        if let Some(found) = find_descendant_img_alt(dom, child) {
-            return Some(found);
-        }
+        stack.extend(dom.node(id).children.iter().rev().copied());
     }
     None
 }
@@ -1278,85 +1498,89 @@ fn extract_code_block(dom: &ArenaDom, pre_id: usize) -> (Option<String>, String)
 
 fn collect_inline_spans(
     ctx: &mut AstBuildContext<'_>,
-    id: usize,
-    style: InlineStyle,
+    root: usize,
+    root_style: InlineStyle,
     out: &mut Vec<InlineSpan>,
 ) {
-    match &ctx.dom.node(id).kind {
-        DomNodeKind::Text(text) => push_text_span(out, text, style),
-        DomNodeKind::Element(el) => {
-            let tag = el.name.local.as_ref();
-            match tag {
-                "br" => push_hard_break(out, style),
-                "strong" | "b" => {
-                    let next = InlineStyle {
-                        bold: true,
-                        ..style
-                    };
-                    for &child in &ctx.dom.node(id).children {
-                        collect_inline_spans(ctx, child, next, out);
-                    }
-                }
-                "em" | "i" => {
-                    let next = InlineStyle {
-                        italic: true,
-                        ..style
-                    };
-                    for &child in &ctx.dom.node(id).children {
-                        collect_inline_spans(ctx, child, next, out);
-                    }
-                }
-                "u" => {
-                    let next = InlineStyle {
-                        underline: true,
-                        ..style
-                    };
-                    for &child in &ctx.dom.node(id).children {
-                        collect_inline_spans(ctx, child, next, out);
-                    }
-                }
-                "s" | "del" | "strike" => {
-                    let next = InlineStyle {
-                        strikethrough: true,
-                        ..style
-                    };
-                    for &child in &ctx.dom.node(id).children {
-                        collect_inline_spans(ctx, child, next, out);
-                    }
-                }
-                "code" => {
-                    let code = ctx.dom.collect_plain_text(id);
-                    if !code.is_empty() {
-                        out.push(InlineSpan::Code { text: code });
-                    }
-                }
-                "a" => {
-                    let link_text = normalize_inline_whitespace(&ctx.dom.collect_plain_text(id));
-                    if let Some(href) = safe_href(ctx.dom.attr(id, "href")) {
-                        let label = if link_text.is_empty() {
-                            link_fallback_label(ctx.dom, id)
-                        } else {
-                            link_text
+    let mut stack = vec![(root, root_style)];
+    while let Some((id, style)) = stack.pop() {
+        match &ctx.dom.node(id).kind {
+            DomNodeKind::Text(text) => push_text_span(out, text, style),
+            DomNodeKind::Element(el) => {
+                let tag = el.name.local.as_ref();
+                match tag {
+                    "br" => push_hard_break(out, style),
+                    "strong" | "b" => {
+                        let next = InlineStyle {
+                            bold: true,
+                            ..style
                         };
-                        if !label.is_empty() {
-                            out.push(InlineSpan::Link {
-                                text: label,
-                                href,
-                                style,
-                            });
+                        for &child in ctx.dom.node(id).children.iter().rev() {
+                            stack.push((child, next));
                         }
-                    } else if !link_text.is_empty() {
-                        push_text_span(out, &link_text, style);
                     }
-                }
-                _ => {
-                    for &child in &ctx.dom.node(id).children {
-                        collect_inline_spans(ctx, child, style, out);
+                    "em" | "i" => {
+                        let next = InlineStyle {
+                            italic: true,
+                            ..style
+                        };
+                        for &child in ctx.dom.node(id).children.iter().rev() {
+                            stack.push((child, next));
+                        }
+                    }
+                    "u" => {
+                        let next = InlineStyle {
+                            underline: true,
+                            ..style
+                        };
+                        for &child in ctx.dom.node(id).children.iter().rev() {
+                            stack.push((child, next));
+                        }
+                    }
+                    "s" | "del" | "strike" => {
+                        let next = InlineStyle {
+                            strikethrough: true,
+                            ..style
+                        };
+                        for &child in ctx.dom.node(id).children.iter().rev() {
+                            stack.push((child, next));
+                        }
+                    }
+                    "code" => {
+                        let code = ctx.dom.collect_plain_text(id);
+                        if !code.is_empty() {
+                            out.push(InlineSpan::Code { text: code });
+                        }
+                    }
+                    "a" => {
+                        let link_text =
+                            normalize_inline_whitespace(&ctx.dom.collect_plain_text(id));
+                        if let Some(href) = safe_href(ctx.dom.attr(id, "href")) {
+                            let label = if link_text.is_empty() {
+                                link_fallback_label(ctx.dom, id)
+                            } else {
+                                link_text
+                            };
+                            if !label.is_empty() {
+                                out.push(InlineSpan::Link {
+                                    text: label,
+                                    href,
+                                    style,
+                                });
+                            }
+                        } else if !link_text.is_empty() {
+                            push_text_span(out, &link_text, style);
+                        }
+                    }
+                    _ => {
+                        for &child in ctx.dom.node(id).children.iter().rev() {
+                            stack.push((child, style));
+                        }
                     }
                 }
             }
+            DomNodeKind::Document | DomNodeKind::Comment => {}
         }
-        DomNodeKind::Document | DomNodeKind::Comment => {}
     }
 }
 
@@ -1710,60 +1934,63 @@ fn compute_plain_search_text(blocks: &[EmailBlock]) -> String {
     normalize_inline_whitespace(&parts.join(" "))
 }
 
-fn collect_block_text(block: &EmailBlock, out: &mut Vec<String>, include_quotes: bool) {
-    match block {
-        EmailBlock::Heading { spans, .. } | EmailBlock::Paragraph { spans } => {
-            let text = spans_plain_text(spans);
-            if !text.trim().is_empty() {
-                out.push(text);
-            }
-        }
-        EmailBlock::List { items, .. } => {
-            for item in items {
-                for b in item {
-                    collect_block_text(b, out, include_quotes);
+fn collect_block_text(root: &EmailBlock, out: &mut Vec<String>, include_quotes: bool) {
+    let mut stack = vec![root];
+    while let Some(block) = stack.pop() {
+        match block {
+            EmailBlock::Heading { spans, .. } | EmailBlock::Paragraph { spans } => {
+                let text = spans_plain_text(spans);
+                if !text.trim().is_empty() {
+                    out.push(text);
                 }
             }
-        }
-        EmailBlock::Blockquote { blocks: inner } => {
-            for b in inner {
-                collect_block_text(b, out, include_quotes);
-            }
-        }
-        EmailBlock::CodeBlock { code, .. } => {
-            if !code.trim().is_empty() {
-                out.push(code.clone());
-            }
-        }
-        EmailBlock::SimpleTable { headers, rows } => {
-            out.extend(headers.iter().cloned());
-            for row in rows {
-                out.extend(row.iter().cloned());
-            }
-        }
-        EmailBlock::ActionButton { label, .. } => out.push(label.clone()),
-        EmailBlock::Image { alt: Some(alt), .. } => out.push(alt.clone()),
-        EmailBlock::Signature { blocks: inner } => {
-            if include_quotes {
-                for b in inner {
-                    collect_block_text(b, out, include_quotes);
+            EmailBlock::List { items, .. } => {
+                for item in items.iter().rev() {
+                    for b in item.iter().rev() {
+                        stack.push(b);
+                    }
                 }
             }
-        }
-        EmailBlock::CollapsedQuote {
-            attribution,
-            blocks,
-        } => {
-            if include_quotes {
-                if let Some(attr) = attribution {
-                    out.push(attr.clone());
-                }
-                for b in blocks {
-                    collect_block_text(b, out, include_quotes);
+            EmailBlock::Blockquote { blocks: inner } => {
+                for b in inner.iter().rev() {
+                    stack.push(b);
                 }
             }
+            EmailBlock::CodeBlock { code, .. } => {
+                if !code.trim().is_empty() {
+                    out.push(code.clone());
+                }
+            }
+            EmailBlock::SimpleTable { headers, rows } => {
+                out.extend(headers.iter().cloned());
+                for row in rows {
+                    out.extend(row.iter().cloned());
+                }
+            }
+            EmailBlock::ActionButton { label, .. } => out.push(label.clone()),
+            EmailBlock::Image { alt: Some(alt), .. } => out.push(alt.clone()),
+            EmailBlock::Signature { blocks: inner } => {
+                if include_quotes {
+                    for b in inner.iter().rev() {
+                        stack.push(b);
+                    }
+                }
+            }
+            EmailBlock::CollapsedQuote {
+                attribution,
+                blocks,
+            } => {
+                if include_quotes {
+                    if let Some(attr) = attribution {
+                        out.push(attr.clone());
+                    }
+                    for b in blocks.iter().rev() {
+                        stack.push(b);
+                    }
+                }
+            }
+            EmailBlock::Divider | EmailBlock::Image { alt: None, .. } => {}
         }
-        EmailBlock::Divider | EmailBlock::Image { alt: None, .. } => {}
     }
 }
 

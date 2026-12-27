@@ -215,41 +215,49 @@ impl SvgUseIndex {
         }
 
         let mut contains_use = vec![false; dom.nodes.len()];
-        let mut visited = vec![false; dom.nodes.len()];
-        for idx in 0..dom.nodes.len() {
-            Self::compute_contains_use(dom, idx, &mut visited, &mut contains_use);
+        let mut visit_state = vec![0u8; dom.nodes.len()];
+        let mut stack = Vec::new();
+        for start in 0..dom.nodes.len() {
+            if visit_state[start] != 0 {
+                continue;
+            }
+            stack.push(start);
+            while let Some(id) = stack.pop() {
+                if visit_state[id] == 2 {
+                    continue;
+                }
+                if visit_state[id] == 0 {
+                    visit_state[id] = 1;
+                    stack.push(id);
+                    for &child in &dom.node(id).children {
+                        if visit_state[child] == 0 {
+                            stack.push(child);
+                        }
+                    }
+                } else {
+                    let mut has_use = match &dom.node(id).kind {
+                        DomNodeKind::Element(el) => {
+                            &*el.name.ns == SVG_NAMESPACE
+                                && str::eq_ignore_ascii_case(&el.name.local, "use")
+                        }
+                        _ => false,
+                    };
+                    for &child in &dom.node(id).children {
+                        if contains_use[child] {
+                            has_use = true;
+                            break;
+                        }
+                    }
+                    contains_use[id] = has_use;
+                    visit_state[id] = 2;
+                }
+            }
         }
 
         Self {
             id_to_nodes,
             contains_use,
         }
-    }
-
-    fn compute_contains_use(
-        dom: &ArenaDom,
-        id: usize,
-        visited: &mut [bool],
-        contains_use: &mut [bool],
-    ) -> bool {
-        if visited[id] {
-            return contains_use[id];
-        }
-        visited[id] = true;
-
-        let mut has_use = match &dom.node(id).kind {
-            DomNodeKind::Element(el) => {
-                &*el.name.ns == SVG_NAMESPACE && str::eq_ignore_ascii_case(&el.name.local, "use")
-            }
-            _ => false,
-        };
-        for &child in &dom.node(id).children {
-            if Self::compute_contains_use(dom, child, visited, contains_use) {
-                has_use = true;
-            }
-        }
-        contains_use[id] = has_use;
-        has_use
     }
 
     fn targets_are_safe(
@@ -268,11 +276,12 @@ impl SvgUseIndex {
             }
             saw_local_target = true;
             let target_id = &value.trim()[1..];
-            if let Some(target_nodes) = self.id_to_nodes.get(target_id) {
-                for &target in target_nodes {
-                    if self.contains_use[target] || is_ancestor(dom, target, use_node) {
-                        return false;
-                    }
+            let Some(target_nodes) = self.id_to_nodes.get(target_id) else {
+                return false;
+            };
+            for &target in target_nodes {
+                if self.contains_use[target] || is_ancestor(dom, target, use_node) {
+                    return false;
                 }
             }
         }
@@ -314,6 +323,11 @@ struct DomSanitizer<'a> {
     kept_use_count: usize,
 }
 
+enum WalkStep<'a> {
+    Node { id: usize, scope: WalkScope },
+    CloseTag(&'a str),
+}
+
 impl<'a> DomSanitizer<'a> {
     fn walk_document(&mut self) {
         let root_scope = WalkScope {
@@ -322,43 +336,61 @@ impl<'a> DomSanitizer<'a> {
             in_svg_definition: false,
             in_svg_text: false,
         };
-        self.walk_children(0, root_scope);
-    }
+        let mut stack = Vec::new();
+        self.push_children(&mut stack, 0, root_scope);
 
-    fn walk_children(&mut self, parent: usize, scope: WalkScope) {
-        for &child in &self.dom.node(parent).children {
-            self.walk_node(child, scope);
+        while let Some(step) = stack.pop() {
+            match step {
+                WalkStep::CloseTag(tag) => {
+                    self.page.body.push_str("</");
+                    self.page.body.push_str(tag);
+                    self.page.body.push('>');
+                }
+                WalkStep::Node { id, scope } => match &self.dom.node(id).kind {
+                    DomNodeKind::Document => self.push_children(&mut stack, id, scope),
+                    DomNodeKind::Comment => {}
+                    DomNodeKind::Text(text) => {
+                        if !scope.emit_body || (scope.in_svg && !scope.in_svg_text) {
+                            continue;
+                        }
+                        push_escaped_text(&mut self.page.body, text);
+                    }
+                    DomNodeKind::Element(el) => {
+                        let ns: &str = &el.name.ns;
+                        if ns == HTML_NAMESPACE {
+                            self.visit_html_element(
+                                &mut stack,
+                                id,
+                                &el.name.local,
+                                &el.attrs,
+                                scope,
+                            );
+                        } else if ns == SVG_NAMESPACE {
+                            self.visit_svg_element(
+                                &mut stack,
+                                id,
+                                &el.name.local,
+                                &el.attrs,
+                                scope,
+                            );
+                        }
+                    }
+                },
+            }
         }
     }
 
-    fn walk_node(&mut self, id: usize, scope: WalkScope) {
-        match &self.dom.node(id).kind {
-            DomNodeKind::Document => self.walk_children(id, scope),
-            DomNodeKind::Comment => {}
-            DomNodeKind::Text(text) => {
-                if !scope.emit_body {
-                    return;
-                }
-                if scope.in_svg && !scope.in_svg_text {
-                    return;
-                }
-                push_escaped_text(&mut self.page.body, text);
-            }
-            DomNodeKind::Element(el) => {
-                let ns: &str = &el.name.ns;
-                if ns == HTML_NAMESPACE {
-                    self.walk_html_element(id, &el.name.local, &el.attrs, scope);
-                } else if ns == SVG_NAMESPACE {
-                    self.walk_svg_element(id, &el.name.local, &el.attrs, scope);
-                }
-            }
+    fn push_children(&self, stack: &mut Vec<WalkStep<'a>>, parent: usize, scope: WalkScope) {
+        for &child in self.dom.node(parent).children.iter().rev() {
+            stack.push(WalkStep::Node { id: child, scope });
         }
     }
 
-    fn walk_html_element(
+    fn visit_html_element(
         &mut self,
+        stack: &mut Vec<WalkStep<'a>>,
         id: usize,
-        tag: &str,
+        tag: &'a str,
         attrs: &[(String, String)],
         scope: WalkScope,
     ) {
@@ -372,11 +404,12 @@ impl<'a> DomSanitizer<'a> {
                     self.page.styles_colors |= chooses_colors(attrs);
                     self.page.html_attributes = page_attributes(attrs);
                 }
-                self.walk_children(id, scope);
+                self.push_children(stack, id, scope);
                 return;
             }
             "head" => {
-                self.walk_children(
+                self.push_children(
+                    stack,
                     id,
                     WalkScope {
                         emit_body: false,
@@ -390,7 +423,8 @@ impl<'a> DomSanitizer<'a> {
                     self.page.styles_colors |= chooses_colors(attrs);
                     self.page.body_attributes = page_attributes(attrs);
                 }
-                self.walk_children(
+                self.push_children(
+                    stack,
                     id,
                     WalkScope {
                         emit_body: true,
@@ -425,7 +459,7 @@ impl<'a> DomSanitizer<'a> {
             }
             "form" => {
                 if scope.emit_body {
-                    self.walk_children(id, scope);
+                    self.push_children(stack, id, scope);
                 }
                 return;
             }
@@ -460,16 +494,15 @@ impl<'a> DomSanitizer<'a> {
             return;
         }
 
-        self.walk_children(id, scope);
-        self.page.body.push_str("</");
-        self.page.body.push_str(normalized_tag);
-        self.page.body.push('>');
+        stack.push(WalkStep::CloseTag(normalized_tag));
+        self.push_children(stack, id, scope);
     }
 
-    fn walk_svg_element(
+    fn visit_svg_element(
         &mut self,
+        stack: &mut Vec<WalkStep<'a>>,
         id: usize,
-        tag_local: &str,
+        tag_local: &'a str,
         attrs: &[(String, String)],
         scope: WalkScope,
     ) {
@@ -524,10 +557,8 @@ impl<'a> DomSanitizer<'a> {
                 || SVG_DEFINITION_CONTAINERS.contains(&tag_lower.as_str()),
             in_svg_text: scope.in_svg_text || matches!(tag_lower.as_str(), "text" | "tspan"),
         };
-        self.walk_children(id, child_scope);
-        self.page.body.push_str("</");
-        self.page.body.push_str(tag_local);
-        self.page.body.push('>');
+        stack.push(WalkStep::CloseTag(tag_local));
+        self.push_children(stack, id, child_scope);
     }
 }
 
@@ -592,69 +623,73 @@ fn verify_dom_invariants(dom: &ArenaDom, allow_svg: bool) -> bool {
 
 fn verify_subtree(
     dom: &ArenaDom,
-    id: usize,
+    root: usize,
     use_index: &SvgUseIndex,
     allow_svg: bool,
-    in_svg: bool,
-    in_svg_definition: bool,
+    root_in_svg: bool,
+    root_in_svg_definition: bool,
     use_count: &mut usize,
 ) -> bool {
-    let node = dom.node(id);
-    if node.template_contents.is_some() {
-        return false;
-    }
+    let mut stack = vec![(root, root_in_svg, root_in_svg_definition)];
+    while let Some((id, in_svg, in_svg_definition)) = stack.pop() {
+        let node = dom.node(id);
+        if node.template_contents.is_some() {
+            return false;
+        }
 
-    match &node.kind {
-        DomNodeKind::Text(_) => true,
-        DomNodeKind::Comment | DomNodeKind::Document => false,
-        DomNodeKind::Element(el) => {
-            let ns: &str = &el.name.ns;
-            let local: &str = &el.name.local;
-            if ns == HTML_NAMESPACE {
-                if in_svg
-                    || matches!(local, "html" | "head" | "body" | "form")
-                    || is_stripped_html_element(local)
-                    || !html_attrs_are_clean(local, &el.attrs)
-                {
-                    return false;
-                }
-                node.children.iter().all(|&child| {
-                    verify_subtree(dom, child, use_index, allow_svg, false, false, use_count)
-                })
-            } else if ns == SVG_NAMESPACE {
-                if !allow_svg {
-                    return false;
-                }
-                let lower = local.to_ascii_lowercase();
-                if in_svg {
-                    if !ALLOWED_SVG_CHILD_ELEMENTS.contains(&lower.as_str()) {
-                        return false;
-                    }
-                } else if lower != "svg" {
-                    return false;
-                }
-                if !svg_attrs_are_clean(&lower, &el.attrs) {
-                    return false;
-                }
-                if lower == "use" {
-                    if in_svg_definition
-                        || *use_count >= MAX_SVG_USE_ELEMENTS
-                        || !use_index.targets_are_safe(dom, id, &el.attrs)
+        match &node.kind {
+            DomNodeKind::Text(_) => {}
+            DomNodeKind::Comment | DomNodeKind::Document => return false,
+            DomNodeKind::Element(el) => {
+                let ns: &str = &el.name.ns;
+                let local: &str = &el.name.local;
+                if ns == HTML_NAMESPACE {
+                    if in_svg
+                        || matches!(local, "html" | "head" | "body" | "form")
+                        || is_stripped_html_element(local)
+                        || !html_attrs_are_clean(local, &el.attrs)
                     {
                         return false;
                     }
-                    *use_count += 1;
+                    for &child in node.children.iter().rev() {
+                        stack.push((child, false, false));
+                    }
+                } else if ns == SVG_NAMESPACE {
+                    if !allow_svg {
+                        return false;
+                    }
+                    let lower = local.to_ascii_lowercase();
+                    if in_svg {
+                        if !ALLOWED_SVG_CHILD_ELEMENTS.contains(&lower.as_str()) {
+                            return false;
+                        }
+                    } else if lower != "svg" {
+                        return false;
+                    }
+                    if !svg_attrs_are_clean(&lower, &el.attrs) {
+                        return false;
+                    }
+                    if lower == "use" {
+                        if in_svg_definition
+                            || *use_count >= MAX_SVG_USE_ELEMENTS
+                            || !use_index.targets_are_safe(dom, id, &el.attrs)
+                        {
+                            return false;
+                        }
+                        *use_count += 1;
+                    }
+                    let next_def =
+                        in_svg_definition || SVG_DEFINITION_CONTAINERS.contains(&lower.as_str());
+                    for &child in node.children.iter().rev() {
+                        stack.push((child, true, next_def));
+                    }
+                } else {
+                    return false;
                 }
-                let next_def =
-                    in_svg_definition || SVG_DEFINITION_CONTAINERS.contains(&lower.as_str());
-                node.children.iter().all(|&child| {
-                    verify_subtree(dom, child, use_index, allow_svg, true, next_def, use_count)
-                })
-            } else {
-                false
             }
         }
     }
+    true
 }
 
 fn html_attrs_are_clean(tag: &str, attrs: &[(String, String)]) -> bool {
@@ -935,26 +970,41 @@ fn sanitize_svg_attributes(
 
 fn is_local_svg_fragment(value: &str) -> bool {
     let trimmed = value.trim();
-    trimmed.starts_with('#')
-        && trimmed.len() > 1
-        && !trimmed
-            .chars()
-            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    let Some(id) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    !id.is_empty()
+        && !id.chars().any(|c| {
+            c.is_ascii_control()
+                || c.is_ascii_whitespace()
+                || matches!(c, '%' | '\\' | '#' | '?' | '/' | '"' | '\'' | '(' | ')')
+        })
 }
 
 fn has_non_local_url_reference(value: &str) -> bool {
+    if value.contains('\\') {
+        return true;
+    }
     let lower = value.to_ascii_lowercase();
     let mut rest = lower.as_str();
     while let Some(pos) = rest.find("url(") {
         let after = &rest[pos + 4..];
-        let target = after
-            .trim_start()
-            .trim_start_matches(['\'', '"'])
-            .trim_start();
-        if !target.starts_with('#') {
+        let Some(close_pos) = after.find(')') else {
+            return true;
+        };
+        let inside = after[..close_pos].trim();
+        let unquoted = if let Some(s) = inside.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+        {
+            s
+        } else if let Some(s) = inside.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            s
+        } else {
+            inside
+        };
+        if !is_local_svg_fragment(unquoted) {
             return true;
         }
-        rest = after;
+        rest = &after[close_pos + 1..];
     }
     false
 }
@@ -1547,5 +1597,165 @@ mod tests {
             "legitimate <image> should normalize to <img>:\n{}",
             page.body
         );
+    }
+
+    #[test]
+    fn svg_xmlns_serializes_without_leading_colon_and_blocks_escaped_or_encoded_refs() {
+        let page = OriginalHtml::read(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+                <defs>
+                    <linearGradient id="grad"><stop offset="0%" stop-color="#111"/></linearGradient>
+                    <g id="g0"><circle r="2"/></g>
+                    <g id="g1"><use href="#g0"/><use href="#g0"/></g>
+                </defs>
+                <path fill="url(#grad)" d="M0 0h4v4z"/>
+                <path fill="u\72 l(https://evil.test/a.svg#x)" d="M0 0h1v1z"/>
+                <path stroke="url(\68 ttps://evil.test/b.svg#x)" d="M0 0h1v1z"/>
+                <path clip-path="url(#\67)" d="M0 0h1v1z"/>
+                <path filter="url(#%67)" d="M0 0h1v1z"/>
+                <path style="fill:\75rl(https://evil.test/c.svg#x)" d="M0 0h1v1z"/>
+                <use href="#g0"/>
+                <use href="#%671"/>
+                <use xlink:href="#%671"/>
+                <use href="#does-not-exist"/>
+            </svg>"##,
+        );
+
+        assert!(
+            page.body.contains("xmlns=\"http://www.w3.org/2000/svg\""),
+            "svg xmlns attribute must survive:\n{}",
+            page.body
+        );
+        assert!(
+            !page.body.contains(":xmlns"),
+            "svg xmlns must not serialize with a leading colon:\n{}",
+            page.body
+        );
+        assert!(
+            page.body.contains("fill=\"url(#grad)\""),
+            "local unescaped url(#grad) should survive:\n{}",
+            page.body
+        );
+        assert!(
+            page.body.contains("<use href=\"#g0\"/>"),
+            "direct safe <use> should survive:\n{}",
+            page.body
+        );
+        for gone in [
+            "evil.test",
+            "%67",
+            "#\\67",
+            "does-not-exist",
+            "u\\72",
+            "\\75rl",
+        ] {
+            assert!(
+                !page.body.contains(gone),
+                "{gone:?} must be stripped from SVG:\n{}",
+                page.body
+            );
+        }
+    }
+
+    #[test]
+    fn deeply_nested_html_and_svg_complete_on_512kb_stack() {
+        let handle = std::thread::Builder::new()
+            .name("pigeon-512kb-stack-test".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let empty_cids = std::collections::BTreeSet::new();
+                for depth in [1_500usize, 6_000, 100_000] {
+                    let div_html = format!(
+                        "{}hello-div-{} {}",
+                        "<div>".repeat(depth),
+                        depth,
+                        "</div>".repeat(depth)
+                    );
+                    let marker = format!("hello-div-{depth}");
+
+                    let page = OriginalHtml::read(&div_html);
+                    assert!(
+                        page.body.contains(&marker),
+                        "OriginalHtml::read lost inner text at div depth {depth}"
+                    );
+                    assert!(is_clean_html5_body(&page.body, true));
+
+                    let fragment = sanitize_html_fragment(&div_html);
+                    assert!(
+                        fragment.contains(&marker),
+                        "sanitize_html_fragment lost inner text at div depth {depth}"
+                    );
+                    assert!(is_clean_html5_body(&fragment, false));
+
+                    let ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                        html: Some(&div_html),
+                        plain_text: None,
+                        known_cids: &empty_cids,
+                        calendar_banner: None,
+                    });
+                    assert!(
+                        ast.plain_search_text.contains(&marker),
+                        "build_email_ast lost inner text at div depth {depth}"
+                    );
+
+                    let svg_html = format!(
+                        "<svg>{}<text>hello-svg-{depth}</text>{}</svg>",
+                        "<g>".repeat(depth),
+                        "</g>".repeat(depth)
+                    );
+                    let svg_marker = format!("hello-svg-{depth}");
+
+                    let svg_page = OriginalHtml::read(&svg_html);
+                    assert!(
+                        svg_page.body.contains(&svg_marker),
+                        "OriginalHtml::read lost inner SVG text at depth {depth}"
+                    );
+                    assert!(is_clean_html5_body(&svg_page.body, true));
+
+                    let svg_fragment = sanitize_html_fragment(&svg_html);
+                    assert!(is_clean_html5_body(&svg_fragment, false));
+
+                    let svg_ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                        html: Some(&svg_html),
+                        plain_text: None,
+                        known_cids: &empty_cids,
+                        calendar_banner: None,
+                    });
+                    assert!(svg_ast.sanitized_html.is_some());
+                }
+
+                let mismatched = format!(
+                    "{}{}after-mismatch",
+                    "<div>".repeat(300),
+                    "</span><div>".repeat(20_000)
+                );
+                let mismatched_page = OriginalHtml::read(&mismatched);
+                assert!(mismatched_page.body.contains("after-mismatch"));
+                assert!(is_clean_html5_body(&mismatched_page.body, true));
+
+                let fake_self_closing = format!("{}self-close-text", "<div/>".repeat(20_000));
+                let fake_self_closing_page = OriginalHtml::read(&fake_self_closing);
+                assert!(fake_self_closing_page.body.contains("self-close-text"));
+                assert!(is_clean_html5_body(&fake_self_closing_page.body, true));
+
+                let deep_quotes = format!(
+                    "{}quoted-leaf{}",
+                    "<blockquote>".repeat(6_000),
+                    "</blockquote>".repeat(6_000)
+                );
+                let quotes_ast = super::super::build_email_ast(&super::super::EmailBodyInput {
+                    html: Some(&deep_quotes),
+                    plain_text: None,
+                    known_cids: &empty_cids,
+                    calendar_banner: None,
+                });
+                assert!(quotes_ast.plain_search_text.contains("quoted-leaf"));
+                assert!(super::super::html_to_plain_text(&deep_quotes).contains("quoted-leaf"));
+            })
+            .expect("spawn 512 KB worker thread");
+
+        handle
+            .join()
+            .expect("512 KB worker thread must complete without stack overflow or panic");
     }
 }

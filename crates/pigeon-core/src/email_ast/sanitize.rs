@@ -24,7 +24,8 @@ pub(crate) fn sanitize_email_html(raw_html: &str) -> SanitizedHtml {
     let metrics = Rc::new(RefCell::new(SanitizeMetrics::default()));
     let rewritten = run_lol_html_prepass(raw_html, Rc::clone(&metrics))
         .unwrap_or_else(|_| raw_html.to_string());
-    let cleaned = run_ammonia_whitelist(&rewritten);
+    let bounded = super::dom::flatten_html_if_deep(&rewritten);
+    let cleaned = run_ammonia_whitelist(&bounded);
     let final_metrics = metrics.borrow().clone();
 
     SanitizedHtml {

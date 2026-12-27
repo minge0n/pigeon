@@ -1,14 +1,14 @@
 schema = 1
 id = "API-043"
 type = "interface"
-title = "WebView Color-Scheme Isolation for Original HTML (pigeon-ui::webview)"
-description = "pigeon-ui::webview decides per message whether the document styles its own colors and injects either an isolated light color scheme or the dark theme stylesheet, inside the existing sandbox (same CSP, no script execution)."
+title = "Original HTML Page and Dark Mode Adapter (pigeon-ui::webview)"
+description = "pigeon-ui::webview wraps a message in fallback styles without specificity and decides per message which page it is drawn on. webview_dark.js runs in the isolated content world and gives a light design the dark palette of ThemeMode::dark_palette, inside the existing sandbox (same CSP, no script of the message runs)."
 status = "active"
 created_at = 2026-12-24T17:15:47+09:00
-updated_at = 2026-12-24T22:45:00+09:00
+updated_at = 2026-12-27T23:59:00+09:00
 
 [metadata]
-paths = ["crates/pigeon-ui/src/webview.rs", "crates/pigeon-core/src/email_ast/original.rs", "crates/pigeon-ui/src/reader_original.rs", "crates/pigeon-core/src/email_ast/mod.rs", "crates/pigeon-core/src/email_ast/sanitize.rs"]
+paths = ["crates/pigeon-ui/src/webview.rs", "crates/pigeon-ui/src/webview_dark.js", "crates/pigeon-ui/src/theme.rs", "crates/pigeon-core/src/email_ast/original.rs", "crates/pigeon-ui/src/reader_original.rs", "crates/pigeon-core/src/email_ast/mod.rs", "crates/pigeon-core/src/email_ast/sanitize.rs"]
 
 [[relations]]
 to = "DEC-003"

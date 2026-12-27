@@ -22,7 +22,7 @@ use crate::actions::{
 };
 use crate::bridge::TokioRuntime;
 use crate::remote_sources::through_image_proxy;
-use crate::theme::ThemeMode;
+use crate::theme::{DarkPalette, ThemeMode};
 
 pub const BRIDGE_CONTENT_WORLD_NAME: &str = "gpui-mail-bridge";
 pub const BRIDGE_MESSAGE_HANDLER_NAME: &str = "gpuiMailBridge";
@@ -80,36 +80,43 @@ pub struct SandboxedMessageDocument {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageCanvas {
     pub page: ThemeMode,
-    /// Whether the light design of the message is turned into a dark one.
-    pub is_inverted: bool,
+    /// Whether the message has only a light design, and gets dark colors from Pigeon.
+    pub is_adapted: bool,
 }
 
-impl SandboxedMessageDocument {
-    /// Most mail that picks a color expects a white page, so only mail that has a dark version, or
-    /// no colors at all, follows a dark theme on its own.
-    pub fn canvas(&self) -> MessageCanvas {
-        let adapts = self.is_dark_aware || !self.page.styles_colors;
-        let default = if adapts { self.theme } else { ThemeMode::Light };
-        let page = self.chosen_page.unwrap_or(default);
-        MessageCanvas {
-            page,
-            is_inverted: page.is_dark() && !adapts,
+impl MessageCanvas {
+    /// The colors that the message is written for. The script that adapts a light design has to
+    /// see it the way its sender did.
+    fn design(self) -> ThemeMode {
+        if self.is_adapted {
+            ThemeMode::Light
+        } else {
+            self.page
         }
     }
 }
 
-/// Whether a message says that it can be shown on a dark page, in a `color-scheme` or with styles
-/// for `prefers-color-scheme: dark`.
-pub fn declares_dark_mode(raw_html: &str) -> bool {
-    static DARK_MODE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?is)prefers-color-scheme\s*:\s*dark|<meta[^>]*name\s*=\s*["']?(?:supported-)?color-schemes?["']?[^>]*content\s*=\s*["'][^"']*dark|<meta[^>]*content\s*=\s*["'][^"']*dark[^"']*["'][^>]*name\s*=\s*["']?(?:supported-)?color-schemes?|[\s;{]color-scheme\s*:[^;}]*dark"#,
-        )
-        .ok()
+impl SandboxedMessageDocument {
+    /// Every message follows the theme, unless the user asked for another page. The colors of a
+    /// sender who designed a dark version are never touched.
+    pub fn canvas(&self) -> MessageCanvas {
+        let page = self.chosen_page.unwrap_or(self.theme);
+        MessageCanvas {
+            page,
+            is_adapted: page.is_dark() && !self.is_dark_aware,
+        }
+    }
+}
+
+/// Whether a message brings dark colors of its own. Many templates only announce them, in a
+/// `color-scheme`, and would stay dark text on a dark page if that counted.
+pub fn declares_dark_mode(html_or_css: &str) -> bool {
+    static DARK_COLORS: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)prefers-color-scheme\s*:\s*dark|\blight-dark\(").ok()
     });
-    DARK_MODE
+    DARK_COLORS
         .as_ref()
-        .is_some_and(|pattern| pattern.is_match(raw_html))
+        .is_some_and(|pattern| pattern.is_match(html_or_css))
 }
 
 #[derive(Clone)]
@@ -232,31 +239,22 @@ const FALLBACK_STYLES: &str = r#"
 
 pub fn build_sandboxed_html_document(document: &SandboxedMessageDocument) -> String {
     let canvas = document.canvas();
-    let page_colors = canvas.page.colors();
-    // An inverted message starts from its light colors.
-    let colors = if canvas.is_inverted {
-        ThemeMode::Light.colors()
-    } else {
-        page_colors
-    };
     let title = document
         .page
         .title
         .as_deref()
         .map_or_else(|| "Message".to_string(), escape_html_text);
-    let bg_css = rgba_to_css(page_colors.card_bg);
+    let bg_css = rgba_to_css(canvas.page.colors().card_bg);
+    let palette = canvas.page.dark_palette().filter(|_| canvas.is_adapted);
+    let design = canvas.design();
+    let color_scheme = if design.is_dark() { "dark" } else { "light" };
+    let colors = design.colors();
     let fg_css = rgba_to_css(colors.text_primary);
     let link_css = rgba_to_css(colors.link);
     let border_css = rgba_to_css(colors.border);
-    let color_scheme = if canvas.page.is_dark() && !canvas.is_inverted {
-        "dark"
-    } else {
-        "light"
-    };
-    let inversion = if canvas.is_inverted {
-        inverting_css(page_colors.card_bg)
-    } else {
-        String::new()
+    let (adapt, adapted_styles) = match palette {
+        Some(palette) => (" data-gpui-adapt", adapted_styles(&palette)),
+        None => ("", String::new()),
     };
     let images = if document.remote_images_allowed {
         "allowed"
@@ -273,7 +271,7 @@ pub fn build_sandboxed_html_document(document: &SandboxedMessageDocument) -> Str
 
     format!(
         "<!doctype html>\
-<html data-gpui-images=\"{images}\"{html_attributes}>\
+<html data-gpui-images=\"{images}\"{adapt}{html_attributes}>\
 <head>\
 <meta charset=\"utf-8\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{SANDBOX_CSP_HEADER}\">\
@@ -285,21 +283,30 @@ pub fn build_sandboxed_html_document(document: &SandboxedMessageDocument) -> Str
 </style>\
 <style id=\"gpui-canvas\">:where(html) {{ background: var(--gpui-bg); }}</style>\
 <style>{css}</style>\
-<style>{inversion}</style>\
+<style>{adapted_styles}</style>\
 </head>\
 <body{body_attributes}>{body}</body>\
 </html>"
     )
 }
 
-/// Turns white into the color of the dark page and black into a light gray, and keeps every hue.
-/// Pictures are turned back.
-fn inverting_css(page: Rgba) -> String {
-    let amount = 1.0 - page.r;
-    let flip = format!("invert({amount:.3}) hue-rotate(180deg)");
+/// The message is hidden until `webview_dark.js` is done with it, so it never flashes in light
+/// colors, and no transition of the sender plays while the colors change.
+fn adapted_styles(palette: &DarkPalette) -> String {
+    let variables: String = [
+        ("container", palette.container),
+        ("card", palette.card),
+        ("text", palette.text),
+        ("muted", palette.muted),
+        ("dark-link", palette.link),
+        ("hairline", palette.hairline),
+    ]
+    .map(|(name, color)| format!("--gpui-{name}: {}; ", rgba_to_css(color)))
+    .concat();
     format!(
-        "body {{ filter: {flip}; }}\
-img, video, [background], [style*=\"background-image\"], [style*=\"url(\"] {{ filter: invert(1) hue-rotate(180deg); }}"
+        ":root {{ {variables}}}\
+html:not([data-gpui-adapted]) body {{ visibility: hidden; }}\
+* {{ transition: none !important; }}"
     )
 }
 
@@ -489,6 +496,8 @@ mod macos_webkit {
         TRANSPARENT_1X1_PNG, ThemeMode, WebViewBridgeEvent, WebViewSandboxConfig,
         build_sandboxed_html_document, classify_navigation_url, parse_css_rgb_color,
     };
+
+    const DARK_MODE_USER_SCRIPT: &str = include_str!("webview_dark.js");
 
     const BRIDGE_USER_SCRIPT: &str = r#"(function () {
   const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.gpuiMailBridge;
@@ -1202,15 +1211,17 @@ mod macos_webkit {
                     mtm,
                 );
                 let user_content = wk_config.userContentController();
-                let script =
-                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
-                        mtm.alloc::<WKUserScript>(),
-                        &NSString::from_str(BRIDGE_USER_SCRIPT),
-                        WKUserScriptInjectionTime::AtDocumentEnd,
-                        true,
-                        &bridge_world,
-                    );
-                user_content.addUserScript(&script);
+                for source in [DARK_MODE_USER_SCRIPT, BRIDGE_USER_SCRIPT] {
+                    let script =
+                        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                            mtm.alloc::<WKUserScript>(),
+                            &NSString::from_str(source),
+                            WKUserScriptInjectionTime::AtDocumentEnd,
+                            true,
+                            &bridge_world,
+                        );
+                    user_content.addUserScript(&script);
+                }
 
                 let bridge_proto: &ProtocolObject<dyn WKScriptMessageHandler> =
                     ProtocolObject::from_ref(&*script_bridge);
@@ -1293,11 +1304,11 @@ mod macos_webkit {
             unsafe { self.bridge_world.name().map(|n| n.to_string()) }
         }
 
-        /// `prefers-color-scheme` rules of the message follow the page it is drawn on, not the app.
-        fn set_appearance(&self, canvas: ThemeMode) {
+        /// `prefers-color-scheme` rules of the message follow its own design, not the app.
+        fn set_appearance(&self, design: ThemeMode) {
             // SAFETY: Both names are AppKit constants that live as long as the process.
             let name = unsafe {
-                match canvas {
+                match design {
                     ThemeMode::Light => NSAppearanceNameAqua,
                     ThemeMode::Dark | ThemeMode::TrueBlack => NSAppearanceNameDarkAqua,
                 }
@@ -1309,7 +1320,7 @@ mod macos_webkit {
         pub fn load_message(&mut self, doc: SandboxedMessageDocument) {
             let generation = self.shared.registry.advance_generation();
             let wrapped_html = build_sandboxed_html_document(&doc);
-            self.set_appearance(doc.canvas().page);
+            self.set_appearance(doc.canvas().design());
             if let Ok(mut guard) = self.shared.document.lock() {
                 guard.message_id = Some(doc.message_id);
                 guard.wrapped_html = wrapped_html;

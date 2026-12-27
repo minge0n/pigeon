@@ -63,4 +63,9 @@ fn a_page_loads_again_only_when_something_in_it_changed(cx: &mut TestAppContext)
         5,
         "another inline image arrived"
     );
+    let black = SandboxedMessageDocument {
+        theme: ThemeMode::TrueBlack,
+        ..with_image("logo@b")
+    };
+    assert_eq!(loads(black), 6, "the theme changed");
 }

@@ -91,20 +91,6 @@ mod macos_sandbox_tests {
             .sum()
     }
 
-    fn show_in_dark_theme(
-        webview: &mut SandboxedWebView,
-        raw_html: &str,
-        chosen_page: Option<ThemeMode>,
-    ) {
-        load(
-            webview,
-            SandboxedMessageDocument {
-                chosen_page,
-                ..in_theme(ThemeMode::Dark, raw_html)
-            },
-        );
-    }
-
     fn in_theme(theme: ThemeMode, raw_html: &str) -> SandboxedMessageDocument {
         SandboxedMessageDocument {
             message_id: MessageId::new_v7(),
@@ -191,104 +177,334 @@ mod macos_sandbox_tests {
         );
     }
 
-    fn drawn_colors(webview: &mut SandboxedWebView, raw_html: &str) -> (f64, f64) {
-        show_in_dark_theme(webview, raw_html, None);
-        let colors = webview
-            .eval_in_bridge_world_string(TEXT_AND_BACKGROUND, Duration::from_secs(3))
-            .expect("read the colors");
-        let (text, background) = colors.split_once('|').expect("two colors");
-        (relative_luminance(text), relative_luminance(background))
+    fn contrast(a: &str, b: &str) -> f64 {
+        let (a, b) = (relative_luminance(a), relative_luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Mail is written for a white page. In dark mode it must stay as readable as it was meant.
+    /// Hue in degrees, saturation and lightness.
+    fn hsl(css: &str) -> (f64, f64, f64) {
+        let channels: Vec<f64> = css
+            .trim_start_matches(|letter: char| !letter.is_ascii_digit())
+            .trim_end_matches(')')
+            .split(',')
+            .map(|channel| channel.trim().parse::<f64>().expect("a channel") / 255.0)
+            .collect();
+        let (red, green, blue) = (channels[0], channels[1], channels[2]);
+        let (max, min) = (red.max(green).max(blue), red.min(green).min(blue));
+        let (range, lightness) = (max - min, (max + min) / 2.0);
+        let sixth = if max == red {
+            ((green - blue) / range).rem_euclid(6.0)
+        } else if max == green {
+            (blue - red) / range + 2.0
+        } else {
+            (red - green) / range + 4.0
+        };
+        let saturation = range / (1.0 - (2.0 * lightness - 1.0).abs());
+        (sixth * 60.0, saturation, lightness)
+    }
+
+    /// Mail is written for a white page. On a dark one all of it must stay as readable as it was.
     fn verify_dark_mode_contrast(webview: &mut SandboxedWebView) {
         const WCAG_AA: f64 = 4.5;
-        let contrast = |(text, background): (f64, f64)| {
-            (text.max(background) + 0.05) / (text.min(background) + 0.05)
-        };
-        for (name, html, is_dark_page) in [
+        for (name, html) in [
             (
                 "a text color without a background",
                 r##"<p id="text" style="color:#222222">Hi</p>"##,
-                false,
             ),
             (
                 "a background without a text color",
                 r##"<table bgcolor="#ffffff"><tr><td id="text">Hi</td></tr></table>"##,
-                false,
             ),
             (
                 "a style sheet in the head",
-                r##"<html><head><style>.copy{color:#333}</style></head>
+                r##"<html><head><style>.copy{color:#333 !important}</style></head>
                     <body><p id="text" class="copy">Hi</p></body></html>"##,
-                false,
             ),
             (
                 "a dark version of its own",
                 r##"<style>.copy{color:#333} @media (prefers-color-scheme: dark){.copy{color:#fff}}</style>
                     <p id="text" class="copy">Hi</p>"##,
-                true,
             ),
             (
-                "a dark version that only the head announces",
+                "colors for both appearances",
                 r##"<html><head><meta name="color-scheme" content="light dark"></head>
                     <body><p id="text" style="color:light-dark(#333, #eee)">Hi</p></body></html>"##,
-                true,
+            ),
+            (
+                "a dark version that is announced and missing",
+                r##"<html><head><meta name="color-scheme" content="light dark"></head>
+                    <body><p id="text" style="color:#333333">Hi</p></body></html>"##,
+            ),
+            (
+                "a rule for light appearances only",
+                r##"<style>@media (prefers-color-scheme: light){.copy{color:#003399}}</style>
+                    <p id="text" class="copy">Hi</p>"##,
             ),
             (
                 "a dark design",
                 r##"<body bgcolor="#101010" style="color:#eeeeee"><p id="text">Hi</p></body>"##,
-                true,
             ),
-            ("no colors at all", r#"<p id="text">Hi</p>"#, true),
+            ("no colors at all", r#"<p id="text">Hi</p>"#),
+            (
+                "gray small print",
+                r##"<p id="text" style="color:#777777">Hi</p>"##,
+            ),
+            (
+                "translucent ink",
+                r##"<p id="text" style="color:rgba(0,0,0,.54)">Hi</p>"##,
+            ),
+            (
+                "ink that comes from outside a white card in a dark design",
+                r##"<body bgcolor="#101010"><table bgcolor="#ffffff" style="color:#202124">
+                    <tr><td id="text">Hi</td></tr></table></body>"##,
+            ),
+            (
+                "a banner whose picture is blocked",
+                r##"<div style="background:url(https://a.example/hero.png);color:#222222">
+                    <p id="text">Hi</p></div>"##,
+            ),
         ] {
-            let drawn = drawn_colors(webview, html);
-            assert!(
-                contrast(drawn) >= WCAG_AA,
-                "{name}: contrast is only {:.1}",
-                contrast(drawn)
-            );
-            assert_eq!(drawn.1 < 0.5, is_dark_page, "{name}: wrong page color");
+            load(webview, in_theme(ThemeMode::Dark, html));
+            let drawn = ask(webview, TEXT_AND_BACKGROUND);
+            let (text, background) = drawn[0].split_once('|').expect("two colors");
+            let ratio = contrast(text, background);
+            assert!(ratio >= WCAG_AA, "{name}: contrast is only {ratio:.1}");
+            assert!(relative_luminance(background) < 0.2, "{name}: {background}");
         }
     }
 
-    /// Google writes invitations in dark gray for a white page. On a dark page that the user asks
-    /// for, the whole design turns around, and the page has the color of the reader.
-    fn verify_a_light_design_on_a_dark_page(webview: &mut SandboxedWebView) {
-        let invitation = r##"<table style="border:1px solid #dadce0"><tr>
-            <td id="text" style="color:#3c4043">When</td></tr></table><img id="logo" src="cid:x">"##;
-        const DRAWN: &str = r#"(function () {
-          const style = (element) => getComputedStyle(element);
-          return [
-            style(document.documentElement).backgroundColor,
-            style(document.body).filter,
-            style(document.getElementById("logo")).filter,
-          ].join("|");
-        })()"#;
-        let mut drawn = |chosen_page| {
-            show_in_dark_theme(webview, invitation, chosen_page);
-            webview
-                .eval_in_bridge_world_string(DRAWN, Duration::from_secs(3))
-                .expect("read the page")
-        };
-        assert_eq!(drawn(None), "rgb(255, 255, 255)|none|none");
+    /// The background, the text color and the top border of each element, by its id.
+    fn drawn(webview: &SandboxedWebView, ids: &[&str]) -> HashMap<String, [String; 3]> {
+        let script = format!(
+            r#"{ids:?}.map((id) => {{
+              const style = getComputedStyle(document.getElementById(id) ?? document.body);
+              return [style.backgroundColor, style.color, style.borderTopColor].join("|");
+            }}).join("\n")"#
+        );
+        let answers = ask(webview, &script);
+        let colors = answers.iter().map(|line| {
+            let mut parts = line.split('|').map(str::to_string);
+            std::array::from_fn(|_| parts.next().expect("three colors"))
+        });
+        ids.iter().map(ToString::to_string).zip(colors).collect()
+    }
 
-        let dark = drawn(Some(ThemeMode::Dark));
-        let parts: Vec<&str> = dark.split('|').collect();
-        assert_eq!(parts[0], "rgb(23, 23, 28)");
-        assert!(parts[2].contains("invert(1)"), "pictures turn back: {dark}");
-        let amount: f64 = parts[1]
-            .strip_prefix("invert(")
-            .and_then(|filter| filter.split(')').next())
-            .and_then(|amount| amount.parse().ok())
-            .expect("the page is inverted");
-        let turned = |channel: f64| (channel * (1.0 - 2.0 * amount) + amount) * 255.0;
-        let paper = turned(1.0).round();
-        assert_eq!(paper, 23.0, "white paper has the color of the reader");
-        let ink = turned(f64::from(0x40) / 255.0).round();
-        let css = |gray: f64| relative_luminance(&format!("rgb({gray}, {gray}, {gray})"));
-        let contrast = (css(ink) + 0.05) / (css(paper) + 0.05);
-        assert!(contrast >= 4.5, "contrast is only {contrast:.1}");
+    /// How many elements carry a style that Pigeon gave them.
+    const STYLED_BY_PIGEON: &str = "String(document.querySelectorAll('[style]').length)";
+
+    const LIGHT_NEWSLETTER: &str = r##"<html><head><style>.muted{color:#555555 !important}</style></head>
+        <body bgcolor="#ffffff" text="#111111">
+        <p id="text">Hello</p><p id="muted" class="muted">Small print</p>
+        <a id="button" href="https://a.example"><font id="label" color="#ffffff">Buy</font></a>
+        <a id="link" href="https://a.example"><font id="navy" color="#003399">Terms</font></a>
+        <table id="info" bgcolor="#ebf5ff"><tr><td id="note"><font id="notice" color="#1e40af">!</font></td></tr></table>
+        <table id="gray" bgcolor="#f3f4f6" width="300"><tr><td>
+        <table id="card" bgcolor="#ffffff" width="200"><tr><td>In a card</td></tr></table></td></tr></table>
+        <table width="300" cellpadding="0"><tr><td id="rule" bgcolor="#dddddd" height="1"></td></tr></table>
+        <div id="banner"><span id="title">Sale</span></div><hr id="divider">
+        <img id="logo" src="cid:x"></body></html>"##;
+
+    /// The styles of [`LIGHT_NEWSLETTER`] sit in a sheet, so any `style` attribute is Pigeon's.
+    const NEWSLETTER_STYLES: &str = "#button{background:#2563eb;border:1px solid #2563eb}\
+        #card{border:1px solid #e5e7eb} #logo{background:#ffffff}\
+        #rule{font-size:0;line-height:0} #title{color:#222222}\
+        #banner{background-image:linear-gradient(#ffffff,#eeeeee)}";
+
+    fn newsletter(theme: ThemeMode) -> SandboxedMessageDocument {
+        let html = LIGHT_NEWSLETTER.replace("<style>", &format!("<style>{NEWSLETTER_STYLES}"));
+        in_theme(theme, &html)
+    }
+
+    fn verify_a_light_design_turns_dark(webview: &mut SandboxedWebView) {
+        for (theme, [canvas, container, card, hairline, card_line, link]) in [
+            (
+                ThemeMode::Dark,
+                [
+                    "rgb(23, 23, 28)",
+                    "rgb(29, 29, 36)",
+                    "rgb(35, 35, 44)",
+                    "rgb(43, 43, 54)",
+                    "rgb(55, 55, 70)",
+                    "rgb(140, 196, 255)",
+                ],
+            ),
+            (
+                ThemeMode::TrueBlack,
+                [
+                    "rgb(0, 0, 0)",
+                    "rgb(13, 13, 17)",
+                    "rgb(21, 21, 28)",
+                    "rgb(31, 31, 38)",
+                    "rgb(52, 52, 66)",
+                    "rgb(124, 188, 255)",
+                ],
+            ),
+        ] {
+            load(webview, newsletter(theme));
+            let colors = drawn(
+                webview,
+                &[
+                    "body", "text", "muted", "button", "label", "link", "navy", "info", "notice",
+                    "gray", "card", "rule", "divider", "banner", "title", "logo",
+                ],
+            );
+            let background = |id: &str| colors[id][0].as_str();
+            let ink = |id: &str| colors[id][1].as_str();
+            let border = |id: &str| colors[id][2].as_str();
+
+            assert_eq!(background("body"), canvas);
+            assert_eq!(ink("text"), "rgb(237, 238, 243)");
+            assert_eq!(ink("muted"), "rgb(180, 183, 197)");
+            assert_eq!(
+                background("gray"),
+                container,
+                "a gray box stands out from the page"
+            );
+            assert_eq!(
+                background("card"),
+                card,
+                "and a white card from the gray box"
+            );
+            assert_eq!(background("rule"), hairline);
+            assert_eq!(border("divider"), hairline);
+            assert_eq!(border("card"), card_line, "a line rises with its surface");
+            assert_eq!(ink("link"), link, "a link without a color of its own");
+
+            assert_eq!(background("button"), "rgb(37, 99, 235)");
+            assert_eq!(border("button"), "rgb(37, 99, 235)");
+            assert_eq!(ink("label"), "rgb(255, 255, 255)");
+            assert_eq!(
+                ink("title"),
+                "rgb(34, 34, 34)",
+                "a banner keeps its own text"
+            );
+            assert_eq!(background("logo"), "rgb(255, 255, 255)");
+
+            let (hue, saturation, _) = hsl(ink("navy"));
+            assert!(
+                (hue - 220.0).abs() < 1.5 && saturation > 0.95,
+                "{}",
+                ink("navy")
+            );
+            assert!((4.5..5.0).contains(&contrast(ink("navy"), canvas)));
+            let (hue, _, lightness) = hsl(background("info"));
+            assert!((hue - 210.0).abs() < 3.0, "{}", background("info"));
+            assert!((0.16..=0.22).contains(&lightness), "{lightness}");
+            assert!(contrast(ink("notice"), background("info")) >= 4.5);
+
+            let untouched = ask(
+                webview,
+                r#"[getComputedStyle(document.body).filter, getComputedStyle(document.body).visibility,
+                    getComputedStyle(document.getElementById("banner")).backgroundImage,
+                    String(document.getElementById("logo").getAttribute("style"))].join("\n")"#,
+            );
+            assert_eq!(
+                untouched,
+                [
+                    "none",
+                    "visible",
+                    "linear-gradient(rgb(255, 255, 255), rgb(238, 238, 238))",
+                    "null",
+                ]
+            );
+        }
+
+        load(
+            webview,
+            in_theme(
+                ThemeMode::Dark,
+                r##"<body bgcolor="#f3f4f6"><table id="card" bgcolor="#ffffff"><tr><td>x</td></tr>
+                    </table></body>"##,
+            ),
+        );
+        let colors = drawn(webview, &["body", "card"]);
+        assert_eq!(
+            colors["body"][0], "rgb(23, 23, 28)",
+            "gray paper is the page"
+        );
+        assert_eq!(colors["card"][0], "rgb(35, 35, 44)");
+    }
+
+    fn verify_the_user_can_see_the_original_colors(webview: &mut SandboxedWebView) {
+        for (chosen_page, paper, ink) in [
+            (
+                Some(ThemeMode::Light),
+                "rgb(255, 255, 255)",
+                "rgb(17, 17, 17)",
+            ),
+            (None, "rgb(23, 23, 28)", "rgb(237, 238, 243)"),
+        ] {
+            load(
+                webview,
+                SandboxedMessageDocument {
+                    chosen_page,
+                    ..newsletter(ThemeMode::Dark)
+                },
+            );
+            let colors = drawn(webview, &["body", "text"]);
+            assert_eq!((&*colors["body"][0], &*colors["text"][1]), (paper, ink));
+            let is_original = ask(webview, STYLED_BY_PIGEON) == ["0"];
+            assert_eq!(is_original, chosen_page.is_some());
+        }
+    }
+
+    fn verify_a_dark_design_of_the_sender_is_left_alone(webview: &mut SandboxedWebView) {
+        load(
+            webview,
+            in_theme(
+                ThemeMode::Dark,
+                "<style>body{background:#ffffff;color:#111111} .box{background:#eeeeee}\
+                 @media (prefers-color-scheme: dark){body{background:#0b2030;color:#fafafa}\
+                 .box{background:#ddddcc;color:#101010}}</style>\
+                 <p id=\"text\">Hi</p><p id=\"box\" class=\"box\">x</p>",
+            ),
+        );
+        let colors = drawn(webview, &["body", "text", "box"]);
+        assert_eq!(colors["body"][0], "rgb(11, 32, 48)");
+        assert_eq!(colors["text"][1], "rgb(250, 250, 250)");
+        assert_eq!(
+            colors["box"][0], "rgb(221, 221, 204)",
+            "also where it is light"
+        );
+        assert_eq!(ask(webview, STYLED_BY_PIGEON), ["0"]);
+    }
+
+    /// Drawings in one dark color are text in disguise. Any other drawing is a picture.
+    fn verify_drawings_and_shadow_trees(webview: &mut SandboxedWebView) {
+        let mut page = OriginalHtml::read("<p>Hi</p>");
+        page.body.push_str(
+            r##"<svg id="icon"><path id="stroke" d="M0 0h9v9z" fill="#111111"/></svg>
+            <svg id="logo"><path id="red" d="M0 0h9v9z" fill="#ea4335"/>
+                <path id="black" d="M0 0h9v9z" fill="#111111"/></svg>
+            <div id="host"><template shadowrootmode="open">
+                <p style="background:#ffffff;color:#222222">Inside</p></template></div>"##,
+        );
+        load(
+            webview,
+            SandboxedMessageDocument {
+                page: Arc::new(page),
+                ..in_theme(ThemeMode::Dark, "")
+            },
+        );
+        let colors = ask(
+            webview,
+            r#"(function () {
+              const fill = (id) => getComputedStyle(document.getElementById(id)).fill;
+              const inside = getComputedStyle(document.getElementById("host").shadowRoot.querySelector("p"));
+              return [fill("stroke"), fill("red"), fill("black"), inside.backgroundColor, inside.color].join("\n");
+            })()"#,
+        );
+        assert_eq!(
+            colors,
+            [
+                "rgb(237, 238, 243)",
+                "rgb(234, 67, 53)",
+                "rgb(17, 17, 17)",
+                "rgb(23, 23, 28)",
+                "rgb(237, 238, 243)",
+            ]
+        );
     }
 
     /// A `srcset`, a style sheet and an attribute can name pictures too. None of them may reach the
@@ -425,12 +641,15 @@ mod macos_sandbox_tests {
 
             // 2. HTML wrapper injects strict CSP & rewrites remote img URLs to gpui-img:
             let tracker_url = format!("{}/tracker.png", server.uri());
-            let wrapped = build_sandboxed_html_document(&in_theme(
-                ThemeMode::Dark,
-                &format!(
-                    "<p>Hello</p><img src=\"{tracker_url}\" /><img src=\"cid:logo@acme\" /><script>window.__pwned = true;</script>"
-                ),
-            ));
+            let wrapped = build_sandboxed_html_document(&SandboxedMessageDocument {
+                is_dark_aware: true,
+                ..in_theme(
+                    ThemeMode::Dark,
+                    &format!(
+                        "<p>Hello</p><img src=\"{tracker_url}\" /><img src=\"cid:logo@acme\" /><script>window.__pwned = true;</script>"
+                    ),
+                )
+            });
             assert!(wrapped.contains(SANDBOX_CSP_HEADER));
             assert!(wrapped.contains("gpui-img://proxy?url="));
             assert!(wrapped.contains("cid:logo@acme"));
@@ -543,7 +762,10 @@ mod macos_sandbox_tests {
 
             verify_the_design_of_the_sender_wins(&mut webview);
             verify_dark_mode_contrast(&mut webview);
-            verify_a_light_design_on_a_dark_page(&mut webview);
+            verify_a_light_design_turns_dark(&mut webview);
+            verify_drawings_and_shadow_trees(&mut webview);
+            verify_the_user_can_see_the_original_colors(&mut webview);
+            verify_a_dark_design_of_the_sender_is_left_alone(&mut webview);
 
             // 4. Authorize remote images on the SAME recycled WKWebView and verify proxy fetch succeeds
             webview.load_message(SandboxedMessageDocument {

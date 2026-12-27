@@ -64,22 +64,19 @@ fn original_html_sits_on_the_background_of_the_active_dark_theme() {
         (ThemeMode::Dark, "--gpui-bg: #17171c;"),
         (ThemeMode::TrueBlack, "--gpui-bg: #000000;"),
     ] {
-        for (page, is_inverted) in [
-            ("<p>Hi</p>", false),
-            (r##"<p style="color:#222">Hi</p>"##, true),
-        ] {
+        for is_dark_aware in [false, true] {
             let html = build_sandboxed_html_document(&SandboxedMessageDocument {
                 message_id: MessageId::new_v7(),
-                page: Arc::new(OriginalHtml::read(page)),
+                page: Arc::new(OriginalHtml::read("<p>Hi</p>")),
                 cid_resources: Arc::default(),
                 remote_images_allowed: false,
                 strips_link_tracking: true,
                 theme,
-                is_dark_aware: false,
-                chosen_page: Some(theme),
+                is_dark_aware,
+                chosen_page: None,
             });
             assert!(html.contains(background), "{theme:?}: {html}");
-            assert_eq!(html.contains("color-scheme: dark"), !is_inverted);
+            assert_eq!(html.contains("color-scheme: dark"), is_dark_aware);
         }
     }
 }

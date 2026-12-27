@@ -64,6 +64,59 @@ impl ThemeMode {
     }
 }
 
+impl ThemeMode {
+    /// `None` for a light page, which shows a message as it is.
+    pub fn dark_palette(self) -> Option<DarkPalette> {
+        let ThemeColors {
+            card_bg: canvas,
+            link,
+            ..
+        } = self.colors();
+        let text = opaque(237, 238, 243);
+        let muted = opaque(180, 183, 197);
+        match self {
+            Self::Light => None,
+            Self::Dark => Some(DarkPalette {
+                canvas,
+                container: opaque(29, 29, 36),
+                card: opaque(35, 35, 44),
+                text,
+                muted,
+                link,
+                hairline: opaque(43, 43, 54),
+            }),
+            Self::TrueBlack => Some(DarkPalette {
+                canvas,
+                container: opaque(13, 13, 17),
+                card: opaque(21, 21, 28),
+                text,
+                muted,
+                link,
+                hairline: opaque(31, 31, 38),
+            }),
+        }
+    }
+}
+
+fn opaque(red: u8, green: u8, blue: u8) -> Rgba {
+    let [r, g, b] = [red, green, blue].map(|part| f32::from(part) / 255.0);
+    Rgba { r, g, b, a: 1.0 }
+}
+
+/// What takes the place of white paper, gray boxes and black ink in a message that has only a light
+/// design. The surfaces rise from `canvas` to `card`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DarkPalette {
+    pub canvas: Rgba,
+    pub container: Rgba,
+    pub card: Rgba,
+    pub text: Rgba,
+    pub muted: Rgba,
+    /// For links that the sender gave no color.
+    pub link: Rgba,
+    pub hairline: Rgba,
+}
+
 /// Resolved surface colors handed to the sandboxed HTML document, which cannot read GPUI tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeColors {

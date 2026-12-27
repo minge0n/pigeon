@@ -1,11 +1,11 @@
 schema = 1
 id = "REQ-035"
 type = "requirement"
-title = "Dark-Mode Original HTML Renders With the Mail's Own Contrast"
-description = "Original HTML stays readable in dark mode. The WebView no longer forces light text onto mail that sets only its own text color or only its own background: mail with explicit colors renders on an isolated light canvas exactly as authored, and only mail with no color styling at all follows the dark theme."
+title = "Untouched Original HTML Stays Readable in Both Dark Themes"
+description = "Original HTML keeps the layout, styles and attributes of its sender. In a dark theme only its colors adapt, and only when the sender brings no dark colors: light neutral surfaces, dark text and light lines move to the dark ramp, tinted boxes and colored text keep their hue, and pictures, gradients and saturated brand colors stay as sent. The user can switch one conversation back to its original light page. This replaces the earlier rule that mail with colors of its own always sits on a white page (owner direction of 2026-12-27)."
 status = "active"
 created_at = 2026-12-24T17:15:47+09:00
-updated_at = 2026-12-24T17:15:47+09:00
+updated_at = 2026-12-27T23:59:00+09:00
 
 [metadata]
 audit = ["UI P2 dark-mode Original HTML"]

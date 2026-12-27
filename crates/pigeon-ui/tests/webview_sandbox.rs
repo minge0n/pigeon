@@ -1,10 +1,14 @@
 #[cfg(target_os = "macos")]
 mod macos_sandbox_tests {
     use std::collections::HashMap;
+    use std::net::TcpListener;
+    use std::process::Command;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use objc2::MainThreadMarker;
+    use objc2::runtime::AnyObject;
+    use objc2::{MainThreadMarker, msg_send};
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
     use pigeon_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
     use pigeon_core::email_ast::OriginalHtml;
@@ -12,9 +16,9 @@ mod macos_sandbox_tests {
     use pigeon_ui::theme::ThemeMode;
     use pigeon_ui::webview::{
         InlineCidResource, MailtoTarget, SANDBOX_CSP_HEADER, SandboxedMessageDocument,
-        SandboxedWebView, SchemeTaskRegistry, TRANSPARENT_1X1_PNG, WebViewBridgeEvent,
-        WebViewSandboxConfig, build_sandboxed_html_document, classify_navigation_url,
-        declares_dark_mode, parse_mailto_url,
+        SandboxedWebView, SchemeHandlerStats, SchemeTaskRegistry, TRANSPARENT_1X1_PNG,
+        WebViewBridgeEvent, WebViewSandboxConfig, build_sandboxed_html_document,
+        classify_navigation_url, declares_dark_mode, parse_mailto_url,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -589,6 +593,214 @@ mod macos_sandbox_tests {
         assert!(all_arrived, "only {:?} loaded", requested());
     }
 
+    /// A connection tells the sender that the mail was opened, even when no request follows it. So
+    /// the test counts connections. Its last page holds a link that nothing cleaned, which proves
+    /// that WebKit would connect.
+    fn verify_markup_cannot_break_out_of_the_sandbox(webview: &mut SandboxedWebView) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let port = listener.local_addr().expect("its address").port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        std::thread::spawn(move || {
+            for _ in listener.incoming() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let link = |case: &str| {
+            format!(r#"<link rel="preconnect" href="http://127.0.0.1:{port}/{case}">"#)
+        };
+        let active = format!(
+            r#"{}<form action="http://127.0.0.1:{port}/f"></form><script>1</script>"#,
+            link("x")
+        );
+        let payloads = [
+            (
+                "CDATA in a foreign style",
+                format!("<svg><style><![CDATA[</style>{active}]]></style></svg>"),
+            ),
+            (
+                "CDATA after a closed svg",
+                format!("<svg/><![CDATA[ > {active} ]]>"),
+            ),
+            (
+                "CDATA after a closed math",
+                format!("<math/><![CDATA[ > {active} ]]>"),
+            ),
+            (
+                "CDATA after an end tag that closes the svg",
+                format!("<div><svg><circle/></div><![CDATA[ > {active} ]]>"),
+            ),
+            (
+                "raw text in a nested svg",
+                format!("<svg><svg><p></p><xmp><p>{active}</xmp>"),
+            ),
+        ];
+        let mut pages: Vec<(&str, OriginalHtml)> = payloads
+            .iter()
+            .map(|(name, html)| (*name, OriginalHtml::read(html)))
+            .collect();
+        pages.push((
+            "a style sheet that nothing cleaned",
+            OriginalHtml {
+                css: format!("</style>{active}<style>"),
+                ..OriginalHtml::default()
+            },
+        ));
+        let mut show = |page| {
+            load(
+                webview,
+                SandboxedMessageDocument {
+                    page: Arc::new(page),
+                    ..in_theme(ThemeMode::Light, "")
+                },
+            );
+            let count = ask(
+                webview,
+                "String(document.querySelectorAll('link, form, script').length)",
+            );
+            pump_main_run_loop(Duration::from_millis(150));
+            count
+        };
+        for (name, page) in pages {
+            assert_eq!(show(page), ["0"], "{name}");
+            assert_eq!(connections.load(Ordering::SeqCst), 0, "{name}");
+        }
+
+        let uncleaned = OriginalHtml {
+            body: link("control"),
+            ..OriginalHtml::default()
+        };
+        assert_eq!(show(uncleaned), ["1"]);
+        assert!(wait_until(Duration::from_secs(5), || {
+            connections.load(Ordering::SeqCst) > 0
+        }));
+    }
+
+    /// Pictures of a message can still be asked for after the next message replaced it. They must
+    /// not profit from the permission of that one, also when they guess its generation.
+    fn verify_a_message_cannot_use_the_permission_of_the_next(
+        webview: &mut SandboxedWebView,
+        runtime: &tokio::runtime::Runtime,
+        server: &MockServer,
+    ) {
+        const PICTURES: usize = 400;
+        let base = server.uri();
+        load(webview, in_theme(ThemeMode::Light, "<p>Before</p>"));
+        let generation_of_next = webview.last_finished_generation() + 2;
+        let pictures: String = (0..PICTURES)
+            .map(|index| {
+                let url = format!("{base}/stale/{index}.png");
+                match index % 4 {
+                    0 => format!(r#"<img src="{url}">"#),
+                    1 => format!(r#"<img srcset="{url} 1x, {url} 2x">"#),
+                    2 => format!(r#"<p style="background:url({url})">x</p>"#),
+                    _ => format!(
+                        r#"<img src="gpui-img://proxy?gen={generation_of_next}&amp;url={url}">"#
+                    ),
+                }
+            })
+            .collect();
+        let started = webview.scheme_stats().remote_started;
+        webview.load_message(in_theme(ThemeMode::Light, &pictures));
+        assert!(wait_until(Duration::from_secs(5), || {
+            webview.scheme_stats().remote_started > started
+        }));
+
+        let at_switch = webview.scheme_stats();
+        let next = SandboxedMessageDocument {
+            remote_images_allowed: true,
+            ..in_theme(ThemeMode::Light, "<p id=\"next\">Next</p>")
+        };
+        load(webview, next);
+        pump_main_run_loop(Duration::from_millis(500));
+        assert_eq!(
+            ask(webview, "document.getElementById('next').textContent"),
+            ["Next"]
+        );
+        assert_eq!(webview.last_finished_generation(), generation_of_next);
+
+        let settled = webview.scheme_stats();
+        let late = settled.remote_started - at_switch.remote_started;
+        assert!(late > 0, "no picture was asked for after the switch");
+        assert_eq!(settled.remote_blocked - at_switch.remote_blocked, late);
+        let requests = runtime.block_on(server.received_requests());
+        let stale = requests
+            .expect("the request log")
+            .iter()
+            .filter(|request| request.url.path().starts_with("/stale/"))
+            .count();
+        assert_eq!(stale, 0, "of {late} late requests");
+    }
+
+    fn crash_web_content(webview: &SandboxedWebView) {
+        let view = webview.raw_nsview_ptr().cast::<AnyObject>();
+        // SAFETY: The pointer is the live WKWebView of `webview`, used on the main thread. WebKit
+        // answers `_webProcessIdentifier` with a `pid_t`.
+        #[allow(unsafe_code)]
+        let process: i32 = unsafe { msg_send![view.as_ref(), _webProcessIdentifier] };
+        assert!(process > 0, "a web content process is running");
+        let killed = Command::new("kill")
+            .args(["-9", &process.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(killed.success());
+        webview.drain_bridge_events();
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                webview
+                    .drain_bridge_events()
+                    .contains(&WebViewBridgeEvent::WebContentProcessTerminated)
+            }),
+            "WebKit reports the crash"
+        );
+    }
+
+    /// The message that crashed WebKit once may be innocent. The second time it is not.
+    fn verify_a_message_that_crashes_loads_again_only_once(
+        webview: &mut SandboxedWebView,
+        server: &MockServer,
+    ) {
+        for _ in 0..2 {
+            let picture = format!("<img src=\"{}/tracker.png\">", server.uri());
+            load(
+                webview,
+                SandboxedMessageDocument {
+                    remote_images_allowed: true,
+                    ..in_theme(ThemeMode::Light, &picture)
+                },
+            );
+            let is_drawn = |webview: &SandboxedWebView, before: SchemeHandlerStats| {
+                wait_until(Duration::from_secs(5), || {
+                    webview.scheme_stats().remote_served > before.remote_served
+                })
+            };
+
+            let before = webview.scheme_stats();
+            crash_web_content(webview);
+            assert!(
+                is_drawn(webview, before),
+                "the message comes back with its pictures"
+            );
+
+            let before = webview.scheme_stats();
+            crash_web_content(webview);
+            pump_main_run_loop(Duration::from_millis(500));
+            assert_eq!(
+                webview.scheme_stats().document_served,
+                before.document_served
+            );
+        }
+        load(
+            webview,
+            in_theme(ThemeMode::Light, "<p id=\"next\">Next</p>"),
+        );
+        assert_eq!(
+            ask(webview, "document.getElementById('next').textContent"),
+            ["Next"],
+            "the next message is not affected"
+        );
+    }
+
     pub fn run_all() {
         let mtm = MainThreadMarker::new()
             .expect("webview_sandbox (harness = false) must execute on the macOS main thread");
@@ -668,7 +880,7 @@ mod macos_sandbox_tests {
 
             // 2. HTML wrapper injects strict CSP & rewrites remote img URLs to gpui-img:
             let tracker_url = format!("{}/tracker.png", server.uri());
-            let wrapped = build_sandboxed_html_document(&SandboxedMessageDocument {
+            let document = SandboxedMessageDocument {
                 is_dark_aware: true,
                 ..in_theme(
                     ThemeMode::Dark,
@@ -676,9 +888,10 @@ mod macos_sandbox_tests {
                         "<p>Hello</p><img src=\"{tracker_url}\" /><img src=\"cid:logo@acme\" /><script>window.__pwned = true;</script>"
                     ),
                 )
-            });
+            };
+            let wrapped = build_sandboxed_html_document(&document, 1);
             assert!(wrapped.contains(SANDBOX_CSP_HEADER));
-            assert!(wrapped.contains("gpui-img://proxy?url="));
+            assert!(wrapped.contains("gpui-img://proxy?gen=1&amp;url="));
             assert!(wrapped.contains("cid:logo@acme"));
             assert!(!wrapped.contains("<script>"));
             assert!(wrapped.contains("font: 14px/1.6 "));
@@ -688,7 +901,7 @@ mod macos_sandbox_tests {
             assert!(wrapped.contains("text-decoration: underline;"));
 
             let wrapped_light =
-                build_sandboxed_html_document(&in_theme(ThemeMode::Light, "<p>Light</p>"));
+                build_sandboxed_html_document(&in_theme(ThemeMode::Light, "<p>Light</p>"), 1);
             assert!(wrapped_light.contains("--gpui-border: rgba(0, 0, 0, "));
             assert!(wrapped_light.contains("--gpui-link: #0051d6;"));
 
@@ -881,6 +1094,9 @@ mod macos_sandbox_tests {
             );
 
             verify_every_picture_waits_for_permission(&mut webview, &runtime, &server);
+            verify_a_message_cannot_use_the_permission_of_the_next(&mut webview, &runtime, &server);
+            verify_markup_cannot_break_out_of_the_sandbox(&mut webview);
+            verify_a_message_that_crashes_loads_again_only_once(&mut webview, &server);
 
             // 6. Navigation policy & mailto: / external URL routing
             let mailto_event = classify_navigation_url(

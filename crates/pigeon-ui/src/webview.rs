@@ -237,7 +237,11 @@ const FALLBACK_STYLES: &str = r#"
 :where(blockquote) { margin-left: 0; padding-left: 12px; border-left: 1px solid var(--gpui-border); }
 "#;
 
-pub fn build_sandboxed_html_document(document: &SandboxedMessageDocument) -> String {
+/// `generation` tells one load of a message from the next. Its pictures ask for permission with it.
+pub fn build_sandboxed_html_document(
+    document: &SandboxedMessageDocument,
+    generation: u64,
+) -> String {
     let canvas = document.canvas();
     let title = document
         .page
@@ -267,7 +271,8 @@ pub fn build_sandboxed_html_document(document: &SandboxedMessageDocument) -> Str
         body_attributes,
         body,
         ..
-    } = through_image_proxy(&document.page);
+    } = through_image_proxy(&document.page, generation);
+    let css = css.replace("</", "<\\/");
 
     format!(
         "<!doctype html>\
@@ -585,6 +590,8 @@ mod macos_webkit {
 
     struct ActiveDocumentState {
         message_id: Option<MessageId>,
+        generation: u64,
+        has_reloaded_after_crash: bool,
         wrapped_html: String,
         cid_resources: Arc<HashMap<String, InlineCidResource>>,
         remote_images_allowed: bool,
@@ -595,11 +602,23 @@ mod macos_webkit {
         fn default() -> Self {
             Self {
                 message_id: None,
+                generation: 0,
+                has_reloaded_after_crash: false,
                 wrapped_html: "<!doctype html><html><body></body></html>".to_string(),
                 cid_resources: Arc::default(),
                 remote_images_allowed: false,
                 strips_link_tracking: true,
             }
+        }
+    }
+
+    impl ActiveDocumentState {
+        fn url(&self) -> Option<String> {
+            let message_id = self.message_id?;
+            Some(format!(
+                "gpui-mail://message/{message_id}?gen={}",
+                self.generation
+            ))
         }
     }
 
@@ -735,14 +754,28 @@ mod macos_webkit {
                 .scheme()
                 .map(|s| s.to_string().to_ascii_lowercase())
                 .unwrap_or_default();
+            // A sender can write any generation into the address of a picture, but not into that of
+            // the page, so only the page proves which message is asking.
+            let page_generation = request
+                .mainDocumentURL()
+                .and_then(|url| url.absoluteString())
+                .and_then(|url| generation_of(&url.to_string()));
+            let url_generation = generation_of(&url_string);
 
             match scheme.as_str() {
                 "gpui-mail" => {
                     let html = shared
                         .document
                         .lock()
-                        .map(|doc| doc.wrapped_html.clone())
-                        .unwrap_or_default();
+                        .ok()
+                        .filter(|doc| url_generation == Some(doc.generation))
+                        .map(|doc| doc.wrapped_html.clone());
+                    let Some(html) = html else {
+                        if shared.registry.complete_if_active(task_ptr, generation) {
+                            deliver_error(task, 410, "another message was loaded");
+                        }
+                        return;
+                    };
                     if let Ok(mut stats) = shared.stats.lock() {
                         stats.document_served += 1;
                     }
@@ -773,6 +806,7 @@ mod macos_webkit {
                         .document
                         .lock()
                         .ok()
+                        .filter(|doc| page_generation == Some(doc.generation))
                         .and_then(|doc| doc.cid_resources.get(&raw_cid).cloned());
 
                     if let Some(resource) = found {
@@ -809,7 +843,11 @@ mod macos_webkit {
                     let allowed = shared
                         .document
                         .lock()
-                        .map(|doc| doc.remote_images_allowed)
+                        .map(|doc| {
+                            doc.remote_images_allowed
+                                && page_generation == Some(doc.generation)
+                                && url_generation == Some(doc.generation)
+                        })
                         .unwrap_or(false);
                     if !allowed {
                         if let Ok(mut stats) = shared.stats.lock() {
@@ -1139,15 +1177,19 @@ mod macos_webkit {
                     });
                 });
                 shared.push_event(WebViewBridgeEvent::WebContentProcessTerminated);
-                let active_id = shared.document.lock().ok().and_then(|d| d.message_id);
-                if let Some(msg_id) = active_id {
-                    let reload_url = format!("gpui-mail://message/{msg_id}?gen={next_gen}");
-                    if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&reload_url)) {
-                        let req = NSURLRequest::requestWithURL(&ns_url);
-                        // SAFETY: Reloading active sandboxed message URL on main thread after XPC termination.
-                        unsafe {
-                            let _ = web_view.loadRequest(&req);
-                        }
+                // A message that crashes WebKit every time would otherwise do so forever.
+                let reload_url = shared.document.lock().ok().and_then(|mut document| {
+                    let is_first_crash =
+                        !std::mem::replace(&mut document.has_reloaded_after_crash, true);
+                    document.url().filter(|_| is_first_crash)
+                });
+                if let Some(url) = reload_url
+                    && let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url))
+                {
+                    let req = NSURLRequest::requestWithURL(&ns_url);
+                    // SAFETY: Reloading active sandboxed message URL on main thread after XPC termination.
+                    unsafe {
+                        let _ = web_view.loadRequest(&req);
                     }
                 }
             }
@@ -1319,17 +1361,23 @@ mod macos_webkit {
 
         pub fn load_message(&mut self, doc: SandboxedMessageDocument) {
             let generation = self.shared.registry.advance_generation();
-            let wrapped_html = build_sandboxed_html_document(&doc);
             self.set_appearance(doc.canvas().design());
+            let document = ActiveDocumentState {
+                message_id: Some(doc.message_id),
+                generation,
+                has_reloaded_after_crash: false,
+                wrapped_html: build_sandboxed_html_document(&doc, generation),
+                cid_resources: doc.cid_resources,
+                remote_images_allowed: doc.remote_images_allowed,
+                strips_link_tracking: doc.strips_link_tracking,
+            };
+            let url = document.url();
             if let Ok(mut guard) = self.shared.document.lock() {
-                guard.message_id = Some(doc.message_id);
-                guard.wrapped_html = wrapped_html;
-                guard.cid_resources = doc.cid_resources;
-                guard.remote_images_allowed = doc.remote_images_allowed;
-                guard.strips_link_tracking = doc.strips_link_tracking;
+                *guard = document;
             }
-            let url_str = format!("gpui-mail://message/{}?gen={generation}", doc.message_id);
-            if let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url_str)) {
+            if let Some(url) = url
+                && let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url))
+            {
                 let req = NSURLRequest::requestWithURL(&ns_url);
                 // SAFETY: Loading custom-scheme message URL on the main thread.
                 unsafe {
@@ -1472,6 +1520,12 @@ mod macos_webkit {
         fn drop(&mut self) {
             self.teardown();
         }
+    }
+
+    fn generation_of(scheme_url: &str) -> Option<u64> {
+        let parsed = Url::parse(scheme_url).ok()?;
+        let (_, generation) = parsed.query_pairs().find(|(key, _)| key == "gen")?;
+        generation.parse().ok()
     }
 
     fn extract_proxy_target_url(scheme_url: &str) -> Option<String> {

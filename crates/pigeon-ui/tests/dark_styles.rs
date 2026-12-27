@@ -65,7 +65,7 @@ fn original_html_sits_on_the_background_of_the_active_dark_theme() {
         (ThemeMode::TrueBlack, "--gpui-bg: #000000;"),
     ] {
         for is_dark_aware in [false, true] {
-            let html = build_sandboxed_html_document(&SandboxedMessageDocument {
+            let document = SandboxedMessageDocument {
                 message_id: MessageId::new_v7(),
                 page: Arc::new(OriginalHtml::read("<p>Hi</p>")),
                 cid_resources: Arc::default(),
@@ -74,7 +74,8 @@ fn original_html_sits_on_the_background_of_the_active_dark_theme() {
                 theme,
                 is_dark_aware,
                 chosen_page: None,
-            });
+            };
+            let html = build_sandboxed_html_document(&document, 1);
             assert!(html.contains(background), "{theme:?}: {html}");
             assert_eq!(html.contains("color-scheme: dark"), is_dark_aware);
         }

@@ -57,7 +57,7 @@ impl CalendarViewMode {
     fn short_label(self) -> &'static str {
         match self {
             Self::Day => "D",
-            Self::WorkWeek => "WW",
+            Self::WorkWeek => "Work",
             Self::Week => "W",
             Self::Month => "M",
         }

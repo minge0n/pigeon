@@ -246,7 +246,7 @@ impl PigeonWorkspace {
                         .child("Nothing scheduled today"),
                 )
                 .child(
-                    Button::outline("my-day-empty-create", "New event")
+                    Button::outline("my-day-empty-create", "New Event")
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.on_create_event(&CreateEvent, window, cx)

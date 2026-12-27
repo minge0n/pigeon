@@ -152,9 +152,9 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) -> MenuEntryItem {
         let (label, icon) = match command {
-            EventCommand::Edit => ("Edit…", IconName::SquarePen),
+            EventCommand::Edit => ("Edit", IconName::SquarePen),
             EventCommand::OpenWindow => ("Open in New Window", IconName::External),
-            EventCommand::Join => ("Join meeting", IconName::Link),
+            EventCommand::Join => ("Join Meeting", IconName::Link),
             EventCommand::Respond(RsvpStatus::Accepted) => ("Accept", IconName::CheckCircle),
             EventCommand::Respond(RsvpStatus::Declined) => ("Decline", IconName::XCircle),
             EventCommand::Respond(_) => ("Maybe", IconName::Help),

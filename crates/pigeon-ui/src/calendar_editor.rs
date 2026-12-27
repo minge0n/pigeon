@@ -666,7 +666,7 @@ impl EventEditor {
             .iter()
             .any(|guest| !is_deliverable(guest));
         if has_bad_guest && self.foreign_organizer().is_none() {
-            problems.push((EditorField::Guests, "Check the guest addresses"));
+            problems.push((EditorField::Guests, "A guest address is incomplete"));
         }
         if self.calendar_id.is_none() {
             problems.push((EditorField::Calendar, "Choose a calendar"));
@@ -1359,9 +1359,9 @@ impl EventEditor {
             .is_some_and(|account| account.cal_capabilities.supports_caldav_auto_schedule);
         let guests = self.guests.read(cx).recipients(cx);
         let hint = if sends_invitations {
-            "Your calendar server emails the guests."
+            "Your calendar server sends the invitations."
         } else {
-            "Pigeon emails the guests when you save."
+            "Pigeon sends the invitations when you save."
         };
         let replies = self.describe_replies(&guests);
         let shows_placeholder = guests.is_empty() && !is_focused;
@@ -1391,7 +1391,7 @@ impl EventEditor {
                         .text_size(px(TypeScale::XS))
                         .text_color(colors.text_3)
                         .child(match replies {
-                            Some(replies) => format!("You organize this event. {replies}. {hint}"),
+                            Some(replies) => format!("{replies}. {hint}"),
                             None => hint.to_string(),
                         }),
                 )
@@ -1437,7 +1437,7 @@ impl EventEditor {
             .gap(px(10.0))
             .child(
                 div().debug_selector(|| "event-join".to_string()).child(
-                    Button::outline("event-join", "Join")
+                    Button::outline("event-join", "Join Meeting")
                         .size(ButtonSize::Xs)
                         .leading_icon(IconName::External)
                         .on_click(move |_, _, cx| cx.open_url(&url)),
@@ -1570,7 +1570,7 @@ impl EventEditor {
                     div()
                         .min_w_0()
                         .truncate()
-                        .child("Edits change only your copy"),
+                        .child("Changes apply to your copy only"),
                 ),
         )
     }

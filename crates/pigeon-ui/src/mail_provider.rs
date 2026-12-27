@@ -226,7 +226,7 @@ impl MailProvider {
     pub fn password_note(self) -> &'static str {
         match self {
             Self::Gmail => {
-                "Use a 16-letter app password, which needs 2\u{2011}Step Verification. It connects mail and answers emailed .ics invitations. Google Calendar needs Google sign-in."
+                "Use a 16-character app password. Turn on 2\u{2011}Step Verification first. To add Google Calendar, sign in with Google instead."
             }
             Self::ICloud => "Use an app-specific password, not your Apple Account password.",
             Self::Fastmail => "Use an app password with mail and calendar access.",

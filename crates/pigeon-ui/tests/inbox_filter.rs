@@ -1,6 +1,7 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, WindowHandle, px, size};
 use pigeon_core::model::{InboxFilterMode, ThreadId};
@@ -103,10 +104,15 @@ fn done_mail_stays_in_all_with_a_badge_and_leaves_active(cx: &mut TestAppContext
 #[gpui::test]
 fn four_filters_fit_next_to_the_list_buttons(cx: &mut TestAppContext) {
     let (_, cx) = open(cx);
-    for (width, has_title) in [(1440.0, true), (1040.0, false)] {
-        if width < 1440.0 {
-            cx.simulate_keystrokes("cmd-shift-d");
+    for (keys, width, has_title) in [
+        (&[][..], 1440.0, true),
+        (&["cmd-shift-l"], 1440.0, true),
+        (&["cmd-shift-l", "cmd-shift-d"], 1040.0, false),
+    ] {
+        for key in keys {
+            cx.simulate_keystrokes(key);
         }
+        cx.executor().advance_clock(Duration::from_secs(1));
         cx.simulate_resize(size(px(width), px(700.0)));
         cx.run_until_parked();
         let pane = cx.debug_bounds("thread-list-pane").expect("the list");
@@ -137,7 +143,7 @@ fn settings_choose_what_the_inbox_opens_on(cx: &mut TestAppContext) {
         .expect("Settings opens");
     let mut settings = VisualTestContext::from_window(settings.into(), cx);
     let all = settings
-        .debug_bounds("filter-All")
+        .debug_bounds("filter-All Mail")
         .expect("the fourth choice");
     settings.simulate_click(all.center(), Modifiers::none());
     settings.run_until_parked();

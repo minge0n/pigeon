@@ -267,7 +267,7 @@ impl Render for ScopePicker {
         let hint = self
             .change
             .needs_series()
-            .then_some("A new repeat pattern or calendar cannot apply to one event alone.");
+            .then_some("You can't change the repeat or calendar for just one event.");
         let scopes: Vec<AnyElement> = (0..self.scopes.len())
             .map(|index| self.render_scope(index, cx))
             .collect();

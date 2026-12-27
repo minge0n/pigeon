@@ -43,8 +43,14 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.fetch_attachment(attachment_id, window, cx, |this, staged, _, cx| {
-            if let Err(message) = QuickLookHost::present_files(&[staged], 0, cx) {
-                this.push_toast(message, ToastTone::Error, false, cx);
+            if let Err(reason) = QuickLookHost::present_files(&[staged], 0, cx) {
+                tracing::warn!(%reason, "Quick Look could not open an attachment");
+                this.push_toast(
+                    "Couldn't open the attachment. Try again.",
+                    ToastTone::Error,
+                    false,
+                    cx,
+                );
             }
         });
     }

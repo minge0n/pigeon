@@ -523,12 +523,12 @@ fn a_mailbox_that_does_not_open_is_explained_and_left_alone(cx: &mut TestAppCont
     for (dir, title, buttons) in [
         (
             &newer,
-            "This mailbox needs a newer Pigeon",
+            "This mailbox needs a newer version of Pigeon",
             ["Quit", "Get the Latest Version"],
         ),
         (
             &damaged,
-            "Pigeon could not open your mailbox",
+            "Pigeon couldn't open your mailbox",
             ["Show Data Folder", "Quit"],
         ),
     ] {
@@ -568,7 +568,7 @@ fn passwords_stay_in_memory_only_after_the_user_agrees(cx: &mut TestAppContext) 
     };
     show(cx);
     let (title, buttons) = alert(cx).expect("an alert");
-    assert_eq!(title, "Pigeon cannot use the Keychain");
+    assert_eq!(title, "Pigeon can't use the Keychain");
     assert_eq!(buttons, ["Quit", "Continue Without Keychain"]);
     press_in_alert("escape", cx);
     assert!(!agreed.get(), "Escape quits");

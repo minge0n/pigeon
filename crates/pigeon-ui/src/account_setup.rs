@@ -20,7 +20,7 @@ use crate::actions::{
 };
 use crate::bridge::{
     AccountServers, AccountVerificationError, BackendError, ImapCalDavAccountRequest,
-    MailUiBackend, default_is_alpha_build, reject_duplicate_account,
+    MailUiBackend, reject_duplicate_account,
 };
 use crate::google_sign_in::{
     GoogleGoal, GoogleMethod, GoogleService, GoogleSignIn, signs_in_only_with_google,
@@ -400,7 +400,7 @@ impl AccountSetup {
         }
         let configured_domain = || {
             let domain = email_domain(&self.form.email(cx)).unwrap_or_default();
-            SharedString::from(format!("Configure {domain}"))
+            SharedString::from(format!("Set Up {domain}"))
         };
         match self.step {
             SetupStep::Email => None,
@@ -947,10 +947,10 @@ impl AccountSetup {
     ) {
         let is_sign_in_rejected = err.is_sign_in_rejected();
         let (title, field) = match (err.service, is_sign_in_rejected) {
-            (ProbeService::CalDav, _) => ("Calendars did not connect", AccountField::CalDavUrl),
+            (ProbeService::CalDav, _) => ("Couldn't connect calendars", AccountField::CalDavUrl),
             (_, true) => ("Sign-in failed", AccountField::Password),
-            (ProbeService::Imap, false) => ("Could not connect", AccountField::ImapHost),
-            (ProbeService::Smtp, false) => ("Could not connect", AccountField::SmtpHost),
+            (ProbeService::Imap, false) => ("Couldn't connect", AccountField::ImapHost),
+            (ProbeService::Smtp, false) => ("Couldn't connect", AccountField::SmtpHost),
         };
         let mail_only_request =
             (err.service == ProbeService::CalDav).then_some(ImapCalDavAccountRequest {
@@ -1044,20 +1044,15 @@ impl AccountSetup {
     }
 
     fn render_oauth_notice(&self) -> AnyElement {
-        let setup = if default_is_alpha_build() {
-            " To use it, set PIGEON_MICROSOFT_CLIENT_ID and open Pigeon again."
-        } else {
-            ""
-        };
         div()
             .debug_selector(|| "oauth-only-notice".to_string())
             .child(
                 Alert::new(AlertTone::Warn)
                     .title("This version of Pigeon can't sign in to Microsoft")
-                    .description(format!(
-                        "Outlook.com, Hotmail, Live, and MSN accept only Microsoft's own sign-in.\
-                         {setup}"
-                    )),
+                    .description(
+                        "Outlook.com, Hotmail, Live, and MSN need Sign in with Microsoft. Install \
+                         the latest version to use it.",
+                    ),
             )
             .fade_in("oauth-only-notice", MotionDuration::SETTLE)
             .into_any_element()
@@ -1486,9 +1481,9 @@ impl AccountSetup {
             None => !self.signs_in_with_browser() || self.google.goal == GoogleGoal::Reconnect,
         };
         let secret = if self.opens_browser() {
-            "Your sign-in stays in the macOS Keychain."
+            "Your sign-in is saved in the macOS Keychain."
         } else {
-            "Your password stays in the macOS Keychain."
+            "Your password is saved in the macOS Keychain."
         };
         let can_skip_calendars = self
             .problem
@@ -1698,12 +1693,12 @@ pub fn validate_account_servers(req: &ImapCalDavAccountRequest) -> Result<(), In
         (
             &req.imap_host,
             AccountField::ImapHost,
-            "IMAP server is required",
+            "Enter an IMAP server",
         ),
         (
             &req.smtp_host,
             AccountField::SmtpHost,
-            "SMTP server is required",
+            "Enter an SMTP server",
         ),
     ] {
         let host = host.trim();
@@ -1729,7 +1724,7 @@ pub fn validate_account_servers(req: &ImapCalDavAccountRequest) -> Result<(), In
     if !caldav_url.is_empty() {
         match url::Url::parse(caldav_url) {
             Err(_) => {
-                return invalid(AccountField::CalDavUrl, "CalDAV address is not a valid URL");
+                return invalid(AccountField::CalDavUrl, "CalDAV address isn't a valid URL");
             }
             Ok(url) if url.scheme() != "https" => {
                 return invalid(

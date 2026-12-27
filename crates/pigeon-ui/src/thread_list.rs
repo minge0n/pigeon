@@ -43,6 +43,8 @@ const READER_MIN_WIDTH_PX: f32 = 340.0;
 const READING_TIME: Duration = Duration::from_secs(2);
 /// A narrower list has no room for the word "Inbox" next to its filter.
 const INBOX_TITLE_MIN_WIDTH_PX: f32 = 370.0;
+/// A narrower list shortens the longest names of its filters.
+const FULL_FILTER_LABELS_MIN_WIDTH_PX: f32 = 500.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,8 +168,17 @@ pub fn inbox_filter_label(filter: InboxFilterMode) -> &'static str {
     match filter {
         InboxFilterMode::ActiveOnly => "Active",
         InboxFilterMode::DoneOnly => "Done",
+        InboxFilterMode::ActiveAndDoneInline => "Active & Done",
+        InboxFilterMode::All => "All Mail",
+    }
+}
+
+/// The names next to each other, where "Active" and "Done" explain the other two.
+fn short_filter_label(filter: InboxFilterMode) -> &'static str {
+    match filter {
         InboxFilterMode::ActiveAndDoneInline => "Both",
         InboxFilterMode::All => "All",
+        InboxFilterMode::ActiveOnly | InboxFilterMode::DoneOnly => inbox_filter_label(filter),
     }
 }
 
@@ -804,8 +815,13 @@ impl PigeonWorkspace {
     ) -> impl IntoElement + use<> {
         let filter = self.mail.inbox_filter;
         let active_count = self.folder_counts.active_inbox;
+        let label = if list_width >= FULL_FILTER_LABELS_MIN_WIDTH_PX {
+            inbox_filter_label
+        } else {
+            short_filter_label
+        };
         let segment = |id: &'static str, mode: InboxFilterMode| {
-            Segment::new(id, inbox_filter_label(mode))
+            Segment::new(id, label(mode))
                 .active(filter == mode)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.set_inbox_filter(mode, window, cx)
@@ -864,7 +880,7 @@ impl PigeonWorkspace {
                     .child(
                         toolbar_button("list-density", IconName::List)
                             .active(self.density == ThreadListDensity::UltraDense)
-                            .tooltip("Dense list")
+                            .tooltip("Compact list")
                             .shortcut("⇧⌘L")
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.toggle_density(window, cx)

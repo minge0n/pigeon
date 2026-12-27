@@ -1793,7 +1793,7 @@ impl DemoState {
         let (account_id, role) = (previous_summary.account_id, folder.system_role);
         if folder.account_id != account_id {
             return Err(BackendError::NotFound(
-                "This folder is not in the same account".to_string(),
+                "This folder isn't in the same account".to_string(),
             ));
         }
         let from = {
@@ -3761,7 +3761,7 @@ impl MailUiBackend for InMemoryDemoBackend {
         Ok(UndoReceipt {
             mutation_id: MutationId::new_v7(),
             label: if is_done {
-                SharedString::from("Marked done")
+                SharedString::from("Marked as done")
             } else {
                 SharedString::from("Reopened")
             },

@@ -89,7 +89,7 @@ pub(crate) fn open_event_editor(
         tell_main_window(
             |workspace, _, cx| {
                 workspace.push_toast(
-                    "Connect a calendar you can edit first",
+                    "To add events, connect a calendar you can edit",
                     ToastTone::Default,
                     false,
                     cx,

@@ -37,7 +37,7 @@ impl Triage {
     fn bulk_label(self, count: usize, turns_on: bool) -> SharedString {
         let count = conversations(count);
         let label = match (self, turns_on) {
-            (Self::Done, true) => format!("{count} marked done"),
+            (Self::Done, true) => format!("{count} marked as done"),
             (Self::Done, false) => format!("{count} reopened"),
             (Self::Read, true) => format!("{count} marked as read"),
             (Self::Read, false) => format!("{count} marked as unread"),

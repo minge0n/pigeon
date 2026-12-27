@@ -172,7 +172,7 @@ fn sync_state_label(state: Option<&SyncState>) -> &'static str {
     match state {
         Some(SyncState::Syncing { .. }) => "Syncing…",
         Some(SyncState::AuthRequired { .. }) => "Sign-in required",
-        Some(SyncState::Error { .. }) => "Sync error",
+        Some(SyncState::Error { .. }) => "Sync failed",
         Some(SyncState::Backoff { .. }) => "Retrying soon",
         Some(SyncState::Idle) | None => "Up to date",
     }

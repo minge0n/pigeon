@@ -1248,7 +1248,7 @@ impl SqliteMailUiBackend {
             .ok_or_else(|| BackendError::NotFound(draft.account_id.to_string()))?;
         if !account.settings.mail_enabled {
             return Err(BackendError::Failed(
-                "Mail is not connected for this account.".to_string(),
+                "Mail isn't connected for this account.".to_string(),
             ));
         }
         let now = Utc::now();
@@ -1631,7 +1631,7 @@ impl SqliteMailUiBackend {
         let handle = self
             .coordinator_handles(Some(account_id))
             .pop()
-            .ok_or_else(|| BackendError::Failed("This account is not connected".to_string()))?;
+            .ok_or_else(|| BackendError::Failed("This account isn't connected".to_string()))?;
         let request = request(handle);
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         self.tokio_handle.spawn(async move {
@@ -1639,7 +1639,7 @@ impl SqliteMailUiBackend {
         });
         answer_rx
             .recv_timeout(DOWNLOAD_TIMEOUT)
-            .map_err(|_| BackendError::Failed("The server did not answer in time".to_string()))?
+            .map_err(|_| BackendError::Failed("The server didn't answer in time".to_string()))?
             .map_err(|err| BackendError::Failed(err.detail()))
     }
 
@@ -2490,7 +2490,7 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(UndoReceipt {
             mutation_id: outcome.mutation_id,
             label: if is_done {
-                SharedString::from("Marked done")
+                SharedString::from("Marked as done")
             } else {
                 SharedString::from("Reopened")
             },
@@ -2700,7 +2700,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .into_iter()
             .find(|folder| folder.id == collection_id)
             .ok_or_else(|| {
-                BackendError::NotFound("This folder is not in the same account".to_string())
+                BackendError::NotFound("This folder isn't in the same account".to_string())
             })?;
         let from = self.home_of(&previous_summary)?;
         let outcome = self
@@ -2914,7 +2914,7 @@ impl MailUiBackend for SqliteMailUiBackend {
                 .map_err(map_store_err)?;
         }
         let relpath = relpath.ok_or_else(|| {
-            BackendError::NotFound("this message has not been downloaded yet".to_string())
+            BackendError::NotFound("This message hasn't been downloaded yet".to_string())
         })?;
         self.store
             .blobs()
@@ -2946,7 +2946,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .ok_or_else(|| BackendError::NotFound(draft.account_id.to_string()))?;
         if !account.settings.mail_enabled {
             return Err(BackendError::Failed(
-                "Mail is not connected for this account.".to_string(),
+                "Mail isn't connected for this account.".to_string(),
             ));
         }
         let delay = match hold_duration_secs {

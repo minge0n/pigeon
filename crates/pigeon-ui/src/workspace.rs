@@ -44,7 +44,7 @@ use crate::secondary_windows::follow_mailbox;
 use crate::settings::SettingsTab;
 use crate::signatures;
 use crate::snooze_schedule::SnoozeSchedule;
-use crate::sync_problem::plain_problem;
+use crate::sync_problem::known_problem;
 use crate::theme::{ThemeMode, toggle_appearance};
 use crate::thread_list::{MailFolder, MailState, ThreadListDensity};
 use crate::updater_ui::UpdaterController;
@@ -355,7 +355,7 @@ impl PigeonWorkspace {
             self.reader.html_view = true;
         }
         if options.show_toast {
-            self.push_toast("Marked done", ToastTone::Default, true, cx);
+            self.push_toast("Marked as done", ToastTone::Default, true, cx);
         }
         if options.open_composer {
             self.open_composer(ComposeRequest::New, cx);
@@ -388,7 +388,7 @@ impl PigeonWorkspace {
                     }
                     if was_refused {
                         this.push_toast(
-                            "The server refused the last change, so it was undone",
+                            "The server refused your last change. Pigeon undid it.",
                             ToastTone::Error,
                             false,
                             cx,
@@ -975,7 +975,12 @@ impl PigeonWorkspace {
         if UpdaterController::global(cx).is_some() {
             cx.propagate();
         } else {
-            self.push_toast("Demo mode does not update", ToastTone::Default, false, cx);
+            self.push_toast(
+                "Updates are off in demo mode",
+                ToastTone::Default,
+                false,
+                cx,
+            );
         }
     }
 
@@ -1221,10 +1226,10 @@ impl PigeonWorkspace {
             }));
         let alert = Alert::new(AlertTone::Warn)
             .title(format!("Sign in to {} again", refused.email))
-            .description(format!(
-                "Syncing stopped: {}.",
-                plain_problem(&refused.reason)
-            ))
+            .description(match known_problem(&refused.reason) {
+                Some(problem) => format!("{problem}."),
+                None => "Pigeon can't sync until you sign in.".to_string(),
+            })
             .action(
                 div()
                     .debug_selector(|| "sign-in-again".to_string())

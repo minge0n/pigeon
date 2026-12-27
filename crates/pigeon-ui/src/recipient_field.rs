@@ -376,7 +376,7 @@ impl RecipientField {
                     (true, Some(RsvpStatus::Tentative)) => format!("{email} replied maybe").into(),
                     (true, Some(RsvpStatus::Declined)) => format!("{email} declined").into(),
                     (true, Some(RsvpStatus::NeedsAction)) => {
-                        format!("{email} has not replied").into()
+                        format!("{email} hasn't replied").into()
                     }
                     (true, None) => email.clone(),
                 };

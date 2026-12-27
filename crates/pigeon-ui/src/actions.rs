@@ -492,7 +492,11 @@ pub fn app_menus(state: MenuState) -> Vec<Menu> {
     let title = |is_on: bool, on: &'static str, off: &'static str| if is_on { on } else { off };
     let sidebar = title(state.is_sidebar_open, "Hide Sidebar", "Show Sidebar");
     let my_day = title(state.is_my_day_open, "Hide My Day", "Show My Day");
-    let density = title(state.is_list_dense, "Use Compact List", "Use Dense List");
+    let density = title(
+        state.is_list_dense,
+        "Use Comfortable List",
+        "Use Compact List",
+    );
     let view = title(state.is_simplified, "Original View", "Simplified View");
     let appearance = title(
         state.is_dark,
@@ -552,6 +556,7 @@ pub fn app_menus(state: MenuState) -> Vec<Menu> {
             MenuItem::action(sidebar, ToggleSidebar),
             MenuItem::action(my_day, ToggleMyDayDrawer),
             MenuItem::action(density, ToggleThreadListDensity),
+            MenuItem::action("Next Inbox Filter", CycleInboxFilter),
             MenuItem::action(view, ToggleOriginalHtml),
             MenuItem::action(appearance, ToggleTheme),
         ]),
@@ -562,7 +567,6 @@ pub fn app_menus(state: MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action(done, ToggleDone),
             MenuItem::action("Snooze…", SnoozeThread),
-            MenuItem::action("Next Inbox Filter", CycleInboxFilter),
             MenuItem::separator(),
             MenuItem::action(read, ToggleRead),
             MenuItem::action(pin, TogglePin),

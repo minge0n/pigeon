@@ -52,7 +52,8 @@ impl Availability {
 fn is_offline(message: &str) -> bool {
     let lowercase = message.to_lowercase();
     [
-        "not connected",
+        "isn't connected",
+        "didn't answer in time",
         "did not answer in time",
         "timed out",
         "failed to lookup address",
@@ -117,7 +118,7 @@ impl PigeonWorkspace {
         let message = match err {
             BackendError::NotFound(_) => "This attachment is no longer on the server".to_string(),
             BackendError::Failed(reason) if is_offline(reason) => {
-                "You're offline. Reconnect to download this attachment.".to_string()
+                "Couldn't reach the server. Check your connection and try again.".to_string()
             }
             BackendError::Failed(reason) => {
                 tracing::warn!(reason, "could not download an attachment");
@@ -300,8 +301,8 @@ mod tests {
 
     #[test]
     fn network_failures_read_as_offline_and_server_answers_do_not() {
-        assert!(is_offline("This account is not connected"));
-        assert!(is_offline("The server did not answer in time"));
+        assert!(is_offline("This account isn't connected"));
+        assert!(is_offline("The server didn't answer in time"));
         assert!(is_offline(
             "IMAP connection failed: failed to lookup address information"
         ));

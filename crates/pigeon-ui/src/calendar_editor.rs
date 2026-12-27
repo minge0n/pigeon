@@ -1354,15 +1354,8 @@ impl EventEditor {
             return render_guest_rows(&attendees.cloned().collect::<Vec<_>>(), cx);
         }
         let is_focused = self.guests.focus_handle(cx).is_focused(window);
-        let sends_invitations = self
-            .account()
-            .is_some_and(|account| account.cal_capabilities.supports_caldav_auto_schedule);
         let guests = self.guests.read(cx).recipients(cx);
-        let hint = if sends_invitations {
-            "Your calendar server sends the invitations."
-        } else {
-            "Pigeon sends the invitations when you save."
-        };
+        let hint = "Guests get an invitation when you save.";
         let replies = self.describe_replies(&guests);
         let shows_placeholder = guests.is_empty() && !is_focused;
         let field = div()
@@ -1570,7 +1563,7 @@ impl EventEditor {
                     div()
                         .min_w_0()
                         .truncate()
-                        .child("Changes apply to your copy only"),
+                        .child("Only you will see these changes"),
                 ),
         )
     }

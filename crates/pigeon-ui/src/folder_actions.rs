@@ -332,7 +332,7 @@ impl PigeonWorkspace {
         }
         let Some(account_id) = common_account(&targets) else {
             self.push_toast(
-                "Folders belong to one account. Select conversations from a single account.",
+                "To move conversations to a folder, select them from one account.",
                 ToastTone::Default,
                 false,
                 cx,
@@ -460,7 +460,11 @@ impl PigeonWorkspace {
         };
         let prompt = ConfirmPrompt {
             title: format!("Delete {what} forever?").into(),
-            message: "The mail is also deleted on the server. You cannot undo this.".into(),
+            message: match targets.len() {
+                1 => "This also deletes it from the server. You can't undo this.",
+                _ => "This also deletes them from the server. You can't undo this.",
+            }
+            .into(),
             confirm_label: "Delete Forever".into(),
             run: Rc::new(move |this, window, cx| this.delete_forever(&targets, window, cx)),
         };
@@ -547,7 +551,8 @@ impl PigeonWorkspace {
         let prompt = ConfirmPrompt {
             title: format!("Empty {name}?").into(),
             message: format!(
-                "{what} in {name}{place} will be deleted, also on the server. You cannot undo this."
+                "{what} in {name}{place} will be deleted from this Mac and the server. You can't \
+                 undo this."
             )
             .into(),
             confirm_label: format!("Empty {name}").into(),

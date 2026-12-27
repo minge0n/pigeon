@@ -146,7 +146,7 @@ impl PigeonWorkspace {
                 div()
                     .flex_shrink_0()
                     .font_weight(FontWeight::MEDIUM)
-                    .child("Outbox paused"),
+                    .child("Changes not synced"),
             )
             .child(
                 div()

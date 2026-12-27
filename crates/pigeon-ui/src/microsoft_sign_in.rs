@@ -174,13 +174,7 @@ impl MicrosoftService {
     }
 }
 
-fn waiting_status(scopes: MicrosoftOAuthScopes) -> &'static str {
-    match scopes {
-        MicrosoftOAuthScopes::MailAndCalendar => "Connect Outlook in your browser…",
-        MicrosoftOAuthScopes::MailOnly => "Connect Outlook Mail in your browser…",
-        MicrosoftOAuthScopes::CalendarOnly => "Connect Outlook Calendar in your browser…",
-    }
-}
+const WAITING: &str = "Waiting for you to sign in to Microsoft…";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MicrosoftMethod {
@@ -326,7 +320,7 @@ impl AccountSetup {
             })
             .ok();
         });
-        self.wait_for(waiting_status(scopes), task, window, cx);
+        self.wait_for(WAITING, task, window, cx);
     }
 
     fn finish_microsoft_sign_in(
@@ -538,7 +532,7 @@ impl AccountSetup {
                         )
                     })
                     .when(offers_password, |el| {
-                        el.child(HelpText::new("IMAP connects mail only."))
+                        el.child(HelpText::new("A password connects mail only."))
                     })
             }
             MicrosoftGoal::Reconnect => choices.children(self.render_name_fields()).child(sign_in(

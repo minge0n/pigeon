@@ -96,7 +96,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
                 ("Find in mail", &["⌘F", "/"]),
                 ("Show or hide sidebar", &["⌘\\"]),
                 ("Show or hide My Day", &["⇧⌘D"]),
-                ("Compact or dense list", &["⇧⌘L"]),
+                ("Comfortable or compact list", &["⇧⌘L"]),
                 ("Light or dark appearance", &["⇧⌘T"]),
                 ("Sync all accounts", &["⌘R"]),
                 ("Open in new window", &["⌘O"]),
@@ -108,15 +108,15 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
             &[
                 ("New event", &["⇧⌘N"]),
                 ("Today", &["T"]),
-                ("Previous or next", &["[", "]"]),
-                ("Day to month view", &["1", "2", "3", "4"]),
+                ("Previous or next period", &["[", "]"]),
+                ("Day, Work Week, Week, Month", &["1", "2", "3", "4"]),
                 ("Edit selected event", &["↵"]),
                 ("Drag in 5-minute steps", &["⌥ drag"]),
                 ("Cancel a drag", &["esc"]),
             ],
         ),
         (
-            "Writing",
+            "Formatting",
             &[
                 ("Bold", &["⌘B"]),
                 ("Italic", &["⌘I"]),
@@ -151,7 +151,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
             ],
         ),
         (
-            "Compose",
+            "Messages",
             &[
                 ("New message", &["⌘N", "C"]),
                 ("Reply", &["R"]),
@@ -372,8 +372,8 @@ impl SettingsWindow {
         let density = choice_control(
             "density",
             [
-                (ThreadListDensity::Compact, "Compact"),
-                (ThreadListDensity::UltraDense, "Dense"),
+                (ThreadListDensity::Compact, "Comfortable"),
+                (ThreadListDensity::UltraDense, "Compact"),
             ],
             preferences.density,
             |preferences, density| preferences.density = density,
@@ -394,7 +394,7 @@ impl SettingsWindow {
             div()
                 .debug_selector(|| "dark-style-row".to_string())
                 .child(
-                    SettingRow::new("When macOS is dark")
+                    SettingRow::new("Dark style")
                         .control(choice_control(
                             "dark-style",
                             [
@@ -420,7 +420,7 @@ impl SettingsWindow {
                 .control(density)
                 .hairline_top(true)
                 .into_any_element(),
-            SettingRow::new("Inbox opens on")
+            SettingRow::new("Default inbox filter")
                 .control(filter)
                 .hairline_top(true)
                 .into_any_element(),
@@ -557,7 +557,6 @@ impl SettingsWindow {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
                                     .text_color(colors.text_2)
                                     .child(*label),
                             )

@@ -23,7 +23,7 @@ const MENU_SCRIM_LAYER: usize = 65;
 const MENU_WIDTH: f32 = 208.0;
 const ACCOUNT_MENU_BUTTON_SIZE: f32 = 28.0;
 const KEEP_ONE_SERVICE: &str = "Keep at least one";
-const APP_PASSWORD_MAIL: &str = "To turn this off, remove the account";
+const APP_PASSWORD_MAIL: &str = "To disconnect this, remove the account";
 
 /// Something that Google or Microsoft connects for an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,9 +50,9 @@ impl ConnectedService {
     fn loss(self) -> String {
         let product = self.product();
         if self.is_mail() {
-            format!("Pigeon stops showing and sending its mail. Your messages stay in {product}.")
+            format!("You won't see or send this mail in Pigeon. Your messages stay in {product}.")
         } else {
-            format!("Your events stay in {product}. Changes that are not uploaded yet are lost.")
+            format!("Your events stay in {product}. Changes that haven't synced will be lost.")
         }
     }
 }

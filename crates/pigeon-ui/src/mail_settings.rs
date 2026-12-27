@@ -138,7 +138,7 @@ impl SettingsWindow {
                     ))
                     .hairline_top(true)
                     .into_any_element(),
-                SettingRow::new("After archiving")
+                SettingRow::new("After filing a conversation")
                     .control(choice_control(
                         "after-filing",
                         [
@@ -186,7 +186,7 @@ impl SettingsWindow {
                     .into_any_element(),
             );
             rows.push(
-                SettingRow::new("Reply from the address that got the message")
+                SettingRow::new("Reply from the address the message was sent to")
                     .control(setting_switch(
                         "setting-reply-from-receiver",
                         preferences.reply_from_receiving_account,

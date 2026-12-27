@@ -474,53 +474,50 @@ impl SettingsWindow {
                     .child(signature_card(signature, cx)),
             )
         });
-        let delete = if editor.is_deleting {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
+        let delete =
+            if editor.is_deleting {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w_0().text_size(px(TypeScale::SM)).child(
+                        "Delete this signature? Accounts that use it will have no signature.",
+                    ))
+                    .child(
+                        Button::outline("signature-keep", "Keep")
+                            .size(ButtonSize::Xs)
+                            .tab_stop(true)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.ask_to_delete_signature(false, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "signature-delete-confirm".to_string())
+                            .child(
+                                Button::danger("signature-delete-confirm", "Delete Signature")
+                                    .size(ButtonSize::Xs)
+                                    .tab_stop(true)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.delete_signature(window, cx)
+                                    })),
+                            ),
+                    )
+            } else {
+                div().flex().justify_end().child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(TypeScale::SM))
-                        .child("Delete this signature? Accounts that use it send without one."),
-                )
-                .child(
-                    Button::outline("signature-keep", "Keep")
-                        .size(ButtonSize::Xs)
-                        .tab_stop(true)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.ask_to_delete_signature(false, cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "signature-delete-confirm".to_string())
+                        .debug_selector(|| "signature-delete".to_string())
                         .child(
-                            Button::danger("signature-delete-confirm", "Delete Signature")
+                            Button::danger_ghost("signature-delete", "Delete…")
                                 .size(ButtonSize::Xs)
                                 .tab_stop(true)
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.delete_signature(window, cx)
+                                .leading_icon(IconName::Trash)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.ask_to_delete_signature(true, cx)
                                 })),
                         ),
                 )
-        } else {
-            div().flex().justify_end().child(
-                div()
-                    .debug_selector(|| "signature-delete".to_string())
-                    .child(
-                        Button::danger_ghost("signature-delete", "Delete…")
-                            .size(ButtonSize::Xs)
-                            .tab_stop(true)
-                            .leading_icon(IconName::Trash)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.ask_to_delete_signature(true, cx)
-                            })),
-                    ),
-            )
-        };
+            };
         div()
             .flex_1()
             .min_w_0()
@@ -663,7 +660,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(24.0))
-            .child(self.render_section("Signatures", manager, cx))
+            .child(manager)
             .children(error)
             .child(self.render_section("Defaults", self.render_card(defaults, cx), cx))
             .into_any_element()

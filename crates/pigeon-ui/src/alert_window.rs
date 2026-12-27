@@ -221,10 +221,9 @@ pub fn show_store_failure(
 ) -> Task<gpui::Result<WindowHandle<AlertWindow>>> {
     let content = match err {
         StoreError::UnsupportedSchemaVersion { .. } => AlertContent {
-            title: "This mailbox needs a newer Pigeon".into(),
-            message: "A newer version of Pigeon has already upgraded your mailbox, and this \
-                      version cannot read it. Your mail is safe. Install the newer version to \
-                      continue."
+            title: "This mailbox needs a newer version of Pigeon".into(),
+            message: "A newer version already upgraded this mailbox. Install the latest version \
+                      to open it."
                 .into(),
             detail: Some(err.to_string().into()),
             is_busy: false,
@@ -236,7 +235,7 @@ pub fn show_store_failure(
             ],
         },
         _ => AlertContent {
-            title: "Pigeon could not open your mailbox".into(),
+            title: "Pigeon couldn't open your mailbox".into(),
             message: "The mail database on this Mac may be damaged, or the disk may be full. \
                       Mail on your server is not affected. Check the disk, then open Pigeon again."
                 .into(),
@@ -260,10 +259,9 @@ pub fn show_keychain_failure(
     cx: &mut App,
 ) -> Task<gpui::Result<WindowHandle<AlertWindow>>> {
     let content = AlertContent {
-        title: "Pigeon cannot use the Keychain".into(),
-        message: "Your saved passwords are out of reach, so your accounts cannot sync. You can \
-                  go on without them and sign in again, but Pigeon forgets those passwords when \
-                  you quit."
+        title: "Pigeon can't use the Keychain".into(),
+        message: "Your accounts can't sync without their saved passwords. You can continue and \
+                  sign in again, but Pigeon will forget the new passwords when you quit."
             .into(),
         detail: Some(err.to_string().into()),
         is_busy: false,

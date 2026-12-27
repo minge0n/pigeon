@@ -604,7 +604,7 @@ impl PigeonWorkspace {
             let button = toolbar_button("reader-page-toggle", IconName::Sun)
                 .icon_size(VIEW_ICON_SIZE)
                 .active(shows_light_page)
-                .tooltip("Original light colors")
+                .tooltip("Original colors")
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.reader.shows_light_page = !this.reader.shows_light_page;
                     cx.notify();

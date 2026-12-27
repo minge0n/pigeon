@@ -105,7 +105,7 @@ impl PigeonWorkspace {
         }
         entries.extend([
             MenuSpec::Separator,
-            MenuSpec::item("Sync Now", IconName::RefreshCw, |this, _, cx| {
+            MenuSpec::item("Sync All Accounts", IconName::RefreshCw, |this, _, cx| {
                 this.sync_now(cx)
             })
             .keys("⌘R"),

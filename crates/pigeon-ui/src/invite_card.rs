@@ -25,7 +25,7 @@ pub(crate) struct FailedReply {
 pub fn rsvp_confirmation(response: RsvpStatus) -> &'static str {
     match response {
         RsvpStatus::Accepted => "Invitation accepted",
-        RsvpStatus::Tentative => "Replied maybe",
+        RsvpStatus::Tentative => "Replied “Maybe”",
         RsvpStatus::Declined => "Invitation declined",
         RsvpStatus::NeedsAction => "Reply cleared",
     }
@@ -33,8 +33,8 @@ pub fn rsvp_confirmation(response: RsvpStatus) -> &'static str {
 
 fn reply_problem(reason: &str) -> String {
     match known_problem(reason) {
-        Some(problem) => format!("Your reply was not sent. {problem}."),
-        None => "Your reply was not sent.".to_string(),
+        Some(problem) => format!("Your reply wasn't sent. {problem}."),
+        None => "Your reply wasn't sent.".to_string(),
     }
 }
 
@@ -79,9 +79,9 @@ impl PigeonWorkspace {
                 source_message_id: invite.source_message_id,
             });
         }
-        let message_id = invite
-            .source_message_id
-            .ok_or_else(|| BackendError::NotFound("The invitation is gone".to_string()))?;
+        let message_id = invite.source_message_id.ok_or_else(|| {
+            BackendError::NotFound("This invitation is no longer available".to_string())
+        })?;
         self.backend.respond_to_invite(InviteRsvpAction {
             account_id: invite.account_id,
             message_id,

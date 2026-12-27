@@ -128,7 +128,7 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             MarkAsSpam,
         ),
         C::new(
-            "Move to trash",
+            "Move to Trash",
             "delete 휴지통 삭제",
             IconName::Trash,
             Some("#"),
@@ -142,14 +142,14 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             DeleteForever,
         ),
         C::new(
-            "Empty trash",
+            "Empty Trash",
             "erase deleted 휴지통 비우기",
             IconName::Trash,
             Some("⇧⌘⌫"),
             EmptyTrash,
         ),
         C::new(
-            "Empty spam",
+            "Empty Spam",
             "erase junk 스팸 비우기",
             IconName::AlertCircle,
             Some("⌥⌘J"),
@@ -219,8 +219,8 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             ToggleMyDayDrawer,
         ),
         C::new(
-            "Compact or dense list",
-            "density compact 밀도 촘촘",
+            "Comfortable or compact list",
+            "density dense 밀도 촘촘",
             IconName::List,
             Some("⇧⌘L"),
             ToggleThreadListDensity,

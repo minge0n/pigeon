@@ -130,7 +130,7 @@ impl SnoozeSchedule {
         match self.wake_at(cx) {
             None => self.problem = Some("Enter a time such as 14:30 or 2:30pm"),
             Some(wake_at) if wake_at <= Utc::now() => {
-                self.problem = Some("Pick a time that is still ahead")
+                self.problem = Some("Pick a time in the future")
             }
             Some(wake_at) => cx.emit(SnoozeScheduleEvent::Picked(wake_at)),
         }

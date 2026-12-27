@@ -16,11 +16,11 @@ use crate::bridge::{AccountTransportDiagnostic, DeveloperDiagnostics, TokioBridg
 use crate::preferences::Preferences;
 use crate::secondary_windows::update_readers;
 use crate::settings::{SettingsTab, SettingsWindow};
-use crate::windows::{restart_from_onboarding, reveal_in_finder};
+use crate::windows::restart_from_onboarding;
 
-const RESET_WARNING: &str = "This removes all accounts from this Mac, clears Keychain tokens, and \
-                             deletes local mail, calendar caches, and settings. Nothing on your \
-                             Gmail, Microsoft, or IMAP servers will be deleted.";
+const RESET_WARNING: &str = "This removes every account, saved password, downloaded message, and \
+                             setting from this Mac. Nothing is deleted on your servers. You can't \
+                             undo this.";
 
 const CLEAR_CACHE_WARNING: &str = "Deletes downloaded mail, unsent messages, and snoozes from \
                                    this Mac, then syncs again.";
@@ -181,7 +181,10 @@ impl SettingsWindow {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = rebuild
                 .await
-                .map(|count| format!("Rebuilt {} cached messages", counted(count)))
+                .map(|count| match count {
+                    1 => "Rebuilt 1 message".to_string(),
+                    count => format!("Rebuilt {} messages", counted(count)),
+                })
                 .map_err(|err| format!("Couldn't rebuild the cache: {err}"));
             this.update_in(cx, |this, window, cx| {
                 update_readers(|reader, cx| reader.refresh_detail(cx), cx);
@@ -326,15 +329,17 @@ impl SettingsWindow {
                     SyncState::Backoff { .. } => "retrying soon",
                 };
                 let detail = match transport.push_mode {
-                    PushTransportMode::ImapIdleActive => "New mail arrives at once",
-                    PushTransportMode::ImapIdleConnecting => "Checking until push connects",
-                    PushTransportMode::PollingFallback => "Checks on a timer",
+                    PushTransportMode::ImapIdleActive => Some("New mail arrives at once"),
+                    PushTransportMode::ImapIdleConnecting => Some("Checking until push connects"),
+                    PushTransportMode::PollingFallback => None,
                 };
+                let description: Vec<&str> =
+                    [Some(provider_name(transport.provider)), detail, Some(state)]
+                        .into_iter()
+                        .flatten()
+                        .collect();
                 SettingRow::new(email)
-                    .description(format!(
-                        "{} · {detail} · {state}",
-                        provider_name(transport.provider)
-                    ))
+                    .description(description.join(" · "))
                     .control(self.render_push_mode(transport, cx))
                     .hairline_top(index > 0)
                     .into_any_element()
@@ -392,11 +397,6 @@ impl SettingsWindow {
                 "developer-outbox",
                 counted(diagnostics.pending_outbox_mutations),
             ),
-            (
-                "Version",
-                "developer-version",
-                diagnostics.app_version.clone(),
-            ),
         ];
         let rows = numbers
             .into_iter()
@@ -440,25 +440,6 @@ impl SettingsWindow {
 
     fn render_maintenance(&self, cx: &mut Context<Self>) -> gpui::Div {
         let colors = cx.noon().colors;
-        let data_dir = self
-            .developer
-            .diagnostics
-            .as_ref()
-            .and_then(|diagnostics| diagnostics.data_dir.clone());
-        let has_folder = data_dir.is_some();
-        let open_folder = div()
-            .debug_selector(|| "developer-open-folder".to_string())
-            .child(
-                Button::outline("developer-open-folder", "Show in Finder")
-                    .size(ButtonSize::Sm)
-                    .disabled(!has_folder)
-                    .tab_stop(true)
-                    .on_click(move |_, _, cx| {
-                        if let Some(folder) = &data_dir {
-                            reveal_in_finder(folder, cx);
-                        }
-                    }),
-            );
         let rebuild = self.job_button(
             "developer-rebuild",
             "Rebuild",
@@ -474,12 +455,8 @@ impl SettingsWindow {
             cx,
         );
         let rows = vec![
-            SettingRow::new("Data folder")
-                .control(open_folder)
-                .into_any_element(),
             SettingRow::new("Rebuild message cache")
                 .control(rebuild)
-                .hairline_top(true)
                 .into_any_element(),
             SettingRow::new("Clear local cache")
                 .description("Keeps your accounts and settings, then syncs everything again.")

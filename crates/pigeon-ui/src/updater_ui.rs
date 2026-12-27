@@ -584,9 +584,9 @@ impl UpdaterController {
         if let Err(err) = &self.updater {
             return match err {
                 UpdateError::Blocked(_) => {
-                    "This copy runs outside Pigeon.app and cannot update itself."
+                    "This copy runs outside Pigeon.app and can't update itself."
                 }
-                _ => "This build is not set up to update itself.",
+                _ => "This build isn't set up to update itself.",
             }
             .to_string();
         }
@@ -603,14 +603,14 @@ impl UpdaterController {
                 format!("Pigeon {version} needs macOS {minimum} or later.")
             }
             UpdateStatus::IncompatibleMailbox(IncompatibleMailbox { version, .. }) => format!(
-                "Pigeon {version} is older than your mailbox and cannot open it. Pigeon keeps this \
-                 build until a newer release is out."
+                "Pigeon {version} can't open your mailbox because this version already upgraded \
+                 it. Wait for the next release."
             ),
             UpdateStatus::Available(update)
                 if update.is_channel_switch && self.install_blocker().is_none() =>
             {
                 format!(
-                    "Stable is at {} ({}). Your mail and settings stay.",
+                    "Stable {} is available ({}). You keep your mail and settings.",
                     update.version,
                     megabytes(update.size_bytes())
                 )
@@ -658,14 +658,12 @@ fn flatten_bridge<T>(
 fn failure_message(err: &UpdateError) -> &'static str {
     match err {
         UpdateError::Transport(_) => {
-            "Pigeon could not reach the update server. Check your connection, then try again."
+            "Pigeon couldn't reach the update server. Check your connection, then try again."
         }
         UpdateError::HttpStatus(_)
         | UpdateError::ArchiveWithdrawn
         | UpdateError::InvalidManifest(_)
-        | UpdateError::RedirectBlocked(_) => {
-            "The update server did not answer correctly. Try again later."
-        }
+        | UpdateError::RedirectBlocked(_) => "The update server had a problem. Try again later.",
         UpdateError::NoArtifact(_) => "The new version has no download for this Mac yet.",
         UpdateError::SignatureMismatch
         | UpdateError::InsecureUrl(_)
@@ -674,17 +672,17 @@ fn failure_message(err: &UpdateError) -> &'static str {
         | UpdateError::InvalidBundle(_)
         | UpdateError::CodeSignature(_)
         | UpdateError::UntrustedIdentity(_) => {
-            "The update failed its security checks and was not installed."
+            "The update failed its security checks and wasn't installed."
         }
         UpdateError::IncompatibleMailbox(_) => {
-            "The update is older than your mailbox and cannot open it."
+            "The update is older than your mailbox and can't open it."
         }
         UpdateError::Blocked(_) => "Move Pigeon to the Applications folder, then try again.",
         UpdateError::RollbackFailed { .. } => {
             "The update stopped halfway. Download Pigeon again before you quit."
         }
         UpdateError::NotConfigured(_) | UpdateError::InvalidKey(_) | UpdateError::Io { .. } => {
-            "Pigeon could not install the update. Try again, or download the new version."
+            "Pigeon couldn't install the update. Try again, or download the new version."
         }
     }
 }

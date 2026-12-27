@@ -163,7 +163,10 @@ async fn shift_j_extends_the_selection_and_e_archives_all_of_it_with_one_undo(
     let left = app.threads();
     assert_eq!(left.len(), before.len() - 3);
     assert!(left.iter().all(|thread| !ids.contains(&thread.id)));
-    assert!(app.toasts().contains(&"3 conversations marked done".into()));
+    assert!(
+        app.toasts()
+            .contains(&"3 conversations marked as done".into())
+    );
 
     app.cx.simulate_keystrokes("cmd-z");
     let restored: Vec<ThreadId> = app.threads().iter().map(|t| t.id).collect();

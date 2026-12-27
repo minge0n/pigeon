@@ -481,7 +481,7 @@ impl PigeonWorkspace {
             BarAction {
                 id: "reader-trash",
                 icon: IconName::Trash,
-                label: "Move to trash",
+                label: "Move to Trash",
                 keys: "",
                 active: false,
                 disabled: false,

@@ -93,7 +93,7 @@ fn a_download_without_a_network_says_so_and_can_be_tried_again(cx: &mut TestAppC
     let toasts = |cx: &mut VisualTestContext| workspace.read_with(cx, |it, _| it.toast_messages());
     assert_eq!(
         toasts(cx),
-        ["You're offline. Reconnect to download this attachment."]
+        ["Couldn't reach the server. Check your connection and try again."]
     );
     assert!(shows(cx, "attachment-not-downloaded"));
     assert!(quick_look.0.lock().expect("shown").is_empty());

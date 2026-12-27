@@ -134,7 +134,7 @@ fn it_reports_the_transport_of_each_account_and_rebuilds_the_reader(cx: &mut Tes
     let outcome = settings.read_with(cx, |settings, _| settings.developer_outcome());
     let outcome = outcome.expect("the rebuild ends");
     assert!(
-        outcome.starts_with("Rebuilt ") && outcome.ends_with(" cached messages"),
+        outcome.starts_with("Rebuilt ") && outcome.ends_with(" messages"),
         "{outcome}"
     );
 }

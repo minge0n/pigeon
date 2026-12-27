@@ -17,6 +17,7 @@ const PHRASES: [(&[&str], &str); 6] = [
         &[
             "timed out",
             "did not answer in time",
+            "didn't answer in time",
             "deadline has elapsed",
         ],
         "Connection timed out",
@@ -116,8 +117,8 @@ pub(crate) fn known_problem(raw: &str) -> Option<String> {
     } else {
         match http_status(&lowercase) {
             Some(403) => "The server denied access",
-            Some(404 | 410) if is_calendar => "A calendar was not found on the server",
-            Some(404 | 410) => "Some mail was not found on the server",
+            Some(404 | 410) if is_calendar => "A calendar wasn't found on the server",
+            Some(404 | 410) => "Some mail wasn't found on the server",
             Some(429) => "The server asked Pigeon to slow down",
             Some(500..=599) => "The server had a problem",
             _ => return server_answer(raw),
@@ -343,7 +344,7 @@ mod tests {
             ),
             (
                 "Calendar sync failed. Google API HTTP 404 (notFound): Not Found",
-                "A calendar was not found on the server",
+                "A calendar wasn't found on the server",
             ),
             (
                 "Google API HTTP 403 (insufficientPermissions): Insufficient Permission",

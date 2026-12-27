@@ -38,9 +38,9 @@ pub(crate) fn rsvp_badge() -> Badge {
 pub(crate) fn answer_sentence(status: RsvpStatus) -> &'static str {
     match status {
         RsvpStatus::Accepted => "You accepted",
-        RsvpStatus::Tentative => "You replied maybe",
+        RsvpStatus::Tentative => "You replied “Maybe”",
         RsvpStatus::Declined => "You declined",
-        RsvpStatus::NeedsAction => "Waiting for your answer",
+        RsvpStatus::NeedsAction => "You haven't replied",
     }
 }
 

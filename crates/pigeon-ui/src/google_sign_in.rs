@@ -97,13 +97,7 @@ impl GoogleService {
     }
 }
 
-fn waiting_status(scopes: GoogleOAuthScopes) -> &'static str {
-    match scopes {
-        GoogleOAuthScopes::MailAndCalendar => "Connect Gmail and Calendar in your browser…",
-        GoogleOAuthScopes::MailOnly => "Connect Gmail in your browser…",
-        GoogleOAuthScopes::CalendarOnly => "Connect Google Calendar in your browser…",
-    }
-}
+const WAITING: &str = "Waiting for you to sign in to Google…";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GoogleMethod {
@@ -289,7 +283,7 @@ impl AccountSetup {
             })
             .ok();
         });
-        self.wait_for(waiting_status(scopes), task, window, cx);
+        self.wait_for(WAITING, task, window, cx);
     }
 
     fn finish_google_sign_in(

@@ -208,7 +208,7 @@ async fn show_notice(content: AlertContent, cx: &mut gpui::AsyncApp) {
 fn sending_notice() -> AlertContent {
     AlertContent {
         title: "Sending your mail…".into(),
-        message: "Pigeon quits as soon as your last messages are on their way.".into(),
+        message: "Pigeon will quit when your messages are sent.".into(),
         detail: None,
         is_busy: true,
         buttons: vec![stay_button(), leave_button("Quit Now")],
@@ -224,8 +224,8 @@ fn unsent_notice(unsent: usize) -> AlertContent {
     AlertContent {
         title: format!("{} {verb} not sent yet", messages(unsent)).into(),
         message: format!(
-            "Pigeon cannot reach the mail server. It keeps the mail on this Mac and sends {pronoun} \
-             the next time you open Pigeon."
+            "Pigeon can't reach the mail server. It will send {pronoun} the next time you open \
+             Pigeon."
         )
         .into(),
         detail: None,

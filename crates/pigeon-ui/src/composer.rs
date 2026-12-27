@@ -1158,7 +1158,7 @@ impl Composer {
 }
 
 pub(crate) fn invalid_recipient_message(email: &str) -> String {
-    format!("\"{email}\" is not a complete email address")
+    format!("\"{email}\" isn't a complete email address")
 }
 
 fn answered_message(

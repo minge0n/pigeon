@@ -181,7 +181,7 @@ fn demo_mode_says_that_it_does_not_update(cx: &mut TestAppContext) {
     register(cx);
     let mut app = open_workspace(cx);
     app.cx.dispatch_action(CheckForUpdates);
-    assert_eq!(app.toasts(), ["Demo mode does not update"]);
+    assert_eq!(app.toasts(), ["Updates are off in demo mode"]);
 }
 
 #[gpui::test]

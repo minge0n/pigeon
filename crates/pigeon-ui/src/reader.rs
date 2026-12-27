@@ -1268,12 +1268,15 @@ impl PigeonWorkspace {
         match draft_from_saved_message(detail, self.backend.as_ref()) {
             Ok(Some(draft)) => self.open_composer(ComposeRequest::Restore(Box::new(draft)), cx),
             Ok(None) => {}
-            Err(err) => self.push_toast(
-                format!("Couldn't open the draft: {err}"),
-                ToastTone::Error,
-                false,
-                cx,
-            ),
+            Err(err) => {
+                tracing::warn!(error = %err, "a draft was not opened");
+                self.push_toast(
+                    "Couldn't open the draft. Try again.",
+                    ToastTone::Error,
+                    false,
+                    cx,
+                );
+            }
         }
     }
 

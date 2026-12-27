@@ -1,11 +1,12 @@
 use gpui::{
     AnyElement, App, ClickEvent, Context, DragMoveEvent, ExternalPaths, MouseButton, PlatformInput,
-    Render, SharedString, Window, anchored, deferred, div, point, prelude::*, px, relative,
+    Render, Role, SharedString, Toggled, Window, anchored, deferred, div, point, prelude::*, px,
+    relative,
 };
 use noon::{
-    Badge, Button, ButtonSize, Chip, DropdownMenu, FontWeight, Icon, IconButton, IconName,
-    MenuEntry, MenuEntryItem, NoonAppExt, Radius, Segment, SegmentedControl, SegmentedSize,
-    Spinner, TypeScale, tabular_nums,
+    Badge, Button, ButtonSize, Checkbox, Chip, DropdownMenu, FontWeight, Icon, IconButton,
+    IconName, MenuEntry, MenuEntryItem, NoonAppExt, Radius, Segment, SegmentedControl,
+    SegmentedSize, Spinner, TypeScale, tabular_nums,
 };
 use pigeon_core::markdown_mime::ComposeMode;
 
@@ -183,17 +184,7 @@ impl Composer {
                     .font_features(tabular_nums())
                     .children(context),
             )
-            .child(
-                toolbar_group().child(
-                    div()
-                        .id("composer-panes-tip")
-                        .flex_shrink_0()
-                        .tooltip(|_, cx| {
-                            noon::tooltip_view("See what you send", Some("⇧⌘P".into()), cx)
-                        })
-                        .child(panes),
-                ),
-            )
+            .child(toolbar_group().child(panes))
     }
 
     fn render_from_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -382,7 +373,7 @@ impl Composer {
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.show_copies(window, cx)),
                 )
-                .child("Cc Bcc")
+                .child("Cc/Bcc")
         });
         rows.push(
             self.render_envelope_row(self.to.clone(), cx)
@@ -509,7 +500,7 @@ impl Composer {
                             div()
                                 .text_size(px(TypeScale::SM))
                                 .text_color(colors.text_3)
-                                .child("Nothing to preview yet."),
+                                .child("Nothing to preview"),
                         )
                     })
                     .children(blocks),
@@ -569,6 +560,13 @@ impl Composer {
         Some(
             div()
                 .id("composer-quote-toggle")
+                .debug_selector(|| "composer-quote-toggle".to_string())
+                .role(Role::CheckBox)
+                .aria_toggled(if included {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
                 .flex()
                 .flex_shrink_0()
                 .items_center()
@@ -584,22 +582,44 @@ impl Composer {
                     cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_quoted_original(cx)),
                 )
                 .child(
-                    Icon::new(if included {
-                        IconName::Check
-                    } else {
-                        IconName::Minus
-                    })
-                    .size(12.0)
-                    .color(colors.text_3),
+                    Checkbox::new("composer-quote-check")
+                        .checked(included)
+                        .size(14.0),
                 )
-                .child("Quote original"),
+                .child("Include original message"),
+        )
+    }
+
+    /// An error takes a row of its own, because it has to be read in full.
+    fn render_error(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let colors = cx.noon().colors;
+        let error = self.error.clone()?;
+        Some(
+            div()
+                .id("composer-error")
+                .debug_selector(|| "composer-error".to_string())
+                .role(Role::Alert)
+                .flex_shrink_0()
+                .flex()
+                .gap(px(8.0))
+                .px(px(SIDE_PADDING))
+                .py(px(10.0))
+                .border_t_1()
+                .border_color(colors.border)
+                .text_size(px(TypeScale::SM))
+                .text_color(colors.danger.text)
+                .child(
+                    div().flex_shrink_0().pt(px(2.0)).child(
+                        Icon::new(IconName::AlertCircle)
+                            .size(14.0)
+                            .color(colors.danger.text),
+                    ),
+                )
+                .child(div().flex_1().min_w_0().child(error)),
         )
     }
 
     fn footer_status(&self) -> Option<(SharedString, bool)> {
-        if let Some(error) = &self.error {
-            return Some((error.clone(), true));
-        }
         match self.draft_status {
             DraftStatus::Unsaved => None,
             DraftStatus::Saving => Some(("Saving…".into(), false)),
@@ -750,6 +770,9 @@ impl Render for Composer {
             FormatQuote => Quote,
         );
 
-        root.child(header).child(content).child(footer)
+        root.child(header)
+            .child(content)
+            .children(self.render_error(cx))
+            .child(footer)
     }
 }

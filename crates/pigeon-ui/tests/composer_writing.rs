@@ -213,6 +213,33 @@ async fn attached_files_reach_the_sent_message_and_huge_ones_are_refused(cx: &mu
 }
 
 #[gpui::test]
+async fn an_error_is_shown_in_full_above_the_buttons(cx: &mut TestAppContext) {
+    let mut app = open_demo(cx);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let huge = dir
+        .path()
+        .join(format!("{}.mov", "holiday video ".repeat(15)));
+    std::fs::File::create(&huge)
+        .and_then(|file| file.set_len(MAX_TOTAL_ATTACHMENT_BYTES + 1))
+        .expect("sparse file");
+    app.start_message("Video");
+    app.front().simulate_keystrokes("cmd-shift-u");
+    app.front()
+        .simulate_path_prompt_response(|_| Some(vec![huge]));
+    app.cx.run_until_parked();
+
+    let error = app.front().debug_bounds("composer-error").expect("the row");
+    let discard = app
+        .front()
+        .debug_bounds("composer-discard")
+        .expect("discard");
+    let composer = app.front().debug_bounds("composer").expect("composer");
+    assert_eq!(error.size.width, composer.size.width);
+    assert!(error.size.height > px(50.0), "a long error wraps");
+    assert!(error.bottom() <= discard.top());
+}
+
+#[gpui::test]
 async fn dropped_files_and_pasted_images_attach_too(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     let dir = tempfile::tempdir().expect("tempdir");
@@ -260,7 +287,8 @@ async fn an_incomplete_address_is_flagged_at_once_and_blocks_sending(cx: &mut Te
 
     app.front().simulate_keystrokes("cmd-enter");
     assert!(app.is_composing());
-    assert!(app.error().expect("inline error").contains("zoe@"));
+    let warning = app.front().debug_bounds("composer-invalid-recipient");
+    assert!(warning.is_some() && app.error().is_none(), "said once");
     assert!(!app.backend.has_pending_hold_sends());
 
     app.front().simulate_keystrokes("backspace");

@@ -229,15 +229,10 @@ impl Composer {
             input
         });
         let body = cx.new(|cx| {
-            let mut input = MultilineTextInput::new(
-                "Write your message. Markdown works.",
-                px(MIN_BODY_HEIGHT),
-                Pixels::MAX,
-                window,
-                cx,
-            )
-            .filling()
-            .with_newline_rule(continue_block);
+            let mut input =
+                MultilineTextInput::new("Message", px(MIN_BODY_HEIGHT), Pixels::MAX, window, cx)
+                    .filling()
+                    .with_newline_rule(continue_block);
             input.set_text(&draft.markdown_body, window, cx);
             input
         });
@@ -870,7 +865,8 @@ impl Composer {
                 true
             }
             Err(err) => {
-                self.show_error(format!("Couldn't save the draft: {err}"), cx);
+                tracing::warn!(error = %err, "a draft was not saved");
+                self.show_error("Couldn't save the draft. Try again.", cx);
                 false
             }
         }
@@ -883,7 +879,8 @@ impl Composer {
         self.commit_preedits(window, cx);
         let draft = self.current_draft(cx);
         if let Err(err) = self.slot.discard() {
-            self.show_error(format!("Couldn't delete the draft: {err}"), cx);
+            tracing::warn!(error = %err, "a draft was not deleted");
+            self.show_error("Couldn't delete the draft. Try again.", cx);
             return;
         }
         self.autosave = None;
@@ -918,16 +915,17 @@ impl Composer {
         ]
         .into_iter()
         .find_map(|(field, addresses)| {
-            let address = addresses.iter().find(|address| !is_deliverable(address))?;
-            Some((field.focus_handle(cx), address.email.clone()))
+            let is_invalid = addresses.iter().any(|address| !is_deliverable(address));
+            is_invalid.then(|| field.focus_handle(cx))
         });
-        if let Some((field, email)) = invalid {
+        if let Some(field) = invalid {
             field.focus(window, cx);
-            self.show_error(invalid_recipient_message(&email), cx);
+            self.error = None;
+            cx.notify();
             return;
         }
         if self.loading_attachments > 0 {
-            self.show_error("Attachments are still loading. Try again in a moment", cx);
+            self.show_error("Attachments are still loading. Try again in a moment.", cx);
             return;
         }
 
@@ -947,7 +945,7 @@ impl Composer {
                 Err(err) => {
                     this.is_sending = false;
                     this.schedule_autosave(cx);
-                    this.show_error(format!("Couldn't send: {err}"), cx);
+                    this.show_error(format!("Couldn't send. {err}"), cx);
                 }
             })
             .ok();
@@ -971,8 +969,9 @@ impl Composer {
             let paths = match selection.await {
                 Ok(Ok(Some(paths))) => paths,
                 Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "the file picker did not open");
                     this.update(cx, |this, cx| {
-                        this.show_error(format!("Couldn't open the file picker: {err}"), cx)
+                        this.show_error("Couldn't open the file picker. Try again.", cx)
                     })
                     .ok();
                     return;
@@ -1054,8 +1053,9 @@ impl Composer {
                         },
                     ),
                     Err(err) => {
+                        tracing::warn!(error = %err, "an attachment was not forwarded");
                         batch.problem.get_or_insert(format!(
-                            "Couldn't forward \"{}\": {err}",
+                            "Couldn't add \"{}\". Close this message and forward it again.",
                             attachment.filename
                         ));
                     }

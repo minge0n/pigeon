@@ -201,7 +201,7 @@ fn live_connection_verifier(tokio_handle: tokio::runtime::Handle) -> ConnectionV
                 Err(err) => {
                     tracing::error!(error = %err, "connection check did not finish");
                     Err(AccountVerificationError::Backend(BackendError::Failed(
-                        "The connection check stopped. Try again".to_string(),
+                        "The connection check stopped. Try again.".to_string(),
                     )))
                 }
             }
@@ -3111,7 +3111,7 @@ impl MailUiBackend for SqliteMailUiBackend {
     fn remove_account(&self, account_id: AccountId) -> Result<(), BackendError> {
         if self.has_pending_or_active_sends() {
             return Err(BackendError::Failed(
-                "A message is still sending. Try again in a moment".to_string(),
+                "A message is still sending. Try again in a moment.".to_string(),
             ));
         }
         let handles = self.coordinator_handles(Some(account_id));
@@ -3804,7 +3804,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .map_err(map_store_err)?;
         if !pending_mail.is_empty() {
             return Err(BackendError::Failed(
-                "A message is still sending. Try again in a moment".to_string(),
+                "A message is still sending. Try again in a moment.".to_string(),
             ));
         }
 
@@ -4163,7 +4163,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .map_err(map_store_err)?;
         if !pending_mail.is_empty() {
             return Err(BackendError::Failed(
-                "A message is still sending. Try again in a moment".to_string(),
+                "A message is still sending. Try again in a moment.".to_string(),
             ));
         }
 

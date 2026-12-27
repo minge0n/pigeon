@@ -117,11 +117,11 @@ impl PigeonWorkspace {
         let message = match err {
             BackendError::NotFound(_) => "This attachment is no longer on the server".to_string(),
             BackendError::Failed(reason) if is_offline(reason) => {
-                "You're offline. Reconnect to download this attachment".to_string()
+                "You're offline. Reconnect to download this attachment.".to_string()
             }
             BackendError::Failed(reason) => {
                 tracing::warn!(reason, "could not download an attachment");
-                "Couldn't download the attachment. Try again".to_string()
+                "Couldn't download the attachment. Try again.".to_string()
             }
         };
         self.push_toast(message, ToastTone::Error, false, cx);

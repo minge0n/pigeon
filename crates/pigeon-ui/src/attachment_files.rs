@@ -169,7 +169,7 @@ pub fn read_attachments(paths: Vec<PathBuf>, mut budget: u64) -> AttachmentBatch
         let label = filename_label(&filename);
         match std::fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
-                batch.reject(format!("\"{label}\" is a folder. Compress it first"));
+                batch.reject(format!("\"{label}\" is a folder. Compress it first."));
                 continue;
             }
             Ok(metadata) if metadata.len() > budget => {
@@ -187,7 +187,10 @@ pub fn read_attachments(paths: Vec<PathBuf>, mut budget: u64) -> AttachmentBatch
                     bytes,
                 },
             ),
-            Err(err) => batch.reject(format!("Couldn't read \"{label}\": {err}")),
+            Err(err) => {
+                tracing::warn!(error = %err, "an attachment could not be read");
+                batch.reject(format!("Pigeon can't read \"{label}\""));
+            }
         }
     }
     batch

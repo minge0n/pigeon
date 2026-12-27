@@ -204,7 +204,13 @@ impl PigeonWorkspace {
     fn report_save(&mut self, saved: Result<String, String>, cx: &mut Context<Self>) {
         let (message, tone): (SharedString, _) = match saved {
             Ok(message) => (message.into(), ToastTone::Success),
-            Err(err) => (format!("Couldn't save: {err}").into(), ToastTone::Error),
+            Err(err) => {
+                tracing::warn!(error = %err, "a file was not saved");
+                (
+                    "Couldn't save the file. Try again, or choose another folder.".into(),
+                    ToastTone::Error,
+                )
+            }
         };
         self.push_toast(message, tone, false, cx);
     }

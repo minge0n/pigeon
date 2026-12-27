@@ -242,7 +242,7 @@ impl PigeonWorkspace {
                 self.push_toast(message, ToastTone::Default, false, cx);
             }
             Err(_) => self.push_toast(
-                "Couldn't update this sender. Try again",
+                "Couldn't update this sender. Try again.",
                 ToastTone::Error,
                 false,
                 cx,

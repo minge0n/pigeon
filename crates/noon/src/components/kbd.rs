@@ -1,7 +1,7 @@
 use gpui::{App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px};
 
 use crate::theme::NoonAppExt;
-use crate::tokens::{FontWeight, Radius, TypeScale, mix_srgb, tabular_nums};
+use crate::tokens::{FontWeight, Radius, TypeScale, tabular_nums};
 
 #[derive(IntoElement)]
 pub struct Kbd {
@@ -28,7 +28,7 @@ impl RenderOnce for Kbd {
         let colors = cx.noon().colors;
         let (bg, border, fg, h_px) = if self.inverted {
             (
-                mix_srgb(colors.accent_fg, 0.14, colors.input_bg),
+                colors.accent_fg.opacity(0.14),
                 colors.input_bg,
                 colors.accent_fg,
                 18.0,

@@ -1857,9 +1857,8 @@ impl GmailApiDriver {
                         .as_deref()
                         .is_some_and(|id| self.attempted_send_message_ids.contains(id));
 
-                if previously_attempted
-                    && let Some(msg_id) = bare_msg_id.as_deref()
-                    && let Ok(list) = self
+                if previously_attempted && let Some(msg_id) = bare_msg_id.as_deref() {
+                    let list = self
                         .client
                         .list_messages(
                             Some(&format!("rfc822msgid:{msg_id}")),
@@ -1869,20 +1868,21 @@ impl GmailApiDriver {
                             false,
                         )
                         .await
-                    && let Some(existing) = list.messages.into_iter().next()
-                {
-                    self.attempted_send_message_ids.remove(msg_id);
-                    if let Some(draft_id) = associated_remote_draft_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                    {
-                        let _ = self.client.delete_draft(draft_id).await;
+                        .map_err(GoogleApiError::into_connector_error)?;
+                    if let Some(existing) = list.messages.into_iter().next() {
+                        self.attempted_send_message_ids.remove(msg_id);
+                        if let Some(draft_id) = associated_remote_draft_id
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                        {
+                            let _ = self.client.delete_draft(draft_id).await;
+                        }
+                        return Ok(MutationReceipt {
+                            remote_id: Some(existing.id),
+                            remote_thread_id: existing.thread_id,
+                            ..MutationReceipt::default()
+                        });
                     }
-                    return Ok(MutationReceipt {
-                        remote_id: Some(existing.id),
-                        remote_thread_id: existing.thread_id,
-                        ..MutationReceipt::default()
-                    });
                 }
 
                 if let Some(msg_id) = &bare_msg_id {

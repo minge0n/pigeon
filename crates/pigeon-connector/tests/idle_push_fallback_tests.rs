@@ -915,6 +915,10 @@ async fn microsoft_graph_live_imap_idle_push_wakeup_and_shared_rotated_refresh_t
 #[tokio::test]
 async fn microsoft_graph_imap_token_rejection_silently_falls_back_to_graph_polling() {
     let http_server = MockServer::start().await;
+    let imap_server = MockIdleImapServer::start(MockImapAuthBehavior::AcceptExpectedToken(
+        "unused-token".into(),
+    ))
+    .await;
     let base = format!("{}/v1.0", http_server.uri());
     let delta_calls = Arc::new(AtomicUsize::new(0));
     let delta_calls_bg = Arc::clone(&delta_calls);
@@ -926,6 +930,7 @@ async fn microsoft_graph_imap_token_rejection_silently_falls_back_to_graph_polli
             "error": "consent_required",
             "error_description": "AADSTS65001: The user or administrator has not consented to use IMAP.AccessAsUser.All."
         })))
+        .expect(1..)
         .mount(&http_server)
         .await;
 
@@ -1040,7 +1045,7 @@ async fn microsoft_graph_imap_token_rejection_silently_falls_back_to_graph_polli
         )
         .with_base_url(&base)
         .with_imap_idle(
-            ImapIdleConfig::outlook(&account.primary_email),
+            imap_server.idle_config(&account.primary_email),
             imap_token_source,
         ),
     )

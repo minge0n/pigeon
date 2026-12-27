@@ -675,18 +675,20 @@ impl SqliteMailUiBackend {
             .unwrap_or_else(|| self.microsoft.graph_base_url.clone());
         let token_source = self.microsoft_token_source_for_account(account.id, &creds)?;
         let driver = if mail_enabled {
-            let imap_token_source: Arc<dyn BearerTokenProvider> =
-                Arc::new(token_source.imap_idle_token_source());
-            let config = MicrosoftGraphMailConfig::new(
+            let mut config = MicrosoftGraphMailConfig::new(
                 account.primary_email.clone(),
                 Arc::clone(&token_source) as Arc<dyn BearerTokenProvider>,
             )
             .with_base_url(&graph_base_url)
-            .with_recent_full_body_count(account.settings.recent_full_body_count as usize)
-            .with_imap_idle(
-                ImapIdleConfig::outlook(account.primary_email.clone()),
-                imap_token_source,
-            );
+            .with_recent_full_body_count(account.settings.recent_full_body_count as usize);
+            if graph_base_url.trim().trim_end_matches('/') == MICROSOFT_GRAPH_BASE_URL {
+                let imap_token_source: Arc<dyn BearerTokenProvider> =
+                    Arc::new(token_source.imap_idle_token_source());
+                config = config.with_imap_idle(
+                    ImapIdleConfig::outlook(account.primary_email.clone()),
+                    imap_token_source,
+                );
+            }
             let mail_driver = MicrosoftGraphMailDriver::new(config)
                 .map_err(|err| BackendError::Failed(err.detail()))?
                 .with_sleep_wake_receiver(self.subscribe_sleep_wake());

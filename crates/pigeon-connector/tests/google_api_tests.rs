@@ -2092,6 +2092,72 @@ async fn gmail_send_does_not_retry_post_500_and_dedups_via_rfc822msgid_on_retry(
 }
 
 #[tokio::test]
+async fn gmail_send_retry_fails_closed_when_rfc822msgid_lookup_errors() {
+    use pigeon_connector::driver::{AccountSyncDriver, RemoteMutation};
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> =
+        Arc::new(StaticToken("ya29.send-dedup-err".to_string()));
+    let send_hits = Arc::new(AtomicUsize::new(0));
+    let send_hits_bg = Arc::clone(&send_hits);
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/send"))
+        .respond_with(move |_req: &Request| {
+            send_hits_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "should-never-resend",
+                "threadId": "thr-never"
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let dedup_query_hits = Arc::new(AtomicUsize::new(0));
+    let dedup_query_hits_bg = Arc::clone(&dedup_query_hits);
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .and(query_param("q", "rfc822msgid:fail-closed-456@pigeon.test"))
+        .and(query_param("labelIds", "SENT"))
+        .respond_with(move |_req: &Request| {
+            dedup_query_hits_bg.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503).set_body_json(json!({
+                "error": { "code": 503, "message": "Backend unavailable during dedup lookup" }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let mut driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+
+    let mutation = RemoteMutation::SendMessage {
+        associated_remote_draft_id: None,
+        remote_thread_id: None,
+        rfc_message_id: "<fail-closed-456@pigeon.test>".to_string(),
+        raw_rfc5322: b"From: alice@example.test\r\nTo: bob@example.test\r\nMessage-ID: <fail-closed-456@pigeon.test>\r\nSubject: Hi\r\n\r\nBody".to_vec(),
+        smtp_transmitted: true,
+    };
+
+    let err = driver
+        .apply_mutation(&mutation)
+        .await
+        .expect_err("transient dedup lookup failure must abort before re-POSTing send");
+    assert!(err.is_transient(), "err={err:?}");
+    assert!(dedup_query_hits.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        send_hits.load(Ordering::SeqCst),
+        0,
+        "must not re-POST /messages/send when rfc822msgid dedup lookup fails"
+    );
+}
+
+#[tokio::test]
 async fn gmail_format_full_decodes_euc_kr_and_html_meta_charsets() {
     use pigeon_connector::driver::AccountSyncDriver;
     use pigeon_core::model::{HydrationMode, RemoteMessageRef};

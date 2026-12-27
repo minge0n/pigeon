@@ -100,16 +100,23 @@ pub struct ImapSession {
 
 impl ImapSession {
     pub async fn connect(config: &ImapSmtpConfig, auth: &ImapAuth) -> Result<Self, ConnectorError> {
-        let mut session = Self::open(config).await?;
         let normalized_auth = auth.normalized_for_host(&config.imap_host);
-        match session.sign_in(&normalized_auth).await {
-            Ok(()) => Ok(session),
-            Err(err) if err.is_auth_revoked() => {
-                if let ImapAuth::DynamicXOAuth2 {
-                    username,
-                    token_source,
-                } = &normalized_auth
-                {
+        if let ImapAuth::DynamicXOAuth2 {
+            username,
+            token_source,
+        } = &normalized_auth
+        {
+            let access_token = token_source.bearer_token().await?;
+            let mut session = Self::open(config).await?;
+            return match session
+                .sign_in(&ImapAuth::XOAuth2 {
+                    username: username.clone(),
+                    access_token,
+                })
+                .await
+            {
+                Ok(()) => Ok(session),
+                Err(err) if err.is_auth_revoked() => {
                     let refreshed = token_source.invalidate_and_refresh().await?;
                     let mut retry_session = Self::open(config).await?;
                     retry_session
@@ -118,12 +125,14 @@ impl ImapSession {
                             access_token: refreshed,
                         })
                         .await?;
-                    return Ok(retry_session);
+                    Ok(retry_session)
                 }
-                Err(err)
-            }
-            Err(err) => Err(err),
+                Err(err) => Err(err),
+            };
         }
+        let mut session = Self::open(config).await?;
+        session.sign_in(&normalized_auth).await?;
+        Ok(session)
     }
 
     /// Opens a secure connection and reads what the server supports. Sends no credentials.

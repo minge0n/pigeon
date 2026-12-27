@@ -83,6 +83,16 @@ pub fn compute_snooze_wake_time(preset: SnoozePreset, now: DateTime<Utc>, tz: Tz
     }
 }
 
+/// The presets to offer. In the evening "Later today" would already be tomorrow morning.
+fn snooze_presets(now: DateTime<Utc>, tz: Tz) -> Vec<SnoozePreset> {
+    let wake = |preset| compute_snooze_wake_time(preset, now, tz);
+    let is_tomorrow = wake(SnoozePreset::LaterToday) == wake(SnoozePreset::Tomorrow);
+    SnoozePreset::ALL
+        .into_iter()
+        .filter(|preset| *preset != SnoozePreset::LaterToday || !is_tomorrow)
+        .collect()
+}
+
 fn snooze_title(count: usize) -> SharedString {
     match count {
         1 => "Snooze until".into(),
@@ -93,6 +103,7 @@ fn snooze_title(count: usize) -> SharedString {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnoozePickerState {
     pub thread_ids: Vec<ThreadId>,
+    pub presets: Vec<SnoozePreset>,
     pub highlighted: usize,
 }
 
@@ -117,6 +128,7 @@ impl PigeonWorkspace {
         }
         self.overlay = Some(Overlay::Snooze(SnoozePickerState {
             thread_ids,
+            presets: snooze_presets(Utc::now(), self.backend.display_timezone()),
             highlighted: 0,
         }));
         self.focus_primary(window, cx);
@@ -133,7 +145,7 @@ impl PigeonWorkspace {
     /// The presets, then the entry for any other time.
     fn move_snooze_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(Overlay::Snooze(state)) = &mut self.overlay {
-            let last = SnoozePreset::ALL.len();
+            let last = state.presets.len();
             state.highlighted = state.highlighted.saturating_add_signed(delta).min(last);
             cx.notify();
         }
@@ -145,7 +157,7 @@ impl PigeonWorkspace {
             return;
         };
         let thread_ids = state.thread_ids.clone();
-        match SnoozePreset::ALL.get(index) {
+        match state.presets.get(index) {
             Some(preset) => {
                 let tz = self.backend.display_timezone();
                 let wake_at = compute_snooze_wake_time(*preset, Utc::now(), tz);
@@ -220,13 +232,12 @@ impl PigeonWorkspace {
         let tz = self.backend.display_timezone();
         let now = Utc::now();
 
-        let presets = SnoozePreset::ALL.map(|preset| {
-            let wake = compute_snooze_wake_time(preset, now, tz).with_timezone(&tz);
+        let presets = state.presets.iter().map(|preset| {
+            let wake = compute_snooze_wake_time(*preset, now, tz).with_timezone(&tz);
             let when = wake.format("%a %H:%M").to_string();
             (IconName::Clock, preset.label(), Some(when))
         });
         let items = presets
-            .into_iter()
             .chain([(IconName::CalendarClock, "Pick date & time…", None)])
             .enumerate()
             .map(|(index, (icon, label, when))| {
@@ -313,5 +324,22 @@ impl PigeonWorkspace {
         )
         .with_priority(60)
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_today_is_only_offered_while_it_is_today() {
+        let offers = |hour, minute| {
+            let now = Utc.with_ymd_and_hms(2026, 3, 4, hour, minute, 0);
+            snooze_presets(now.single().expect("a time"), Tz::UTC)
+        };
+        assert_eq!(offers(9, 0), SnoozePreset::ALL);
+        assert_eq!(offers(17, 0), SnoozePreset::ALL, "it wakes at 20:00");
+        assert_eq!(offers(17, 1), SnoozePreset::ALL[1..]);
+        assert_eq!(offers(23, 59), SnoozePreset::ALL[1..]);
     }
 }

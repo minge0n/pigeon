@@ -509,8 +509,9 @@ impl GoogleCalendarConnector {
 
         let mut reports = Vec::with_capacity(persisted.len());
         for cal in persisted {
-            let report = self.sync_calendar_with_store(store, &cal, window).await?;
-            reports.push(report);
+            if let Some(report) = self.sync_calendar_if_present(store, &cal, window).await? {
+                reports.push(report);
+            }
         }
         Ok(reports)
     }
@@ -521,29 +522,72 @@ impl GoogleCalendarConnector {
         calendar: &Calendar,
         window: CalendarExpansionWindow,
     ) -> Result<CalendarDeltaApplyReport, ConnectorError> {
+        let (batch, full_replace) = self
+            .fetch_events_with_cursor_recovery(calendar)
+            .await
+            .map_err(GoogleApiError::into_connector_error)?;
+        self.apply_events_batch(store, calendar, batch, full_replace, window)
+            .await
+    }
+
+    async fn sync_calendar_if_present(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        calendar: &Calendar,
+        window: CalendarExpansionWindow,
+    ) -> Result<Option<CalendarDeltaApplyReport>, ConnectorError> {
+        let (batch, full_replace) = match self.fetch_events_with_cursor_recovery(calendar).await {
+            Ok(result) => result,
+            Err(err) if err.is_not_found() && !calendar.is_primary => {
+                tracing::warn!(
+                    account_id = %self.account_id,
+                    calendar_id = %calendar.id,
+                    "skipping secondary Google Calendar that returned HTTP 404"
+                );
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into_connector_error()),
+        };
+        let report = self
+            .apply_events_batch(store, calendar, batch, full_replace, window)
+            .await?;
+        Ok(Some(report))
+    }
+
+    async fn fetch_events_with_cursor_recovery(
+        &self,
+        calendar: &Calendar,
+    ) -> Result<(GoogleEventsPageBatch, bool), GoogleApiError> {
         let existing_token = calendar
             .sync_token_or_ctag
             .as_deref()
             .filter(|tok| !tok.is_empty());
 
-        let (batch, full_replace) = match self
+        match self
             .client
             .list_events(&calendar.remote_id_or_href, existing_token)
             .await
         {
-            Ok(batch) => (batch, existing_token.is_none()),
-            Err(err) if err.is_gone() => {
-                // HTTP 410 Gone: syncToken expired, clear and perform a clean full sync.
+            Ok(batch) => Ok((batch, existing_token.is_none())),
+            Err(err) if err.is_gone() || (err.is_not_found() && existing_token.is_some()) => {
                 let fresh = self
                     .client
                     .list_events(&calendar.remote_id_or_href, None)
-                    .await
-                    .map_err(GoogleApiError::into_connector_error)?;
-                (fresh, true)
+                    .await?;
+                Ok((fresh, true))
             }
-            Err(err) => return Err(err.into_connector_error()),
-        };
+            Err(err) => Err(err),
+        }
+    }
 
+    async fn apply_events_batch(
+        &mut self,
+        store: &dyn CalDavStoreExt,
+        calendar: &Calendar,
+        batch: GoogleEventsPageBatch,
+        full_replace: bool,
+        window: CalendarExpansionWindow,
+    ) -> Result<CalendarDeltaApplyReport, ConnectorError> {
         let calendar_tz = batch
             .time_zone
             .as_deref()

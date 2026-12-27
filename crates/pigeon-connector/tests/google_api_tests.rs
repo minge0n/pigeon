@@ -21,15 +21,16 @@ use pigeon_connector::{
 };
 use pigeon_core::ical::read_event_alarms;
 use pigeon_core::model::{
-    Account, AccountId, AccountSettings, CalendarCapabilities, CalendarEvent, CollectionKind,
-    DirtyEvent, EmailAddress, EventId, EventStatus, GoogleSignInServices, InboxFilterMode,
-    ProviderCapabilities, ProviderKind, RecurrenceScope, RsvpStatus, SyncCursor, SyncState,
-    SystemRole,
+    Account, AccountId, AccountSettings, Calendar, CalendarCapabilities, CalendarEvent, CalendarId,
+    CollectionKind, DirtyEvent, EmailAddress, EventId, EventStatus, GoogleSignInServices,
+    InboxFilterMode, ProviderCapabilities, ProviderKind, RecurrenceScope, RsvpStatus, SyncCursor,
+    SyncState, SystemRole,
 };
 use pigeon_core::recurrence::{EventSeries, OccurrenceWindow};
 use pigeon_store::{
-    CalendarRangeQuery, CalendarRsvpRequest, CalendarSeriesKey, DraftSaveRequest,
-    MemoryCredentialVault, PimStore, SendHoldRequest, StoreConfig, StoreError, ThreadListQuery,
+    CalendarRangeQuery, CalendarRsvpRequest, CalendarSeriesKey, CalendarSyncBatch,
+    DraftSaveRequest, IngestCalendarEvent, MemoryCredentialVault, PimStore, SendHoldRequest,
+    StoreConfig, StoreError, ThreadListQuery,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -2646,4 +2647,553 @@ async fn gmail_fetch_attachment_refreshes_stale_attachment_id_on_404() {
     assert_eq!(fetched.bytes, pdf_bytes);
     assert!(fetched.remote_attachment_id.contains("ANGjdJ-fresh-v2"));
     assert_eq!(full_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn gcal_prunes_stale_caldav_calendars_and_encodes_hash_and_slash_ids() {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.gcal-404".to_string()));
+
+    let holiday_id = "ko.south_korea#holiday@group.v.calendar.google.com";
+    let slash_id = "team/ops@group.calendar.google.com";
+
+    Mock::given(method("GET"))
+        .and(path("/users/me/calendarList"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                {
+                    "id": "alice@example.test",
+                    "summary": "Alice Primary",
+                    "backgroundColor": "#4285f4",
+                    "timeZone": "Asia/Seoul",
+                    "accessRole": "owner",
+                    "primary": true,
+                    "selected": true
+                },
+                {
+                    "id": holiday_id,
+                    "summary": "Holidays in South Korea",
+                    "backgroundColor": "#0b8043",
+                    "timeZone": "Asia/Seoul",
+                    "accessRole": "reader",
+                    "primary": false,
+                    "selected": true
+                },
+                {
+                    "id": slash_id,
+                    "summary": "Team Ops",
+                    "backgroundColor": "#7986cb",
+                    "timeZone": "UTC",
+                    "accessRole": "reader",
+                    "primary": false,
+                    "selected": true
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/calendars/alice%40example.test/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "timeZone": "Asia/Seoul",
+            "nextSyncToken": "primary-tok-1",
+            "items": [
+                {
+                    "id": "ev-primary",
+                    "status": "confirmed",
+                    "summary": "Primary Event",
+                    "start": { "dateTime": "2026-12-28T09:00:00Z" },
+                    "end": { "dateTime": "2026-12-28T10:00:00Z" },
+                    "iCalUID": "primary-ev@google.com"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/calendars/ko.south_korea%23holiday%40group.v.calendar.google.com/events",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "timeZone": "Asia/Seoul",
+            "nextSyncToken": "hol-tok-1",
+            "items": [
+                {
+                    "id": "ev-seollal",
+                    "status": "confirmed",
+                    "summary": "New Year's Day",
+                    "start": { "date": "2027-01-01" },
+                    "end": { "date": "2027-01-02" },
+                    "iCalUID": "seollal@google.com"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/calendars/team%2Fops%40group.calendar.google.com/events",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "timeZone": "UTC",
+            "nextSyncToken": "ops-tok-1",
+            "items": [
+                {
+                    "id": "ev-ops",
+                    "status": "confirmed",
+                    "summary": "Ops Review",
+                    "start": { "dateTime": "2026-12-29T02:00:00Z" },
+                    "end": { "dateTime": "2026-12-29T03:00:00Z" },
+                    "iCalUID": "ops-review@google.com"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/calendars/cln2ssrfexample%40virtual/events"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": {
+                "code": 404,
+                "message": "Not Found",
+                "errors": [{ "reason": "notFound", "message": "Not Found" }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+
+    let primary_cal_id = CalendarId::new_v7();
+    let virtual_cal_id = CalendarId::new_v7();
+    let legacy_href_cal_id = CalendarId::new_v7();
+    let stale_ev_id = EventId::new_v7();
+    store
+        .apply_calendar_sync_batch(
+            account.id,
+            CalendarSyncBatch {
+                calendars: vec![
+                    Calendar {
+                        id: primary_cal_id,
+                        account_id: account.id,
+                        remote_id_or_href: "alice@example.test".to_string(),
+                        display_name: "Alice Primary".to_string(),
+                        color_hex: 0x4285f4,
+                        timezone_iana: "Asia/Seoul".to_string(),
+                        is_primary: true,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: None,
+                    },
+                    Calendar {
+                        id: virtual_cal_id,
+                        account_id: account.id,
+                        remote_id_or_href: "cln2ssrfexample@virtual".to_string(),
+                        display_name: "Holidays in South Korea".to_string(),
+                        color_hex: 0x0b8043,
+                        timezone_iana: "Asia/Seoul".to_string(),
+                        is_primary: false,
+                        is_writable: false,
+                        is_visible: true,
+                        sync_token_or_ctag: None,
+                    },
+                    Calendar {
+                        id: legacy_href_cal_id,
+                        account_id: account.id,
+                        remote_id_or_href: "/caldav/v2/user/events/".to_string(),
+                        display_name: "Legacy CalDAV".to_string(),
+                        color_hex: 0x4285f4,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: false,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: None,
+                    },
+                ],
+                upserted_events: vec![IngestCalendarEvent {
+                    event: CalendarEvent {
+                        id: stale_ev_id,
+                        calendar_id: virtual_cal_id,
+                        account_id: account.id,
+                        remote_id_or_href: "stale-virtual-ev".to_string(),
+                        remote_etag: None,
+                        ical_uid: "stale-virtual@google.com".to_string(),
+                        recurrence_id_utc: None,
+                        sequence: 0,
+                        summary: "Stale CalDAV Holiday".to_string(),
+                        description: String::new(),
+                        location: None,
+                        conference_url: None,
+                        start_utc: Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap(),
+                        end_utc: Utc.with_ymd_and_hms(2026, 12, 26, 0, 0, 0).unwrap(),
+                        timezone_iana: "Asia/Seoul".to_string(),
+                        is_all_day: true,
+                        all_day_start_date: None,
+                        all_day_end_date: None,
+                        rrule: None,
+                        rdates_utc: Vec::new(),
+                        exdates_utc: Vec::new(),
+                        status: EventStatus::Confirmed,
+                        organizer: None,
+                        organizer_dtstamp_utc: None,
+                        self_rsvp: None,
+                        raw_ics_relpath: None,
+                    },
+                    attendees: Vec::new(),
+                    occurrences: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("seed stale caldav calendars");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let cal_adapter = Arc::new(PimStoreCalendarAdapter::new(store.clone()));
+    let gcal = GoogleCalendarConnector::new(
+        token,
+        GoogleCalendarApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+        account.id,
+        "alice@example.test",
+    )
+    .expect("gcal connector");
+
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: None,
+            calendar: Some(CoordinatorCalendar {
+                connector: Box::new(gcal),
+                store: cal_adapter,
+            }),
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("sync now");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let calendars = store.list_calendars(Some(account.id)).expect("calendars");
+    let remote_ids: Vec<&str> = calendars
+        .iter()
+        .map(|c| c.remote_id_or_href.as_str())
+        .collect();
+    assert_eq!(calendars.len(), 3, "stale caldav rows should be pruned");
+    assert!(!remote_ids.contains(&"cln2ssrfexample@virtual"));
+    assert!(!remote_ids.contains(&"/caldav/v2/user/events/"));
+    assert!(remote_ids.contains(&holiday_id));
+    assert!(remote_ids.contains(&slash_id));
+    assert!(
+        store
+            .get_calendar_event(stale_ev_id)
+            .expect("get stale ev")
+            .is_none(),
+        "events of pruned stale calendar should cascade delete"
+    );
+
+    let holiday_cal = calendars
+        .iter()
+        .find(|c| c.remote_id_or_href == holiday_id)
+        .expect("holiday calendar synced");
+    assert_eq!(holiday_cal.sync_token_or_ctag.as_deref(), Some("hol-tok-1"));
+    assert!(
+        store
+            .get_calendar_event_by_remote(holiday_cal.id, "ev-seollal")
+            .expect("holiday event lookup")
+            .is_some()
+    );
+
+    let slash_cal = calendars
+        .iter()
+        .find(|c| c.remote_id_or_href == slash_id)
+        .expect("slash calendar synced");
+    assert!(
+        store
+            .get_calendar_event_by_remote(slash_cal.id, "ev-ops")
+            .expect("slash event lookup")
+            .is_some()
+    );
+
+    // Verify migrate_account_to_google_api drops CalDAV @virtual and unextractable /caldav/v2/user/ rows.
+    let legacy_acc_id = AccountId::new_v7();
+    store
+        .upsert_account(&Account {
+            id: legacy_acc_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "bob@example.test".to_string(),
+            display_name: "Bob".to_string(),
+            accent_color_hex: 0x4285f4,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        })
+        .expect("seed legacy bob");
+    store
+        .apply_calendar_sync_batch(
+            legacy_acc_id,
+            CalendarSyncBatch {
+                calendars: vec![
+                    Calendar {
+                        id: CalendarId::new_v7(),
+                        account_id: legacy_acc_id,
+                        remote_id_or_href:
+                            "https://apidata.googleusercontent.com/caldav/v2/bob%40example.test/events/"
+                                .to_string(),
+                        display_name: "Bob Primary".to_string(),
+                        color_hex: 0x4285f4,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: true,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: Some("ctag-bob".to_string()),
+                    },
+                    Calendar {
+                        id: CalendarId::new_v7(),
+                        account_id: legacy_acc_id,
+                        remote_id_or_href:
+                            "https://apidata.googleusercontent.com/caldav/v2/cln2ssrfbob%40virtual/events/"
+                                .to_string(),
+                        display_name: "Bob Holidays".to_string(),
+                        color_hex: 0x0b8043,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: false,
+                        is_writable: false,
+                        is_visible: true,
+                        sync_token_or_ctag: Some("ctag-hol".to_string()),
+                    },
+                    Calendar {
+                        id: CalendarId::new_v7(),
+                        account_id: legacy_acc_id,
+                        remote_id_or_href: "/caldav/v2/user/events/".to_string(),
+                        display_name: "Bob User".to_string(),
+                        color_hex: 0x4285f4,
+                        timezone_iana: "UTC".to_string(),
+                        is_primary: false,
+                        is_writable: true,
+                        is_visible: true,
+                        sync_token_or_ctag: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("seed bob caldav calendars");
+    store
+        .migrate_account_to_google_api(legacy_acc_id)
+        .expect("migrate bob");
+    let bob_cals = store
+        .list_calendars(Some(legacy_acc_id))
+        .expect("bob calendars");
+    assert_eq!(bob_cals.len(), 1);
+    assert_eq!(bob_cals[0].remote_id_or_href, "bob@example.test");
+    assert_eq!(bob_cals[0].sync_token_or_ctag, None);
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}
+
+#[tokio::test]
+async fn gcal_isolates_secondary_404_and_recovers_stale_sync_token_404() {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.gcal-sec404".to_string()));
+
+    let holiday_id = "ko.south_korea#holiday@group.v.calendar.google.com";
+    let missing_secondary_id = "deleted-colleague@example.test";
+
+    Mock::given(method("GET"))
+        .and(path("/users/me/calendarList"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                {
+                    "id": "alice@example.test",
+                    "summary": "Alice Primary",
+                    "backgroundColor": "#4285f4",
+                    "timeZone": "UTC",
+                    "accessRole": "owner",
+                    "primary": true,
+                    "selected": true
+                },
+                {
+                    "id": missing_secondary_id,
+                    "summary": "Deleted Colleague",
+                    "backgroundColor": "#d50000",
+                    "timeZone": "UTC",
+                    "accessRole": "reader",
+                    "primary": false,
+                    "selected": true
+                },
+                {
+                    "id": holiday_id,
+                    "summary": "Holidays in South Korea",
+                    "backgroundColor": "#0b8043",
+                    "timeZone": "Asia/Seoul",
+                    "accessRole": "reader",
+                    "primary": false,
+                    "selected": true
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/calendars/alice%40example.test/events"))
+        .and(query_param("syncToken", "stale-tok-404"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": {
+                "code": 404,
+                "message": "Not Found",
+                "errors": [{ "reason": "notFound", "message": "Not Found" }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/calendars/alice%40example.test/events"))
+        .and(query_param("singleEvents", "false"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "timeZone": "UTC",
+            "nextSyncToken": "fresh-primary-tok",
+            "items": [
+                {
+                    "id": "ev-recovered",
+                    "status": "confirmed",
+                    "summary": "Recovered Primary Event",
+                    "start": { "dateTime": "2026-12-28T11:00:00Z" },
+                    "end": { "dateTime": "2026-12-28T12:00:00Z" },
+                    "iCalUID": "recovered-primary@google.com"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/calendars/deleted-colleague%40example.test/events"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": {
+                "code": 404,
+                "message": "Not Found",
+                "errors": [{ "reason": "notFound", "message": "Not Found" }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/calendars/ko.south_korea%23holiday%40group.v.calendar.google.com/events",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "timeZone": "Asia/Seoul",
+            "nextSyncToken": "hol-ok-tok",
+            "items": [
+                {
+                    "id": "ev-holiday-ok",
+                    "status": "confirmed",
+                    "summary": "Independence Movement Day",
+                    "start": { "date": "2027-03-01" },
+                    "end": { "date": "2027-03-02" },
+                    "iCalUID": "samiljeol@google.com"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    store
+        .apply_calendar_sync_batch(
+            account.id,
+            CalendarSyncBatch {
+                calendars: vec![Calendar {
+                    id: CalendarId::new_v7(),
+                    account_id: account.id,
+                    remote_id_or_href: "alice@example.test".to_string(),
+                    display_name: "Alice Primary".to_string(),
+                    color_hex: 0x4285f4,
+                    timezone_iana: "UTC".to_string(),
+                    is_primary: true,
+                    is_writable: true,
+                    is_visible: true,
+                    sync_token_or_ctag: Some("stale-tok-404".to_string()),
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("seed primary with stale sync token");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let cal_adapter = Arc::new(PimStoreCalendarAdapter::new(store.clone()));
+    let gcal = GoogleCalendarConnector::new(
+        token,
+        GoogleCalendarApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+        account.id,
+        "alice@example.test",
+    )
+    .expect("gcal connector");
+
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: None,
+            calendar: Some(CoordinatorCalendar {
+                connector: Box::new(gcal),
+                store: cal_adapter,
+            }),
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("sync now");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let calendars = store.list_calendars(Some(account.id)).expect("calendars");
+    let primary = calendars
+        .iter()
+        .find(|c| c.remote_id_or_href == "alice@example.test")
+        .expect("primary");
+    assert_eq!(
+        primary.sync_token_or_ctag.as_deref(),
+        Some("fresh-primary-tok")
+    );
+    assert!(
+        store
+            .get_calendar_event_by_remote(primary.id, "ev-recovered")
+            .expect("recovered event")
+            .is_some()
+    );
+
+    let holiday = calendars
+        .iter()
+        .find(|c| c.remote_id_or_href == holiday_id)
+        .expect("holiday synced after secondary 404");
+    assert_eq!(holiday.sync_token_or_ctag.as_deref(), Some("hol-ok-tok"));
+    assert!(
+        store
+            .get_calendar_event_by_remote(holiday.id, "ev-holiday-ok")
+            .expect("holiday event")
+            .is_some()
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
 }

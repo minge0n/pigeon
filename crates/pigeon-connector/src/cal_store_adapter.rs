@@ -87,17 +87,7 @@ impl CalendarStorePort for PimStoreCalendarAdapter {
                 .collect();
 
             store
-                .apply_calendar_sync_batch(
-                    account_id,
-                    CalendarSyncBatch {
-                        calendars: mapped,
-                        ..Default::default()
-                    },
-                )
-                .map_err(map_store_err)?;
-
-            store
-                .list_calendars(Some(account_id))
+                .sync_account_calendars(account_id, mapped)
                 .map_err(map_store_err)
         })
         .await

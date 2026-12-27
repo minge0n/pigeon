@@ -1342,6 +1342,10 @@ impl PimStore {
                 .collect::<Result<_, _>>()?;
             for (cal_id, remote_href) in calendars {
                 if let Some(decoded_cal_id) = extract_google_caldav_calendar_id(&remote_href) {
+                    if decoded_cal_id.to_ascii_lowercase().ends_with("@virtual") {
+                        tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id])?;
+                        continue;
+                    }
                     let collision: bool = tx.query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM calendars
@@ -1350,15 +1354,21 @@ impl PimStore {
                         params![&aid, &decoded_cal_id, &cal_id],
                         |r| r.get(0),
                     )?;
-                    if !collision {
+                    if collision {
+                        tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id])?;
+                    } else {
                         tx.execute(
                             "UPDATE calendars
                              SET remote_id_or_href = ?2, sync_token_or_ctag = NULL
                              WHERE id = ?1",
                             params![&cal_id, &decoded_cal_id],
                         )?;
-                        continue;
                     }
+                    continue;
+                }
+                if remote_href.to_ascii_lowercase().contains("/caldav/v2/") {
+                    tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id])?;
+                    continue;
                 }
                 tx.execute(
                     "UPDATE calendars SET sync_token_or_ctag = NULL WHERE id = ?1",
@@ -1866,6 +1876,58 @@ impl PimStore {
             }
 
             Ok((updated_thread_ids, dirty))
+        })
+    }
+
+    pub fn sync_account_calendars(
+        &self,
+        account_id: AccountId,
+        calendars: Vec<Calendar>,
+    ) -> StoreResult<Vec<Calendar>> {
+        self.inner.writer.transact(move |tx| {
+            let aid = account_id.to_string();
+            let mut dirty_calendars: BTreeSet<CalendarId> = BTreeSet::new();
+            let active_remote_ids: HashSet<String> = calendars
+                .iter()
+                .map(|cal| cal.remote_id_or_href.clone())
+                .collect();
+
+            for cal in &calendars {
+                upsert_calendar_tx(tx, cal)?;
+                dirty_calendars.insert(cal.id);
+            }
+
+            let existing_rows: Vec<(String, String)> = tx
+                .prepare("SELECT id, remote_id_or_href FROM calendars WHERE account_id = ?1")?
+                .query_map([&aid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            for (cal_id_str, remote_id_or_href) in existing_rows {
+                if !active_remote_ids.contains(&remote_id_or_href) {
+                    tx.execute("DELETE FROM calendars WHERE id = ?1", [&cal_id_str])?;
+                    dirty_calendars.insert(parse_id(cal_id_str)?);
+                }
+            }
+
+            let persisted = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, account_id, remote_id_or_href, display_name, color_hex,
+                            timezone_iana, is_primary, is_writable, is_visible, sync_token_or_ctag
+                     FROM calendars WHERE account_id = ?1 ORDER BY is_primary DESC, display_name ASC",
+                )?;
+                let rows = stmt
+                    .query_map([&aid], |r| Ok(row_to_calendar(r)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows.into_iter().collect::<StoreResult<Vec<_>>>()?
+            };
+
+            let dirty = dirty_calendars
+                .into_iter()
+                .map(|calendar_id| DirtyEvent::CalendarChanged {
+                    account_id,
+                    calendar_id,
+                })
+                .collect();
+            Ok((persisted, dirty))
         })
     }
 

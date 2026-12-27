@@ -2,7 +2,8 @@
 // for a color of the same role, so pictures, brand colors and the layout stay as they were sent.
 (function () {
   const root = document.documentElement;
-  if (!root.hasAttribute("data-gpui-adapt")) return;
+  const canvas = document.getElementById("gpui-canvas");
+  if (!canvas) return;
 
   const WHITE = [255, 255, 255];
   const READABLE = 4.5;
@@ -10,15 +11,19 @@
   const SIDES = ["top", "right", "bottom", "left"];
   const PICTURES = new Set(["IMG", "PICTURE", "SOURCE", "VIDEO", "CANVAS"]);
 
-  const variables = getComputedStyle(root);
-  const named = (name) => {
-    const hex = variables.getPropertyValue("--gpui-" + name).trim();
-    return [1, 3, 5].map((start) => parseInt(hex.slice(start, start + 2), 16));
-  };
-  const surfaces = [named("bg"), named("container"), named("card")];
-  const [text, muted, hairline] = [named("text"), named("muted"), named("hairline")];
-  const [link, darkLink] = [named("link"), named("dark-link")];
+  let surfaces, text, muted, hairline, link, darkLink;
   const blocksImages = root.dataset.gpuiImages === "blocked";
+
+  function readPalette() {
+    const variables = getComputedStyle(root);
+    const named = (name) => {
+      const hex = variables.getPropertyValue("--gpui-" + name).trim();
+      return [1, 3, 5].map((start) => parseInt(hex.slice(start, start + 2), 16));
+    };
+    surfaces = [named("bg"), named("container"), named("card")];
+    [text, muted, hairline] = [named("text"), named("muted"), named("hairline")];
+    [link, darkLink] = [named("link"), named("dark-link")];
+  }
 
   // Colors are [red, green, blue] from 0 to 255, and [hue, saturation, lightness] from 0 to 1.
 
@@ -224,9 +229,8 @@
   }
 
   function adapt() {
-    restore();
-    const canvas = document.getElementById("gpui-canvas");
-    if (canvas) canvas.disabled = true;
+    readPalette();
+    canvas.disabled = true;
 
     const nodes = [];
     read(root, null, nodes);
@@ -266,10 +270,42 @@
     root.style.setProperty("color-scheme", "dark", "important");
   }
 
+  // The background of a body is that of the whole page, unless html has one too.
+  function showPaper() {
+    const body = getComputedStyle(document.body);
+    canvas.disabled = body.backgroundColor !== "rgba(0, 0, 0, 0)" || body.backgroundImage !== "none";
+  }
+
+  function draw() {
+    restore();
+    if (root.hasAttribute("data-gpui-adapt")) adapt();
+    else showPaper();
+  }
+
+  // No transition of the sender may play while the colors change.
+  function drawInTheme(styles, isAdapted) {
+    root.setAttribute("data-gpui-restyling", "");
+    document.getElementById("gpui-theme").textContent = styles;
+    root.toggleAttribute("data-gpui-adapt", isAdapted);
+    draw();
+    void document.body.offsetHeight;
+    root.removeAttribute("data-gpui-restyling");
+  }
+
+  // The bridge world keeps this out of reach of the message.
+  window.gpuiShowTheme = (styles, isAdapted) => {
+    const change = () => drawInTheme(styles, isAdapted);
+    const isSeen = document.visibilityState === "visible";
+    const wantsMotion = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (isSeen && wantsMotion && document.startViewTransition) document.startViewTransition(change);
+    else change();
+  };
+
   try {
-    adapt();
+    draw();
     // Images change the height of the cells around them, and with it what looks like a rule.
-    window.addEventListener("load", adapt);
+    window.addEventListener("load", draw);
+    matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
   } finally {
     root.setAttribute("data-gpui-adapted", "");
   }

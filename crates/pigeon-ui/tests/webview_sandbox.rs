@@ -296,7 +296,8 @@ mod macos_sandbox_tests {
     }
 
     /// How many elements carry a style that Pigeon gave them.
-    const STYLED_BY_PIGEON: &str = "String(document.querySelectorAll('[style]').length)";
+    const STYLED_BY_PIGEON: &str =
+        r#"String(document.querySelectorAll('[style]:not([style=""])').length)"#;
 
     const LIGHT_NEWSLETTER: &str = r##"<html><head><style>.muted{color:#555555 !important}</style></head>
         <body bgcolor="#ffffff" text="#111111">
@@ -454,18 +455,88 @@ mod macos_sandbox_tests {
         }
     }
 
-    fn verify_a_dark_design_of_the_sender_is_left_alone(webview: &mut SandboxedWebView) {
-        load(
-            webview,
-            in_theme(
-                ThemeMode::Dark,
-                "<html><head><meta name=\"color-scheme\" content=\"light dark\">\
-                 <style>body{background:#ffffff;color:#111111} .box{background:#eeeeee}\
-                 @media (prefers-color-scheme: dark){body{background:#0b2030;color:#fafafa}\
-                 .box{background:#ddddcc;color:#101010}}</style></head>\
-                 <body><p id=\"text\">Hi</p><p id=\"box\" class=\"box\">x</p></body></html>",
-            ),
+    /// The switch between dark and original colors must not move anything: not the text, not the
+    /// scroll position, and not the page itself, which would flash if it loaded again.
+    fn verify_colors_change_in_place(webview: &mut SandboxedWebView) {
+        const PLACES: &str = r#"(function () {
+          const place = (it) => {
+            const box = it.getBoundingClientRect();
+            return [box.x, box.y, box.width, box.height].join(" ");
+          };
+          const body = getComputedStyle(document.body);
+          return [
+            String(scrollY), String(document.documentElement.scrollHeight), body.padding, body.margin,
+            ...[...document.querySelectorAll("body, body *")].map(place),
+          ].join("\n");
+        })()"#;
+        let paragraphs = "<p>A line of the letter</p>".repeat(60);
+        let html = LIGHT_NEWSLETTER
+            .replace(
+                "<style>",
+                &format!("<style>{NEWSLETTER_STYLES} p{{transition:all 9s}}"),
+            )
+            .replace("<hr", &format!("{paragraphs}<hr"));
+        let dark = in_theme(ThemeMode::Dark, &html);
+        let light = SandboxedMessageDocument {
+            chosen_page: Some(ThemeMode::Light),
+            ..dark.clone()
+        };
+        load(webview, dark.clone());
+        ask(webview, "String(scrollTo(0, 300))");
+        let places = ask(webview, PLACES);
+        assert_eq!(places[0], "300");
+        let served = webview.scheme_stats().document_served;
+
+        for (document, paper, ink, is_original) in [
+            (&light, "rgb(255, 255, 255)", "rgb(17, 17, 17)", true),
+            (&dark, "rgb(23, 23, 28)", "rgb(237, 238, 243)", false),
+            (&light, "rgb(255, 255, 255)", "rgb(17, 17, 17)", true),
+        ] {
+            webview.restyle_message(document.clone());
+            let colors = drawn(webview, &["body", "text"]);
+            assert_eq!((&*colors["body"][0], &*colors["text"][1]), (paper, ink));
+            assert_eq!(ask(webview, STYLED_BY_PIGEON) == ["0"], is_original);
+            assert_eq!(ask(webview, PLACES), places, "nothing moves");
+        }
+        assert_eq!(webview.scheme_stats().document_served, served);
+
+        crash_web_content(webview);
+        assert!(wait_until(Duration::from_secs(5), || {
+            webview.scheme_stats().document_served > served
+        }));
+        pump_main_run_loop(Duration::from_millis(300));
+        assert_eq!(
+            drawn(webview, &["body"])["body"][0],
+            "rgb(255, 255, 255)",
+            "a page that comes back after a crash has the colors of the last switch"
         );
+    }
+
+    /// The new colors must not get lost when the page they are for is not there yet.
+    fn verify_colors_that_change_during_a_load(webview: &mut SandboxedWebView) {
+        let dark = newsletter(ThemeMode::Dark);
+        let finished = webview.last_finished_generation();
+        webview.load_message(dark.clone());
+        webview.restyle_message(SandboxedMessageDocument {
+            chosen_page: Some(ThemeMode::Light),
+            ..dark
+        });
+        assert!(wait_until(Duration::from_secs(5), || {
+            webview.last_finished_generation() > finished + 1
+        }));
+        assert_eq!(drawn(webview, &["body"])["body"][0], "rgb(255, 255, 255)");
+    }
+
+    fn verify_a_dark_design_of_the_sender_is_left_alone(webview: &mut SandboxedWebView) {
+        let designed_twice = in_theme(
+            ThemeMode::Dark,
+            "<html><head><meta name=\"color-scheme\" content=\"light dark\">\
+             <style>body{background:#ffffff;color:#111111} .box{background:#eeeeee}\
+             @media (prefers-color-scheme: dark){body{background:#0b2030;color:#fafafa}\
+             .box{background:#ddddcc;color:#101010}}</style></head>\
+             <body><p id=\"text\">Hi</p><p id=\"box\" class=\"box\">x</p></body></html>",
+        );
+        load(webview, designed_twice.clone());
         let colors = drawn(webview, &["body", "text", "box"]);
         assert_eq!(colors["body"][0], "rgb(11, 32, 48)");
         assert_eq!(colors["text"][1], "rgb(250, 250, 250)");
@@ -474,6 +545,16 @@ mod macos_sandbox_tests {
             "also where it is light"
         );
         assert_eq!(ask(webview, STYLED_BY_PIGEON), ["0"]);
+        webview.restyle_message(SandboxedMessageDocument {
+            chosen_page: Some(ThemeMode::Light),
+            ..designed_twice
+        });
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                drawn(webview, &["body"])["body"][0] == "rgb(255, 255, 255)"
+            }),
+            "the light design of the sender takes over"
+        );
 
         for (theme, expected_canvas) in [
             (ThemeMode::Dark, "rgb(23, 23, 28)"),
@@ -1044,6 +1125,8 @@ mod macos_sandbox_tests {
             verify_a_light_design_turns_dark(&mut webview);
             verify_drawings_and_shadow_trees(&mut webview);
             verify_the_user_can_see_the_original_colors(&mut webview);
+            verify_colors_change_in_place(&mut webview);
+            verify_colors_that_change_during_a_load(&mut webview);
             verify_a_dark_design_of_the_sender_is_left_alone(&mut webview);
             verify_a_light_design_that_mentions_dark_mode_is_adapted(&mut webview);
 

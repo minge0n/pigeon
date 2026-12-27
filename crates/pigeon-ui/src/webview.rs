@@ -23,7 +23,7 @@ use crate::actions::{
 use crate::bridge::TokioRuntime;
 pub use crate::dark_rules::declares_dark_mode;
 use crate::remote_sources::through_image_proxy;
-use crate::theme::{DarkPalette, ThemeMode};
+use crate::theme::ThemeMode;
 
 pub const BRIDGE_CONTENT_WORLD_NAME: &str = "gpui-mail-bridge";
 pub const BRIDGE_MESSAGE_HANDLER_NAME: &str = "gpuiMailBridge";
@@ -217,6 +217,9 @@ impl SchemeTaskRegistry {
 /// rule of the message wins. The attributes of old HTML lose even to that. A rule that would set
 /// the same thing as one of them therefore leaves out the elements that have it.
 const FALLBACK_STYLES: &str = r#"
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 140ms; }
+html[data-gpui-adapt] *, html[data-gpui-restyling] * { transition: none !important; }
+html[data-gpui-adapt]:not([data-gpui-adapted]) body { visibility: hidden; }
 :where(html) { color: var(--gpui-fg); font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Apple SD Gothic Neo", sans-serif; overflow-wrap: break-word; }
 :where(body) { margin: 0; padding: 20px; min-height: 100vh; box-sizing: border-box; }
 :where(a:any-link) { text-decoration: underline; text-underline-offset: 2px; }
@@ -226,6 +229,37 @@ const FALLBACK_STYLES: &str = r#"
 :where(html[data-gpui-images="blocked"] img:not([data-gpui-sized])) { max-height: 120px; }
 :where(blockquote) { margin-left: 0; padding-left: 12px; border-left: 1px solid var(--gpui-border); }
 "#;
+
+/// Everything in a page that depends on the theme, apart from what `webview_dark.js` paints. It never
+/// sets a size, so a page keeps its layout when the theme changes. The message is hidden until the
+/// script is done with it, so it never flashes in light colors.
+fn theme_styles(canvas: MessageCanvas) -> String {
+    let design = canvas.design();
+    let color_scheme = if design.is_dark() { "dark" } else { "light" };
+    let colors = design.colors();
+    let mut variables = vec![
+        ("bg", canvas.page.colors().card_bg),
+        ("fg", colors.text_primary),
+        ("link", colors.link),
+        ("border", colors.border),
+    ];
+    let palette = canvas.page.dark_palette().filter(|_| canvas.is_adapted);
+    if let Some(palette) = palette {
+        variables.extend([
+            ("container", palette.container),
+            ("card", palette.card),
+            ("text", palette.text),
+            ("muted", palette.muted),
+            ("dark-link", palette.link),
+            ("hairline", palette.hairline),
+        ]);
+    }
+    let variables: String = variables
+        .into_iter()
+        .map(|(name, color)| format!("--gpui-{name}: {}; ", rgba_to_css(color)))
+        .collect();
+    format!(":root {{ {variables}}} :where(:root) {{ color-scheme: {color_scheme}; }}")
+}
 
 /// `generation` tells one load of a message from the next. Its pictures ask for permission with it.
 pub fn build_sandboxed_html_document(
@@ -238,17 +272,11 @@ pub fn build_sandboxed_html_document(
         .title
         .as_deref()
         .map_or_else(|| "Message".to_string(), escape_html_text);
-    let bg_css = rgba_to_css(canvas.page.colors().card_bg);
-    let palette = canvas.page.dark_palette().filter(|_| canvas.is_adapted);
-    let design = canvas.design();
-    let color_scheme = if design.is_dark() { "dark" } else { "light" };
-    let colors = design.colors();
-    let fg_css = rgba_to_css(colors.text_primary);
-    let link_css = rgba_to_css(colors.link);
-    let border_css = rgba_to_css(colors.border);
-    let (adapt, adapted_styles) = match palette {
-        Some(palette) => (" data-gpui-adapt", adapted_styles(&palette)),
-        None => ("", String::new()),
+    let theme = theme_styles(canvas);
+    let adapt = if canvas.is_adapted {
+        " data-gpui-adapt"
+    } else {
+        ""
     };
     let images = if document.remote_images_allowed {
         "allowed"
@@ -271,37 +299,13 @@ pub fn build_sandboxed_html_document(
 <meta charset=\"utf-8\">\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{SANDBOX_CSP_HEADER}\">\
 <title>{title}</title>\
-<style>\
-:root {{ --gpui-bg: {bg_css}; --gpui-fg: {fg_css}; --gpui-link: {link_css}; --gpui-border: {border_css}; }}\
-:where(:root) {{ color-scheme: {color_scheme}; }}\
-{FALLBACK_STYLES}\
-</style>\
+<style id=\"gpui-theme\">{theme}</style>\
+<style>{FALLBACK_STYLES}</style>\
 <style id=\"gpui-canvas\">:where(html) {{ background: var(--gpui-bg); }}</style>\
 <style>{css}</style>\
-<style>{adapted_styles}</style>\
 </head>\
 <body{body_attributes}>{body}</body>\
 </html>"
-    )
-}
-
-/// The message is hidden until `webview_dark.js` is done with it, so it never flashes in light
-/// colors, and no transition of the sender plays while the colors change.
-fn adapted_styles(palette: &DarkPalette) -> String {
-    let variables: String = [
-        ("container", palette.container),
-        ("card", palette.card),
-        ("text", palette.text),
-        ("muted", palette.muted),
-        ("dark-link", palette.link),
-        ("hairline", palette.hairline),
-    ]
-    .map(|(name, color)| format!("--gpui-{name}: {}; ", rgba_to_css(color)))
-    .concat();
-    format!(
-        ":root {{ {variables}}}\
-html:not([data-gpui-adapted]) body {{ visibility: hidden; }}\
-* {{ transition: none !important; }}"
     )
 }
 
@@ -489,7 +493,7 @@ mod macos_webkit {
         BRIDGE_CONTENT_WORLD_NAME, BRIDGE_MESSAGE_HANDLER_NAME, InlineCidResource,
         SANDBOX_CSP_HEADER, SandboxedMessageDocument, SchemeHandlerStats, SchemeTaskRegistry,
         TRANSPARENT_1X1_PNG, ThemeMode, WebViewBridgeEvent, WebViewSandboxConfig,
-        build_sandboxed_html_document, classify_navigation_url, parse_css_rgb_color,
+        build_sandboxed_html_document, classify_navigation_url, parse_css_rgb_color, theme_styles,
     };
 
     const DARK_MODE_USER_SCRIPT: &str = include_str!("webview_dark.js");
@@ -506,12 +510,6 @@ mod macos_webkit {
       image.style.aspectRatio = width + " / " + height;
       image.dataset.gpuiSized = "";
     }
-  }
-
-  // The background of a body is that of the whole page, unless html has one too.
-  const body = getComputedStyle(document.body);
-  if (body.backgroundColor !== "rgba(0, 0, 0, 0)" || body.backgroundImage !== "none") {
-    document.getElementById("gpui-canvas").disabled = true;
   }
 
   let lastHeight = 0;
@@ -561,6 +559,7 @@ mod macos_webkit {
     }
   }, true);
 
+  handler.postMessage(JSON.stringify({ type: "ready", url: location.href }));
   reportMetrics();
   window.addEventListener("load", reportMetrics);
   if (typeof ResizeObserver !== "undefined" && document.documentElement) {
@@ -581,6 +580,8 @@ mod macos_webkit {
     struct ActiveDocumentState {
         message_id: Option<MessageId>,
         generation: u64,
+        /// Whether the page is parsed and its scripts answer.
+        is_ready: bool,
         has_reloaded_after_crash: bool,
         wrapped_html: String,
         cid_resources: Arc<HashMap<String, InlineCidResource>>,
@@ -593,6 +594,7 @@ mod macos_webkit {
             Self {
                 message_id: None,
                 generation: 0,
+                is_ready: false,
                 has_reloaded_after_crash: false,
                 wrapped_html: "<!doctype html><html><body></body></html>".to_string(),
                 cid_resources: Arc::default(),
@@ -1046,6 +1048,14 @@ mod macos_webkit {
                     return;
                 };
                 match kind {
+                    "ready" => {
+                        let url = val.get("url").and_then(|v| v.as_str());
+                        if let Ok(mut document) = shared.document.lock()
+                            && url.and_then(generation_of) == Some(document.generation)
+                        {
+                            document.is_ready = true;
+                        }
+                    }
                     "height" => {
                         if let Some(h) = val.get("value").and_then(|v| v.as_f64()) {
                             shared.push_event(WebViewBridgeEvent::ScrollHeight(h));
@@ -1169,6 +1179,7 @@ mod macos_webkit {
                 shared.push_event(WebViewBridgeEvent::WebContentProcessTerminated);
                 // A message that crashes WebKit every time would otherwise do so forever.
                 let reload_url = shared.document.lock().ok().and_then(|mut document| {
+                    document.is_ready = false;
                     let is_first_crash =
                         !std::mem::replace(&mut document.has_reloaded_after_crash, true);
                     document.url().filter(|_| is_first_crash)
@@ -1355,6 +1366,7 @@ mod macos_webkit {
             let document = ActiveDocumentState {
                 message_id: Some(doc.message_id),
                 generation,
+                is_ready: false,
                 has_reloaded_after_crash: false,
                 wrapped_html: build_sandboxed_html_document(&doc, generation),
                 cid_resources: doc.cid_resources,
@@ -1373,6 +1385,43 @@ mod macos_webkit {
                 unsafe {
                     let _ = self.web_view.loadRequest(&req);
                 }
+            }
+        }
+
+        /// Changes only the colors of the message on the page, which stays where the reader left it.
+        /// Returns false while the page is still loading.
+        fn show_theme(&mut self, doc: &SandboxedMessageDocument) -> bool {
+            let Ok(mut active) = self.shared.document.lock() else {
+                return false;
+            };
+            if !active.is_ready {
+                return false;
+            }
+            // A page that WebKit loads again after a crash comes back in the new colors.
+            active.wrapped_html = build_sandboxed_html_document(doc, active.generation);
+            drop(active);
+
+            let canvas = doc.canvas();
+            self.set_appearance(canvas.design());
+            let styles = serde_json::Value::from(theme_styles(canvas));
+            let script = format!("window.gpuiShowTheme({styles}, {});", canvas.is_adapted);
+            // SAFETY: The script runs in the bridge world on the main thread, and WebKit copies it.
+            unsafe {
+                self.web_view
+                    .evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+                        &NSString::from_str(&script),
+                        None,
+                        &self.bridge_world,
+                        None,
+                    );
+            }
+            true
+        }
+
+        /// Shows `doc`, which differs from the message on the page at most in its colors.
+        pub fn restyle_message(&mut self, doc: SandboxedMessageDocument) {
+            if !self.show_theme(&doc) {
+                self.load_message(doc);
             }
         }
 
@@ -1613,7 +1662,7 @@ mod macos_webkit {
 #[cfg(target_os = "macos")]
 pub use macos_webkit::SandboxedWebView;
 
-/// What the web view shows. Drawing the window again loads a message only when this changed.
+/// What the web view shows. Drawing the window again changes the page only when this changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedDocumentFingerprint {
     message_id: MessageId,
@@ -1645,6 +1694,14 @@ impl LoadedDocumentFingerprint {
             canvas: doc.canvas(),
             content: content.finish(),
         }
+    }
+
+    fn differs_only_in_colors(&self, other: &Self) -> bool {
+        let recolored = Self {
+            canvas: other.canvas,
+            ..self.clone()
+        };
+        recolored == *other
     }
 }
 
@@ -1727,14 +1784,24 @@ impl WebViewSlot {
         if self.loaded.as_ref() == Some(&fingerprint) {
             return;
         }
+        let is_same_message = self
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.differs_only_in_colors(&fingerprint));
         let page_color = doc.canvas().page.colors().card_bg;
         self.native_view.set_background(page_color, cx);
         #[cfg(target_os = "macos")]
         if let Some(sandbox) = &mut self.sandbox {
-            sandbox.load_message(doc);
+            if is_same_message {
+                sandbox.restyle_message(doc);
+            } else {
+                sandbox.load_message(doc);
+            }
         }
         self.loaded = Some(fingerprint);
-        self.load_count += 1;
+        if !is_same_message {
+            self.load_count += 1;
+        }
     }
 
     pub fn clear_to_blank(&mut self) {
@@ -1761,6 +1828,7 @@ impl WebViewSlot {
         self.loaded.as_ref().map(|fp| fp.remote_images_allowed)
     }
 
+    /// How often a page was loaded from scratch. New colors for the same message do not count.
     pub fn load_count(&self) -> usize {
         self.load_count
     }

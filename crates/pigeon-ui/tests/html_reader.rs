@@ -169,18 +169,29 @@ fn a_dark_theme_offers_the_original_colors_for_one_conversation(cx: &mut TestApp
         let slot = slot(cx).expect("a page");
         slot.read_with(cx, |slot, _| slot.load_count())
     };
+    let place = |cx: &mut VisualTestContext| {
+        let page = cx.debug_bounds("sandboxed-webview-slot").expect("a page");
+        let toggle = cx
+            .debug_bounds("reader-page-dark")
+            .or_else(|| cx.debug_bounds("reader-page-light"));
+        (page, toggle)
+    };
     let before = loads(cx);
+    let light_theme_page = place(cx).0;
     prefer(cx, |it| it.choose_appearance(ThemePreference::Dark));
     assert!(
         shows(cx, "reader-page-dark"),
         "mail follows the theme on its own"
     );
-    assert_eq!(loads(cx), before + 1);
+    let dark_page = place(cx);
+    assert_eq!(dark_page.0, light_theme_page);
     click(cx, "reader-page-dark");
     assert!(shows(cx, "reader-page-light"));
-    assert_eq!(loads(cx), before + 2);
+    assert_eq!(place(cx), dark_page, "the original colors move nothing");
     click(cx, "reader-page-light");
     assert!(shows(cx, "reader-page-dark"));
+    assert_eq!(place(cx), dark_page);
+    assert_eq!(loads(cx), before, "the same page only changes its colors");
 
     click(cx, "reader-page-dark");
     cx.simulate_keystrokes("j");
@@ -269,5 +280,5 @@ fn a_page_loads_again_only_when_something_in_it_changed(cx: &mut TestAppContext)
         theme: ThemeMode::TrueBlack,
         ..with_image("logo@b")
     };
-    assert_eq!(loads(black), 6, "the theme changed");
+    assert_eq!(loads(black), 5, "a new theme only restyles the page");
 }

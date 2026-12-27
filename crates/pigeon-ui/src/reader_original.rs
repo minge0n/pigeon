@@ -29,8 +29,6 @@ use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 /// The room that a message without a margin of its own gets on the page, so both line up.
 const PAGE_INSET: f32 = 20.0;
 const HEADER_MAX_SHARE: f32 = 0.6;
-const PAPER_MARGIN: f32 = 12.0;
-const PAPER_CORNER_COVER: f32 = 6.0;
 const LISTED_MESSAGES: usize = 3;
 const MESSAGE_ROW_HEIGHT: f32 = 36.0;
 const MESSAGE_LIST_MAX_HEIGHT: f32 = 216.0;
@@ -383,11 +381,8 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    /// The page has the color of the reader and fills it. In a dark theme the light one is a sheet
-    /// of paper on it. The web view has square corners, so a frame in the color of the reader
-    /// covers those of the sheet.
+    /// The page fills the reader in every color, so nothing moves when the color changes.
     fn render_page(&self, document: &OriginalDocument, cx: &Context<Self>) -> AnyElement {
-        let colors = cx.noon().colors;
         let theme = ThemeMode::current(cx);
         let message_id = document.source.message_id;
         let is_paper = theme.is_dark() && self.reader.shows_light_page;
@@ -401,31 +396,13 @@ impl PigeonWorkspace {
             is_dark_aware: document.is_dark_aware,
             chosen_page: is_paper.then_some(ThemeMode::Light),
         });
-        let sheet = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(page);
-        if !is_paper {
-            return sheet.into_any_element();
-        }
-        let sheet = sheet.child(
-            div()
-                .absolute()
-                .inset(px(-PAPER_CORNER_COVER))
-                .rounded(px(Radius::MD + PAPER_CORNER_COVER))
-                .border(px(PAPER_CORNER_COVER))
-                .border_color(colors.bg),
-        );
         div()
+            .debug_selector(|| "reader-page".to_string())
             .flex_1()
             .min_h_0()
-            .p(px(PAPER_MARGIN))
             .flex()
             .flex_col()
-            .child(sheet)
+            .child(page)
             .into_any_element()
     }
 

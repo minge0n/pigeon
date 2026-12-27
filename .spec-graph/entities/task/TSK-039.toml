@@ -5,7 +5,7 @@ title = "HTML-First Sandboxed WKWebView Reader Default, Minimal-Touch OriginalHt
 description = "Make the sandboxed WKWebView original-HTML view the default reader surface while keeping the native GPUI header, thread chrome, invitation banner, remote-image bar, and attachment strip around it; preserve safe inline SVG, responsive srcset, and dark color-scheme meta declarations in html5ever-hardened OriginalHtml without foreign-content mXSS escapes or SVG use bombs; and adapt light-only HTML messages non-destructively to Dark and True Black themes with per-conversation original-light override."
 status = "resolved"
 created_at = 2026-12-27T23:55:00+09:00
-updated_at = 2026-12-28T00:25:00+09:00
+updated_at = 2026-12-28T01:22:00+09:00
 
 [metadata]
 acceptance = [
@@ -29,13 +29,15 @@ must_not = [
 ]
 order = 6.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core", evidence = ".spec-graph/evidence/TSK-039.md", expected = "All pigeon-core unit and integration tests including mXSS, SVG use-bomb, and <image> tracker regressions pass"},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test webview_sandbox --test remote_images --test html_reader --test pinned_privacy", evidence = ".spec-graph/evidence/TSK-039.md", expected = "Main-thread WKWebView sandbox, remote image proxy, HTML reader chrome, and privacy default tests pass"},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core", evidence = ".spec-graph/evidence/TSK-039.md", expected = "All pigeon-core unit and integration tests including mXSS, SVG use-bomb, 512 KB stack nesting-depth, and <image> tracker regressions pass"},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --lib --test webview_sandbox --test remote_images --test html_reader --test pinned_privacy", evidence = ".spec-graph/evidence/TSK-039.md", expected = "pigeon-ui unit tests, main-thread WKWebView sandbox, remote image proxy, HTML reader chrome, and privacy default tests pass"},
   {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-039.md", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor checks, and passing public_repo_hygiene"},
 ]
 references = [
   "crates/pigeon-core/src/email_ast/dom.rs",
+  "crates/pigeon-core/src/email_ast/mod.rs",
   "crates/pigeon-core/src/email_ast/original.rs",
+  "crates/pigeon-core/src/email_ast/sanitize.rs",
   "crates/pigeon-ui/src/preferences.rs",
   "crates/pigeon-ui/src/reader.rs",
   "crates/pigeon-ui/src/reader_body.rs",

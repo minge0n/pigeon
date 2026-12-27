@@ -52,6 +52,7 @@ const PHRASES: [(&[&str], &str); 6] = [
             "broken pipe",
             "unexpected eof",
             "unexpected end of file",
+            "response read failed",
         ],
         "Connection lost",
     ),
@@ -67,6 +68,11 @@ const LOCAL_STORE: [&str; 7] = [
     "local store",
     "corrupt stored data",
     "writer thread",
+];
+const REQUEST_FAILED: [&str; 3] = [
+    "request failed",
+    "response read failed",
+    "error sending request",
 ];
 const SLOW_DOWN: [&str; 3] = ["rate limited", "ratelimit", "too many requests"];
 /// Words of a program, which no server writes in an answer for people.
@@ -211,6 +217,10 @@ impl SignInProvider {
         )
     }
 
+    fn server_problem(&self, service: ProbeService) -> String {
+        format!("{} had a problem. Try again later.", self.part(service))
+    }
+
     fn part(&self, service: ProbeService) -> &'static str {
         match service {
             ProbeService::CalDav => self.calendar,
@@ -241,6 +251,7 @@ pub(crate) fn google_connection_problem(err: &ConnectionProbeError) -> String {
         ProbeFailure::HttpStatus(403) => {
             format!("{part} denied access. Ask your administrator to allow it.")
         }
+        ProbeFailure::HttpStatus(500..=599) => GOOGLE.server_problem(err.service),
         ProbeFailure::HttpStatus(code) => {
             format!("{part} returned an unexpected response (HTTP {code}). Try again in a moment.")
         }
@@ -254,7 +265,16 @@ pub(crate) fn google_connection_problem(err: &ConnectionProbeError) -> String {
             format!("Pigeon couldn't start a secure connection to {part}.")
         }
         ProbeFailure::UnexpectedReply(reply) if !reply.is_empty() => {
-            format!("{part} returned an unexpected response: {reply}")
+            let lowercase = reply.to_lowercase();
+            if matches!(http_status(&lowercase), Some(500..=599)) {
+                GOOGLE.server_problem(err.service)
+            } else if REQUEST_FAILED.iter().any(|sign| lowercase.contains(sign)) {
+                GOOGLE.unreachable()
+            } else if let Some(answer) = server_answer(reply) {
+                format!("{part} returned an unexpected response: {answer}")
+            } else {
+                GOOGLE.server_problem(err.service)
+            }
         }
         _ => format!("{part} didn't answer. Check your internet connection, then try again."),
     }
@@ -360,6 +380,18 @@ mod tests {
             ),
             ("CalDAV HTTP error 503", "The server had a problem"),
             (
+                "Google API returned HTTP 503: The service is currently unavailable.",
+                "The server had a problem",
+            ),
+            (
+                "Google API request failed: error sending request for url (https://gmail.googleapis.com/gmail/v1/users/me/profile)",
+                "Server unreachable",
+            ),
+            (
+                "Google API response read failed: error decoding response body",
+                "Connection lost",
+            ),
+            (
                 "permanent protocol rejection: unexpected token `{` at line 3",
                 "Sync failed",
             ),
@@ -419,6 +451,62 @@ mod tests {
         assert!(network.contains("didn't answer"), "{network}");
         assert!(network.contains("internet connection"), "{network}");
     }
+
+    #[test]
+    fn a_google_check_shows_no_addresses_or_codes_when_google_fails() {
+        let gmail_problem = "Gmail had a problem. Try again later.";
+        let calendar_problem = "Google Calendar had a problem. Try again later.";
+        let unreachable =
+            "Pigeon couldn't reach Google. Check your internet connection, then try again.";
+        let reply = |text: &str| ProbeFailure::UnexpectedReply(text.to_string());
+        for (service, failure, expected) in [
+            (
+                ProbeService::Imap,
+                reply("Google API returned HTTP 503: The service is currently unavailable."),
+                gmail_problem,
+            ),
+            (
+                ProbeService::CalDav,
+                reply("Google API returned HTTP 503: upstream request failed"),
+                calendar_problem,
+            ),
+            (
+                ProbeService::CalDav,
+                ProbeFailure::HttpStatus(502),
+                calendar_problem,
+            ),
+            (
+                ProbeService::Imap,
+                reply("invalid Google API JSON response: expected value at line 1 column 1"),
+                gmail_problem,
+            ),
+            (
+                ProbeService::Imap,
+                reply(
+                    "Google API request failed: error sending request for url (https://gmail.googleapis.com/gmail/v1/users/me/profile)",
+                ),
+                unreachable,
+            ),
+            (
+                ProbeService::CalDav,
+                reply("Google API response read failed: error decoding response body"),
+                unreachable,
+            ),
+            (
+                ProbeService::Imap,
+                reply("Mail service not enabled"),
+                "Gmail returned an unexpected response: Mail service not enabled",
+            ),
+        ] {
+            let problem = google_connection_problem(&ConnectionProbeError {
+                service,
+                endpoint: "https://gmail.googleapis.com/gmail/v1/users/me/profile".to_string(),
+                failure: failure.clone(),
+            });
+            assert_eq!(problem, expected, "{failure:?}");
+        }
+    }
+
     #[test]
     fn a_microsoft_check_never_talks_about_passwords_and_servers() {
         let problem = |service, failure| {

@@ -477,6 +477,9 @@ mod macos_sandbox_tests {
             r##"<svg id="icon"><path id="stroke" d="M0 0h9v9z" fill="#111111"/></svg>
             <svg id="logo"><path id="red" d="M0 0h9v9z" fill="#ea4335"/>
                 <path id="black" d="M0 0h9v9z" fill="#111111"/></svg>
+            <svg><linearGradient id="glow"><stop stop-color="#ea4335"/></linearGradient>
+                <path d="M0 0h9v9z" fill="url(#glow)"/>
+                <path id="beside-glow" d="M0 0h9v9z" fill="#111111"/></svg>
             <div id="host"><template shadowrootmode="open">
                 <p style="background:#ffffff;color:#222222">Inside</p></template></div>"##,
         );
@@ -492,7 +495,7 @@ mod macos_sandbox_tests {
             r#"(function () {
               const fill = (id) => getComputedStyle(document.getElementById(id)).fill;
               const inside = getComputedStyle(document.getElementById("host").shadowRoot.querySelector("p"));
-              return [fill("stroke"), fill("red"), fill("black"), inside.backgroundColor, inside.color].join("\n");
+              return [fill("stroke"), fill("red"), fill("black"), fill("beside-glow"), inside.backgroundColor, inside.color].join("\n");
             })()"#,
         );
         assert_eq!(
@@ -500,6 +503,7 @@ mod macos_sandbox_tests {
             [
                 "rgb(237, 238, 243)",
                 "rgb(234, 67, 53)",
+                "rgb(17, 17, 17)",
                 "rgb(17, 17, 17)",
                 "rgb(23, 23, 28)",
                 "rgb(237, 238, 243)",

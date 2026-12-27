@@ -173,8 +173,8 @@
     if (isDrawing) {
       node.shapes = [element, ...element.querySelectorAll("*")].flatMap((shape) =>
         ["fill", "stroke"]
-          .map((property) => [shape, property, parsed(getComputedStyle(shape)[property])])
-          .filter(([, , color]) => color && color.alpha > 0),
+          .filter((property) => getComputedStyle(shape)[property] !== "none")
+          .map((property) => [shape, property, parsed(getComputedStyle(shape)[property])]),
       );
       return;
     }
@@ -258,7 +258,8 @@
         const isDivider = element.tagName === "HR" && !isTinted(drawn);
         paint(element, `border-${side}-color`, isDivider ? hairlineOn(now) : line(drawn, now));
       }
-      if (shapes?.every(([, , paintColor]) => lightness(paintColor.rgb) <= 0.14)) {
+      // A gradient or a pattern is not a color, and makes the drawing a picture.
+      if (shapes?.every(([, , fill]) => fill && lightness(fill.rgb) <= 0.14)) {
         for (const [shape, property] of shapes) paint(shape, property, text);
       }
     }

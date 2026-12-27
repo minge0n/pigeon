@@ -179,6 +179,10 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
+/// Why the local cache stays: nothing but this Mac knows about these changes yet.
+pub(crate) const CACHE_HAS_PENDING_CHANGES: &str =
+    "Finish sending or syncing pending changes before clearing the local cache.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MailboxScope {
     #[default]
@@ -4715,13 +4719,15 @@ impl MailUiBackend for InMemoryDemoBackend {
             let mut guard = state
                 .write()
                 .map_err(|_| BackendError::Failed("state lock poisoned".to_string()))?;
+            if !guard.pending_sends.is_empty() {
+                return Err(BackendError::Failed(CACHE_HAS_PENDING_CHANGES.to_string()));
+            }
             let account_ids: Vec<AccountId> = guard.accounts.iter().map(|a| a.id).collect();
             guard.collections.clear();
             guard.threads.clear();
             guard.calendars.clear();
             guard.calendar_events.clear();
             guard.calendar_outbox.clear();
-            guard.pending_sends.clear();
             guard.attachment_payloads.clear();
             guard.last_synced_at.clear();
             for account_id in account_ids {

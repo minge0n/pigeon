@@ -69,15 +69,15 @@ use zeroize::Zeroizing;
 
 use crate::bridge::{
     AbortOnDrop, AccountServers, AccountSyncDetails, AccountTransportDiagnostic,
-    AccountVerificationError, BackendError, CalendarConflictVm, CalendarEventCardVm,
-    CalendarEventUpsertRequest, CalendarRsvpAction, ComposerDraftPayload, ConnectionProbe,
-    ConnectionVerifier, CorrelatedInviteVm, DeveloperDiagnostics, DraftSavedReceipt,
-    GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest, GoogleCalendarOAuthSession,
-    ImapCalDavAccountRequest, ImapCalDavRegistrationHook, InviteRsvpAction, MailUiBackend,
-    MailboxScope, MessageDetail, MicrosoftOAuthOutcome, MicrosoftOAuthRequest,
-    MicrosoftOAuthSession, SearchChip, SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail,
-    ThreadListQuery, UndoAction, UndoReceipt, default_is_alpha_build, reject_duplicate_account,
-    rejected, running_app_version,
+    AccountVerificationError, BackendError, CACHE_HAS_PENDING_CHANGES, CalendarConflictVm,
+    CalendarEventCardVm, CalendarEventUpsertRequest, CalendarRsvpAction, ComposerDraftPayload,
+    ConnectionProbe, ConnectionVerifier, CorrelatedInviteVm, DeveloperDiagnostics,
+    DraftSavedReceipt, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
+    GoogleCalendarOAuthSession, ImapCalDavAccountRequest, ImapCalDavRegistrationHook,
+    InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail, MicrosoftOAuthOutcome,
+    MicrosoftOAuthRequest, MicrosoftOAuthSession, SearchChip, SendQueuedReceipt,
+    StagedAttachmentPreview, ThreadDetail, ThreadListQuery, UndoAction, UndoReceipt,
+    default_is_alpha_build, reject_duplicate_account, rejected, running_app_version,
 };
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
@@ -4456,32 +4456,35 @@ impl MailUiBackend for SqliteMailUiBackend {
     fn clear_local_sync_cache(&self) -> BoxFuture<'static, Result<(), BackendError>> {
         let backend = self.clone();
         Box::pin(async move {
+            // Stopping the sync first would interrupt the very upload that the user must wait for.
+            let details = backend.account_sync_details();
+            if details.values().any(|account| account.pending_changes > 0) {
+                return Err(BackendError::Failed(CACHE_HAS_PENDING_CHANGES.to_string()));
+            }
             backend.stop_all_coordinators().await;
 
-            let account_ids = backend
-                .store
-                .clear_local_sync_cache()
-                .map_err(map_store_err)?;
-
-            if let Ok(mut guard) = backend.last_synced_at.write() {
-                guard.clear();
-            }
-            if let Ok(mut guard) = backend.remote_searches.lock() {
-                guard.found.clear();
-                guard.running = None;
-            }
-            if let Ok(mut guard) = backend.downloads.lock() {
-                guard.clear();
-            }
-            if let Ok(mut guard) = backend.alarm_files.lock() {
-                guard.clear();
-            }
-            if let Ok(mut guard) = backend.occurrences_extended_on.lock() {
-                *guard = None;
-            }
-            if let Ok(mut guard) = backend.sync_states.write() {
-                for id in &account_ids {
-                    guard.insert(*id, SyncState::Idle);
+            let cleared = backend.store.clear_local_sync_cache();
+            if let Ok(account_ids) = &cleared {
+                if let Ok(mut guard) = backend.last_synced_at.write() {
+                    guard.clear();
+                }
+                if let Ok(mut guard) = backend.remote_searches.lock() {
+                    guard.found.clear();
+                    guard.running = None;
+                }
+                if let Ok(mut guard) = backend.downloads.lock() {
+                    guard.clear();
+                }
+                if let Ok(mut guard) = backend.alarm_files.lock() {
+                    guard.clear();
+                }
+                if let Ok(mut guard) = backend.occurrences_extended_on.lock() {
+                    *guard = None;
+                }
+                if let Ok(mut guard) = backend.sync_states.write() {
+                    for id in account_ids {
+                        guard.insert(*id, SyncState::Idle);
+                    }
                 }
             }
 
@@ -4502,7 +4505,14 @@ impl MailUiBackend for SqliteMailUiBackend {
                     }
                 }
             }
-            Ok(())
+            match cleared {
+                Ok(_) => Ok(()),
+                // A change was made after the check above.
+                Err(StoreError::InvalidState(_)) => {
+                    Err(BackendError::Failed(CACHE_HAS_PENDING_CHANGES.to_string()))
+                }
+                Err(err) => Err(map_store_err(err)),
+            }
         })
     }
 

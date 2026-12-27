@@ -348,6 +348,38 @@ async fn clear_local_sync_cache_preserves_account_and_credentials_while_wiping_c
     assert_eq!(store.blobs().total_bytes(), 0);
 }
 
+/// Only this Mac knows about a change that has not reached the server.
+#[tokio::test]
+async fn the_cache_stays_while_a_change_waits_for_the_server() {
+    let (_dir, _vault, store, backend) = open_backend();
+    let account = seed_account(
+        &store,
+        ProviderKind::GoogleApi,
+        "busy@example.test",
+        SyncCursor::None,
+    );
+    let inbox = seed_inbox(&store, account.id);
+    let (thread, _) = seed_message(
+        &store,
+        account.id,
+        inbox.id,
+        "m-waiting-1",
+        "Waiting",
+        BodyCacheState::HeadersOnly,
+        None,
+    );
+    backend.set_thread_starred(thread, true).expect("star");
+
+    let refused = backend.clear_local_sync_cache().await;
+    let refused = refused.expect_err("a change waits");
+    assert!(
+        refused.message().contains("pending changes"),
+        "{}",
+        refused.message()
+    );
+    assert_eq!(backend.list_threads(&ThreadListQuery::default()).len(), 1);
+}
+
 #[tokio::test]
 async fn rebuild_email_ast_cache_and_developer_diagnostics_report_truthful_counts() {
     let (_dir, _vault, store, backend) = open_backend();

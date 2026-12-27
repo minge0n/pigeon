@@ -253,12 +253,15 @@ impl SettingsWindow {
                     ))
                     .into_any_element(),
                 SettingRow::new("Open messages as")
-                    .description("Original HTML shows the design of the sender when there is one.")
+                    .description(
+                        "Original HTML keeps the design of the sender. Simplified text shows only \
+                         the words and pictures.",
+                    )
                     .control(choice_control(
                         "message-view",
                         [
-                            (MessageView::Clean, "Clean view"),
                             (MessageView::OriginalHtml, "Original HTML"),
+                            (MessageView::Clean, "Simplified text"),
                         ],
                         preferences.message_view,
                         |preferences, view| preferences.message_view = view,

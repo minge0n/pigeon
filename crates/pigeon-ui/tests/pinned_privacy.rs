@@ -6,11 +6,10 @@ use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use pigeon_core::model::MessageId;
-use pigeon_ui::{
-    InMemoryDemoBackend, MailUiBackend, MessageView, PigeonWorkspace, SettingsTab, WorkspaceMode,
-};
+use pigeon_ui::{InMemoryDemoBackend, MailUiBackend, PigeonWorkspace, SettingsTab, WorkspaceMode};
 use support::{
-    Letter, Mailbox, click, only_window, open_demo, open_settings, open_workspace, prefer, shows,
+    Letter, Mailbox, click, only_window, open_demo, open_settings, open_workspace, prefer,
+    prefer_simplified_text, shows,
 };
 
 /// Opens the first conversation whose newest message has remote images.
@@ -109,17 +108,21 @@ fn trusted_senders_are_added_and_removed_in_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn mail_opens_as_original_html_when_that_is_the_default(cx: &mut TestAppContext) {
+fn mail_opens_the_way_that_settings_say(cx: &mut TestAppContext) {
     let backend = InMemoryDemoBackend::seeded();
-    let (workspace, cx) = open_demo(backend, WorkspaceMode::Mail, cx);
+    let (workspace, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
     let is_original =
         |cx: &mut VisualTestContext| workspace.read_with(cx, |it, _| it.reader().html_view);
-    assert!(!is_original(cx));
-    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
-    assert!(is_original(cx), "the open conversation follows at once");
+    assert!(is_original(cx), "nobody has to ask for the original design");
+
+    let (_, mut settings) = open_settings(Arc::new(backend), SettingsTab::Privacy, cx);
+    click(&mut settings, "message-view-Simplified text");
+    assert!(!is_original(cx), "the open conversation follows at once");
     cx.simulate_keystrokes("cmd-shift-o");
-    assert!(!is_original(cx), "one conversation can still differ");
+    assert!(is_original(cx), "one conversation can still differ");
     cx.simulate_keystrokes("j");
+    assert!(!is_original(cx));
+    click(&mut settings, "message-view-Original HTML");
     assert!(is_original(cx));
 
     cx.simulate_keystrokes("cmd-o");
@@ -141,6 +144,7 @@ fn a_clicked_link_loses_its_tracking_unless_the_user_keeps_it(cx: &mut TestAppCo
         ..Letter::default()
     });
     let backend = mailbox.backend(cx);
+    prefer_simplified_text(cx);
     let (_, cx) = open_workspace(backend, cx);
     click(cx, "body-button-0");
     assert_eq!(

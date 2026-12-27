@@ -7,7 +7,7 @@ use gpui::{
     size,
 };
 use pigeon_ui::PigeonWorkspace;
-use support::{Letter, Mailbox, open_workspace};
+use support::{Letter, Mailbox, open_workspace, prefer_simplified_text};
 
 struct Reader<'a> {
     _mailbox: Mailbox,
@@ -22,6 +22,7 @@ fn open_message<'a>(html: &str, cx: &'a mut TestAppContext) -> Reader<'a> {
         ..Letter::default()
     });
     let backend = mailbox.backend(cx);
+    prefer_simplified_text(cx);
     let (workspace, cx) = open_workspace(backend, cx);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     cx.run_until_parked();

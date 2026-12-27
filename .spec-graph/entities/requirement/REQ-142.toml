@@ -2,10 +2,10 @@ schema = 1
 id = "REQ-142"
 type = "requirement"
 title = "Pinned Privacy and Security Defaults"
-description = "Remote images can always load, senders that may load images are listed and edited in Settings, links lose tracking parameters when they open, and mail can open as Original HTML by default."
+description = "Remote images can always load, senders that may load images are listed and edited in Settings, links lose tracking parameters when they open, and mail opens in its original HTML unless the user chooses simplified text (owner direction of 2026-12-27)."
 status = "active"
 created_at = 2026-12-25T23:10:00+09:00
-updated_at = 2026-12-25T23:33:00+09:00
+updated_at = 2026-12-28T00:30:00+09:00
 
 [metadata]
 source = "PHS-011 (TSK-036)"

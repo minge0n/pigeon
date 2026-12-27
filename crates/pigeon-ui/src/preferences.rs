@@ -43,8 +43,9 @@ const LEGACY_NOTIFICATIONS_KEY: &str = "enable_notifications";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageView {
-    #[default]
+    /// The text and pictures in the styles of Pigeon.
     Clean,
+    #[default]
     OriginalHtml,
 }
 
@@ -152,6 +153,9 @@ pub struct Preferences {
     pub week_start: WeekStart,
     pub always_load_remote_images: bool,
     pub strip_link_tracking: bool,
+    /// Earlier versions saved `message_view` with every other change, so a file that has it does
+    /// not tell whether anyone chose it. Under its own name only a real choice counts.
+    #[serde(rename = "open_messages_as")]
     pub message_view: MessageView,
     pub recent_full_body_count: u32,
     pub mark_as_read: MarkAsRead,

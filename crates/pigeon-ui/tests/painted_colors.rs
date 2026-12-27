@@ -11,7 +11,7 @@ use noon::{NoonColors, ProjectHue, ThemePreference};
 use pigeon_core::model::{RecurrenceScope, RsvpStatus};
 use pigeon_ui::{
     CalendarEventUpsertRequest, CalendarRsvpAction, InMemoryDemoBackend, LaunchOptions,
-    MailUiBackend, PigeonWorkspace, Preferences, WorkspaceMode,
+    MailUiBackend, MessageView, PigeonWorkspace, Preferences, WorkspaceMode,
 };
 
 type Color = [u8; 3];
@@ -79,7 +79,11 @@ fn draw(
     );
     cx.update(|cx| {
         pigeon_ui::register_ui(cx).expect("register Pigeon UI");
-        Preferences::update(cx, |preferences| preferences.choose_appearance(theme));
+        Preferences::update(cx, |preferences| {
+            preferences.choose_appearance(theme);
+            // The web view of original HTML is a hole in an offscreen picture.
+            preferences.message_view = MessageView::Clean;
+        });
     });
     let backend = InMemoryDemoBackend::seeded();
     prepare(&backend);

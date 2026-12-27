@@ -6,7 +6,7 @@ use gpui::{
 };
 use noon::TypeScale;
 use pigeon_ui::PigeonWorkspace;
-use support::{Letter, Mailbox, open_workspace};
+use support::{Letter, Mailbox, open_workspace, prefer_simplified_text};
 
 /// The test text system draws every letter this wide in message text, and an emoji twice as wide.
 const LETTER: f32 = TypeScale::MD * 0.6;
@@ -29,6 +29,7 @@ fn open_message<'a>(html: &str, cx: &'a mut TestAppContext) -> Reader<'a> {
         ..Letter::default()
     });
     let backend = mailbox.backend(cx);
+    prefer_simplified_text(cx);
     let (workspace, cx) = open_workspace(backend, cx);
     Reader {
         _mailbox: mailbox,

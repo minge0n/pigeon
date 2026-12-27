@@ -13,8 +13,8 @@ use gpui::{
 use pigeon_ui::composer::Composer;
 use pigeon_ui::{
     ComposerWindow, EventEditorWindow, EventViewerWindow, InMemoryDemoBackend, LaunchOptions,
-    MailUiBackend, PigeonWorkspace, Preferences, SettingsTab, SettingsWindow, ThreadViewerWindow,
-    WorkspaceMode, show_settings,
+    MailUiBackend, MessageView, PigeonWorkspace, Preferences, SettingsTab, SettingsWindow,
+    ThreadViewerWindow, WorkspaceMode, show_settings,
 };
 
 /// The main window on the demo mailbox, big enough to show every control.
@@ -68,6 +68,11 @@ pub fn click(cx: &mut VisualTestContext, selector: &str) {
 pub fn prefer(cx: &mut TestAppContext, change: impl Fn(&mut Preferences)) {
     cx.update(|cx| Preferences::update(cx, change));
     cx.run_until_parked();
+}
+
+/// Mail in the text styles of Pigeon, which draws it with elements that a test can find.
+pub fn prefer_simplified_text(cx: &mut TestAppContext) {
+    prefer(cx, |it| it.message_view = MessageView::Clean);
 }
 
 pub fn preferences(cx: &mut TestAppContext) -> Preferences {

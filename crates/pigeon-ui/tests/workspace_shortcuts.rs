@@ -347,12 +347,12 @@ async fn folder_keys_stay_text_while_someone_types(cx: &mut TestAppContext) {
 async fn original_html_answers_to_its_command_key_only(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx, demo_backend);
     cx.simulate_keystrokes("v");
-    assert!(cx.debug_bounds("sandboxed-webview-slot").is_none());
+    assert!(cx.debug_bounds("sandboxed-webview-slot").is_some());
     assert!(workspace.read_with(cx, |ws, _| ws.folder_picker().is_some()));
     cx.simulate_keystrokes("escape cmd-shift-o");
-    assert!(cx.debug_bounds("sandboxed-webview-slot").is_some());
-    cx.simulate_keystrokes("cmd-shift-o");
     assert!(cx.debug_bounds("sandboxed-webview-slot").is_none());
+    cx.simulate_keystrokes("cmd-shift-o");
+    assert!(cx.debug_bounds("sandboxed-webview-slot").is_some());
 }
 
 #[gpui::test]

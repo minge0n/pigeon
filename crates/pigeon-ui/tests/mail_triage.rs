@@ -309,7 +309,6 @@ async fn remote_images_stay_blocked_until_the_user_allows_them(cx: &mut TestAppC
     };
 
     assert!(app.cx.debug_bounds("remote-images-banner").is_some());
-    app.cx.simulate_keystrokes("cmd-shift-o");
     assert_eq!(web_view_allows(&mut app), Some(false));
     app.workspace
         .update(app.cx, |ws, cx| ws.allow_images_once(message_id, cx));

@@ -18,8 +18,8 @@ use pigeon_core::model::{
 use pigeon_ui::preferences::PREFERENCES_FILE_NAME;
 use pigeon_ui::{
     CalendarEventUpsertRequest, InMemoryDemoBackend, LaunchOptions, MailUiBackend, MailboxScope,
-    PigeonWorkspace, Preferences, ReminderChoice, SettingsTab, SettingsWindow, ThreadListDensity,
-    ThreadListQuery, open_main_window, show_settings,
+    MessageView, PigeonWorkspace, Preferences, ReminderChoice, SettingsTab, SettingsWindow,
+    ThreadListDensity, ThreadListQuery, open_main_window, show_settings,
 };
 use pigeon_updater::UpdateChannel;
 use support::{DesktopRecorder, Letter, Mailbox, ics_time};
@@ -603,6 +603,33 @@ fn the_old_notification_switch_carries_over_to_both_new_ones(cx: &mut TestAppCon
         assert_eq!(preferences.default_reminder_mins, Some(10), "{json}");
         assert_eq!(preferences.update_channel, None, "{json}");
     }
+}
+
+#[gpui::test]
+fn mail_opens_in_its_original_design_until_the_user_chooses_otherwise(cx: &mut TestAppContext) {
+    let dir = TempDir::new().expect("tempdir");
+    let file = dir.path().join(PREFERENCES_FILE_NAME);
+    register(cx, dir.path());
+    assert_eq!(MessageView::default(), MessageView::OriginalHtml);
+    for (json, expected) in [
+        ("{}", MessageView::OriginalHtml),
+        (r#"{"message_view": "clean"}"#, MessageView::OriginalHtml),
+        (
+            r#"{"message_view": "original_html"}"#,
+            MessageView::OriginalHtml,
+        ),
+        (r#"{"open_messages_as": "clean"}"#, MessageView::Clean),
+        (
+            r#"{"open_messages_as": "original_html"}"#,
+            MessageView::OriginalHtml,
+        ),
+    ] {
+        std::fs::write(&file, json).expect("write preferences");
+        assert_eq!(reload(cx, dir.path()).message_view, expected, "{json}");
+    }
+
+    cx.update(|cx| Preferences::update(cx, |it| it.message_view = MessageView::Clean));
+    assert_eq!(reload(cx, dir.path()).message_view, MessageView::Clean);
 }
 
 /// One new mail, one event that starts within the default lead, and one that only its own alarm

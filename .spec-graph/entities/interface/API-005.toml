@@ -2,14 +2,14 @@ schema = 1
 id = "API-005"
 type = "interface"
 title = "Native GPUI Email AST Reader & Quote Collapse View"
-description = "Modules pigeon-ui::{reader, reader_body, reader_files, reader_images, reader_menus, attachment_files}: renders EmailAst natively at 120 Hz with unified dark/light mode, clickable collapsed quote chips, sticky thread header ([Mark Done (e)] / [Reopen]), the attachment strip with save/export, remote-image consent, context menus, a complex-HTML banner for the Original HTML toggle (v), and per-sender preference."
+description = "Modules pigeon-ui::{reader, reader_body, reader_files, reader_images, reader_menus, attachment_files}: renders EmailAst natively at 120 Hz with unified dark/light mode, clickable collapsed quote chips, sticky thread header ([Mark Done (e)] / [Reopen]), the attachment strip with save/export, remote-image consent, context menus, the subject, message list, invitation, images bar and attachments around the page of the original HTML, the switch between original HTML and simplified text (⇧⌘O), and per-sender preference."
 status = "active"
 created_at = 2026-12-21T03:13:45+09:00
-updated_at = 2026-12-24T17:15:40+09:00
+updated_at = 2026-12-28T00:30:00+09:00
 
 [metadata]
 crate = "pigeon-ui"
-paths = ["crates/pigeon-ui/src/reader.rs", "crates/pigeon-ui/src/reader_body.rs", "crates/pigeon-ui/src/reader_files.rs", "crates/pigeon-ui/src/reader_images.rs", "crates/pigeon-ui/src/reader_menus.rs", "crates/pigeon-ui/src/attachment_files.rs"]
+paths = ["crates/pigeon-ui/src/reader.rs", "crates/pigeon-ui/src/reader_body.rs", "crates/pigeon-ui/src/reader_files.rs", "crates/pigeon-ui/src/reader_images.rs", "crates/pigeon-ui/src/reader_menus.rs", "crates/pigeon-ui/src/reader_original.rs", "crates/pigeon-ui/src/attachment_files.rs"]
 
 [[relations]]
 to = "DEC-003"

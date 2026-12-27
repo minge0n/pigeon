@@ -14,7 +14,7 @@ use pigeon_ui::webview::{
     InlineCidResource, SandboxedMessageDocument, WebViewSlot, WindowWebViewRegistry,
 };
 use pigeon_ui::{
-    InMemoryDemoBackend, MailUiBackend, MessageView, PigeonWorkspace, ThemeMode, ThreadListQuery,
+    InMemoryDemoBackend, MailUiBackend, PigeonWorkspace, ThemeMode, ThreadListQuery,
     ThreadViewerWindow, WorkspaceMode,
 };
 use support::{Letter, Mailbox, click, only_window, open_demo, open_workspace, prefer, shows};
@@ -35,15 +35,6 @@ fn messages(workspace: &Entity<PigeonWorkspace>, cx: &mut VisualTestContext) -> 
         let detail = it.selected_detail().expect("an open conversation");
         detail.messages.iter().map(|it| it.message.id).collect()
     })
-}
-
-fn open_original(
-    backend: InMemoryDemoBackend,
-    cx: &mut TestAppContext,
-) -> (Entity<PigeonWorkspace>, &mut VisualTestContext) {
-    let (workspace, cx) = open_demo(backend, WorkspaceMode::Mail, cx);
-    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
-    (workspace, cx)
 }
 
 fn letter(html: &str, minutes_ago: i64) -> Letter<'_> {
@@ -69,7 +60,6 @@ fn any_message_of_a_conversation_opens_in_its_own_design(cx: &mut TestAppContext
     mailbox.deliver_conversation(letters);
     let backend = mailbox.backend(cx);
     let (workspace, cx) = open_workspace(backend, cx);
-    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
     cx.simulate_resize(size(px(1200.0), px(900.0)));
     let all = messages(&workspace, cx);
     assert_eq!(all.len(), 7);
@@ -107,7 +97,6 @@ fn a_conversation_without_html_opens_in_the_reader(cx: &mut TestAppContext) {
     });
     let backend = mailbox.backend(cx);
     let (_, cx) = open_workspace(backend, cx);
-    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
     assert!(shows(cx, "body-text-0"));
     assert!(!shows(cx, "reader-page-header"));
     assert!(!shows(cx, "reader-view"), "there is nothing to switch to");
@@ -117,7 +106,7 @@ fn a_conversation_without_html_opens_in_the_reader(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_page_keeps_the_invitation_the_images_and_the_files(cx: &mut TestAppContext) {
     let backend = InMemoryDemoBackend::seeded();
-    let (workspace, cx) = open_original(backend.clone(), cx);
+    let (workspace, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
     let threads = backend.list_threads(&ThreadListQuery::default());
 
     let with_file = threads.iter().find(|it| it.has_attachments);
@@ -171,7 +160,7 @@ fn the_page_keeps_the_invitation_the_images_and_the_files(cx: &mut TestAppContex
 
 #[gpui::test]
 fn a_dark_theme_offers_the_original_colors_for_one_conversation(cx: &mut TestAppContext) {
-    let (_, cx) = open_original(InMemoryDemoBackend::seeded(), cx);
+    let (_, cx) = open_demo(InMemoryDemoBackend::seeded(), WorkspaceMode::Mail, cx);
     prefer(cx, |it| it.choose_appearance(ThemePreference::Light));
     assert!(on_the_page(cx).is_some());
     assert!(!shows(cx, "reader-page-dark") && !shows(cx, "reader-page-light"));
@@ -210,7 +199,6 @@ fn the_message_on_the_page_stays_open_in_the_simplified_view(cx: &mut TestAppCon
     ]);
     let backend = mailbox.backend(cx);
     let (workspace, cx) = open_workspace(backend, cx);
-    prefer(cx, |it| it.message_view = MessageView::OriginalHtml);
     let all = messages(&workspace, cx);
     click(cx, "message-row-0");
     assert_eq!(on_the_page(cx), Some(all[0]));

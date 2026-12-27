@@ -157,10 +157,9 @@ fn closing_a_viewer_lets_go_of_its_web_page(cx: &mut TestAppContext) {
     let (_, cx) = open_demo(InMemoryDemoBackend::seeded(), WorkspaceMode::Mail, cx);
     cx.simulate_keystrokes("cmd-o");
     let (_, mut window) = only_window::<ThreadViewerWindow>(cx);
-    window.simulate_keystrokes("cmd-shift-o");
     let page = window.update(|window, cx| {
         let slot = WindowWebViewRegistry::slot_for_window(window.window_handle(), cx);
-        slot.expect("Original HTML is open").downgrade()
+        slot.expect("the mail is on a page").downgrade()
     });
     window.simulate_keystrokes("cmd-w");
     cx.run_until_parked();

@@ -5,12 +5,12 @@ title = "Headless #[gpui::test] Workspace Shortcuts, Window Seams, Backend Bridg
 description = "Automated cargo test -p pigeon-ui (#[gpui::test] TestAppContext) verifying Tokio abort-on-Drop cancellation and backend bridges, scoped KeyContext isolation (single-key mail shortcuts blocked inside palette and text inputs), workspace/sidebar/toolbar seams, Frame-0 optimistic uniform_list rendering, preference persistence, and .env launch configuration parsing."
 status = "active"
 created_at = 2026-12-21T03:13:47+09:00
-updated_at = 2026-12-24T17:15:40+09:00
+updated_at = 2026-12-28T07:32:00+09:00
 
 [metadata]
 command = "cargo test -p pigeon-ui"
 crate = "pigeon-ui"
-paths = ["crates/pigeon-ui/tests/workspace_shortcuts.rs", "crates/pigeon-ui/tests/workspace_seams.rs", "crates/pigeon-ui/tests/backend_bridges.rs", "crates/pigeon-ui/tests/preferences.rs", "crates/pigeon-ui/tests/env_file.rs"]
+paths = ["crates/pigeon-ui/tests/workspace_shortcuts.rs", "crates/pigeon-ui/tests/workspace_seams.rs", "crates/pigeon-ui/tests/backend_bridges.rs", "crates/pigeon-ui/tests/preferences.rs", "crates/pigeon-ui/tests/env_file.rs", "crates/pigeon-ui/tests/settings_sidebar.rs", "crates/pigeon-ui/tests/open_conversation.rs"]
 
 [[relations]]
 to = "ACT-002"

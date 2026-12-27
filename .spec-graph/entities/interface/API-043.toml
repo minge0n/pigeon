@@ -2,13 +2,13 @@ schema = 1
 id = "API-043"
 type = "interface"
 title = "Original HTML Page and Dark Mode Adapter (pigeon-ui::webview)"
-description = "pigeon-ui::webview wraps a message in fallback styles without specificity and decides per message which page it is drawn on. webview_dark.js runs in the isolated content world and gives a light design the dark palette of ThemeMode::dark_palette, inside the existing sandbox (same CSP, no script of the message runs)."
+description = "pigeon-ui::webview and conversation_page wrap single messages and full multi-message Shadow DOM conversations in fallback styles without specificity and decide per message which page it is drawn on. webview_dark.js and dark_rules.rs adapt light designs in place to ThemeMode::dark_palette inside the existing sandbox (same CSP, no script of the message runs). webview_conversation.js manages Expand All / Collapse All per-message Shadow DOM hosts, and webview_selection.js restores OriginalHtml body text selection and copy (Cmd+C, Cmd+A, Menu Bar, context menu)."
 status = "active"
 created_at = 2026-12-24T17:15:47+09:00
-updated_at = 2026-12-27T23:59:00+09:00
+updated_at = 2026-12-28T07:32:00+09:00
 
 [metadata]
-paths = ["crates/pigeon-ui/src/webview.rs", "crates/pigeon-ui/src/webview_dark.js", "crates/pigeon-ui/src/theme.rs", "crates/pigeon-core/src/email_ast/original.rs", "crates/pigeon-ui/src/reader_original.rs", "crates/pigeon-core/src/email_ast/mod.rs", "crates/pigeon-core/src/email_ast/sanitize.rs"]
+paths = ["crates/pigeon-ui/src/webview.rs", "crates/pigeon-ui/src/conversation_page.rs", "crates/pigeon-ui/src/dark_rules.rs", "crates/pigeon-ui/src/webview_dark.js", "crates/pigeon-ui/src/webview_conversation.js", "crates/pigeon-ui/src/webview_selection.js", "crates/pigeon-ui/src/theme.rs", "crates/pigeon-core/src/email_ast/original.rs", "crates/pigeon-ui/src/reader_original.rs", "crates/pigeon-core/src/email_ast/mod.rs", "crates/pigeon-core/src/email_ast/sanitize.rs"]
 
 [[relations]]
 to = "DEC-003"

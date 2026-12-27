@@ -1,0 +1,131 @@
+schema = 1
+id = "TSK-042"
+type = "task"
+title = "Left-Sidebar Settings, WebView Body Copy/Selection, Full-Conversation Reader & App-Wide UI De-Slop"
+description = "Deliver the 0.0.2 UI overhaul across crates/noon and crates/pigeon-ui: move Settings tabs from the toolbar into a 9-section left sidebar (General, Mail, Calendar, Notifications, Privacy & Security, Accounts, Signatures, Shortcuts, and alpha Developer); restore WKWebView OriginalHtml body text selection and copy (Cmd+C, Cmd+A, Menu Bar, context menu, and dark-mode inline-override stripping); replace verbose reader view labels with quiet icon toggles and switch mail between dark and light colors in place without layout shift; render full scrollable conversations with per-message Shadow DOM Expand All / Collapse All while keeping and highlighting the open conversation and showing message count badges (message_count > 1); simplify Settings -> Accounts to plain service Switch toggles plus a single overflow menu; humanize user-facing error messages; and remove verbose/jargon copy across the app."
+status = "resolved"
+created_at = 2026-12-28T07:32:00+09:00
+updated_at = 2026-12-28T07:32:00+09:00
+
+[metadata]
+acceptance = [
+  "Settings uses a two-pane left-sidebar layout across 9 sections (General, Mail, Calendar, Notifications, Privacy & Security, Accounts, Signatures, Shortcuts, and alpha Developer) with keyboard and click navigation verified by settings_sidebar.rs.",
+  "WKWebView OriginalHtml body text selection and copy work via Cmd+C, Cmd+A, Menu Bar Edit -> Copy/Select All, and context menu, with dark-mode inline-override stripping verified by webview_sandbox.rs.",
+  "Reader header uses quiet icon-only toggles and switches mail between dark and light colors in place without layout shift.",
+  "Multi-message conversations scroll across all messages with per-message Shadow DOM Expand All / Collapse All, keep and highlight the open conversation in the list, and display message count badges when message_count > 1 (verified by open_conversation.rs).",
+  "Settings -> Accounts renders plain service Switch toggles and a single [...] overflow menu per account, asks before clearing trusted senders, and user-facing errors and copy avoid raw error chains, arrow glyphs, and internal jargon.",
+  "Full ./scripts/check.sh, pigeon-updater hygiene/signer tests, shellcheck, actionlint, and Conventional Commits checks pass with 0 spec-graph issues and 11/11 doctor checks.",
+]
+instructions = [
+  "Linearly cherry-pick all 22 atomic UI commits from feat/ui-sidebar-settings-and-deslop onto main without squashing.",
+  "Map all new crates/pigeon-ui source, JS, and test files in .spec-graph/entities/{interface,test}/ so 100% of crates/**/*.rs files are tracked.",
+  "Align README.md with the 9-section Settings sidebar and in-place quiet icon reader toggle.",
+  "Run full ./scripts/check.sh, pigeon-updater public_repo_hygiene and release_signer tests, shellcheck, actionlint, and commit message lint, recording redacted evidence in .spec-graph/evidence/TSK-042.md.",
+]
+must_not = [
+  "Never squash-flatten the 22 atomic UI commits.",
+  "Never steal macOS focus during headless or WebView test runs (always set PIGEON_QA_BACKGROUND=1).",
+  "Never embed local home directory paths or personal emails in code, tests, or evidence.",
+]
+order = 9.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-042.md", expected = "Full workspace gate passes with 0 spec-graph issues, 11/11 doctor checks, and 0 test failures"},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer && uvx --from shellcheck-py shellcheck scripts/*.sh && uvx --from actionlint-py actionlint .github/workflows/*.yml && ./scripts/check-commit-msg.sh --since-baseline", evidence = ".spec-graph/evidence/TSK-042.md", expected = "Repo hygiene, signer, shellcheck, actionlint, and Conventional Commits checks all pass"},
+]
+references = [
+  "crates/pigeon-ui/src/settings_sidebar.rs",
+  "crates/pigeon-ui/src/account_card.rs",
+  "crates/pigeon-ui/src/conversation_page.rs",
+  "crates/pigeon-ui/src/webview.rs",
+  "crates/pigeon-ui/src/webview_conversation.js",
+  "crates/pigeon-ui/src/webview_selection.js",
+  "crates/pigeon-ui/src/dark_rules.rs",
+  "crates/pigeon-ui/tests/settings_sidebar.rs",
+  "crates/pigeon-ui/tests/open_conversation.rs",
+  "crates/pigeon-ui/tests/webview_sandbox.rs",
+  "README.md",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-002"
+type = "covers"
+
+[[relations]]
+to = "ACT-002"
+type = "covers"
+
+[[relations]]
+to = "API-020"
+type = "covers"
+
+[[relations]]
+to = "TST-002"
+type = "covers"
+
+[[relations]]
+to = "REQ-035"
+type = "covers"
+
+[[relations]]
+to = "ACT-035"
+type = "covers"
+
+[[relations]]
+to = "API-043"
+type = "covers"
+
+[[relations]]
+to = "TST-035"
+type = "covers"
+
+[[relations]]
+to = "API-019"
+type = "covers"
+
+[[relations]]
+to = "API-018"
+type = "covers"
+
+[[relations]]
+to = "REQ-002"
+type = "delivers"
+
+[[relations]]
+to = "ACT-002"
+type = "delivers"
+
+[[relations]]
+to = "API-020"
+type = "delivers"
+
+[[relations]]
+to = "TST-002"
+type = "delivers"
+
+[[relations]]
+to = "REQ-035"
+type = "delivers"
+
+[[relations]]
+to = "ACT-035"
+type = "delivers"
+
+[[relations]]
+to = "API-043"
+type = "delivers"
+
+[[relations]]
+to = "TST-035"
+type = "delivers"
+
+[[relations]]
+to = "API-019"
+type = "delivers"
+
+[[relations]]
+to = "API-018"
+type = "delivers"

@@ -70,13 +70,13 @@ Remote images (`src`, `srcset`, and CSS `url(...)`) stay blocked until you click
 
 Plain-text messages and the optional Simplified view (`Cmd+Shift+O`) render natively in GPUI from `EmailAst`. Multi-message conversations scroll smoothly across the entire thread and include Expand All and Collapse All controls.
 
-Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black` (`#000000`), and `System`. In `Dark` and `True Black`, messages with native dark CSS use their own styles. Light-only HTML emails adapt non-destructively without `filter: invert()`, preserving photographs, brand buttons, and multi-color or gradient SVGs. A one-click `Original light colors` button in the reader header switches any message back to its original palette.
+Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black` (`#000000`), and `System`. In `Dark` and `True Black`, messages with native dark CSS use their own styles. Light-only HTML emails adapt non-destructively in place without `filter: invert()`, preserving photographs, brand buttons, and multi-color or gradient SVGs. A quiet icon toggle in the reader header switches any message between dark and light colors in place without shifting layout.
 
 ## Workspace, windows, and calendar
 
 Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail Thread Viewer, and Calendar Event Viewer so you can reference threads and events side by side.
 
-- Settings uses a two-pane layout with a left sidebar (`General`, `Accounts`, `Calendar`, `Shortcuts`, and `About`).
+- Settings uses a two-pane layout with a left sidebar (`General`, `Mail`, `Calendar`, `Notifications`, `Privacy & Security`, `Accounts`, `Signatures`, `Shortcuts`, plus `Developer` on alpha builds).
 - Command Palette (`Cmd+K`) matches English, Korean, and Hangul Choseong queries (such as `ㅋㄹㄷ`).
 - My Day (`Cmd+Shift+D`) opens an agenda drawer next to your inbox.
 - Desktop notifications appear as non-focusing bottom-right toasts and integrate with macOS Notification Center and the Dock unread badge.

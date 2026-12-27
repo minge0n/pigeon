@@ -3,12 +3,13 @@ use gpui::{
     Window, div, point, prelude::*, px,
 };
 use noon::{
-    FontWeight, Icon, IconButton, IconName, Kbd, MotionDuration, MotionExt, NoonAppExt, NoonColors,
-    ProgressBar, ProgressSize, Radius, Segment, SegmentedControl, SegmentedSize, Spinner,
-    TypeScale, tabular_nums,
+    Button, ButtonSize, FontWeight, Icon, IconButton, IconName, Kbd, MotionDuration, MotionExt,
+    NoonAppExt, NoonColors, ProgressBar, ProgressSize, Radius, Segment, SegmentedControl,
+    SegmentedSize, Spinner, TypeScale, tabular_nums,
 };
 use pigeon_core::model::{AccountId, Collection, SyncProgress, SyncState};
 
+use crate::actions::CreateEvent;
 use crate::composer::ComposeRequest;
 use crate::folder_tree::folder_name;
 use crate::settings::SettingsTab;
@@ -228,13 +229,39 @@ impl PigeonWorkspace {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))
     }
 
-    fn render_compose_button(&self, cx: &mut Context<Self>) -> IconButton {
-        toolbar_button("compose", IconName::SquarePen)
-            .tooltip("New message")
-            .shortcut("⌘N")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.open_composer(ComposeRequest::New, cx)
-            }))
+    /// What the button at the top of the sidebar makes in the current mode, and its shortcut.
+    fn creation(&self) -> (&'static str, IconName, &'static str) {
+        match self.mode {
+            WorkspaceMode::Mail => ("New Mail", IconName::SquarePen, "⌘N"),
+            WorkspaceMode::Calendar => ("New Event", IconName::Plus, "⇧⌘N"),
+        }
+    }
+
+    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.mode {
+            WorkspaceMode::Mail => self.open_composer(ComposeRequest::New, cx),
+            WorkspaceMode::Calendar => self.on_create_event(&CreateEvent, window, cx),
+        }
+    }
+
+    fn render_create_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (label, icon, keys) = self.creation();
+        div().debug_selector(|| "create".to_string()).child(
+            Button::primary("create", label)
+                .size(ButtonSize::Sm)
+                .block(true)
+                .leading_icon(icon)
+                .kbd(keys)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.create(window, cx))),
+        )
+    }
+
+    fn render_collapsed_create_button(&self, cx: &mut Context<Self>) -> IconButton {
+        let (label, icon, keys) = self.creation();
+        toolbar_button("create", icon)
+            .tooltip(label)
+            .shortcut(keys)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.create(window, cx)))
     }
 
     fn safe_zone(&self, window: &Window) -> f32 {
@@ -278,7 +305,7 @@ impl PigeonWorkspace {
                     .debug_selector(|| "collapsed-toolbar-controls".to_string())
                     .child(self.render_sidebar_toggle(cx))
                     .child(self.render_mode_switch(false, cx))
-                    .child(self.render_compose_button(cx))
+                    .child(self.render_collapsed_create_button(cx))
                     .fade_in(
                         SharedString::from(format!("collapsed-controls-{generation}")),
                         MotionDuration::PANEL,
@@ -473,9 +500,7 @@ impl PigeonWorkspace {
         };
         let colors = cx.noon().colors;
         let controls = if self.sidebar.open {
-            toolbar_group()
-                .child(self.render_sidebar_toggle(cx))
-                .child(self.render_compose_button(cx))
+            toolbar_group().child(self.render_sidebar_toggle(cx))
         } else {
             div()
         };
@@ -493,9 +518,17 @@ impl PigeonWorkspace {
             .child(
                 div()
                     .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
                     .px(px(12.0))
-                    .pt(px(10.0))
-                    .child(self.render_mode_switch(true, cx)),
+                    .pt(px(12.0))
+                    .child(self.render_create_button(cx))
+                    .child(
+                        div()
+                            .debug_selector(|| "mode-switcher".to_string())
+                            .child(self.render_mode_switch(true, cx)),
+                    ),
             )
             .child(
                 div()

@@ -10,8 +10,8 @@ use gpui::{
 };
 use pigeon_core::model::InboxFilterMode;
 use pigeon_ui::{
-    InMemoryDemoBackend, LaunchOptions, MailUiBackend, MenuState, PigeonWorkspace,
-    ThreadListDensity, WorkspaceMode, app_menus,
+    ComposerWindow, EventEditorWindow, InMemoryDemoBackend, LaunchOptions, MailUiBackend,
+    MenuState, PigeonWorkspace, ThreadListDensity, WorkspaceMode, app_menus,
 };
 
 fn open_workspace(
@@ -266,6 +266,32 @@ async fn collapsed_sidebar_moves_its_controls_past_the_window_buttons(cx: &mut T
     let before = selected(&workspace, cx);
     cx.simulate_keystrokes("j");
     assert_ne!(selected(&workspace, cx), before);
+}
+
+#[gpui::test]
+async fn the_sidebar_leads_with_what_the_mode_creates(cx: &mut TestAppContext) {
+    let (_, cx) = open_workspace(cx, demo_backend);
+    for keys in ["cmd-1", "cmd-2"] {
+        cx.simulate_keystrokes(keys);
+        advance_and_redraw(cx, Duration::from_millis(400));
+        let toolbar = cx.debug_bounds("sidebar-toolbar").expect("the toolbar");
+        let create = cx.debug_bounds("create").expect("the button");
+        let switcher = cx.debug_bounds("mode-switcher").expect("the switcher");
+        assert!(create.top() > toolbar.bottom(), "{keys}");
+        assert!(create.bottom() <= switcher.top(), "{keys}");
+        assert_eq!(
+            (create.left(), create.right(), create.size.height),
+            (switcher.left(), switcher.right(), switcher.size.height),
+            "{keys}: the two line up"
+        );
+    }
+
+    support::click(cx, "create");
+    assert_eq!(support::windows_of::<EventEditorWindow>(cx).len(), 1);
+    assert_eq!(support::windows_of::<ComposerWindow>(cx).len(), 0);
+    cx.simulate_keystrokes("cmd-1");
+    support::click(cx, "create");
+    assert_eq!(support::windows_of::<ComposerWindow>(cx).len(), 1);
 }
 
 #[gpui::test]

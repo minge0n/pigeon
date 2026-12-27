@@ -626,21 +626,11 @@ impl PigeonWorkspace {
                     .child(self.render_calendar_navigation(is_tight, cx))
                     .child(div().flex_1())
                     .child(
-                        toolbar_group()
-                            .gap(px(8.0))
-                            .child(
-                                SegmentedControl::new("calendar-views")
-                                    .size(SegmentedSize::Sm)
-                                    .segments(segments),
-                            )
-                            .child(
-                                toolbar_button("calendar-new-event", IconName::Plus)
-                                    .tooltip("New event")
-                                    .shortcut("⇧⌘N")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        this.on_create_event(&CreateEvent, window, cx)
-                                    })),
-                            ),
+                        toolbar_group().child(
+                            SegmentedControl::new("calendar-views")
+                                .size(SegmentedSize::Sm)
+                                .segments(segments),
+                        ),
                     )
                     .child(self.render_trailing_toolbar(room - PALETTE_PILL_ROOM, cx)),
             )

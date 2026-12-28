@@ -19,7 +19,7 @@ use crate::folder_copies::{
     remove_copy_tx, thread_of_message_tx, unbind_copy_tx,
 };
 use crate::outbox::{
-    UndoSnapshot, is_message_overlaid_by_pending_folder_op_tx,
+    UndoSnapshot, is_message_overlaid_by_pending_spam_op_tx,
     strip_message_from_pending_snapshots_tx,
 };
 use crate::writer::{IngestMessage, recompute_thread_aggregates_tx};
@@ -258,7 +258,7 @@ pub(crate) fn isolate_spam_messages_tx(
 
     let mut eligible_spam_ids = Vec::with_capacity(spam_ids.len());
     for mid in spam_ids {
-        if !is_message_overlaid_by_pending_folder_op_tx(tx, thread_id, &mid.to_string())? {
+        if !is_message_overlaid_by_pending_spam_op_tx(tx, thread_id, &mid.to_string())? {
             eligible_spam_ids.push(mid);
         }
     }

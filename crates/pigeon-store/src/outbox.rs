@@ -2715,6 +2715,23 @@ pub(crate) fn is_message_overlaid_by_pending_folder_op_tx(
     thread_id: ThreadId,
     message_id: &str,
 ) -> StoreResult<bool> {
+    is_message_overlaid_by_pending_op_tx(tx, thread_id, message_id, false)
+}
+
+pub(crate) fn is_message_overlaid_by_pending_spam_op_tx(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    message_id: &str,
+) -> StoreResult<bool> {
+    is_message_overlaid_by_pending_op_tx(tx, thread_id, message_id, true)
+}
+
+fn is_message_overlaid_by_pending_op_tx(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    message_id: &str,
+    only_spam_adding: bool,
+) -> StoreResult<bool> {
     let tid = thread_id.to_string();
     let ops: Vec<(String, String, String)> = tx
         .prepare(
@@ -2729,7 +2746,11 @@ pub(crate) fn is_message_overlaid_by_pending_folder_op_tx(
 
     for (account_id, op_json, snap_json) in ops {
         let op: OutboxOp = parse_json(&op_json)?;
-        if !matches!(
+        if only_spam_adding {
+            if !op_adds_spam_tx(tx, &op)? {
+                continue;
+            }
+        } else if !matches!(
             op,
             OutboxOp::SetThreadsDone { .. }
                 | OutboxOp::TrashThreads { .. }

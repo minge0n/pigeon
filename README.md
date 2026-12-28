@@ -149,7 +149,7 @@ Single-key shortcuts stay active only when no text input, modal, palette, or com
 | `t` | Jump to today |
 | `[` / `]` | Previous or next range |
 | `1` / `2` / `3` / `4` | Day, Work Week, Week, or Month view |
-| Click or drag on a day | Create event (15-minute snap, or 5-minute snap with `Option`) |
+| Double-click or drag on a day | Create event (15-minute snap, or 5-minute snap with `Option`) |
 | Drag event or bottom edge | Reschedule or resize event |
 | Click or right-click event | Open details, edit, join meeting link, RSVP, duplicate, or delete |
 
@@ -211,7 +211,7 @@ Pigeon checks [GitHub Releases](https://github.com/minge0n/pigeon/releases) 15 s
 
 | Channel | Trigger and version format | Feed and asset storage |
 |---|---|---|
-| Stable | `v*` git tag (for example `0.2.0`) | `releases/latest/download/latest.json` |
+| Stable | `v*` git tag (for example `v0.2.0` for Stable version `0.2.0`) | `releases/latest/download/latest.json` |
 | Alpha | Every verified push to `main` (for example `0.2.1-alpha.150`) | Rolling `alpha` prerelease hosts `latest.json` pointing to permanent `alpha-<version>` prereleases that keep `.dmg` and `.zip` assets forever |
 
 An update installs only after every check passes:

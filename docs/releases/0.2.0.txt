@@ -1,5 +1,5 @@
 • Direct Google (Gmail and Google Calendar) and Microsoft 365 (Outlook Mail and Calendar) sync alongside IMAP and CalDAV, with real-time push updates for new mail.
-• Full-fidelity email reader where Dark and True Black themes adapt HTML emails automatically, with a one-click Original colors switch, expandable recipient headers, inline image and attachment previews, and Quick Look support.
+• Full-fidelity email reader where Dark and True Black themes adapt HTML emails automatically, with a one-click Original colors switch, expandable recipient headers, attachment chips that keep file extensions visible (report…v3.pdf), inline previews, and Quick Look support.
 • Native macOS multi-window workflow with pop-out message viewers, standalone composer windows, and a dedicated Software Update window.
 • Redesigned sidebar Settings with a keyboard shortcuts reference, HTML signatures, custom sender display names, and Stable or Alpha update channels.
 • Built-in privacy and security protection with remote image blocking, per-sender image trust, link-tracking removal, and isolated email rendering.

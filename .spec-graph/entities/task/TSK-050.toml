@@ -2,14 +2,14 @@ schema = 1
 id = "TSK-050"
 type = "task"
 title = "Add OAuth Edit Account, In-Place App Password to Google OAuth Upgrade, GitHub Funding, and Fast Parallel Test Pipeline"
-description = "Enable Edit Account… for Google and Microsoft OAuth accounts and in-place Switch to Google OAuth… upgrades for App Password accounts in Settings -> Accounts, configure .github/FUNDING.yml, and accelerate workspace verification with cargo-nextest, tuned dev/test profiles, and warm-cache git hooks."
+description = "Enable Edit Account… for Google and Microsoft OAuth accounts (with fail-closed Microsoft reconnect /me identity verification) and in-place Switch to Google OAuth… upgrades for App Password accounts in Settings -> Accounts, configure .github/FUNDING.yml, and accelerate workspace verification with cargo-nextest, tuned dev/test profiles, and warm-cache git hooks."
 status = "active"
 created_at = 2026-12-28T21:35:00+09:00
-updated_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T23:45:00+09:00
 
 [metadata]
 acceptance = [
-  "Google and Microsoft OAuth accounts expose Edit Account… in Settings -> Accounts to update display and sender names in NFC without exposing server/password fields or resetting sync cursors.",
+  "Google and Microsoft OAuth accounts expose Edit Account… in Settings -> Accounts to update display and sender names in NFC without exposing server/password fields or resetting sync cursors, and Microsoft reconnect fails closed when Graph /me fails or returns an unverified/mismatched identity.",
   "Google-hosted App Password accounts expose Switch to Google OAuth… in the account menu, and unrecognized custom-domain accounts expose it in Edit Account, upgrading the account in place while preserving account ID, mail, and names and rejecting unverified or mismatched OAuth tokens.",
   ".github/FUNDING.yml enables GitHub Sponsors metadata.",
   "scripts/check.sh, .config/nextest.toml, Cargo.toml, git hooks, and CI/release workflows run the full verification gate cleanly with cargo-nextest and preserve warm Cargo caches across hooks.",

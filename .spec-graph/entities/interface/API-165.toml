@@ -1,0 +1,32 @@
+schema = 1
+id = "API-165"
+type = "interface"
+title = "Calendar Background Presses"
+description = "PigeonWorkspace::press_background decides what a press on an empty part of the calendar does: it closes the open editors, or lets a double-click or a drag start an event. In the calendar the layer behind the details popover closes it and lets the press through to what is below; over mail it stays modal. EventEditorWindow asks before it drops typed changes."
+status = "active"
+created_at = 2026-12-28T18:00:00+09:00
+updated_at = 2026-12-28T18:00:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-ui/src/calendar.rs",
+  "crates/pigeon-ui/src/calendar_drag.rs",
+  "crates/pigeon-ui/src/calendar_editor.rs",
+  "crates/pigeon-ui/src/calendar_month.rs",
+  "crates/pigeon-ui/src/calendar_week.rs",
+  "crates/pigeon-ui/src/event_editor_window.rs",
+  "crates/pigeon-ui/src/event_popover.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+]
+
+[[relations]]
+to = "API-009"
+type = "depends_on"
+
+[[relations]]
+to = "API-146"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-165"
+type = "implements"

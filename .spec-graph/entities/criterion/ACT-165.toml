@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-165"
+type = "criterion"
+title = "One Click Closes or Switches, a Double-Click Creates"
+description = "In the day columns, the all-day strip and the month grid: (1) with event details open, one click on an empty part closes them and opens no editor; (2) with an event editor open, one click on an empty part closes it and opens no other, or brings its discard question forward when something was typed; (3) with either open, one click on another event shows that event's details; (4) with nothing open, one click starts nothing, while a double-click, a drag and the New Event command each open one editor; (5) a double-click whose first press closed something starts nothing; (6) clicks inside the details or the editor do not close them."
+status = "active"
+created_at = 2026-12-28T18:00:00+09:00
+updated_at = 2026-12-28T18:00:00+09:00

@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-165"
+type = "requirement"
+title = "Calendar Clicks Close What Is Open and Never Start an Event by Accident"
+description = "While event details or an event editor is open, a click on an empty part of the calendar closes it and starts nothing, and a click on another event shows that event at once. A single click on an empty part never starts a new event: that takes a double-click, a drag, or the New Event command. Typed changes are still never dropped without a question."
+status = "active"
+created_at = 2026-12-28T18:00:00+09:00
+updated_at = 2026-12-28T18:00:00+09:00
+
+[metadata]
+source = "Owner request for 0.2.0: close event details and New Event by clicking the calendar background (PHS-011, TSK-047)"
+
+[[relations]]
+to = "ACT-165"
+type = "has_criterion"

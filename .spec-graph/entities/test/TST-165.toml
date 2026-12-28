@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-165"
+type = "test"
+title = "Calendar Background Click Suite"
+description = "Headless clicks, double-clicks and drags on the production workspace and its editor windows, in the week, month and all-day grids."
+status = "active"
+created_at = 2026-12-28T18:00:00+09:00
+updated_at = 2026-12-28T18:00:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test calendar_background_clicks --locked"
+paths = [
+  "crates/pigeon-ui/tests/calendar_background_clicks.rs",
+]
+
+[[relations]]
+to = "ACT-165"
+type = "verifies"
+
+[[relations]]
+to = "API-165"
+type = "verifies"

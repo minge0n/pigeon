@@ -1,0 +1,71 @@
+schema = 1
+id = "TSK-047"
+type = "task"
+title = "Close Event Details and Editors by Clicking the Calendar"
+description = "A click on an empty part of the calendar closes the open details or editor instead of starting an event, and a click on another event switches to it at once."
+status = "active"
+created_at = 2026-12-28T18:00:00+09:00
+updated_at = 2026-12-28T18:00:00+09:00
+
+[metadata]
+acceptance = [
+  "One click on an empty part closes open details or an open editor, and opens no editor.",
+  "One click on another event shows its details, whatever was open.",
+  "With nothing open, one click starts nothing; a double-click, a drag and New Event open one editor.",
+  "Typed changes in an editor are not dropped without the discard question.",
+]
+instructions = [
+  "Let presses outside the details popover reach the calendar, and close the popover on the way.",
+  "Route presses on empty parts of every calendar view through one place that closes editors or starts an event.",
+  "Record redacted evidence in .spec-graph/evidence/TSK-047.md.",
+]
+must_not = [
+  "Never steal macOS focus during tests or verification runs.",
+]
+order = 14.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test calendar_background_clicks --test calendar_grid --test calendar_interactions --test calendar_keyboard --test calendar_popup --test event_windows --test pinned_calendar --locked", evidence = "", expected = "The calendar suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "The full workspace gate passes."},
+]
+references = [
+  "crates/pigeon-ui/src/calendar_drag.rs",
+  "crates/pigeon-ui/src/event_popover.rs",
+  "crates/pigeon-ui/src/event_editor_window.rs",
+  "crates/pigeon-ui/tests/calendar_background_clicks.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-165"
+type = "covers"
+
+[[relations]]
+to = "ACT-165"
+type = "covers"
+
+[[relations]]
+to = "API-165"
+type = "covers"
+
+[[relations]]
+to = "TST-165"
+type = "covers"
+
+[[relations]]
+to = "REQ-165"
+type = "delivers"
+
+[[relations]]
+to = "ACT-165"
+type = "delivers"
+
+[[relations]]
+to = "API-165"
+type = "delivers"
+
+[[relations]]
+to = "TST-165"
+type = "delivers"

@@ -1407,6 +1407,13 @@ fn reparent_outbox_mutations_tx(
     Ok(())
 }
 
+fn is_placeholder_fingerprint(header_fingerprint: &str, remote_id: &str) -> bool {
+    header_fingerprint.is_empty()
+        || header_fingerprint.starts_with("opt-")
+        || header_fingerprint.starts_with("draft-")
+        || header_fingerprint == remote_id
+}
+
 pub(crate) fn find_message_by_identity(
     conn: &Connection,
     account_id: AccountId,
@@ -1414,37 +1421,52 @@ pub(crate) fn find_message_by_identity(
     header_fingerprint: &str,
 ) -> StoreResult<Option<IdentifiedMessage>> {
     let account = account_id.to_string();
-    let lookup = |column: &str, value: &str| -> StoreResult<Option<IdentifiedMessage>> {
+
+    if !header_fingerprint.is_empty() {
         let row: Option<(String, String, i64)> = conn
             .query_row(
-                &format!(
-                    "SELECT id, thread_id, body_cache_state FROM messages
-                     WHERE account_id = ?1 AND {column} = ?2
-                     ORDER BY body_cache_state DESC, id LIMIT 1"
-                ),
-                [account.as_str(), value],
+                "SELECT id, thread_id, body_cache_state FROM messages
+                 WHERE account_id = ?1 AND header_fingerprint = ?2
+                 ORDER BY body_cache_state DESC, id LIMIT 1",
+                [account.as_str(), header_fingerprint],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        row.map(|(message_id, thread_id, cache_state)| {
-            Ok(IdentifiedMessage {
+        if let Some((message_id, thread_id, cache_state)) = row {
+            return Ok(Some(IdentifiedMessage {
                 message_id: parse_id(message_id)?,
                 thread_id: parse_id(thread_id)?,
                 body_cache_state: BodyCacheState::try_from(cache_state)?,
-            })
-        })
-        .transpose()
-    };
+            }));
+        }
+    }
 
-    if let Some(message_id) = rfc_message_id.and_then(normalize_message_id)
-        && let Some(found) = lookup("rfc_message_id", &message_id)?
-    {
-        return Ok(Some(found));
-    }
-    if header_fingerprint.is_empty() {
+    let Some(message_id) = rfc_message_id.and_then(normalize_message_id) else {
         return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, body_cache_state, header_fingerprint, remote_id FROM messages
+         WHERE account_id = ?1 AND rfc_message_id = ?2
+         ORDER BY body_cache_state DESC, id",
+    )?;
+    let mut rows = stmt.query([account.as_str(), message_id.as_str()])?;
+    while let Some(r) = rows.next()? {
+        let stored_id: String = r.get(0)?;
+        let thread_id: String = r.get(1)?;
+        let cache_state: i64 = r.get(2)?;
+        let stored_fp: String = r.get(3)?;
+        let stored_remote_id: String = r.get(4)?;
+        if header_fingerprint.is_empty()
+            || is_placeholder_fingerprint(&stored_fp, &stored_remote_id)
+        {
+            return Ok(Some(IdentifiedMessage {
+                message_id: parse_id(stored_id)?,
+                thread_id: parse_id(thread_id)?,
+                body_cache_state: BodyCacheState::try_from(cache_state)?,
+            }));
+        }
     }
-    lookup("header_fingerprint", header_fingerprint)
+    Ok(None)
 }
 
 fn collection_id_tx(

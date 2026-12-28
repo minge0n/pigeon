@@ -1373,3 +1373,142 @@ async fn imap_one_inbox_one_sent_preserves_sent_across_remote_moves_and_lost_rep
         assert_eq!(server.live_count("INBOX"), 0);
     }
 }
+
+#[tokio::test]
+async fn imap_separate_syncs_with_reused_message_id_ingest_distinct_threads_while_linking_moves_and_sends()
+ {
+    use chrono::{DateTime, Duration as ChronoDuration};
+
+    let day_0 = DateTime::from_timestamp(1_790_000_000, 0).expect("day 0");
+    let day_30 = day_0 + ChronoDuration::days(30);
+    let shared_id = "static-crosscert-template";
+
+    let renewal_notice = Mail {
+        id: shared_id,
+        subject: "Renewal notice",
+        body: "Please renew your certificate.",
+        from: "billing@crosscert.example",
+        sent_at: day_0,
+        ..Mail::default()
+    }
+    .build();
+    let tax_invoice = Mail {
+        id: shared_id,
+        subject: "Tax invoice",
+        body: "Your monthly tax invoice is ready.",
+        from: "billing@crosscert.example",
+        sent_at: day_30,
+        ..Mail::default()
+    }
+    .build();
+
+    // 1. Mail #1 stays in INBOX; 30 days later Mail #2 arrives in INBOX with the same Message-ID.
+    {
+        let server = MailServer::start().await;
+        server.deliver("INBOX", renewal_notice.clone());
+        let client = Client::connect(&server);
+        client.sync_ok().await;
+
+        let inbox_first = client.inbox();
+        assert_eq!(inbox_first.len(), 1);
+        assert_eq!(inbox_first[0].subject, "Renewal notice");
+        let renewal_tid = inbox_first[0].id;
+        let renewal_mid = client.detail(renewal_tid).messages[0].id;
+
+        server.deliver("INBOX", tax_invoice.clone());
+        client.sync_ok().await;
+
+        let inbox_second = client.inbox();
+        assert_eq!(
+            inbox_second.len(),
+            2,
+            "second email reusing Message-ID must be ingested as its own thread"
+        );
+        let invoice_thread = inbox_second
+            .iter()
+            .find(|t| t.subject == "Tax invoice")
+            .expect("Tax invoice visible in INBOX");
+        assert_ne!(invoice_thread.id, renewal_tid);
+        assert_eq!(invoice_thread.message_count, 1);
+        let invoice_mid = client.detail(invoice_thread.id).messages[0].id;
+        assert_ne!(invoice_mid, renewal_mid);
+        assert_eq!(client.message_count(), 2);
+
+        client.quit().await;
+    }
+
+    // 2. Mail #1 moves from INBOX to Archive (must link without duplicating), then Mail #2 arrives
+    //    in INBOX with the exact same Message-ID on a later sync.
+    {
+        let server = MailServer::start().await;
+        let uid_1 = server.deliver("INBOX", renewal_notice);
+        let client = Client::connect(&server);
+        client.sync_ok().await;
+
+        let renewal_tid = client.thread("Renewal notice").id;
+        let renewal_mid = client.detail(renewal_tid).messages[0].id;
+
+        server.move_mail("INBOX", uid_1, "Archive");
+        client.sync_ok().await;
+
+        assert!(client.inbox().is_empty());
+        let archived = client.done();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, renewal_tid);
+        assert_eq!(
+            client.detail(renewal_tid).messages[0].id,
+            renewal_mid,
+            "moving the same email to Archive must link the existing message row"
+        );
+        assert_eq!(client.message_count(), 1);
+
+        server.deliver("INBOX", tax_invoice);
+        client.sync_ok().await;
+
+        let inbox_after = client.inbox();
+        assert_eq!(
+            inbox_after.len(),
+            1,
+            "Tax invoice must appear in INBOX even after Renewal notice moved to Archive"
+        );
+        assert_eq!(inbox_after[0].subject, "Tax invoice");
+        assert_ne!(inbox_after[0].id, renewal_tid);
+        assert_eq!(client.done().len(), 1);
+        assert_eq!(client.message_count(), 2);
+
+        // 3. Optimistic send echoed back on IMAP Sent without APPENDUID adopts the local row via
+        //    identity lookup without creating a duplicate Sent message.
+        client.quit().await;
+    }
+
+    {
+        let server = MailServer::start_with(ServerOptions {
+            has_uidplus: false,
+            ..ServerOptions::default()
+        })
+        .await;
+        let client = Client::connect(&server);
+        client.sync_ok().await;
+
+        client.queue_send("opt-echo-no-uidplus", "Optimistic Echo");
+        let opt_mid = client
+            .detail(client.in_folder(FolderScope::Role(SystemRole::Sent))[0].id)
+            .messages[0]
+            .id;
+        client.flush().await;
+        client.sync_ok().await;
+
+        let sent = client.in_folder(FolderScope::Role(SystemRole::Sent));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subject, "Optimistic Echo");
+        assert_eq!(sent[0].message_count, 1);
+        assert_eq!(
+            client.detail(sent[0].id).messages[0].id,
+            opt_mid,
+            "Sent echo without APPENDUID must adopt the optimistic send row cleanly"
+        );
+        assert_eq!(client.message_count(), 1);
+
+        client.quit().await;
+    }
+}

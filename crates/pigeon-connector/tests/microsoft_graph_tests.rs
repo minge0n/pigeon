@@ -4270,3 +4270,622 @@ async fn mail_coordinator_offline_overlays_preserve_sent_inbox_soft_orphans_and_
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;
 }
+
+#[tokio::test]
+async fn mail_coordinator_reopen_snooze_preserves_sent_custom_and_orphans_remote_deletes_under_overlay()
+ {
+    use pigeon_store::FolderScope;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wiremock::matchers::path_regex;
+
+    const ME: &str = "alex@contoso.example";
+    const PEER: &str = "peer@fabrikam.example";
+
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account(ME, "Work", Some("Alex Park"));
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-inbox", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
+                {"id": "fld-archive", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0},
+                {"id": "fld-sent", "displayName": "Sent Items", "wellKnownName": "sentitems", "childFolderCount": 0},
+                {"id": "fld-drafts", "displayName": "Drafts", "wellKnownName": "drafts", "childFolderCount": 0},
+                {"id": "fld-trash", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0},
+                {"id": "fld-junk", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0},
+                {"id": "fld-projects", "displayName": "Projects", "childFolderCount": 0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    #[derive(Clone)]
+    struct MockMsg {
+        id: String,
+        conv_id: String,
+        folder: String,
+        from: &'static str,
+        to: &'static str,
+        received: &'static str,
+    }
+    #[derive(Default)]
+    struct GraphState {
+        messages: Vec<MockMsg>,
+        moves: Vec<(String, String)>,
+        synced_folder_snapshot: HashMap<String, Vec<String>>,
+    }
+
+    let mk = |id: &str,
+              conv: &str,
+              folder: &str,
+              from: &'static str,
+              to: &'static str,
+              t: &'static str| MockMsg {
+        id: id.to_string(),
+        conv_id: conv.to_string(),
+        folder: folder.to_string(),
+        from,
+        to,
+        received: t,
+    };
+
+    let state = Arc::new(Mutex::new(GraphState {
+        messages: vec![
+            mk(
+                "s-done-1",
+                "c-sent-done",
+                "fld-sent",
+                ME,
+                PEER,
+                "2026-12-24T09:00:00Z",
+            ),
+            mk(
+                "s-snz-1",
+                "c-sent-snz",
+                "fld-sent",
+                ME,
+                PEER,
+                "2026-12-24T09:05:00Z",
+            ),
+            mk(
+                "p-snz-1",
+                "c-proj-snz",
+                "fld-projects",
+                PEER,
+                ME,
+                "2026-12-24T09:10:00Z",
+            ),
+            mk(
+                "p-reopen-1",
+                "c-proj-reopen",
+                "fld-projects",
+                PEER,
+                ME,
+                "2026-12-24T09:15:00Z",
+            ),
+            mk(
+                "ts-trash-1",
+                "c-trash-sent",
+                "fld-trash",
+                PEER,
+                ME,
+                "2026-12-24T09:20:00Z",
+            ),
+            mk(
+                "ts-sent-1",
+                "c-trash-sent",
+                "fld-sent",
+                ME,
+                PEER,
+                "2026-12-24T09:21:00Z",
+            ),
+            mk(
+                "del-1",
+                "c-remote-del",
+                "fld-inbox",
+                PEER,
+                ME,
+                "2026-12-24T09:30:00Z",
+            ),
+            mk(
+                "del-2",
+                "c-remote-del",
+                "fld-inbox",
+                PEER,
+                ME,
+                "2026-12-24T09:31:00Z",
+            ),
+            mk(
+                "mv-1",
+                "c-remote-mv",
+                "fld-inbox",
+                PEER,
+                ME,
+                "2026-12-24T09:40:00Z",
+            ),
+            mk(
+                "mv-2",
+                "c-remote-mv",
+                "fld-inbox",
+                PEER,
+                ME,
+                "2026-12-24T09:41:00Z",
+            ),
+        ],
+        ..GraphState::default()
+    }));
+
+    struct StatefulDelta {
+        folder: String,
+        base: String,
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulDelta {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let mut guard = self.state.lock().expect("lock");
+            let current: Vec<MockMsg> = guard
+                .messages
+                .iter()
+                .filter(|m| m.folder == self.folder)
+                .cloned()
+                .collect();
+            let ids: Vec<String> = current.iter().map(|m| m.id.clone()).collect();
+            let prev = guard
+                .synced_folder_snapshot
+                .insert(self.folder.clone(), ids.clone())
+                .unwrap_or_default();
+            let mut value: Vec<serde_json::Value> = current
+                .iter()
+                .filter(|m| !prev.contains(&m.id))
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "conversationId": m.conv_id,
+                        "parentFolderId": m.folder,
+                        "isRead": true,
+                        "isDraft": false,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": m.received
+                    })
+                })
+                .collect();
+            for old in prev {
+                if !ids.contains(&old) {
+                    value.push(json!({"id": old, "@removed": {"reason": "deleted"}}));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": value,
+                "@odata.deltaLink": format!("{}/me/mailFolders/{}/messages/delta?deltatoken=next", self.base, self.folder)
+            }))
+        }
+    }
+
+    struct FullMsg {
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for FullMsg {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let msg_id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default();
+            let guard = self.state.lock().expect("lock");
+            let msg = guard
+                .messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .expect("known mock message");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": msg.id,
+                "conversationId": msg.conv_id,
+                "parentFolderId": msg.folder,
+                "internetMessageId": format!("<{}@contoso.example>", msg.id),
+                "subject": format!("Subj {}", msg.conv_id),
+                "from": {"emailAddress": {"address": msg.from}},
+                "toRecipients": [{"emailAddress": {"address": msg.to}}],
+                "isRead": true,
+                "isDraft": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": msg.received,
+                "bodyPreview": msg.conv_id,
+                "body": {"contentType": "text", "content": msg.conv_id},
+                "attachments": []
+            }))
+        }
+    }
+
+    let server_down = Arc::new(AtomicBool::new(false));
+    struct StatefulMove {
+        state: Arc<Mutex<GraphState>>,
+        down: Arc<AtomicBool>,
+    }
+    impl Respond for StatefulMove {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            if self.down.load(Ordering::SeqCst) {
+                return ResponseTemplate::new(503);
+            }
+            let msg_id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .and_then(|rest| rest.strip_suffix("/move"))
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("move body");
+            let dest = body["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = self.state.lock().expect("lock");
+            let Some(msg) = guard.messages.iter_mut().find(|m| m.id == msg_id) else {
+                return ResponseTemplate::new(404);
+            };
+            msg.folder = dest.clone();
+            guard.moves.push((msg_id.clone(), dest));
+            ResponseTemplate::new(201).set_body_json(json!({"id": msg_id}))
+        }
+    }
+
+    for folder in [
+        "fld-inbox",
+        "fld-archive",
+        "fld-sent",
+        "fld-drafts",
+        "fld-trash",
+        "fld-junk",
+        "fld-projects",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/me/mailFolders/{folder}/messages/delta"
+            )))
+            .respond_with(StatefulDelta {
+                folder: folder.to_string(),
+                base: base.clone(),
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+$"))
+        .respond_with(FullMsg {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+/move$"))
+        .respond_with(StatefulMove {
+            state: Arc::clone(&state),
+            down: Arc::clone(&server_down),
+        })
+        .mount(&server)
+        .await;
+
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("tok".to_string())),
+        )
+        .with_base_url(&base),
+    )
+    .expect("driver");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(512);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig {
+            base_backoff: Duration::from_millis(20),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_idle(&dirty_rx).await;
+
+    let cols = store.list_collections(account.id).expect("cols");
+    let col_id = |remote: &str| cols.iter().find(|c| c.remote_id == remote).expect("col").id;
+    let inbox_col = col_id("fld-inbox");
+    let sent_col = col_id("fld-sent");
+    let proj_col = col_id("fld-projects");
+
+    let tid = |conv: &str| -> pigeon_core::model::ThreadId {
+        let id: String = store
+            .read_pool()
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT id FROM threads WHERE remote_thread_id = ?1",
+                    [conv],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("tid");
+        serde_json::from_value(json!(id)).expect("parse tid")
+    };
+    let local_state = |conv: &str| -> Vec<(String, String, bool)> {
+        store
+            .read_pool()
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT m.remote_id,
+                            COALESCE((
+                                SELECT group_concat(col.remote_id, '+')
+                                FROM message_collections mc
+                                JOIN collections col ON col.id = mc.collection_id
+                                WHERE mc.message_id = m.id
+                            ), 'NONE'),
+                            m.orphaned_at_ms IS NOT NULL
+                     FROM messages m
+                     JOIN threads t ON t.id = m.thread_id
+                     WHERE t.remote_thread_id = ?1
+                     ORDER BY m.sent_at_ms ASC",
+                )?;
+                let rows = stmt
+                    .query_map([conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("local state")
+    };
+    let server_state = |conv: &str| -> Vec<(String, String)> {
+        state
+            .lock()
+            .expect("lock")
+            .messages
+            .iter()
+            .filter(|m| m.conv_id == conv)
+            .map(|m| (m.id.clone(), m.folder.clone()))
+            .collect()
+    };
+
+    macro_rules! settle {
+        () => {{
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            while dirty_rx.try_recv().is_ok() {}
+            handle.sync_now().await.expect("sync 1");
+            wait_for_idle(&dirty_rx).await;
+            handle.flush_all_holds_and_drain().await.expect("drain 1");
+            while dirty_rx.try_recv().is_ok() {}
+            handle.sync_now().await.expect("sync 2");
+            wait_for_idle(&dirty_rx).await;
+        }};
+    }
+
+    // 1. Sent-only: Done -> Undo (offline and online) keeps Sent message in Sent Items.
+    let sent_done_tid = tid("c-sent-done");
+    server_down.store(true, Ordering::SeqCst);
+    store
+        .mark_done_archive(account.id, sent_done_tid)
+        .expect("done offline");
+    store
+        .reopen_to_inbox(account.id, sent_done_tid)
+        .expect("undo offline");
+    server_down.store(false, Ordering::SeqCst);
+    settle!();
+    store
+        .mark_done_archive(account.id, sent_done_tid)
+        .expect("done online");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain done");
+    store
+        .reopen_to_inbox(account.id, sent_done_tid)
+        .expect("undo online");
+    settle!();
+    assert_eq!(
+        server_state("c-sent-done"),
+        vec![("s-done-1".to_string(), "fld-sent".to_string())]
+    );
+    assert_eq!(
+        local_state("c-sent-done"),
+        vec![("s-done-1".to_string(), "fld-sent".to_string(), false)]
+    );
+
+    // 2. Sent-only: Snooze -> Undo (with Sent restore or UI Inbox restore) stays in Sent Items.
+    let sent_snz_tid = tid("c-sent-snz");
+    for restore in [vec![sent_col], vec![inbox_col]] {
+        store
+            .snooze_thread(
+                account.id,
+                sent_snz_tid,
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                restore,
+                chrono::Utc::now(),
+            )
+            .expect("snooze sent");
+        store
+            .unsnooze_thread(account.id, sent_snz_tid)
+            .expect("undo snooze sent");
+        settle!();
+    }
+    assert_eq!(
+        server_state("c-sent-snz"),
+        vec![("s-snz-1".to_string(), "fld-sent".to_string())]
+    );
+    assert_eq!(
+        local_state("c-sent-snz"),
+        vec![("s-snz-1".to_string(), "fld-sent".to_string(), false)]
+    );
+
+    // 3. Custom-folder: Snooze -> Undo stays in Projects.
+    let proj_snz_tid = tid("c-proj-snz");
+    for restore in [vec![proj_col], vec![inbox_col]] {
+        store
+            .snooze_thread(
+                account.id,
+                proj_snz_tid,
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                restore,
+                chrono::Utc::now(),
+            )
+            .expect("snooze custom");
+        store
+            .unsnooze_thread(account.id, proj_snz_tid)
+            .expect("undo snooze custom");
+        settle!();
+    }
+    assert_eq!(
+        server_state("c-proj-snz"),
+        vec![("p-snz-1".to_string(), "fld-projects".to_string())]
+    );
+    assert_eq!(
+        local_state("c-proj-snz"),
+        vec![("p-snz-1".to_string(), "fld-projects".to_string(), false)]
+    );
+
+    // 4. Custom-folder: Reopen -> Undo (Done) online stays in Projects (never Archive/Inbox).
+    let proj_reopen_tid = tid("c-proj-reopen");
+    store
+        .reopen_to_inbox(account.id, proj_reopen_tid)
+        .expect("reopen custom");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain reopen");
+    store
+        .mark_done_archive(account.id, proj_reopen_tid)
+        .expect("undo reopen custom");
+    settle!();
+    assert_eq!(
+        server_state("c-proj-reopen"),
+        vec![("p-reopen-1".to_string(), "fld-projects".to_string())]
+    );
+    assert_eq!(
+        local_state("c-proj-reopen"),
+        vec![("p-reopen-1".to_string(), "fld-projects".to_string(), false)]
+    );
+
+    // 5. Trash + Sent split thread: Done -> Undo leaves Trash in Trash and Sent in Sent Items.
+    let ts_tid = tid("c-trash-sent");
+    store
+        .mark_done_archive(account.id, ts_tid)
+        .expect("done split");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain split done");
+    store
+        .reopen_to_inbox(account.id, ts_tid)
+        .expect("undo split");
+    settle!();
+    assert_eq!(
+        server_state("c-trash-sent"),
+        vec![
+            ("ts-trash-1".to_string(), "fld-trash".to_string()),
+            ("ts-sent-1".to_string(), "fld-sent".to_string()),
+        ]
+    );
+    assert_eq!(
+        local_state("c-trash-sent"),
+        vec![
+            ("ts-trash-1".to_string(), "fld-trash".to_string(), false),
+            ("ts-sent-1".to_string(), "fld-sent".to_string(), false),
+        ]
+    );
+    assert!(
+        state.lock().expect("lock").moves.is_empty(),
+        "none of the Sent, custom-folder, or Trash+Sent Done/Reopen/Snooze flows should move mail on Graph"
+    );
+
+    // 6. [P2-2] Offline Archive on 2-message Inbox thread -> remote permanent delete of del-1
+    //    (realistic Inbox-only @removed delta before drain) -> Undo -> del-1 stays orphaned/hidden
+    //    and del-2 ends in Inbox on both server and local store.
+    let remote_del_tid = tid("c-remote-del");
+    server_down.store(true, Ordering::SeqCst);
+    store
+        .mark_done_archive(account.id, remote_del_tid)
+        .expect("offline archive");
+    let _ = handle.flush_all_holds_and_drain().await;
+    state
+        .lock()
+        .expect("lock")
+        .messages
+        .retain(|m| m.id != "del-1");
+    server_down.store(false, Ordering::SeqCst);
+    settle!();
+    store
+        .reopen_to_inbox(account.id, remote_del_tid)
+        .expect("undo archive after remote delete");
+    settle!();
+    assert_eq!(
+        server_state("c-remote-del"),
+        vec![("del-2".to_string(), "fld-inbox".to_string())]
+    );
+    assert_eq!(
+        local_state("c-remote-del"),
+        vec![
+            ("del-1".to_string(), "NONE".to_string(), true),
+            ("del-2".to_string(), "fld-inbox".to_string(), false),
+        ]
+    );
+    assert_eq!(
+        store
+            .get_thread_detail(remote_del_tid)
+            .expect("detail")
+            .expect("exists")
+            .messages
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Inbox),
+                Some(account.id),
+                50,
+                None
+            )
+            .expect("inbox list")
+            .items
+            .iter()
+            .any(|t| t.id == remote_del_tid)
+    );
+
+    // 7. Companion [P2-2]: Offline Archive on 2-message thread -> another device moves mv-1 to
+    //    Archive (Inbox @removed + Archive upsert in same sync) -> mv-1 un-orphans cleanly in Archive
+    //    and both mv-1 and mv-2 end in Archive.
+    let remote_mv_tid = tid("c-remote-mv");
+    server_down.store(true, Ordering::SeqCst);
+    store
+        .mark_done_archive(account.id, remote_mv_tid)
+        .expect("offline archive mv");
+    let _ = handle.flush_all_holds_and_drain().await;
+    if let Some(m) = state
+        .lock()
+        .expect("lock")
+        .messages
+        .iter_mut()
+        .find(|m| m.id == "mv-1")
+    {
+        m.folder = "fld-archive".to_string();
+    }
+    server_down.store(false, Ordering::SeqCst);
+    settle!();
+    assert_eq!(
+        server_state("c-remote-mv"),
+        vec![
+            ("mv-1".to_string(), "fld-archive".to_string()),
+            ("mv-2".to_string(), "fld-archive".to_string()),
+        ]
+    );
+    assert_eq!(
+        local_state("c-remote-mv"),
+        vec![
+            ("mv-1".to_string(), "fld-archive".to_string(), false),
+            ("mv-2".to_string(), "fld-archive".to_string(), false),
+        ]
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}

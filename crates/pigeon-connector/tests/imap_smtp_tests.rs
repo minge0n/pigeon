@@ -877,3 +877,156 @@ async fn offline_archive_undo_and_trash_undo_drain_sequentially_with_updated_uid
         assert!(!summary.in_trash_only);
     }
 }
+
+#[tokio::test]
+async fn imap_sent_and_custom_folder_done_snooze_undo_and_reply_during_pending_trash() {
+    use pigeon_connector::coordinator::CoordinatorConfig;
+    use support::open_store;
+
+    let server = MailServer::start().await;
+    server.add_folder("Projects", None);
+    server.deliver_with_flags(
+        "Sent",
+        Mail {
+            id: "imap-sent-1",
+            subject: "Sent Only IMAP",
+            body: "Sent body",
+            from: ME,
+            ..Mail::default()
+        }
+        .build(),
+        &["\\Seen"],
+    );
+    server.deliver(
+        "Projects",
+        Mail {
+            id: "imap-proj-1",
+            subject: "Project Plan",
+            body: "Filed in custom folder",
+            ..Mail::default()
+        }
+        .build(),
+    );
+    server.deliver(
+        "INBOX",
+        Mail {
+            id: "imap-reply-orig",
+            subject: "Active Conversation",
+            body: "First message",
+            ..Mail::default()
+        }
+        .build(),
+    );
+
+    let (_dir, store, account_id) = open_store();
+    let client = Client::resume(
+        store,
+        account_id,
+        imap_config(&server),
+        CoordinatorConfig {
+            focused_poll_interval: Duration::from_millis(60),
+            ..quiet_config()
+        },
+    );
+    client.sync_ok().await;
+
+    let inbox_col = client.folder("INBOX").id;
+    let sent_col = client.folder("Sent").id;
+    let proj_col = client.folder("Projects").id;
+
+    let sent_tid = client.in_folder(FolderScope::Role(SystemRole::Sent))[0].id;
+    let proj_tid = client.in_folder(FolderScope::Collection(proj_col))[0].id;
+    let reply_tid = client.thread("Active Conversation").id;
+
+    // 1. Sent-only: Done -> Undo keeps INBOX=1 (only Active Conversation) and Sent=1.
+    client
+        .store
+        .mark_done_archive(account_id, sent_tid)
+        .expect("done sent");
+    client.flush().await;
+    client
+        .store
+        .reopen_to_inbox(account_id, sent_tid)
+        .expect("undo sent");
+    client.flush().await;
+    client.sync_ok().await;
+    assert_eq!(server.live_count("Sent"), 1);
+    assert_eq!(server.live_count("INBOX"), 1);
+    assert_eq!(
+        client.in_folder(FolderScope::Role(SystemRole::Sent)).len(),
+        1
+    );
+
+    // 2. Sent-only: Snooze -> Undo keeps Sent in Sent and out of INBOX.
+    for restore in [vec![sent_col], vec![inbox_col]] {
+        client
+            .store
+            .snooze_thread(
+                account_id,
+                sent_tid,
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                restore,
+                chrono::Utc::now(),
+            )
+            .expect("snooze sent");
+        client
+            .store
+            .unsnooze_thread(account_id, sent_tid)
+            .expect("undo snooze sent");
+        client.flush().await;
+        client.sync_ok().await;
+    }
+    assert_eq!(server.live_count("Sent"), 1);
+    assert_eq!(server.live_count("INBOX"), 1);
+
+    // 3. Custom folder: Snooze -> Undo keeps Projects in Projects and out of INBOX.
+    for restore in [vec![proj_col], vec![inbox_col]] {
+        client
+            .store
+            .snooze_thread(
+                account_id,
+                proj_tid,
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                restore,
+                chrono::Utc::now(),
+            )
+            .expect("snooze projects");
+        client
+            .store
+            .unsnooze_thread(account_id, proj_tid)
+            .expect("undo snooze projects");
+        client.flush().await;
+        client.sync_ok().await;
+    }
+    assert_eq!(server.live_count("Projects"), 1);
+    assert_eq!(server.live_count("INBOX"), 1);
+
+    // 4. [P2-3] New reply arriving while Trash is pending is NOT moved to Trash on IMAP.
+    server.stop();
+    client
+        .store
+        .move_to_trash(account_id, reply_tid)
+        .expect("offline trash");
+    server.deliver(
+        "INBOX",
+        Mail {
+            id: "imap-reply-new",
+            subject: "Re: Active Conversation",
+            body: "Reply while trash pending",
+            in_reply_to: Some("imap-reply-orig"),
+            ..Mail::default()
+        }
+        .build(),
+    );
+    server.restart().await;
+    client.sync_ok().await;
+    client.outbox_empties().await;
+    client.sync_ok().await;
+
+    assert_eq!(server.live_count("Trash"), 1);
+    assert_eq!(server.live_count("INBOX"), 1);
+    assert_eq!(server.live_count("Sent"), 1);
+    assert_eq!(server.live_count("Projects"), 1);
+    assert_eq!(client.inbox().len(), 1);
+    assert_eq!(client.inbox()[0].id, reply_tid);
+}

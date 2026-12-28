@@ -276,6 +276,14 @@ jobs:
                 --out "$RUNNER_TEMP/notes.md" \
                 --plain-out "$RUNNER_TEMP/updater-notes.txt"
               gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+            elif grep -q '^<!-- pigeon-release-' "$RUNNER_TEMP/notes.md"; then
+              ./scripts/generate-release-notes.sh \
+                --channel stable \
+                --version "${TAG#v}" \
+                --head "$GITHUB_SHA" \
+                --repo "$GH_REPO" \
+                --out /dev/null \
+                --plain-out "$RUNNER_TEMP/updater-notes.txt"
             fi
           else
             ./scripts/generate-release-notes.sh \

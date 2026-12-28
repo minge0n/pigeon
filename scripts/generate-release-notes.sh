@@ -365,7 +365,12 @@ while IFS= read -r -d '' record; do
         raw_desc="${BASH_REMATCH[5]}"
         desc="$(escape_markdown_comments "$raw_desc")"
         commit_type="$(printf '%s' "$raw_type" | tr '[:upper:]' '[:lower:]')"
+        scope_lower="$(printf '%s' "$scope" | tr '[:upper:]' '[:lower:]')"
         plain_line="• $(format_plain_text "$raw_desc")"
+        include_in_plain=1
+        if [[ "$scope_lower" == "release" || "$scope_lower" == "ci" ]]; then
+            include_in_plain=0
+        fi
 
         if [[ -n "$bang" ]]; then
             is_breaking=1
@@ -388,15 +393,21 @@ while IFS= read -r -d '' record; do
             case "$commit_type" in
                 feat)
                     feat_items+=("${bullet} ${commit_link}")
-                    plain_feat_items+=("${plain_line}")
+                    if [[ "$include_in_plain" == 1 ]]; then
+                        plain_feat_items+=("${plain_line}")
+                    fi
                     ;;
                 fix)
                     fix_items+=("${bullet} ${commit_link}")
-                    plain_fix_items+=("${plain_line}")
+                    if [[ "$include_in_plain" == 1 ]]; then
+                        plain_fix_items+=("${plain_line}")
+                    fi
                     ;;
                 perf)
                     perf_items+=("${bullet} ${commit_link}")
-                    plain_perf_items+=("${plain_line}")
+                    if [[ "$include_in_plain" == 1 ]]; then
+                        plain_perf_items+=("${plain_line}")
+                    fi
                     ;;
                 refactor) refactor_items+=("${bullet} ${commit_link}") ;;
                 docs) docs_items+=("${bullet} ${commit_link}") ;;

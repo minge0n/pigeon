@@ -2021,6 +2021,10 @@ fn plain_updater_notes_omit_markdown_shas_and_internal_commits() {
     commit("feat(reader): preserve inline `SVG` drawings");
     commit("fix(imap): decode EUC-KR header subjects");
     commit("perf(store): batch FTS index updates");
+    commit("fix(release): retry notarization on transient timeout");
+    commit("feat(ci): add workflow cache metrics");
+    commit("perf(release): compress DMG with zlib-level 9");
+    commit("fix(release)!: require Ed25519 manifest signatures");
     commit("chore(ci): enable rust-cache on failure");
     commit("test(store): add outbox regression");
     commit("docs: refresh README");
@@ -2056,17 +2060,28 @@ fn plain_updater_notes_omit_markdown_shas_and_internal_commits() {
     let md = fs::read_to_string(&md_out).expect("notes.md");
     let plain = fs::read_to_string(&plain_out).expect("updater-notes.txt");
 
+    assert!(md.contains("### Breaking Changes"), "{md}");
     assert!(md.contains("### Features"), "{md}");
+    assert!(
+        md.contains("- **release**: retry notarization on transient timeout"),
+        "{md}"
+    );
+    assert!(md.contains("- **ci**: add workflow cache metrics"), "{md}");
+    assert!(
+        md.contains("- **release**: compress DMG with zlib-level 9"),
+        "{md}"
+    );
     assert!(md.contains("<!-- pigeon-release-sha:"), "{md}");
 
     assert_eq!(
         plain,
         "\
+• Require Ed25519 manifest signatures
 • Preserve inline SVG drawings
 • Decode EUC-KR header subjects
 • Batch FTS index updates
 ",
-        "plain updater notes must contain clean capitalized bullets only"
+        "plain updater notes must contain clean capitalized bullets only and omit non-breaking ci/release scopes"
     );
     for forbidden in [
         "###",
@@ -2077,6 +2092,9 @@ fn plain_updater_notes_omit_markdown_shas_and_internal_commits() {
         "rust-cache",
         "README",
         "retry loop",
+        "notarization",
+        "workflow cache",
+        "zlib-level",
     ] {
         assert!(
             !plain.contains(forbidden),
@@ -2084,9 +2102,9 @@ fn plain_updater_notes_omit_markdown_shas_and_internal_commits() {
         );
     }
 
-    // Maintenance-only ranges fall back to a clean plain summary sentence.
     let maint_base = git(&["rev-parse", "HEAD"]).trim().to_string();
     commit("chore(ci): tweak workflow");
+    commit("fix(release): adjust artifact naming");
     commit("docs: fix typo");
     let maint_plain_out = repo.path().join("maint-updater-notes.txt");
     succeed(
@@ -2116,6 +2134,22 @@ fn plain_updater_notes_omit_markdown_shas_and_internal_commits() {
         "Bug fixes and performance improvements.\n"
     );
 
+    let draft_step_start = RELEASE_WORKFLOW
+        .find("- name: Prepare the draft release")
+        .expect("draft release step");
+    let draft_step_tail = &RELEASE_WORKFLOW[draft_step_start..];
+    let draft_step_end = draft_step_tail
+        .find("- name: Write the alpha release notes")
+        .expect("end of draft release step");
+    let draft_step = &draft_step_tail[..draft_step_end];
+    assert!(
+        draft_step.contains("elif grep -q '^<!-- pigeon-release-' \"$RUNNER_TEMP/notes.md\"; then")
+            && draft_step
+                .matches("--plain-out \"$RUNNER_TEMP/updater-notes.txt\"")
+                .count()
+                >= 3,
+        "stable draft retry must still generate plain-text updater notes:\n{draft_step}"
+    );
     assert!(
         RELEASE_WORKFLOW.contains("--plain-out \"$RUNNER_TEMP/updater-notes.txt\"")
             && RELEASE_WORKFLOW

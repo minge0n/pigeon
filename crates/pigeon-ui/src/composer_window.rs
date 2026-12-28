@@ -10,7 +10,7 @@ use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
 use crate::actions::{
     CTX_COMPOSER_WINDOW, CloseWindow, ComposeNew, CreateEvent, Dismiss, OpenSettings,
 };
-use crate::bridge::MailUiBackend;
+use crate::bridge::{BackendError, MailUiBackend};
 use crate::composer::{ComposeRequest, Composer, ComposerEvent, ComposerStart, UnsavedEdits};
 use crate::event_editor_window::{new_event_target, open_event_editor};
 use crate::lifecycle::follow_activation;
@@ -135,24 +135,39 @@ impl ComposerWindow {
 /// The composers of drafts that are about to be trashed or deleted. A save after that would put the
 /// draft back, so they stop saving first and close once the draft is gone.
 #[must_use]
-pub(crate) struct HeldDrafts(Vec<(ThreadId, WindowHandle<ComposerWindow>)>);
+#[derive(Default)]
+pub(crate) struct HeldDrafts {
+    windows: Vec<(ThreadId, WindowHandle<ComposerWindow>)>,
+    unsaved: Vec<(ThreadId, BackendError)>,
+}
 
 impl HeldDrafts {
     pub(crate) fn of(threads: &[ThreadSummary], edits: UnsavedEdits, cx: &mut App) -> Self {
         let windows: Vec<_> = windows_of::<ComposerWindow>(cx).collect();
-        let held = windows.into_iter().filter_map(|handle| {
+        let mut drafts = Self::default();
+        for handle in windows {
             let held = handle.update(cx, |this, window, cx| {
                 this.composer.update(cx, |composer, cx| {
                     composer.hold_draft_of(threads, edits, window, cx)
                 })
             });
-            Some((held.ok()??, handle))
-        });
-        Self(held.collect())
+            match held {
+                Ok(Some((thread_id, Ok(())))) => drafts.windows.push((thread_id, handle)),
+                Ok(Some((thread_id, Err(err)))) => drafts.unsaved.push((thread_id, err)),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        drafts
+    }
+
+    /// Fails for a thread with edits that exist only in an open composer. It has to stay in place.
+    pub(crate) fn ensure_saved(&self, thread_id: ThreadId) -> Result<(), BackendError> {
+        let unsaved = self.unsaved.iter().find(|(id, _)| *id == thread_id);
+        unsaved.map_or(Ok(()), |(_, err)| Err(err.clone()))
     }
 
     pub(crate) fn close_those_of(self, gone: &[ThreadSummary], cx: &mut App) {
-        for (thread_id, handle) in self.0 {
+        for (thread_id, handle) in self.windows {
             let is_gone = gone.iter().any(|thread| thread.id == thread_id);
             let updated = handle.update(cx, |this, window, cx| {
                 if is_gone {

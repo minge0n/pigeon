@@ -641,6 +641,83 @@ async fn an_open_draft_that_is_trashed_closes_and_stays_in_the_trash(cx: &mut Te
 }
 
 #[gpui::test]
+async fn a_draft_whose_last_edits_cannot_be_saved_is_not_trashed(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    mailbox.folder(&["Drafts"], Some(SystemRole::Drafts));
+    mailbox.folder(&["Trash"], Some(SystemRole::Trash));
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend.clone(), cx);
+    let subjects_in = |scope| {
+        let query = ThreadListQuery {
+            scope,
+            ..ThreadListQuery::default()
+        };
+        let threads = backend.list_threads(&query).into_iter();
+        threads.map(|thread| thread.subject).collect::<Vec<_>>()
+    };
+    let write = |subject: &str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("c");
+        let mut message = front(cx);
+        message.simulate_input("minji@example.com,");
+        message.simulate_keystrokes("tab");
+        message.simulate_input(subject);
+        message.simulate_keystrokes("tab");
+        message.simulate_input("Hello");
+        message
+    };
+    write("Finished", cx).simulate_keystrokes("escape");
+    let mut message = write("Open", cx);
+    cx.executor().advance_clock(AUTOSAVE_DELAY * 2);
+    cx.run_until_parked();
+    message.simulate_input(" again");
+    let folder = cx.debug_bounds("folder-Drafts").expect("Drafts");
+    cx.simulate_click(folder.center(), Modifiers::none());
+    assert_eq!(subjects_in(MailboxScope::UnifiedDrafts).len(), 2);
+
+    let messages = mailbox
+        .dir
+        .path()
+        .join(format!("blobs/{}/eml", mailbox.account_id));
+    let aside = messages.with_extension("aside");
+    std::fs::rename(&messages, &aside).expect("move the messages away");
+    std::fs::write(&messages, "").expect("block the folder of messages");
+    cx.simulate_keystrokes("cmd-a #");
+    assert_eq!(subjects_in(MailboxScope::UnifiedTrash), ["Finished"]);
+    assert_eq!(subjects_in(MailboxScope::UnifiedDrafts), ["Open"]);
+    let composer = support::composer(cx).expect("the composer stays open");
+    composer.read_with(cx, |composer, cx| {
+        assert_eq!(composer.body_text(cx), "Hello again");
+        assert!(composer.error().is_some());
+    });
+    let not_saved = "Couldn't save the draft. Try again.";
+    workspace.read_with(cx, |ws, _| {
+        assert!(ws.toast_messages().iter().any(|toast| toast == not_saved));
+    });
+
+    cx.simulate_keystrokes("cmd-a v");
+    cx.simulate_input("Trash");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(subjects_in(MailboxScope::UnifiedDrafts), ["Open"]);
+    assert_eq!(windows_of::<ComposerWindow>(cx).len(), 1);
+
+    std::fs::remove_file(&messages).expect("unblock the folder of messages");
+    std::fs::rename(&aside, &messages).expect("put the messages back");
+    cx.simulate_keystrokes("cmd-a #");
+    assert!(windows_of::<ComposerWindow>(cx).is_empty());
+    assert!(subjects_in(MailboxScope::UnifiedDrafts).is_empty());
+    let trashed = backend.list_threads(&ThreadListQuery {
+        scope: MailboxScope::UnifiedTrash,
+        ..ThreadListQuery::default()
+    });
+    let open = trashed.iter().find(|thread| thread.subject == "Open");
+    let snippet = &open.expect("the draft is in Trash").snippet;
+    assert!(
+        snippet.contains("Hello again"),
+        "the edits are kept: {snippet}"
+    );
+}
+
+#[gpui::test]
 async fn an_open_draft_that_is_deleted_forever_does_not_come_back(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     let draft = write_and_reopen_a_draft(&mut app);

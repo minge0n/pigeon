@@ -123,6 +123,8 @@ pub enum ComposerPane {
     Preview,
 }
 
+const DRAFT_NOT_SAVED: &str = "Couldn't save the draft. Try again.";
+
 /// What happens to the edits of a draft that is about to leave its folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnsavedEdits {
@@ -841,32 +843,34 @@ impl Composer {
     }
 
     /// Ends saving when the draft belongs to one of `threads`, and returns which one. A message on
-    /// its way to the server is left alone.
+    /// its way to the server is left alone. When the last edits cannot be saved, the composer goes
+    /// on as before and the error comes back with the thread.
     pub(crate) fn hold_draft_of(
         &mut self,
         threads: &[ThreadSummary],
         edits: UnsavedEdits,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<ThreadId> {
+    ) -> Option<(ThreadId, Result<(), BackendError>)> {
         let thread_id = self
             .draft_thread_id()
             .filter(|id| !self.is_sending && threads.iter().any(|thread| thread.id == *id))?;
         self.commit_preedits(window, cx);
-        self.autosave = None;
         if edits == UnsavedEdits::Save
             && self.has_unsaved_edits
             && let Some(draft) = self.draft_worth_saving(cx)
         {
-            match self.slot.autosave(draft) {
-                Ok(()) => self.has_unsaved_edits = false,
-                Err(err) => {
-                    tracing::warn!(error = %err, "the last edits of a draft were not saved")
-                }
+            if let Err(err) = self.slot.autosave(draft) {
+                tracing::warn!(error = %err, "the last edits of a draft were not saved");
+                self.show_error(DRAFT_NOT_SAVED, cx);
+                let err = BackendError::Failed(DRAFT_NOT_SAVED.to_string());
+                return Some((thread_id, Err(err)));
             }
+            self.has_unsaved_edits = false;
         }
+        self.autosave = None;
         self.slot.retire();
-        Some(thread_id)
+        Some((thread_id, Ok(())))
     }
 
     /// Goes on saving after [`Self::hold_draft_of`], because the draft stayed where it was.
@@ -921,7 +925,7 @@ impl Composer {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "a draft was not saved");
-                self.show_error("Couldn't save the draft. Try again.", cx);
+                self.show_error(DRAFT_NOT_SAVED, cx);
                 false
             }
         }

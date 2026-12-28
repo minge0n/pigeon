@@ -261,16 +261,20 @@ impl PigeonWorkspace {
         if targets.is_empty() {
             return;
         }
-        let drafts = (self.destination_role(destination) == Some(SystemRole::Trash))
-            .then(|| HeldDrafts::of(&targets, UnsavedEdits::Save, cx));
+        let drafts = if self.destination_role(destination) == Some(SystemRole::Trash) {
+            HeldDrafts::of(&targets, UnsavedEdits::Save, cx)
+        } else {
+            HeldDrafts::default()
+        };
         let results: Vec<_> = targets
             .iter()
-            .map(|thread| self.file_thread(thread, destination))
+            .map(|thread| {
+                drafts.ensure_saved(thread.id)?;
+                self.file_thread(thread, destination)
+            })
             .collect();
         let moved = succeeded(&targets, &results);
-        if let Some(drafts) = drafts {
-            drafts.close_those_of(&moved, cx);
-        }
+        drafts.close_those_of(&moved, cx);
         self.advance_past(&moved, window, cx);
         let label = format!(
             "{} moved to {}",

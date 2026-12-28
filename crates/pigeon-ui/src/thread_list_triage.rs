@@ -116,8 +116,11 @@ impl PigeonWorkspace {
         }
         let turns_on = triage.turns_on(&targets);
         let backend = self.backend.clone();
-        let drafts =
-            (triage == Triage::Trash).then(|| HeldDrafts::of(&targets, UnsavedEdits::Save, cx));
+        let drafts = if triage == Triage::Trash {
+            HeldDrafts::of(&targets, UnsavedEdits::Save, cx)
+        } else {
+            HeldDrafts::default()
+        };
         let results: Vec<_> = targets
             .iter()
             .map(|thread| match triage {
@@ -126,7 +129,10 @@ impl PigeonWorkspace {
                 Triage::Pin => backend.set_thread_pinned(thread.id, turns_on),
                 Triage::Star => backend.set_thread_starred(thread.id, turns_on),
                 Triage::Mute => backend.set_thread_muted(thread.id, turns_on),
-                Triage::Trash => backend.trash_thread(thread.id),
+                Triage::Trash => {
+                    drafts.ensure_saved(thread.id)?;
+                    backend.trash_thread(thread.id)
+                }
             })
             .collect();
 
@@ -138,9 +144,7 @@ impl PigeonWorkspace {
             .filter(|(_, result)| result.is_ok())
             .map(|(thread, _)| thread.clone())
             .collect();
-        if let Some(drafts) = drafts {
-            drafts.close_those_of(&changed, cx);
-        }
+        drafts.close_those_of(&changed, cx);
         let shows_only_done = self.mail.folder == MailFolder::Archive
             || self.mail.folder == MailFolder::Inbox
                 && self.mail.inbox_filter == InboxFilterMode::DoneOnly;

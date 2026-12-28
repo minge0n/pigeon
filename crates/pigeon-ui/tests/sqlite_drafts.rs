@@ -7,8 +7,8 @@ use pigeon_core::mime::{OutgoingAttachment, parse_mime_message};
 use pigeon_core::model::{
     Account, AccountId, AccountSettings, BodyCacheState, Calendar, CalendarCapabilities,
     CalendarId, Collection, CollectionId, CollectionKind, EmailAddress, InboxFilterMode, Message,
-    MessageId, ProviderCapabilities, ProviderKind, RecurrenceScope, SyncCursor, SystemRole,
-    ThreadId,
+    MessageId, OutboxOp, ProviderCapabilities, ProviderKind, RecurrenceScope, SyncCursor,
+    SystemRole, ThreadId,
 };
 use pigeon_store::{
     CalendarSyncBatch, IngestMessage, MailSyncBatch, MemoryCredentialVault, PimStore, StoreConfig,
@@ -177,8 +177,9 @@ impl Mailbox {
         threads.iter().map(|thread| thread.id).collect()
     }
 
-    /// Lets the server accept every change that waits in the outbox.
-    fn send_changes(&self) {
+    /// Lets the server accept every change that waits in the outbox, and returns them.
+    fn send_changes(&self) -> Vec<OutboxOp> {
+        let mut sent = Vec::new();
         while let Some(change) = self
             .store
             .claim_next_mail_mutation(self.account_id, Utc::now())
@@ -187,7 +188,9 @@ impl Mailbox {
             self.store
                 .complete_mail_mutation(change.id)
                 .expect("complete a change");
+            sent.push(change.op);
         }
+        sent
     }
 
     fn unread(&self, inbox_filter: InboxFilterMode) -> usize {
@@ -266,27 +269,50 @@ fn autosaving_keeps_one_current_copy_that_reopens_complete() {
 }
 
 #[test]
-fn undo_puts_a_trashed_draft_back_in_drafts_after_the_server_moved_it() {
+fn undo_takes_back_a_draft_trash_that_was_not_sent() {
     let mailbox = open_mailbox();
     let saved = mailbox
         .backend
         .save_draft(mailbox.draft("Plan", "Hello"))
         .expect("save");
     mailbox.send_changes();
-    assert_eq!(mailbox.threads_in(mailbox.drafts), [saved.thread_id]);
-
     let receipt = mailbox
         .backend
         .trash_thread(saved.thread_id)
         .expect("trash");
-    mailbox.send_changes();
     assert_eq!(mailbox.threads_in(mailbox.trash), [saved.thread_id]);
     assert!(mailbox.threads_in(mailbox.drafts).is_empty());
 
     mailbox.backend.undo_mutation(&receipt).expect("undo");
     assert_eq!(mailbox.threads_in(mailbox.drafts), [saved.thread_id]);
     assert!(mailbox.threads_in(mailbox.trash).is_empty());
-    assert!(mailbox.threads_in(mailbox.archive).is_empty());
+    assert_eq!(mailbox.send_changes(), [], "the server hears of neither");
+}
+
+/// Gmail refuses to add its `DRAFT` label, so a move to Drafts can never undo this.
+#[test]
+fn undo_of_a_sent_draft_trash_asks_the_server_to_untrash_it() {
+    let mailbox = open_mailbox();
+    let saved = mailbox
+        .backend
+        .save_draft(mailbox.draft("Plan", "Hello"))
+        .expect("save");
+    mailbox.send_changes();
+    let receipt = mailbox
+        .backend
+        .trash_thread(saved.thread_id)
+        .expect("trash");
+    mailbox.send_changes();
+
+    mailbox.backend.undo_mutation(&receipt).expect("undo");
+    assert_eq!(
+        mailbox.send_changes(),
+        [OutboxOp::UntrashThreads {
+            thread_ids: vec![saved.thread_id],
+            restore_to_inbox: false,
+        }]
+    );
+    assert!(mailbox.threads_in(mailbox.trash).is_empty());
 }
 
 #[test]

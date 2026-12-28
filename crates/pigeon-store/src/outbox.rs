@@ -2367,119 +2367,43 @@ fn restore_unlinked_folders_tx(
     Ok(())
 }
 
-pub(crate) fn reconcile_collection_delta_with_pending_snapshots_tx(
+fn strip_message_from_pending_snapshots_tx(
     tx: &Transaction<'_>,
     thread_id: ThreadId,
     message_id: MessageId,
-    add_collection_ids: &[CollectionId],
-    remove_collection_ids: &[CollectionId],
-) -> StoreResult<Option<bool>> {
-    if add_collection_ids.is_empty() && remove_collection_ids.is_empty() {
-        return Ok(None);
-    }
+) -> StoreResult<()> {
     let tid = thread_id.to_string();
-    let mid_str = message_id.to_string();
-    let pending: Vec<(String, String, String)> = tx
+    let pending: Vec<(String, String)> = tx
         .prepare(
-            "SELECT id, op_json, undo_snapshot_json FROM outbox_mutations
+            "SELECT id, undo_snapshot_json FROM outbox_mutations
              WHERE target_entity_kind = 'thread'
                AND target_entity_id = ?1
                AND status IN ('pending_hold', 'queued', 'in_flight', 'retry_backoff', 'paused')
              ORDER BY mutation_seq ASC",
         )?
-        .query_map([&tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([&tid], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut parsed: Vec<(String, ThreadUndoSnapshot)> = Vec::new();
-    let mut overlaid = false;
-    for (id, op_json, snap_json) in pending {
-        if let (Ok(op), Ok(UndoSnapshot::Thread(snap))) = (
-            parse_json::<OutboxOp>(&op_json),
-            parse_json::<UndoSnapshot>(&snap_json),
-        ) && snap.thread_id == thread_id
-        {
-            if !overlaid
-                && let Some((_, scope)) = scope_of(&op)
-                && members_in_scope_for_overlay(tx, thread_id, Some(&snap), scope)?
-                    .iter()
-                    .any(|member| member.message_id == mid_str)
-            {
-                overlaid = true;
-            }
-            parsed.push((id, snap));
+    for (id, snap_json) in pending {
+        let Ok(UndoSnapshot::Thread(mut snap)) = parse_json::<UndoSnapshot>(&snap_json) else {
+            continue;
+        };
+        if snap.thread_id != thread_id {
+            continue;
+        }
+        let before_folders = snap.folders.len();
+        let before_flags = snap.message_flags.len();
+        snap.folders.retain(|(mid, _)| *mid != message_id);
+        snap.message_flags
+            .retain(|flag| flag.message_id != message_id);
+        if snap.folders.len() != before_folders || snap.message_flags.len() != before_flags {
+            tx.execute(
+                "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&UndoSnapshot::Thread(snap))?],
+            )?;
         }
     }
-
-    if !overlaid {
-        return Ok(None);
-    }
-
-    let Some(earliest_idx) = parsed.iter().position(|(_, snap)| {
-        snap.folders.iter().any(|(mid, _)| *mid == message_id)
-            || snap
-                .message_flags
-                .iter()
-                .any(|flag| flag.message_id == message_id)
-    }) else {
-        return Ok(None);
-    };
-
-    let mut server_folders: Vec<CollectionId> = parsed[earliest_idx]
-        .1
-        .folders
-        .iter()
-        .filter(|(mid, _)| *mid == message_id)
-        .map(|(_, cid)| *cid)
-        .collect();
-    server_folders.retain(|cid| !remove_collection_ids.contains(cid));
-    for &cid in add_collection_ids {
-        if !server_folders.contains(&cid) {
-            server_folders.push(cid);
-        }
-    }
-
-    if server_folders.is_empty()
-        && add_collection_ids.is_empty()
-        && !remove_collection_ids.is_empty()
-    {
-        for (id, mut snap) in parsed {
-            let before_folders = snap.folders.len();
-            let before_flags = snap.message_flags.len();
-            snap.folders.retain(|(mid, _)| *mid != message_id);
-            snap.message_flags
-                .retain(|flag| flag.message_id != message_id);
-            if snap.folders.len() != before_folders || snap.message_flags.len() != before_flags {
-                tx.execute(
-                    "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
-                    params![id, serde_json::to_string(&UndoSnapshot::Thread(snap))?],
-                )?;
-            }
-        }
-        return Ok(Some(false));
-    }
-
-    let (earliest_id, mut earliest_snap) = parsed.swap_remove(earliest_idx);
-    let existing: Vec<CollectionId> = earliest_snap
-        .folders
-        .iter()
-        .filter(|(mid, _)| *mid == message_id)
-        .map(|(_, cid)| *cid)
-        .collect();
-    if existing != server_folders {
-        earliest_snap.folders.retain(|(mid, _)| *mid != message_id);
-        for cid in &server_folders {
-            earliest_snap.folders.push((message_id, *cid));
-        }
-        tx.execute(
-            "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
-            params![
-                earliest_id,
-                serde_json::to_string(&UndoSnapshot::Thread(earliest_snap))?,
-            ],
-        )?;
-    }
-
-    Ok(Some(!server_folders.is_empty()))
+    Ok(())
 }
 
 pub(crate) fn apply_pending_thread_overlays_tx(
@@ -3390,7 +3314,20 @@ pub(crate) fn complete_mail_mutation_tx(
     for folder_move in &receipt.moves {
         threads.extend(follow_folder_move_tx(tx, account_id, folder_move, now)?);
     }
-    let deleted = delete_expunged_tx(tx, account_id, receipt, &mut threads)?;
+    let hard_delete_receipt_ids = matches!(
+        op,
+        OutboxOp::DeleteThreadsForever { .. }
+            | OutboxOp::EmptyCollection { .. }
+            | OutboxOp::DeleteDraft { .. }
+    );
+    let deleted = delete_expunged_tx(
+        tx,
+        account_id,
+        receipt,
+        hard_delete_receipt_ids,
+        now,
+        &mut threads,
+    )?;
 
     match &op {
         OutboxOp::EmptyCollection { thread_ids, .. } => threads.extend(thread_ids),
@@ -3462,6 +3399,8 @@ fn delete_expunged_tx(
     tx: &Transaction<'_>,
     account_id: AccountId,
     receipt: &MutationReceipt,
+    hard_delete_receipt_ids: bool,
+    now: DateTime<Utc>,
     threads: &mut BTreeSet<ThreadId>,
 ) -> StoreResult<Vec<DeletedMessage>> {
     let mut deleted = Vec::new();
@@ -3487,16 +3426,24 @@ fn delete_expunged_tx(
         }
     }
     for remote_id in &receipt.deleted_remote_ids {
-        let message_id: Option<String> = tx
+        let row: Option<(String, String)> = tx
             .query_row(
-                "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                "SELECT id, thread_id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
                 [&account_id.to_string(), remote_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(message_id) = message_id {
-            threads.extend(thread_of_message_tx(tx, &message_id)?);
+        let Some((message_id, thread_id_str)) = row else {
+            continue;
+        };
+        let thread_id: ThreadId = parse_id(thread_id_str)?;
+        let parsed_message_id: MessageId = parse_id(message_id.clone())?;
+        threads.insert(thread_id);
+        strip_message_from_pending_snapshots_tx(tx, thread_id, parsed_message_id)?;
+        if hard_delete_receipt_ids {
             deleted.extend(delete_message_tx(tx, &message_id)?);
+        } else {
+            orphan_message_tx(tx, &message_id, now)?;
         }
     }
     Ok(deleted)
@@ -3532,7 +3479,15 @@ fn commit_flag_tx(
         return Ok(());
     };
     if is_set {
-        return add_membership_tx(tx, &message_id, &label_id);
+        let is_live: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND orphaned_at_ms IS NULL)",
+            [&message_id],
+            |r| r.get(0),
+        )?;
+        if is_live {
+            return add_membership_tx(tx, &message_id, &label_id);
+        }
+        return Ok(());
     }
     tx.execute(
         "DELETE FROM message_collections WHERE message_id = ?1 AND collection_id = ?2",

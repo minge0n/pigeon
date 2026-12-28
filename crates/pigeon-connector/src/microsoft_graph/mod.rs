@@ -190,6 +190,38 @@ impl GraphHttpClient {
         })
     }
 
+    pub(crate) async fn post_json_allowing_not_found<B: serde::Serialize>(
+        &self,
+        path_or_url: &str,
+        extra_headers: &[(&str, &str)],
+        body: &B,
+    ) -> Result<bool, ConnectorError> {
+        let payload = serde_json::to_vec(body).map_err(|err| {
+            ConnectorError::Permanent(format!("failed serializing Microsoft Graph payload: {err}"))
+        })?;
+        match self
+            .send_raw_status(
+                Method::POST,
+                path_or_url,
+                extra_headers,
+                Some("application/json"),
+                Some(payload),
+            )
+            .await?
+        {
+            (StatusCode::NOT_FOUND, bytes) => {
+                if graph_error_code(&bytes)
+                    .is_some_and(|code| code.eq_ignore_ascii_case("ErrorFolderNotFound"))
+                {
+                    return Err(classify_graph_error(StatusCode::NOT_FOUND, &bytes, None));
+                }
+                Ok(false)
+            }
+            (status, _) if status.is_success() => Ok(true),
+            (status, bytes) => Err(classify_graph_error(status, &bytes, None)),
+        }
+    }
+
     pub(crate) async fn post_json_no_content<B: serde::Serialize>(
         &self,
         path_or_url: &str,
@@ -251,24 +283,29 @@ impl GraphHttpClient {
         })
     }
 
-    pub(crate) async fn patch_json_no_content<B: serde::Serialize>(
+    pub(crate) async fn patch_json_allowing_not_found<B: serde::Serialize>(
         &self,
         path_or_url: &str,
         extra_headers: &[(&str, &str)],
         body: &B,
-    ) -> Result<(), ConnectorError> {
+    ) -> Result<bool, ConnectorError> {
         let payload = serde_json::to_vec(body).map_err(|err| {
             ConnectorError::Permanent(format!("failed serializing Microsoft Graph payload: {err}"))
         })?;
-        self.send_bytes(
-            Method::PATCH,
-            path_or_url,
-            extra_headers,
-            Some("application/json"),
-            Some(payload),
-        )
-        .await?;
-        Ok(())
+        match self
+            .send_raw_status(
+                Method::PATCH,
+                path_or_url,
+                extra_headers,
+                Some("application/json"),
+                Some(payload),
+            )
+            .await?
+        {
+            (StatusCode::NOT_FOUND, _) => Ok(false),
+            (status, _) if status.is_success() => Ok(true),
+            (status, bytes) => Err(classify_graph_error(status, &bytes, None)),
+        }
     }
 
     pub(crate) async fn delete_allowing_not_found(
@@ -415,6 +452,13 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
         return Some(delta.num_milliseconds().max(0) as u64);
     }
     None
+}
+
+fn graph_error_code(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<GraphErrorEnvelope>(body)
+        .ok()
+        .and_then(|env| env.error)
+        .and_then(|err| err.code)
 }
 
 fn classify_graph_error(

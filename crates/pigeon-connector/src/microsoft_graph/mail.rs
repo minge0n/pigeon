@@ -625,26 +625,31 @@ struct MoveMessageBody<'a> {
     destination_id: &'a str,
 }
 
-#[derive(Deserialize)]
-struct MovedMessageResponse {
-    id: Option<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageMutationOutcome {
+    Applied,
+    NotFound,
 }
 
 pub(crate) async fn move_message(
     client: &GraphHttpClient,
     message_id: &str,
     destination_id: &str,
-) -> Result<Option<String>, ConnectorError> {
+) -> Result<MessageMutationOutcome, ConnectorError> {
     let encoded = percent_encode_segment(message_id);
     let path = format!("/me/messages/{encoded}/move");
-    let response: MovedMessageResponse = client
-        .post_json(
+    let found = client
+        .post_json_allowing_not_found(
             &path,
             &IMMUTABLE_ID_HEADERS,
             &MoveMessageBody { destination_id },
         )
         .await?;
-    Ok(response.id)
+    Ok(if found {
+        MessageMutationOutcome::Applied
+    } else {
+        MessageMutationOutcome::NotFound
+    })
 }
 
 #[derive(Serialize)]
@@ -657,12 +662,17 @@ pub(crate) async fn set_message_read(
     client: &GraphHttpClient,
     message_id: &str,
     is_read: bool,
-) -> Result<(), ConnectorError> {
+) -> Result<MessageMutationOutcome, ConnectorError> {
     let encoded = percent_encode_segment(message_id);
     let path = format!("/me/messages/{encoded}");
-    client
-        .patch_json_no_content(&path, &IMMUTABLE_ID_HEADERS, &PatchReadBody { is_read })
-        .await
+    let found = client
+        .patch_json_allowing_not_found(&path, &IMMUTABLE_ID_HEADERS, &PatchReadBody { is_read })
+        .await?;
+    Ok(if found {
+        MessageMutationOutcome::Applied
+    } else {
+        MessageMutationOutcome::NotFound
+    })
 }
 
 #[derive(Serialize)]
@@ -680,19 +690,24 @@ pub(crate) async fn set_message_flagged(
     client: &GraphHttpClient,
     message_id: &str,
     is_starred: bool,
-) -> Result<(), ConnectorError> {
+) -> Result<MessageMutationOutcome, ConnectorError> {
     let encoded = percent_encode_segment(message_id);
     let path = format!("/me/messages/{encoded}");
     let flag_status = if is_starred { "flagged" } else { "notFlagged" };
-    client
-        .patch_json_no_content(
+    let found = client
+        .patch_json_allowing_not_found(
             &path,
             &IMMUTABLE_ID_HEADERS,
             &PatchFlagBody {
                 flag: PatchFlagStatus { flag_status },
             },
         )
-        .await
+        .await?;
+    Ok(if found {
+        MessageMutationOutcome::Applied
+    } else {
+        MessageMutationOutcome::NotFound
+    })
 }
 
 pub(crate) async fn delete_message(

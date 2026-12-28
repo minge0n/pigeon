@@ -21,8 +21,8 @@ use crate::google_cal_oauth::BearerTokenProvider;
 use crate::imap_smtp::{ImapAuth, ImapIdleConfig, ImapIdleWatcher};
 use crate::microsoft_graph::GraphHttpClient;
 use crate::microsoft_graph::mail::{
-    self, ConversationMessageInfo, GraphMessageItem, discover_folders, fetch_attachment_bytes,
-    fetch_message_delta_page, fetch_message_full, fetch_message_metadata,
+    self, ConversationMessageInfo, GraphMessageItem, MessageMutationOutcome, discover_folders,
+    fetch_attachment_bytes, fetch_message_delta_page, fetch_message_full, fetch_message_metadata,
     fetch_messages_full_bounded, fetch_raw_mime, initial_folder_delta_url,
     list_conversation_messages, list_folder_message_ids, move_message, search_messages,
     send_mime_mail, set_message_flagged, set_message_read, upsert_draft,
@@ -344,10 +344,18 @@ impl MicrosoftGraphMailDriver {
                 } else {
                     self.destination_for_role(SystemRole::Inbox, "inbox")
                 };
+                let mut deleted_remote_ids = Vec::new();
                 for target in targets {
-                    let _ = move_message(&self.client, &target.remote_id, &destination).await?;
+                    if move_message(&self.client, &target.remote_id, &destination).await?
+                        == MessageMutationOutcome::NotFound
+                    {
+                        deleted_remote_ids.push(target.remote_id);
+                    }
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::MoveThreads {
                 remote_thread_ids,
@@ -365,28 +373,52 @@ impl MicrosoftGraphMailDriver {
                 let targets = self
                     .resolve_target_messages(mutation_ids, remote_thread_ids, scope, store)
                     .await?;
+                let mut deleted_remote_ids = Vec::new();
                 for target in targets {
-                    let _ = move_message(&self.client, &target.remote_id, destination).await?;
+                    if move_message(&self.client, &target.remote_id, destination).await?
+                        == MessageMutationOutcome::NotFound
+                    {
+                        deleted_remote_ids.push(target.remote_id);
+                    }
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::SetReadState {
                 remote_message_ids,
                 is_unread,
             } => {
+                let mut deleted_remote_ids = Vec::new();
                 for id in remote_message_ids {
-                    set_message_read(&self.client, id, !*is_unread).await?;
+                    if set_message_read(&self.client, id, !*is_unread).await?
+                        == MessageMutationOutcome::NotFound
+                    {
+                        deleted_remote_ids.push(id.clone());
+                    }
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::SetStarredState {
                 remote_message_ids,
                 is_starred,
             } => {
+                let mut deleted_remote_ids = Vec::new();
                 for id in remote_message_ids {
-                    set_message_flagged(&self.client, id, *is_starred).await?;
+                    if set_message_flagged(&self.client, id, *is_starred).await?
+                        == MessageMutationOutcome::NotFound
+                    {
+                        deleted_remote_ids.push(id.clone());
+                    }
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::TrashThreads {
                 remote_thread_ids, ..
@@ -400,10 +432,18 @@ impl MicrosoftGraphMailDriver {
                     )
                     .await?;
                 let destination = self.destination_for_role(SystemRole::Trash, "deleteditems");
+                let mut deleted_remote_ids = Vec::new();
                 for target in targets {
-                    let _ = move_message(&self.client, &target.remote_id, &destination).await?;
+                    if move_message(&self.client, &target.remote_id, &destination).await?
+                        == MessageMutationOutcome::NotFound
+                    {
+                        deleted_remote_ids.push(target.remote_id);
+                    }
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::UntrashThreads {
                 remote_thread_ids,
@@ -429,6 +469,7 @@ impl MicrosoftGraphMailDriver {
                     .get(&SystemRole::Sent)
                     .cloned()
                     .or_else(|| self.folders.is_empty().then(|| "sentitems".to_string()));
+                let mut deleted_remote_ids = Vec::new();
                 for target in targets {
                     let destination = if target.is_draft {
                         drafts_dest.as_str()
@@ -437,9 +478,16 @@ impl MicrosoftGraphMailDriver {
                     } else {
                         regular_dest.as_str()
                     };
-                    let _ = move_message(&self.client, &target.remote_id, destination).await?;
+                    if move_message(&self.client, &target.remote_id, destination).await?
+                        == MessageMutationOutcome::NotFound
+                    {
+                        deleted_remote_ids.push(target.remote_id);
+                    }
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::SetThreadsSpam {
                 remote_thread_ids,
@@ -454,10 +502,15 @@ impl MicrosoftGraphMailDriver {
                 let targets = self
                     .resolve_target_messages(mutation_ids, remote_thread_ids, scope, store)
                     .await?;
+                let mut deleted_remote_ids = Vec::new();
                 if *is_spam {
                     let destination = self.destination_for_role(SystemRole::Spam, "junkemail");
                     for target in targets {
-                        let _ = move_message(&self.client, &target.remote_id, &destination).await?;
+                        if move_message(&self.client, &target.remote_id, &destination).await?
+                            == MessageMutationOutcome::NotFound
+                        {
+                            deleted_remote_ids.push(target.remote_id);
+                        }
                     }
                 } else {
                     let regular_dest = self.destination_for_role(SystemRole::Inbox, "inbox");
@@ -468,10 +521,17 @@ impl MicrosoftGraphMailDriver {
                         } else {
                             &regular_dest
                         };
-                        let _ = move_message(&self.client, &target.remote_id, destination).await?;
+                        if move_message(&self.client, &target.remote_id, destination).await?
+                            == MessageMutationOutcome::NotFound
+                        {
+                            deleted_remote_ids.push(target.remote_id);
+                        }
                     }
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::DeleteForever {
                 remote_message_ids, ..

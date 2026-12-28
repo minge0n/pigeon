@@ -1593,3 +1593,246 @@ fn untrash_restores_standalone_and_mixed_drafts_to_drafts_and_includes_spam_targ
     assert!(restored_mixed.in_inbox);
     assert!(!restored_mixed.in_trash_only);
 }
+
+#[test]
+fn split_conversation_mutations_scope_to_pre_mutation_folders_and_untrash_preserves_sent() {
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, archive_id) = seed_account_and_inbox(&store);
+    let sent_id = upsert_role_collection(&store, account_id, "Sent", "Sent", SystemRole::Sent);
+    let drafts_id =
+        upsert_role_collection(&store, account_id, "Drafts", "Drafts", SystemRole::Drafts);
+    let trash_id = upsert_role_collection(&store, account_id, "Trash", "Trash", SystemRole::Trash);
+    let spam_id = upsert_role_collection(&store, account_id, "Spam", "Spam", SystemRole::Spam);
+    let now_ms = 1_700_008_000_000;
+
+    // 1. Split conversation: Trash + Inbox + Archive.
+    let split_tid = ThreadId::new_v7();
+    let trash_msg = make_ingest_message(
+        account_id,
+        split_tid,
+        "split-trash-1",
+        "Split Thread",
+        "Old trashed copy",
+        now_ms,
+        vec![trash_id],
+    );
+    let inbox_msg = make_ingest_message(
+        account_id,
+        split_tid,
+        "split-inbox-1",
+        "Re: Split Thread",
+        "New inbox reply",
+        now_ms + 1_000,
+        vec![inbox_id],
+    );
+    let archive_msg = make_ingest_message(
+        account_id,
+        split_tid,
+        "split-archive-1",
+        "Re: Split Thread",
+        "Archived message",
+        now_ms + 2_000,
+        vec![archive_id],
+    );
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![trash_msg, inbox_msg, archive_msg],
+                ..Default::default()
+            },
+        )
+        .expect("ingest split thread");
+
+    let archive_out = store
+        .mark_done_archive(account_id, split_tid)
+        .expect("archive split");
+    assert_eq!(
+        store
+            .message_remote_ids_for_mutation(archive_out.mutation_id)
+            .expect("archive targets"),
+        vec!["split-inbox-1".to_string()]
+    );
+    store
+        .complete_mail_mutation_with_receipt(archive_out.mutation_id, Default::default())
+        .expect("complete archive");
+
+    let reopen_out = store
+        .reopen_to_inbox(account_id, split_tid)
+        .expect("reopen split");
+    let mut reopen_ids = store
+        .message_remote_ids_for_mutation(reopen_out.mutation_id)
+        .expect("reopen targets");
+    reopen_ids.sort();
+    assert_eq!(
+        reopen_ids,
+        vec!["split-archive-1".to_string(), "split-inbox-1".to_string()]
+    );
+    store
+        .complete_mail_mutation_with_receipt(reopen_out.mutation_id, Default::default())
+        .expect("complete reopen");
+
+    let delete_out = store
+        .delete_thread_forever(account_id, split_tid)
+        .expect("delete forever from split");
+    assert_eq!(
+        store
+            .message_remote_ids_for_mutation(delete_out.mutation_id)
+            .expect("delete targets"),
+        vec!["split-trash-1".to_string()]
+    );
+    store
+        .complete_mail_mutation(delete_out.mutation_id)
+        .expect("complete delete");
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Collection(inbox_id), None, 20, None)
+            .expect("inbox still has split thread")
+            .items
+            .len(),
+        1
+    );
+
+    // 2. Spam + Inbox split thread -> DeleteForever targets ONLY Spam.
+    let spam_split_tid = ThreadId::new_v7();
+    let spam_msg = make_ingest_message(
+        account_id,
+        spam_split_tid,
+        "split-spam-1",
+        "Spam Split",
+        "Spam message",
+        now_ms + 3_000,
+        vec![spam_id],
+    );
+    let spam_inbox_msg = make_ingest_message(
+        account_id,
+        spam_split_tid,
+        "split-spam-inbox-1",
+        "Re: Spam Split",
+        "Inbox reply",
+        now_ms + 4_000,
+        vec![inbox_id],
+    );
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![spam_msg, spam_inbox_msg],
+                ..Default::default()
+            },
+        )
+        .expect("ingest spam split");
+    let del_spam_out = store
+        .delete_thread_forever(account_id, spam_split_tid)
+        .expect("delete spam split");
+    assert_eq!(
+        store
+            .message_remote_ids_for_mutation(del_spam_out.mutation_id)
+            .expect("spam delete targets"),
+        vec!["split-spam-1".to_string()]
+    );
+    store
+        .complete_mail_mutation(del_spam_out.mutation_id)
+        .expect("complete spam delete");
+
+    // 3. Sent message + follow-up Draft -> Trash -> Untrash(false) restores Sent + Drafts.
+    let account_email = store
+        .get_account(account_id)
+        .expect("get account")
+        .expect("account exists")
+        .primary_email;
+    let sent_draft_tid = ThreadId::new_v7();
+    let mut sent_msg = make_ingest_message(
+        account_id,
+        sent_draft_tid,
+        "sent-orig-1",
+        "Outbound Proposal",
+        "Sent body",
+        now_ms + 5_000,
+        vec![sent_id],
+    );
+    sent_msg.message.from = vec![EmailAddress::new(Some("Me"), account_email.clone())];
+    sent_msg.message.to = vec![EmailAddress::new(Some("Bob"), "bob@example.com")];
+    sent_msg.message.is_unread = false;
+    let mut followup_draft = make_ingest_message(
+        account_id,
+        sent_draft_tid,
+        "sent-draft-1",
+        "Re: Outbound Proposal",
+        "Follow-up draft",
+        now_ms + 6_000,
+        vec![drafts_id],
+    );
+    followup_draft.message.from = vec![EmailAddress::new(Some("Me"), account_email)];
+    followup_draft.message.is_draft = true;
+    followup_draft.message.is_unread = false;
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![sent_msg, followup_draft],
+                ..Default::default()
+            },
+        )
+        .expect("ingest sent + draft");
+
+    let trash_sent = store
+        .move_to_trash(account_id, sent_draft_tid)
+        .expect("trash sent+draft");
+    store
+        .complete_mail_mutation(trash_sent.mutation_id)
+        .expect("complete trash sent+draft");
+    assert!(
+        store
+            .list_folder_threads(FolderScope::Collection(sent_id), None, 20, None)
+            .expect("sent empty after trash")
+            .items
+            .is_empty()
+    );
+
+    let untrash_sent = store
+        .untrash_thread(account_id, sent_draft_tid, false)
+        .expect("untrash sent+draft");
+    let untrash_targets = store
+        .mutation_target_messages(untrash_sent.mutation_id)
+        .expect("untrash targets");
+    assert!(
+        untrash_targets
+            .iter()
+            .any(|t| t.remote_id == "sent-orig-1" && !t.is_draft && t.is_sent),
+        "sent message must be flagged is_sent: {untrash_targets:?}"
+    );
+    assert!(
+        untrash_targets
+            .iter()
+            .any(|t| t.remote_id == "sent-draft-1" && t.is_draft && !t.is_sent),
+        "draft must be flagged is_draft: {untrash_targets:?}"
+    );
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Collection(sent_id), None, 20, None)
+            .expect("sent restored")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![sent_draft_tid]
+    );
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Collection(drafts_id), None, 20, None)
+            .expect("drafts restored")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![sent_draft_tid]
+    );
+    assert!(
+        store
+            .list_folder_threads(FolderScope::Collection(archive_id), None, 20, None)
+            .expect("archive must not receive sent message")
+            .items
+            .is_empty()
+    );
+}

@@ -672,6 +672,18 @@ async fn mail_coordinator_delta_sync_flags_removed_410_recovery_and_search() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-trash/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "msg-bulk-1"},
+                {"id": "msg-bulk-2"},
+                {"id": "msg-bulk-3"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
     let driver = MicrosoftGraphMailDriver::new(
         MicrosoftGraphMailConfig::new(
             &account.primary_email,
@@ -954,6 +966,18 @@ async fn mail_coordinator_outbox_mutations_mime_sendmail_401_and_429_recovery() 
         "expired-tok",
         "fresh-tok",
     ]));
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-trash/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "msg-bulk-1"},
+                {"id": "msg-bulk-2"},
+                {"id": "msg-bulk-3"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
     let driver = MicrosoftGraphMailDriver::new(
         MicrosoftGraphMailConfig::new(&account.primary_email, token_provider)
             .with_base_url(&base)
@@ -1679,6 +1703,18 @@ async fn mail_coordinator_bulk_outbox_mutations_update_all_three_conversations()
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-trash/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "msg-bulk-1"},
+                {"id": "msg-bulk-2"},
+                {"id": "msg-bulk-3"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
     let driver = MicrosoftGraphMailDriver::new(
         MicrosoftGraphMailConfig::new(
             &account.primary_email,
@@ -1717,6 +1753,13 @@ async fn mail_coordinator_bulk_outbox_mutations_update_all_three_conversations()
         .into_iter()
         .find(|c| c.remote_id == "fld-projects")
         .expect("projects folder")
+        .id;
+    let trash_col = store
+        .list_collections(account.id)
+        .expect("collections")
+        .into_iter()
+        .find(|c| c.remote_id == "fld-trash")
+        .expect("trash folder")
         .id;
 
     let expected_ids: BTreeSet<String> = ["msg-bulk-1", "msg-bulk-2", "msg-bulk-3"]
@@ -1820,6 +1863,19 @@ async fn mail_coordinator_bulk_outbox_mutations_update_all_three_conversations()
         .into_iter()
         .collect();
     assert_eq!(deleted, expected_ids);
+
+    // EmptyFolder on Trash lists and deletes every message currently in fld-trash.
+    store
+        .empty_collection(account.id, trash_col)
+        .expect("empty trash");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain empty trash");
+    let emptied: BTreeSet<String> = std::mem::take(&mut *deletes.lock().expect("lock"))
+        .into_iter()
+        .collect();
+    assert_eq!(emptied, expected_ids);
 
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;
@@ -2039,6 +2095,18 @@ async fn mail_coordinator_untrash_and_spam_route_drafts_and_received_messages_cl
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-trash/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "msg-bulk-1"},
+                {"id": "msg-bulk-2"},
+                {"id": "msg-bulk-3"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
     let driver = MicrosoftGraphMailDriver::new(
         MicrosoftGraphMailConfig::new(
             &account.primary_email,
@@ -2217,6 +2285,777 @@ async fn mail_coordinator_untrash_and_spam_route_drafts_and_received_messages_cl
     assert_eq!(counts.active_inbox, 1);
     assert_eq!(counts.drafts, 2);
     assert_eq!(counts.spam, 0);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn mail_coordinator_split_conversations_preserve_out_of_scope_folders_and_restore_sent() {
+    use pigeon_store::FolderScope;
+    use wiremock::matchers::path_regex;
+
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account("alex@contoso.example", "Work", Some("Alex Park"));
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-inbox", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
+                {"id": "fld-archive", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0},
+                {"id": "fld-sent", "displayName": "Sent Items", "wellKnownName": "sentitems", "childFolderCount": 0},
+                {"id": "fld-drafts", "displayName": "Drafts", "wellKnownName": "drafts", "childFolderCount": 0},
+                {"id": "fld-trash", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0},
+                {"id": "fld-junk", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    #[derive(Clone)]
+    struct MockMsg {
+        id: &'static str,
+        conv_id: &'static str,
+        folder: String,
+        is_draft: bool,
+        from: &'static str,
+        to: &'static str,
+        subject: &'static str,
+        received: &'static str,
+    }
+    struct GraphState {
+        messages: Vec<MockMsg>,
+        deleted: Vec<String>,
+        moves: Vec<(String, String)>,
+        synced_folder_snapshot: HashMap<String, Vec<String>>,
+    }
+    let state = Arc::new(Mutex::new(GraphState {
+        messages: vec![
+            // Conv A: Trash + Inbox + Archive (for DeleteForever from Trash)
+            MockMsg {
+                id: "msg-del-trash",
+                conv_id: "conv-del-trash",
+                folder: "fld-trash".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Delete Trash Split",
+                received: "2026-12-24T09:00:00Z",
+            },
+            MockMsg {
+                id: "msg-del-inbox",
+                conv_id: "conv-del-trash",
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Delete Trash Split",
+                received: "2026-12-24T09:05:00Z",
+            },
+            MockMsg {
+                id: "msg-del-archive",
+                conv_id: "conv-del-trash",
+                folder: "fld-archive".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Delete Trash Split",
+                received: "2026-12-24T09:10:00Z",
+            },
+            // Conv B: Trash + Inbox + Archive (for Empty Trash)
+            MockMsg {
+                id: "msg-emp-trash",
+                conv_id: "conv-emp-trash",
+                folder: "fld-trash".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Empty Trash Split",
+                received: "2026-12-24T09:20:00Z",
+            },
+            MockMsg {
+                id: "msg-emp-inbox",
+                conv_id: "conv-emp-trash",
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Empty Trash Split",
+                received: "2026-12-24T09:25:00Z",
+            },
+            MockMsg {
+                id: "msg-emp-archive",
+                conv_id: "conv-emp-trash",
+                folder: "fld-archive".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Empty Trash Split",
+                received: "2026-12-24T09:30:00Z",
+            },
+            // Conv C: Spam + Inbox (for DeleteForever from Spam)
+            MockMsg {
+                id: "msg-del-spam",
+                conv_id: "conv-del-spam",
+                folder: "fld-junk".to_string(),
+                is_draft: false,
+                from: "spammer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Delete Spam Split",
+                received: "2026-12-24T09:40:00Z",
+            },
+            MockMsg {
+                id: "msg-del-spam-inbox",
+                conv_id: "conv-del-spam",
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Delete Spam Split",
+                received: "2026-12-24T09:45:00Z",
+            },
+            // Conv D: Spam + Inbox (for Empty Spam)
+            MockMsg {
+                id: "msg-emp-spam",
+                conv_id: "conv-emp-spam",
+                folder: "fld-junk".to_string(),
+                is_draft: false,
+                from: "spammer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Empty Spam Split",
+                received: "2026-12-24T09:50:00Z",
+            },
+            MockMsg {
+                id: "msg-emp-spam-inbox",
+                conv_id: "conv-emp-spam",
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Empty Spam Split",
+                received: "2026-12-24T09:55:00Z",
+            },
+            // Conv E: Trash + Inbox + Archive (for Archive/Reopen scoping)
+            MockMsg {
+                id: "msg-tri-trash",
+                conv_id: "conv-triage",
+                folder: "fld-trash".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Triage Split",
+                received: "2026-12-24T10:00:00Z",
+            },
+            MockMsg {
+                id: "msg-tri-inbox",
+                conv_id: "conv-triage",
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Triage Split",
+                received: "2026-12-24T10:05:00Z",
+            },
+            MockMsg {
+                id: "msg-tri-archive",
+                conv_id: "conv-triage",
+                folder: "fld-archive".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Triage Split",
+                received: "2026-12-24T10:10:00Z",
+            },
+            // Conv F: Trash + Archive (for Untrash scoping — must NOT move Archive to Inbox)
+            MockMsg {
+                id: "msg-unt-trash",
+                conv_id: "conv-untrash-split",
+                folder: "fld-trash".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Untrash Split",
+                received: "2026-12-24T10:20:00Z",
+            },
+            MockMsg {
+                id: "msg-unt-archive",
+                conv_id: "conv-untrash-split",
+                folder: "fld-archive".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Untrash Split",
+                received: "2026-12-24T10:25:00Z",
+            },
+            // Conv F2: Spam + Archive (for Unspam scoping — must NOT move Archive to Inbox)
+            MockMsg {
+                id: "msg-unsp-spam",
+                conv_id: "conv-unspam-split",
+                folder: "fld-junk".to_string(),
+                is_draft: false,
+                from: "spammer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Unspam Split",
+                received: "2026-12-24T10:27:00Z",
+            },
+            MockMsg {
+                id: "msg-unsp-archive",
+                conv_id: "conv-unspam-split",
+                folder: "fld-archive".to_string(),
+                is_draft: false,
+                from: "peer@fabrikam.example",
+                to: "alex@contoso.example",
+                subject: "Re: Unspam Split",
+                received: "2026-12-24T10:28:00Z",
+            },
+            // Conv G: Sent + follow-up Draft -> Trash -> Untrash(false) -> SentItems + Drafts
+            MockMsg {
+                id: "msg-sent-orig",
+                conv_id: "conv-sent-draft",
+                folder: "fld-sent".to_string(),
+                is_draft: false,
+                from: "alex@contoso.example",
+                to: "peer@fabrikam.example",
+                subject: "Outbound Followup",
+                received: "2026-12-24T10:30:00Z",
+            },
+            MockMsg {
+                id: "msg-sent-draft",
+                conv_id: "conv-sent-draft",
+                folder: "fld-drafts".to_string(),
+                is_draft: true,
+                from: "alex@contoso.example",
+                to: "peer@fabrikam.example",
+                subject: "Re: Outbound Followup",
+                received: "2026-12-24T10:35:00Z",
+            },
+        ],
+        deleted: Vec::new(),
+        moves: Vec::new(),
+        synced_folder_snapshot: HashMap::new(),
+    }));
+
+    struct StatefulDeltaResponder {
+        folder: String,
+        base: String,
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulDeltaResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let mut guard = self.state.lock().expect("lock");
+            let current: Vec<MockMsg> = guard
+                .messages
+                .iter()
+                .filter(|m| m.folder == self.folder)
+                .cloned()
+                .collect();
+            let current_ids: Vec<String> = current.iter().map(|m| m.id.to_string()).collect();
+            let previous_ids = guard
+                .synced_folder_snapshot
+                .insert(self.folder.clone(), current_ids.clone())
+                .unwrap_or_default();
+
+            let mut value = Vec::new();
+            for msg in &current {
+                value.push(json!({
+                    "id": msg.id,
+                    "conversationId": msg.conv_id,
+                    "parentFolderId": msg.folder,
+                    "isRead": true,
+                    "isDraft": msg.is_draft,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "receivedDateTime": msg.received
+                }));
+            }
+            for old_id in previous_ids {
+                if !current_ids.contains(&old_id) {
+                    value.push(json!({
+                        "id": old_id,
+                        "@removed": {"reason": "deleted"}
+                    }));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": value,
+                "@odata.deltaLink": format!("{}/me/mailFolders/{}/messages/delta?deltatoken=next", self.base, self.folder)
+            }))
+        }
+    }
+
+    struct FolderListResponder {
+        folder: String,
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for FolderListResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let guard = self.state.lock().expect("lock");
+            let value: Vec<serde_json::Value> = guard
+                .messages
+                .iter()
+                .filter(|m| m.folder == self.folder)
+                .map(|m| json!({"id": m.id}))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({ "value": value }))
+        }
+    }
+
+    for folder in [
+        "fld-inbox",
+        "fld-archive",
+        "fld-sent",
+        "fld-drafts",
+        "fld-trash",
+        "fld-junk",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/me/mailFolders/{folder}/messages/delta"
+            )))
+            .respond_with(StatefulDeltaResponder {
+                folder: folder.to_string(),
+                base: base.clone(),
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/me/mailFolders/{folder}/messages")))
+            .respond_with(FolderListResponder {
+                folder: folder.to_string(),
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+    }
+
+    struct FullMsgResponder {
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for FullMsgResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let msg_id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default();
+            let guard = self.state.lock().expect("lock");
+            let msg = guard
+                .messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .expect("known mock message");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": msg.id,
+                "conversationId": msg.conv_id,
+                "parentFolderId": msg.folder,
+                "internetMessageId": format!("<{}@contoso.example>", msg.id),
+                "subject": msg.subject,
+                "from": {"emailAddress": {"address": msg.from}},
+                "toRecipients": [{"emailAddress": {"address": msg.to}}],
+                "isRead": true,
+                "isDraft": msg.is_draft,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": msg.received,
+                "bodyPreview": msg.subject,
+                "body": {"contentType": "text", "content": msg.subject},
+                "attachments": []
+            }))
+        }
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v1\.0/me/messages/msg-[a-z-]+$"))
+        .respond_with(FullMsgResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    struct StatefulMoveResponder {
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulMoveResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let msg_id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .and_then(|rest| rest.strip_suffix("/move"))
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("move json");
+            let dest = body["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = self.state.lock().expect("lock");
+            if let Some(msg) = guard.messages.iter_mut().find(|m| m.id == msg_id) {
+                msg.folder = dest.clone();
+            }
+            guard.moves.push((msg_id.clone(), dest));
+            ResponseTemplate::new(201).set_body_json(json!({"id": msg_id}))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1\.0/me/messages/msg-[a-z-]+/move$"))
+        .respond_with(StatefulMoveResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    struct StatefulDeleteResponder {
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulDeleteResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let msg_id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = self.state.lock().expect("lock");
+            guard.messages.retain(|m| m.id != msg_id);
+            guard.deleted.push(msg_id);
+            ResponseTemplate::new(204)
+        }
+    }
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/v1\.0/me/messages/msg-[a-z-]+$"))
+        .respond_with(StatefulDeleteResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("ms-token".to_string())),
+        )
+        .with_base_url(&base),
+    )
+    .expect("mail driver");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig::default(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_idle(&dirty_rx).await;
+
+    let thread_by_conv = |conv: &str| {
+        for scope in [
+            FolderScope::Trash,
+            FolderScope::Role(SystemRole::Spam),
+            FolderScope::Role(SystemRole::Sent),
+            FolderScope::Role(SystemRole::Archive),
+        ] {
+            if let Some(t) = store
+                .list_folder_threads(scope, Some(account.id), 50, None)
+                .expect("list")
+                .items
+                .into_iter()
+                .find(|t| t.remote_thread_id.as_deref() == Some(conv))
+            {
+                return t.id;
+            }
+        }
+        panic!("missing conversation {conv}");
+    };
+
+    let del_trash_tid = thread_by_conv("conv-del-trash");
+    let del_spam_tid = thread_by_conv("conv-del-spam");
+    let triage_tid = thread_by_conv("conv-triage");
+    let untrash_split_tid = thread_by_conv("conv-untrash-split");
+    let unspam_split_tid = thread_by_conv("conv-unspam-split");
+    let sent_draft_tid = thread_by_conv("conv-sent-draft");
+
+    let cols = store.list_collections(account.id).expect("collections");
+    let trash_col = cols
+        .iter()
+        .find(|c| c.remote_id == "fld-trash")
+        .expect("trash")
+        .id;
+    let junk_col = cols
+        .iter()
+        .find(|c| c.remote_id == "fld-junk")
+        .expect("junk")
+        .id;
+
+    // 1. Archive & Reopen on Trash + Inbox + Archive split conversation must never touch Trash.
+    store
+        .mark_done_archive(account.id, triage_tid)
+        .expect("archive triage split");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush archive");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(
+            guard.moves,
+            vec![("msg-tri-inbox".to_string(), "fld-archive".to_string())]
+        );
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-tri-trash")
+                .expect("trash")
+                .folder,
+            "fld-trash"
+        );
+    }
+
+    state.lock().expect("lock").moves.clear();
+    store
+        .reopen_to_inbox(account.id, triage_tid)
+        .expect("reopen triage split");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush reopen");
+    {
+        let guard = state.lock().expect("lock");
+        let moved_ids: std::collections::BTreeSet<String> = guard
+            .moves
+            .iter()
+            .map(|(id, dest)| {
+                assert_eq!(dest, "fld-inbox");
+                id.clone()
+            })
+            .collect();
+        assert_eq!(
+            moved_ids,
+            ["msg-tri-archive", "msg-tri-inbox"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-tri-trash")
+                .expect("trash stays")
+                .folder,
+            "fld-trash"
+        );
+    }
+
+    // 2. Untrash on Trash + Archive split conversation must NOT move Archive to Inbox.
+    state.lock().expect("lock").moves.clear();
+    store
+        .untrash_thread(account.id, untrash_split_tid, true)
+        .expect("untrash split");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush untrash split");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(
+            guard.moves,
+            vec![("msg-unt-trash".to_string(), "fld-inbox".to_string())]
+        );
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-unt-archive")
+                .expect("archive stays")
+                .folder,
+            "fld-archive"
+        );
+    }
+
+    // 2b. Unspam on Spam + Archive split conversation must NOT move Archive to Inbox.
+    state.lock().expect("lock").moves.clear();
+    store
+        .set_thread_spam(account.id, unspam_split_tid, false)
+        .expect("unspam split");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush unspam split");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(
+            guard.moves,
+            vec![("msg-unsp-spam".to_string(), "fld-inbox".to_string())]
+        );
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-unsp-archive")
+                .expect("archive stays")
+                .folder,
+            "fld-archive"
+        );
+    }
+
+    // 3. DeleteForever from Trash split conversation deletes ONLY msg-del-trash.
+    store
+        .delete_thread_forever(account.id, del_trash_tid)
+        .expect("delete forever trash split");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush delete trash split");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.deleted, vec!["msg-del-trash".to_string()]);
+        assert!(guard.messages.iter().any(|m| m.id == "msg-del-inbox"));
+        assert!(guard.messages.iter().any(|m| m.id == "msg-del-archive"));
+    }
+
+    // 4. DeleteForever from Spam split conversation deletes ONLY msg-del-spam.
+    state.lock().expect("lock").deleted.clear();
+    store
+        .delete_thread_forever(account.id, del_spam_tid)
+        .expect("delete forever spam split");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush delete spam split");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.deleted, vec!["msg-del-spam".to_string()]);
+        assert!(guard.messages.iter().any(|m| m.id == "msg-del-spam-inbox"));
+    }
+
+    // 5. Empty Trash deletes ONLY Trash messages; Inbox and Archive survive.
+    state.lock().expect("lock").deleted.clear();
+    store
+        .empty_collection(account.id, trash_col)
+        .expect("empty trash");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush empty trash");
+    {
+        let guard = state.lock().expect("lock");
+        let deleted: std::collections::BTreeSet<String> = guard.deleted.iter().cloned().collect();
+        assert_eq!(
+            deleted,
+            ["msg-emp-trash", "msg-tri-trash"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        for survivor in [
+            "msg-del-inbox",
+            "msg-del-archive",
+            "msg-emp-inbox",
+            "msg-emp-archive",
+            "msg-tri-inbox",
+            "msg-tri-archive",
+        ] {
+            assert!(
+                guard.messages.iter().any(|m| m.id == survivor),
+                "survivor {survivor} must not be deleted by Empty Trash"
+            );
+        }
+    }
+
+    // 6. Empty Spam deletes ONLY Spam messages; Inbox survives.
+    state.lock().expect("lock").deleted.clear();
+    store
+        .empty_collection(account.id, junk_col)
+        .expect("empty spam");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush empty spam");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.deleted, vec!["msg-emp-spam".to_string()]);
+        assert!(guard.messages.iter().any(|m| m.id == "msg-emp-spam-inbox"));
+    }
+
+    // 7. Sent + follow-up Draft -> Trash -> sync -> Untrash(false) -> sync -> SentItems + Drafts.
+    store
+        .move_to_trash(account.id, sent_draft_tid)
+        .expect("trash sent+draft");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush trash sent+draft");
+    handle.sync_now().await.expect("sync after trash");
+    wait_for_idle(&dirty_rx).await;
+
+    store
+        .untrash_thread(account.id, sent_draft_tid, false)
+        .expect("untrash sent+draft");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush untrash sent+draft");
+    handle.sync_now().await.expect("sync after untrash");
+    wait_for_idle(&dirty_rx).await;
+
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-sent-orig")
+                .expect("sent exists")
+                .folder,
+            "fld-sent"
+        );
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-sent-draft")
+                .expect("draft exists")
+                .folder,
+            "fld-drafts"
+        );
+    }
+    assert_eq!(
+        store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Sent),
+                Some(account.id),
+                20,
+                None
+            )
+            .expect("sent folder")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![sent_draft_tid]
+    );
+    assert_eq!(
+        store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Drafts),
+                Some(account.id),
+                20,
+                None
+            )
+            .expect("drafts folder")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![sent_draft_tid]
+    );
 
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;

@@ -714,3 +714,84 @@ async fn untrashing_standalone_and_reply_drafts_restores_drafts_to_drafts_not_in
     assert_eq!(counts.drafts, 2);
     assert_eq!(counts.trash, 0);
 }
+
+#[tokio::test]
+async fn untrashing_sent_message_and_followup_draft_restores_sent_and_drafts() {
+    let server = MailServer::start().await;
+    server.deliver_with_flags(
+        "Sent",
+        Mail {
+            id: "sent-orig-1",
+            subject: "Outbound Proposal",
+            body: "Sent proposal body",
+            from: ME,
+            ..Mail::default()
+        }
+        .build(),
+        &["\\Seen"],
+    );
+    server.deliver_with_flags(
+        "Drafts",
+        Mail {
+            id: "sent-followup-draft-1",
+            subject: "Re: Outbound Proposal",
+            body: "Follow-up draft body",
+            from: ME,
+            in_reply_to: Some("sent-orig-1"),
+            ..Mail::default()
+        }
+        .build(),
+        &["\\Draft"],
+    );
+
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+
+    let sent_threads = client.in_folder(FolderScope::Role(SystemRole::Sent));
+    assert_eq!(sent_threads.len(), 1);
+    let tid = sent_threads[0].id;
+    assert_eq!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .len(),
+        1
+    );
+
+    client
+        .store
+        .move_to_trash(client.account_id, tid)
+        .expect("trash sent+draft");
+    client.flush().await;
+    client.sync_ok().await;
+    assert_eq!(server.live_count("Sent"), 0);
+    assert_eq!(server.live_count("Drafts"), 0);
+    assert_eq!(server.live_count("Trash"), 2);
+
+    client
+        .store
+        .untrash_thread(client.account_id, tid, false)
+        .expect("untrash sent+draft");
+    client.flush().await;
+    client.sync_ok().await;
+
+    assert_eq!(server.live_count("Sent"), 1);
+    assert_eq!(server.live_count("Drafts"), 1);
+    assert_eq!(server.live_count("Archive"), 0);
+    assert_eq!(server.live_count("Trash"), 0);
+    assert_eq!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Sent))
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![tid]
+    );
+    assert_eq!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![tid]
+    );
+}

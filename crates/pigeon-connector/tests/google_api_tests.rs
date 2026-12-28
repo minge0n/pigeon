@@ -4233,3 +4233,261 @@ async fn gmail_retrying_upsert_draft_blocks_trash_threads_until_upload_succeeds(
     handle.shutdown().await.expect("shutdown");
     join.await.expect("join");
 }
+
+#[tokio::test]
+async fn gmail_delete_forever_in_split_threads_deletes_only_trash_or_spam_messages() {
+    use wiremock::matchers::path_regex;
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.split-del".to_string()));
+    let deleted_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "alice@example.test",
+            "historyId": "500"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "TRASH", "name": "TRASH", "type": "system" },
+                { "id": "SPAM", "name": "SPAM", "type": "system" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .and(query_param("labelIds", "TRASH"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [
+                { "id": "gm-empty-trash", "threadId": "gt-split-empty" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [
+                { "id": "gm-trashed", "threadId": "gt-split-trash" },
+                { "id": "gm-trash-inbox", "threadId": "gt-split-trash" },
+                { "id": "gm-spam", "threadId": "gt-split-spam" },
+                { "id": "gm-spam-inbox", "threadId": "gt-split-spam" },
+                { "id": "gm-empty-trash", "threadId": "gt-split-empty" },
+                { "id": "gm-empty-inbox", "threadId": "gt-split-empty" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    for (id, tid, labels, subject) in [
+        (
+            "gm-trashed",
+            "gt-split-trash",
+            json!(["TRASH"]),
+            "Split Trash",
+        ),
+        (
+            "gm-trash-inbox",
+            "gt-split-trash",
+            json!(["INBOX"]),
+            "Re: Split Trash",
+        ),
+        ("gm-spam", "gt-split-spam", json!(["SPAM"]), "Split Spam"),
+        (
+            "gm-spam-inbox",
+            "gt-split-spam",
+            json!(["INBOX"]),
+            "Re: Split Spam",
+        ),
+        (
+            "gm-empty-trash",
+            "gt-split-empty",
+            json!(["TRASH"]),
+            "Empty Split Trash",
+        ),
+        (
+            "gm-empty-inbox",
+            "gt-split-empty",
+            json!(["INBOX"]),
+            "Re: Empty Split Trash",
+        ),
+    ] {
+        let raw = sample_rfc5322(
+            "bob@example.test",
+            "alice@example.test",
+            subject,
+            &format!("<{id}@example.test>"),
+            subject,
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("/gmail/v1/users/me/messages/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": id,
+                "threadId": tid,
+                "labelIds": labels,
+                "raw": raw
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    struct DeletePathRecorder {
+        paths: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Respond for DeletePathRecorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            self.paths
+                .lock()
+                .expect("lock")
+                .push(req.url.path().to_string());
+            ResponseTemplate::new(204)
+        }
+    }
+
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/gmail/v1/users/me/(messages|threads)/.+$"))
+        .respond_with(DeletePathRecorder {
+            paths: Arc::clone(&deleted_paths),
+        })
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let trash_col = store
+        .list_collections(account.id)
+        .expect("collections")
+        .into_iter()
+        .find(|c| c.system_role == Some(SystemRole::Trash))
+        .expect("trash collection")
+        .id;
+    let trash_split_tid = store
+        .list_folder_threads(
+            FolderScope::Collection(trash_col),
+            Some(account.id),
+            20,
+            None,
+        )
+        .expect("per-account trash")
+        .items
+        .into_iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-split-trash"))
+        .expect("trash split thread")
+        .id;
+    let spam_split_tid = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Spam),
+            Some(account.id),
+            20,
+            None,
+        )
+        .expect("spam")
+        .items
+        .into_iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-split-spam"))
+        .expect("spam split thread")
+        .id;
+
+    store
+        .delete_thread_forever(account.id, trash_split_tid)
+        .expect("delete trash split forever");
+    store
+        .delete_thread_forever(account.id, spam_split_tid)
+        .expect("delete spam split forever");
+    handle.flush_outbox().await.expect("flush deletes");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    let mut calls = deleted_paths.lock().expect("lock").clone();
+    calls.sort();
+    assert_eq!(
+        calls,
+        vec![
+            "/gmail/v1/users/me/messages/gm-spam".to_string(),
+            "/gmail/v1/users/me/messages/gm-trashed".to_string(),
+        ],
+        "Gmail DeleteForever must delete ONLY Trash/Spam messages and never Inbox or whole thread"
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-trash-inbox")
+            .expect("lookup")
+            .is_some()
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-spam-inbox")
+            .expect("lookup")
+            .is_some()
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-trashed")
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-spam")
+            .expect("lookup")
+            .is_none()
+    );
+
+    deleted_paths.lock().expect("lock").clear();
+    store
+        .empty_collection(account.id, trash_col)
+        .expect("empty gmail trash");
+    handle.flush_outbox().await.expect("flush empty trash");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+    assert_eq!(
+        *deleted_paths.lock().expect("lock"),
+        vec!["/gmail/v1/users/me/messages/gm-empty-trash".to_string()]
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-empty-inbox")
+            .expect("lookup")
+            .is_some()
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-empty-trash")
+            .expect("lookup")
+            .is_none()
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}

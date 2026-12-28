@@ -1660,7 +1660,6 @@ impl PimStore {
                     .unwrap_or(0)
                     != 0;
 
-                let mut effective_collections = item.collection_ids.clone();
                 if thread_is_muted && !already_exists && !item.message.is_draft {
                     let from_self = item
                         .message
@@ -1678,10 +1677,8 @@ impl PimStore {
                                 [thread_id.to_string()],
                             )?;
                         } else if let Some(inbox_cid) = inbox_col_id
-                            && effective_collections.iter().any(|(cid, _)| *cid == inbox_cid)
+                            && item.collection_ids.iter().any(|(cid, _)| *cid == inbox_cid)
                         {
-                            effective_collections
-                                .retain(|(cid, uid)| *cid != inbox_cid || uid.is_some());
                             muted_threads_to_suppress.insert(thread_id);
                         }
                     }
@@ -1695,7 +1692,7 @@ impl PimStore {
                         [&message_key],
                     )?;
                 }
-                for (collection_id, uid) in &effective_collections {
+                for (collection_id, uid) in &item.collection_ids {
                     let collection_id = collection_id.to_string();
                     match uid {
                         Some(uid) => {
@@ -1889,13 +1886,15 @@ impl PimStore {
             }
 
             let mut updated_thread_ids = Vec::with_capacity(touched_threads.len());
-            for thread_id in touched_threads {
-                refresh_thread_tx(tx, thread_id)?;
-                updated_thread_ids.push(thread_id);
+            for suppressed_tid in &muted_threads_to_suppress {
+                recompute_thread_aggregates_tx(tx, *suppressed_tid)?;
+                let _ = set_thread_done_tx(tx, account_id, *suppressed_tid, true, now)?;
             }
-
-            for suppressed_tid in muted_threads_to_suppress {
-                let _ = set_thread_done_tx(tx, account_id, suppressed_tid, true, now)?;
+            for thread_id in touched_threads {
+                if !muted_threads_to_suppress.contains(&thread_id) {
+                    refresh_thread_tx(tx, thread_id)?;
+                }
+                updated_thread_ids.push(thread_id);
             }
 
             if !updated_thread_ids.is_empty() {

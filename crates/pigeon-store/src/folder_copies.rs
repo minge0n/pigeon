@@ -208,18 +208,6 @@ pub(crate) fn thread_of_message_tx(
     .transpose()
 }
 
-pub(crate) fn thread_has_copies_tx(tx: &Transaction<'_>, thread_id: ThreadId) -> StoreResult<bool> {
-    Ok(tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM message_copies copy
-            JOIN messages m ON m.id = copy.message_id
-            WHERE m.thread_id = ?1
-         )",
-        [thread_id.to_string()],
-        |r| r.get(0),
-    )?)
-}
-
 /// Brings a thread in line with the server's copies, then applies the changes still in the
 /// outbox. Returns how many messages it has left.
 pub(crate) fn refresh_thread_tx(tx: &Transaction<'_>, thread_id: ThreadId) -> StoreResult<usize> {
@@ -987,6 +975,74 @@ impl PimStore {
         })
     }
 
+    /// The server copies a queued outbox mutation applies to, grouped by folder.
+    /// Permanent deletions fail closed against the pre-mutation snapshot so merged or out-of-scope
+    /// messages are never expunged.
+    pub fn copies_for_mutation(&self, mutation_id: MutationId) -> StoreResult<Vec<FolderCopies>> {
+        self.read_pool().with_conn(|conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT op_json, undo_snapshot_json FROM outbox_mutations WHERE id = ?1",
+                    [mutation_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((op_json, snapshot_json)) = row else {
+                return Ok(Vec::new());
+            };
+            let op: OutboxOp = parse_json(&op_json)?;
+            let snapshot: UndoSnapshot = parse_json(&snapshot_json)?;
+            let Some((thread_ids, scope)) = scope_of(&op) else {
+                return Ok(Vec::new());
+            };
+
+            let mut by_folder: BTreeMap<String, Vec<CopyRef>> = BTreeMap::new();
+            for &thread_id in thread_ids {
+                let members = if matches!(scope, MemberScope::Delete) {
+                    let UndoSnapshot::Thread(snap) = &snapshot else {
+                        continue;
+                    };
+                    if snap.thread_id != thread_id {
+                        continue;
+                    }
+                    let allowed: BTreeSet<(String, CollectionId)> =
+                        filter_members_in_scope(snapshot_thread_members(conn, snap)?, scope)
+                            .into_iter()
+                            .map(|member| (member.message_id, member.collection_id))
+                            .collect();
+                    if allowed.is_empty() {
+                        continue;
+                    }
+                    thread_members(conn, thread_id, MemberSource::ServerCopies)?
+                        .into_iter()
+                        .filter(|member| {
+                            allowed.contains(&(member.message_id.clone(), member.collection_id))
+                        })
+                        .collect()
+                } else {
+                    members_in_scope(conn, thread_id, MemberSource::ServerCopies, scope)?
+                };
+
+                for member in members {
+                    let copies = by_folder.entry(member.collection_remote_id).or_default();
+                    copies.extend(member.uids.iter().map(|uid| CopyRef {
+                        uid: *uid,
+                        rfc_message_id: member.rfc_message_id.clone(),
+                        is_draft: member.is_draft,
+                        is_sent: member.is_sent,
+                    }));
+                }
+            }
+            Ok(by_folder
+                .into_iter()
+                .map(|(collection_remote_id, copies)| FolderCopies {
+                    collection_remote_id,
+                    copies,
+                })
+                .collect())
+        })
+    }
+
     /// The server-assigned remote IDs of every message in `thread_ids`.
     pub fn resolve_thread_message_remote_ids(
         &self,
@@ -1188,6 +1244,8 @@ impl PimStore {
                 };
                 let pre_mutation_members = if let Some(snap) = matching_snapshot {
                     snapshot_thread_members(conn, snap)?
+                } else if matches!(scope, MemberScope::Delete) {
+                    continue;
                 } else {
                     let server = thread_members(conn, thread_id, MemberSource::ServerCopies)?;
                     if !server.is_empty() {

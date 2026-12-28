@@ -24,8 +24,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::folder_copies::{
     CopyFlags, MemberScope, MemberSource, add_membership_tx, bind_copy_tx, collection_with_role_tx,
     has_copies_tx, members_in_scope, refresh_thread_tx, remote_draft_id, remove_copy_tx,
-    remove_memberships_tx, scope_of, show_members_moved_tx, thread_has_copies_tx,
-    thread_of_message_tx,
+    remove_memberships_tx, scope_of, show_members_moved_tx, thread_of_message_tx,
 };
 use crate::imap_reconcile::{
     DeletedMessage, adopt_uid_validity_tx, delete_message_tx, follow_folder_move_tx,
@@ -330,18 +329,9 @@ pub(crate) fn set_thread_done_tx(
     now: DateTime<Utc>,
 ) -> StoreResult<(MutationOutcome, Vec<DirtyEvent>)> {
     let tid = thread_id.to_string();
-    let snapshot = capture_thread_snapshot(tx, thread_id)?;
 
-    let (in_inbox, is_done_archived) = if is_done { (0i64, 1i64) } else { (1i64, 0i64) };
-    tx.execute(
-        "UPDATE threads
-         SET in_inbox = ?2, is_done_archived = ?3, in_trash_only = 0, snoozed_until_ms = NULL
-         WHERE id = ?1",
-        params![tid, in_inbox, is_done_archived],
-    )?;
-    cancel_snooze_tx(tx, &tid)?;
-
-    if let Some((existing_id, existing_seq, existing_op)) = find_latest_queued_thread_op(tx, &tid)?
+    if let Some((existing_id, existing_seq, existing_op, existing_snap_json)) =
+        find_latest_queued_thread_op(tx, &tid)?
         && let OutboxOp::SetThreadsDone {
             is_done: prev_done, ..
         } = existing_op
@@ -351,8 +341,12 @@ pub(crate) fn set_thread_done_tx(
                 "DELETE FROM outbox_mutations WHERE id = ?1",
                 [existing_id.to_string()],
             )?;
-            let server_matches = thread_server_done_matches_tx(tx, &tid, is_done)?;
-            if server_matches {
+            if let Ok(UndoSnapshot::Thread(prev_snap)) = parse_json(&existing_snap_json) {
+                restore_unlinked_folders_tx(tx, &prev_snap)?;
+            }
+            cancel_snooze_tx(tx, &tid)?;
+            refresh_thread_tx(tx, thread_id)?;
+            if thread_server_done_matches_tx(tx, &tid, is_done)? {
                 return Ok((
                     MutationOutcome {
                         mutation_id: existing_id,
@@ -367,6 +361,38 @@ pub(crate) fn set_thread_done_tx(
                 ));
             }
         } else {
+            let current_snap = capture_thread_snapshot(tx, thread_id)?;
+            if let Ok(UndoSnapshot::Thread(mut prev_snap)) = parse_json(&existing_snap_json) {
+                let known_messages: HashSet<MessageId> = prev_snap
+                    .message_flags
+                    .iter()
+                    .map(|flag| flag.message_id)
+                    .collect();
+                let mut merged = false;
+                for flag in current_snap.message_flags {
+                    if !known_messages.contains(&flag.message_id) {
+                        prev_snap.message_flags.push(flag);
+                        merged = true;
+                    }
+                }
+                for (mid, cid) in current_snap.folders {
+                    if !known_messages.contains(&mid) {
+                        prev_snap.folders.push((mid, cid));
+                        merged = true;
+                    }
+                }
+                if merged {
+                    tx.execute(
+                        "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
+                        params![
+                            existing_id.to_string(),
+                            serde_json::to_string(&UndoSnapshot::Thread(prev_snap))?,
+                        ],
+                    )?;
+                }
+            }
+            cancel_snooze_tx(tx, &tid)?;
+            refresh_thread_tx(tx, thread_id)?;
             return Ok((
                 MutationOutcome {
                     mutation_id: existing_id,
@@ -381,6 +407,9 @@ pub(crate) fn set_thread_done_tx(
             ));
         }
     }
+
+    let snapshot = capture_thread_snapshot(tx, thread_id)?;
+    cancel_snooze_tx(tx, &tid)?;
 
     let mutation_id = MutationId::new_v7();
     let mutation_seq = next_mail_mutation_seq(tx)?;
@@ -401,6 +430,7 @@ pub(crate) fn set_thread_done_tx(
         None,
         now,
     )?;
+    refresh_thread_tx(tx, thread_id)?;
 
     Ok((
         MutationOutcome {
@@ -441,7 +471,8 @@ pub(crate) fn set_thread_starred_tx(
         params![tid, flag],
     )?;
 
-    if let Some((existing_id, existing_seq, existing_op)) = find_latest_queued_thread_op(tx, &tid)?
+    if let Some((existing_id, existing_seq, existing_op, _)) =
+        find_latest_queued_thread_op(tx, &tid)?
         && let OutboxOp::SetStarredState {
             is_starred: prev_starred,
             ..
@@ -546,7 +577,8 @@ pub(crate) fn set_thread_unread_tx(
         params![tid, unread_count],
     )?;
 
-    if let Some((existing_id, existing_seq, existing_op)) = find_latest_queued_thread_op(tx, &tid)?
+    if let Some((existing_id, existing_seq, existing_op, _)) =
+        find_latest_queued_thread_op(tx, &tid)?
         && let OutboxOp::SetReadState {
             is_unread: prev_unread,
             ..
@@ -861,12 +893,6 @@ pub(crate) fn wake_due_snoozes_tx(
         let snapshot = capture_thread_snapshot(tx, thread_id)?;
 
         tx.execute(
-            "UPDATE threads
-             SET snoozed_until_ms = NULL, in_inbox = 1, is_done_archived = 0, in_trash_only = 0
-             WHERE id = ?1",
-            [&tid_str],
-        )?;
-        tx.execute(
             "UPDATE snooze_entries SET state = ?2 WHERE thread_id = ?1",
             params![tid_str, snooze_state_as_str(SnoozeState::Completed)],
         )?;
@@ -890,6 +916,7 @@ pub(crate) fn wake_due_snoozes_tx(
             None,
             now,
         )?;
+        refresh_thread_tx(tx, thread_id)?;
 
         woken.push(thread_id);
         dirty.push(DirtyEvent::ThreadsChanged {
@@ -909,12 +936,6 @@ pub(crate) fn unsnooze_thread_tx(
 ) -> StoreResult<Vec<DirtyEvent>> {
     let tid = thread_id.to_string();
     let snapshot = capture_thread_snapshot(tx, thread_id)?;
-    tx.execute(
-        "UPDATE threads
-         SET snoozed_until_ms = NULL, in_inbox = 1, is_done_archived = 0, in_trash_only = 0
-         WHERE id = ?1",
-        [&tid],
-    )?;
     tx.execute(
         "UPDATE snooze_entries SET state = ?2 WHERE thread_id = ?1",
         params![tid, snooze_state_as_str(SnoozeState::Cancelled)],
@@ -939,6 +960,7 @@ pub(crate) fn unsnooze_thread_tx(
         None,
         now,
     )?;
+    refresh_thread_tx(tx, thread_id)?;
 
     Ok(vec![DirtyEvent::ThreadsChanged {
         account_id,
@@ -2178,14 +2200,7 @@ pub(crate) fn apply_pending_thread_overlays_tx(
         let op: OutboxOp = parse_json(&op_json)?;
         match op {
             OutboxOp::SetThreadsDone { is_done, .. } => {
-                let (in_inbox, is_done_archived) =
-                    if is_done { (0i64, 1i64) } else { (1i64, 0i64) };
-                tx.execute(
-                    "UPDATE threads
-                     SET in_inbox = ?2, is_done_archived = ?3, in_trash_only = 0, snoozed_until_ms = NULL
-                     WHERE id = ?1",
-                    params![tid, in_inbox, is_done_archived],
-                )?;
+                show_thread_done_tx(tx, account_id, thread_id, is_done)?;
             }
             OutboxOp::TrashThreads { .. }
             | OutboxOp::UntrashThreads { .. }
@@ -2243,6 +2258,81 @@ pub(crate) fn apply_pending_thread_overlays_tx(
         }
     }
 
+    Ok(())
+}
+
+fn show_thread_done_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    thread_id: ThreadId,
+    is_done: bool,
+) -> StoreResult<()> {
+    let scope = if is_done {
+        MemberScope::Done
+    } else {
+        MemberScope::Reopen
+    };
+    let members = members_in_scope(tx, thread_id, MemberSource::ShownFolders, scope)?;
+    if is_done {
+        if !members.is_empty() {
+            remove_memberships_tx(tx, &members)?;
+            let archive_target = match collection_with_role_tx(tx, account_id, SystemRole::Archive)?
+            {
+                Some(id) => Some(id),
+                None => collection_with_role_tx(tx, account_id, SystemRole::AllMail)?,
+            };
+            if let Some(archive_id) = archive_target {
+                let archive_key = archive_id.to_string();
+                for member in &members {
+                    add_membership_tx(tx, &member.message_id, &archive_key)?;
+                }
+            }
+        }
+        recompute_thread_aggregates_tx(tx, thread_id)?;
+    } else {
+        let inbox = collection_with_role_tx(tx, account_id, SystemRole::Inbox)?;
+        if let Some(inbox_id) = inbox {
+            let inbox_key = inbox_id.to_string();
+            if !members.is_empty() {
+                for member in &members {
+                    if member.role == Some(SystemRole::Archive) {
+                        tx.execute(
+                            "DELETE FROM message_collections WHERE message_id = ?1 AND collection_id = ?2",
+                            [&member.message_id, &member.collection_id.to_string()],
+                        )?;
+                    }
+                    add_membership_tx(tx, &member.message_id, &inbox_key)?;
+                }
+            } else if collection_with_role_tx(tx, account_id, SystemRole::Archive)?.is_none()
+                && collection_with_role_tx(tx, account_id, SystemRole::AllMail)?.is_none()
+            {
+                let unfiled: Vec<String> = tx
+                    .prepare(
+                        "SELECT m.id FROM messages m
+                         WHERE m.thread_id = ?1
+                           AND m.is_draft = 0
+                           AND m.orphaned_at_ms IS NULL
+                           AND NOT EXISTS (
+                               SELECT 1 FROM message_collections mc WHERE mc.message_id = m.id
+                           )",
+                    )?
+                    .query_map([thread_id.to_string()], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for message_id in unfiled {
+                    add_membership_tx(tx, &message_id, &inbox_key)?;
+                }
+            }
+        }
+        recompute_thread_aggregates_tx(tx, thread_id)?;
+        if inbox.is_none() {
+            tx.execute(
+                "UPDATE threads
+                 SET in_inbox = 1, is_done_archived = 0, in_trash_only = 0, snoozed_until_ms = NULL
+                 WHERE id = ?1",
+                [thread_id.to_string()],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -2887,14 +2977,10 @@ pub(crate) fn complete_mail_mutation_tx(
     let now = Utc::now();
     let mut dirty = Vec::new();
 
-    let op_threads: Vec<ThreadId> = scope_of(&op).map_or(Vec::new(), |(ids, _)| ids.to_vec());
-    let mut unlinked_threads = Vec::new();
-    for thread_id in &op_threads {
-        if !thread_has_copies_tx(tx, *thread_id)? {
-            unlinked_threads.push(*thread_id);
-        }
-    }
-    let mut threads: BTreeSet<ThreadId> = op_threads.into_iter().collect();
+    let mut threads: BTreeSet<ThreadId> = scope_of(&op)
+        .map_or(Vec::new(), |(ids, _)| ids.to_vec())
+        .into_iter()
+        .collect();
 
     for remote in &receipt.created_collections {
         upsert_collection_tx(tx, &new_collection(account_id, remote.clone()))?;
@@ -2906,11 +2992,6 @@ pub(crate) fn complete_mail_mutation_tx(
     let deleted = delete_expunged_tx(tx, account_id, receipt, &mut threads)?;
 
     match &op {
-        OutboxOp::SetThreadsDone { is_done, .. } => {
-            for thread_id in unlinked_threads {
-                file_unlinked_thread_tx(tx, account_id, thread_id, *is_done)?;
-            }
-        }
         OutboxOp::EmptyCollection { thread_ids, .. } => threads.extend(thread_ids),
         OutboxOp::SetReadState {
             message_ids,
@@ -2951,7 +3032,8 @@ pub(crate) fn complete_mail_mutation_tx(
             *optimistic_message_id,
             receipt,
         )?),
-        OutboxOp::TrashThreads { .. }
+        OutboxOp::SetThreadsDone { .. }
+        | OutboxOp::TrashThreads { .. }
         | OutboxOp::UntrashThreads { .. }
         | OutboxOp::SetThreadsSpam { .. }
         | OutboxOp::MoveThreads { .. }
@@ -3017,45 +3099,6 @@ fn delete_expunged_tx(
         }
     }
     Ok(deleted)
-}
-
-/// Files a thread whose messages have no server copies, on servers that use labels.
-fn file_unlinked_thread_tx(
-    tx: &Transaction<'_>,
-    account_id: AccountId,
-    thread_id: ThreadId,
-    is_done: bool,
-) -> StoreResult<()> {
-    let scope = if is_done {
-        MemberScope::Done
-    } else {
-        MemberScope::Reopen
-    };
-    let members = members_in_scope(tx, thread_id, MemberSource::ShownFolders, scope)?;
-    if members.is_empty() {
-        return Ok(());
-    }
-    if is_done {
-        remove_memberships_tx(tx, &members)?;
-        if let Some(archive) = collection_with_role_tx(tx, account_id, SystemRole::Archive)? {
-            let archive_key = archive.to_string();
-            for member in &members {
-                add_membership_tx(tx, &member.message_id, &archive_key)?;
-            }
-        }
-    } else if let Some(inbox) = collection_with_role_tx(tx, account_id, SystemRole::Inbox)? {
-        let inbox_key = inbox.to_string();
-        for member in &members {
-            if member.role == Some(SystemRole::Archive) {
-                tx.execute(
-                    "DELETE FROM message_collections WHERE message_id = ?1 AND collection_id = ?2",
-                    [&member.message_id, &member.collection_id.to_string()],
-                )?;
-            }
-            add_membership_tx(tx, &member.message_id, &inbox_key)?;
-        }
-    }
-    Ok(())
 }
 
 /// Records a read or star change the server confirmed, on every copy, or as a label where the
@@ -3456,24 +3499,29 @@ fn thread_server_label_flag_matches_tx(
 fn find_latest_queued_thread_op(
     tx: &Transaction<'_>,
     thread_id: &str,
-) -> StoreResult<Option<(MutationId, i64, OutboxOp)>> {
-    let row: Option<(String, i64, String)> = tx
+) -> StoreResult<Option<(MutationId, i64, OutboxOp, String)>> {
+    let row: Option<(String, i64, String, String)> = tx
         .query_row(
-            "SELECT id, mutation_seq, op_json FROM outbox_mutations
+            "SELECT id, mutation_seq, op_json, undo_snapshot_json FROM outbox_mutations
              WHERE target_entity_kind = 'thread'
                AND target_entity_id = ?1
                AND status = 'queued'
              ORDER BY mutation_seq DESC
              LIMIT 1",
             [thread_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
 
-    let Some((id_str, seq, op_json)) = row else {
+    let Some((id_str, seq, op_json, undo_snapshot_json)) = row else {
         return Ok(None);
     };
-    Ok(Some((parse_id(id_str)?, seq, parse_json(&op_json)?)))
+    Ok(Some((
+        parse_id(id_str)?,
+        seq,
+        parse_json(&op_json)?,
+        undo_snapshot_json,
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]

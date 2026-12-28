@@ -18,6 +18,7 @@ use crate::folder_copies::{
     CopyFlags, add_membership_tx, bind_copy_tx, orphan_message_tx, remove_copy_tx,
     thread_of_message_tx, unbind_copy_tx,
 };
+use crate::outbox::UndoSnapshot;
 use crate::writer::{IngestMessage, recompute_thread_aggregates_tx};
 
 pub const SOFT_ORPHAN_RETENTION_DAYS: i64 = 7;
@@ -389,6 +390,105 @@ pub(crate) fn merge_threads_tx(
     Ok(())
 }
 
+fn rewrite_op_thread_id(op: &mut OutboxOp, primary_tid: ThreadId, secondary_tid: ThreadId) -> bool {
+    let rewrite = |ids: &mut Vec<ThreadId>| {
+        let mut changed = false;
+        for tid in ids.iter_mut() {
+            if *tid == secondary_tid {
+                *tid = primary_tid;
+                changed = true;
+            }
+        }
+        if changed {
+            let mut seen = BTreeSet::new();
+            ids.retain(|tid| seen.insert(*tid));
+        }
+        changed
+    };
+    match op {
+        OutboxOp::SetThreadsDone { thread_ids, .. }
+        | OutboxOp::MoveThreads { thread_ids, .. }
+        | OutboxOp::TrashThreads { thread_ids }
+        | OutboxOp::UntrashThreads { thread_ids, .. }
+        | OutboxOp::SetThreadsSpam { thread_ids, .. }
+        | OutboxOp::DeleteThreadsForever { thread_ids }
+        | OutboxOp::EmptyCollection { thread_ids, .. } => rewrite(thread_ids),
+        OutboxOp::SetReadState { .. }
+        | OutboxOp::SetStarredState { .. }
+        | OutboxOp::UpsertDraft { .. }
+        | OutboxOp::DeleteDraft { .. }
+        | OutboxOp::SendMessage { .. } => false,
+    }
+}
+
+fn rewrite_undo_snapshot_thread_id(
+    snapshot: &mut UndoSnapshot,
+    primary_tid: ThreadId,
+    secondary_tid: ThreadId,
+) -> StoreResult<bool> {
+    let primary_str = primary_tid.to_string();
+    let sec_str = secondary_tid.to_string();
+    match snapshot {
+        UndoSnapshot::Thread(snap) => {
+            if snap.thread_id == secondary_tid {
+                snap.thread_id = primary_tid;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        UndoSnapshot::DraftThread { thread_id } => {
+            if *thread_id == secondary_tid {
+                *thread_id = primary_tid;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        UndoSnapshot::SendHold(send) => {
+            let mut changed = false;
+            if send.thread_id == secondary_tid {
+                send.thread_id = primary_tid;
+                changed = true;
+            }
+            if let Some(draft) = send.removed_draft.as_deref_mut() {
+                if draft.thread_id == sec_str {
+                    draft.thread_id = primary_str.clone();
+                    changed = true;
+                }
+                for row in &mut draft.outbox_rows {
+                    if row.target_entity_kind == "thread" && row.target_entity_id == sec_str {
+                        row.target_entity_id = primary_str.clone();
+                        changed = true;
+                    }
+                    if row.op_json.contains(&sec_str)
+                        && let Ok(mut nested_op) = parse_json::<OutboxOp>(&row.op_json)
+                        && rewrite_op_thread_id(&mut nested_op, primary_tid, secondary_tid)
+                    {
+                        row.op_json = serde_json::to_string(&nested_op)?;
+                        changed = true;
+                    }
+                    if row.undo_snapshot_json.contains(&sec_str)
+                        && let Ok(mut nested_snap) =
+                            parse_json::<UndoSnapshot>(&row.undo_snapshot_json)
+                        && rewrite_undo_snapshot_thread_id(
+                            &mut nested_snap,
+                            primary_tid,
+                            secondary_tid,
+                        )?
+                    {
+                        row.undo_snapshot_json = serde_json::to_string(&nested_snap)?;
+                        changed = true;
+                    }
+                }
+            }
+            Ok(changed)
+        }
+        UndoSnapshot::CalendarRsvp(_)
+        | UndoSnapshot::CalendarEvent(_)
+        | UndoSnapshot::CalendarSeries(_)
+        | UndoSnapshot::None => Ok(false),
+    }
+}
+
 fn reparent_outbox_mutations_tx(
     tx: &Transaction<'_>,
     account_id: AccountId,
@@ -405,53 +505,53 @@ fn reparent_outbox_mutations_tx(
         params![&primary_str, account_id.to_string(), &sec_str],
     )?;
 
-    let pending_rows: Vec<(String, String)> = {
-        let mut stmt =
-            tx.prepare("SELECT id, op_json FROM outbox_mutations WHERE account_id = ?1")?;
-        stmt.query_map([account_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?
+    let pending_rows: Vec<(String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, op_json, undo_snapshot_json FROM outbox_mutations WHERE account_id = ?1",
+        )?;
+        stmt.query_map([account_id.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
     };
 
-    for (mut_id, op_json) in pending_rows {
-        if !op_json.contains(&sec_str) {
-            continue;
+    for (mut_id, op_json, undo_json) in pending_rows {
+        let mut new_op_json: Option<String> = None;
+        if op_json.contains(&sec_str)
+            && let Ok(mut op) = parse_json::<OutboxOp>(&op_json)
+            && rewrite_op_thread_id(&mut op, primary_tid, secondary_tid)
+        {
+            new_op_json = Some(serde_json::to_string(&op)?);
         }
-        let Ok(mut op) = parse_json::<OutboxOp>(&op_json) else {
-            continue;
-        };
-        let rewrite = |ids: &mut Vec<ThreadId>| {
-            let mut changed = false;
-            for tid in ids.iter_mut() {
-                if *tid == secondary_tid {
-                    *tid = primary_tid;
-                    changed = true;
-                }
+
+        let mut new_undo_json: Option<String> = None;
+        if undo_json.contains(&sec_str)
+            && let Ok(mut snapshot) = parse_json::<UndoSnapshot>(&undo_json)
+            && rewrite_undo_snapshot_thread_id(&mut snapshot, primary_tid, secondary_tid)?
+        {
+            new_undo_json = Some(serde_json::to_string(&snapshot)?);
+        }
+
+        match (new_op_json, new_undo_json) {
+            (Some(op_out), Some(undo_out)) => {
+                tx.execute(
+                    "UPDATE outbox_mutations SET op_json = ?2, undo_snapshot_json = ?3 WHERE id = ?1",
+                    params![mut_id, op_out, undo_out],
+                )?;
             }
-            if changed {
-                let mut seen = BTreeSet::new();
-                ids.retain(|tid| seen.insert(*tid));
+            (Some(op_out), None) => {
+                tx.execute(
+                    "UPDATE outbox_mutations SET op_json = ?2 WHERE id = ?1",
+                    params![mut_id, op_out],
+                )?;
             }
-            changed
-        };
-        let changed = match &mut op {
-            OutboxOp::SetThreadsDone { thread_ids, .. }
-            | OutboxOp::MoveThreads { thread_ids, .. }
-            | OutboxOp::TrashThreads { thread_ids }
-            | OutboxOp::UntrashThreads { thread_ids, .. }
-            | OutboxOp::SetThreadsSpam { thread_ids, .. }
-            | OutboxOp::DeleteThreadsForever { thread_ids }
-            | OutboxOp::EmptyCollection { thread_ids, .. } => rewrite(thread_ids),
-            OutboxOp::SetReadState { .. }
-            | OutboxOp::SetStarredState { .. }
-            | OutboxOp::UpsertDraft { .. }
-            | OutboxOp::DeleteDraft { .. }
-            | OutboxOp::SendMessage { .. } => false,
-        };
-        if changed {
-            tx.execute(
-                "UPDATE outbox_mutations SET op_json = ?2 WHERE id = ?1",
-                params![mut_id, serde_json::to_string(&op)?],
-            )?;
+            (None, Some(undo_out)) => {
+                tx.execute(
+                    "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
+                    params![mut_id, undo_out],
+                )?;
+            }
+            (None, None) => {}
         }
     }
 

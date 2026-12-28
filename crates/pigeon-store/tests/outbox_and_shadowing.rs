@@ -4,12 +4,12 @@ use chrono::{Duration, TimeZone, Utc};
 use pigeon_core::model::{
     Account, AccountId, AccountSettings, BodyCacheState, Calendar, CalendarCapabilities,
     CalendarEvent, CalendarId, CalendarOccurrence, Collection, CollectionId, CollectionKind,
-    DirtyEvent, EmailAddress, EventAttendee, EventId, EventStatus, Message, MessageId, OutboxOp,
-    OutboxStatus, ProviderCapabilities, ProviderKind, RecurrenceScope, RsvpStatus, SystemRole,
-    ThreadId,
+    DirtyEvent, EmailAddress, EventAttendee, EventId, EventStatus, InboxFilterMode, Message,
+    MessageId, OutboxOp, OutboxStatus, ProviderCapabilities, ProviderKind, RecurrenceScope,
+    RsvpStatus, SyncCursor, SystemRole, ThreadId,
 };
 use pigeon_store::keychain::MemoryCredentialVault;
-use pigeon_store::mail_queries::FolderScope;
+use pigeon_store::mail_queries::{FolderScope, ThreadListQuery};
 use pigeon_store::outbox::{CalendarRsvpRequest, DraftSaveRequest, SendHoldRequest};
 use pigeon_store::search::parse_search_query;
 use pigeon_store::writer::{
@@ -3398,4 +3398,714 @@ fn imap_copies_for_mutation_excludes_new_replies_and_coalesced_archive_captures_
             "Trash after auto-created Archive must target m1 in Archive and exclude new reply UID 21"
         );
     }
+}
+
+#[test]
+fn startup_self_healing_merges_split_threads_isolates_spam_and_is_idempotent() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("pim.sqlite3");
+    let blobs_dir = dir.path().join("blobs");
+
+    let account_id = AccountId::new_v7();
+    let inbox_id = CollectionId::new_v7();
+    let all_mail_id = CollectionId::new_v7();
+    let spam_id = CollectionId::new_v7();
+
+    let sr_t1 = ThreadId::new_v7();
+    let sr_t2 = ThreadId::new_v7();
+    let long_t1 = ThreadId::new_v7();
+    let long_t2 = ThreadId::new_v7();
+    let spam_tid = ThreadId::new_v7();
+    let mkt_t1 = ThreadId::new_v7();
+    let mkt_t2 = ThreadId::new_v7();
+
+    {
+        let store = PimStore::open(
+            StoreConfig::new(&db_path, &blobs_dir),
+            Arc::new(MemoryCredentialVault::new()),
+        )
+        .expect("open initial store");
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::GoogleApi,
+                primary_email: "alice@example.test".to_string(),
+                display_name: "Alice".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: SyncCursor::None,
+                mail_capabilities: ProviderCapabilities::google_api_default(),
+                cal_capabilities: CalendarCapabilities::google_api_default(),
+                settings: AccountSettings::default(),
+                created_at: Utc::now(),
+            })
+            .expect("upsert account");
+        for (id, remote_id, name, role) in [
+            (inbox_id, "INBOX", "Inbox", Some(SystemRole::Inbox)),
+            (
+                all_mail_id,
+                "ALL_MAIL",
+                "All Mail",
+                Some(SystemRole::AllMail),
+            ),
+            (spam_id, "SPAM", "Spam", Some(SystemRole::Spam)),
+        ] {
+            store
+                .upsert_collection(&Collection {
+                    id,
+                    account_id,
+                    remote_id: remote_id.to_string(),
+                    display_name: name.to_string(),
+                    kind: CollectionKind::GmailLabel,
+                    system_role: role,
+                    unread_threads: 0,
+                    total_threads: 0,
+                    imap_uid_validity: None,
+                    imap_uid_next: None,
+                    imap_highest_modseq: None,
+                    imap_min_synced_uid: None,
+                    path: Default::default(),
+                })
+                .expect("upsert collection");
+        }
+        store.shutdown().expect("shutdown initial store");
+    }
+
+    // Plant pre-existing SCHEMA_VERSION = 5 split threads directly on disk.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite open");
+        let version: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("schema version");
+        assert_eq!(version, 5);
+
+        let aid = account_id.to_string();
+        let insert_thread = |tid: ThreadId,
+                             rtid: Option<&str>,
+                             subj: &str,
+                             pinned: i64,
+                             in_inbox: i64,
+                             last_ms: i64| {
+            conn.execute(
+                "INSERT INTO threads (
+                    id, account_id, remote_thread_id, subject, normalized_subject, snippet,
+                    participants_json, message_count, unread_count, in_inbox, is_done_archived,
+                    in_trash_only, is_pinned, is_starred, is_muted, has_attachments,
+                    has_calendar_invite, invite_rsvp_status, snoozed_until_ms, last_message_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, '', '[]', 1, 0, ?6, 0, ?7, ?8, 0, 0, 0, 0, NULL, NULL, ?9
+                 )",
+                rusqlite::params![
+                    tid.to_string(),
+                    &aid,
+                    rtid,
+                    subj,
+                    subj.to_ascii_lowercase(),
+                    in_inbox,
+                    i64::from(in_inbox == 0),
+                    pinned,
+                    last_ms,
+                ],
+            )
+            .expect("insert thread");
+        };
+
+        let insert_msg = |tid: ThreadId,
+                          remote_id: &str,
+                          rfc_mid: Option<&str>,
+                          in_reply_to: Option<&str>,
+                          refs_json: &str,
+                          subj: &str,
+                          sent_ms: i64,
+                          cols: &[CollectionId]|
+         -> MessageId {
+            let mid = MessageId::new_v7();
+            let mid_s = mid.to_string();
+            conn.execute(
+                "INSERT INTO messages (
+                    id, thread_id, account_id, remote_id, rfc_message_id, header_fingerprint,
+                    orphaned_at_ms, in_reply_to, references_json, from_addr_json, to_addrs_json,
+                    cc_addrs_json, bcc_addrs_json, reply_to_json, subject, novel_snippet,
+                    plain_search_text, sent_at_ms, received_at_ms, is_unread, is_starred,
+                    is_draft, is_optimistic_send, body_cache_state, sanitized_html_relpath,
+                    quoted_html_relpath, raw_eml_relpath
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8,
+                    '[{\"name\":null,\"email\":\"bob@example.test\"}]',
+                    '[{\"name\":null,\"email\":\"alice@example.test\"}]',
+                    '[]', '[]', '[]', ?9, ?9, ?9, ?10, ?10, 0, 0, 0, 0, 2, NULL, NULL, NULL
+                 )",
+                rusqlite::params![
+                    &mid_s,
+                    tid.to_string(),
+                    &aid,
+                    remote_id,
+                    rfc_mid,
+                    format!("fp-{remote_id}"),
+                    in_reply_to,
+                    refs_json,
+                    subj,
+                    sent_ms,
+                ],
+            )
+            .expect("insert message");
+            for col in cols {
+                conn.execute(
+                    "INSERT INTO message_collections (message_id, collection_id) VALUES (?1, ?2)",
+                    rusqlite::params![&mid_s, col.to_string()],
+                )
+                .expect("insert membership");
+            }
+            mid
+        };
+
+        let base = 1_750_000_000_000i64;
+
+        // 1. Subject-rename [1] + [8] split (should merge into 9).
+        insert_thread(sr_t1, Some("gt-sr-old"), "Original Contract", 0, 1, base);
+        insert_thread(
+            sr_t2,
+            Some("gt-sr-new"),
+            "Renamed Contract",
+            0,
+            1,
+            base + 8_000,
+        );
+        insert_msg(
+            sr_t1,
+            "gm-sr-1",
+            Some("<SR-1@counsel.test>"),
+            None,
+            "[]",
+            "Original Contract",
+            base,
+            &[inbox_id, all_mail_id],
+        );
+        for i in 2..=9i64 {
+            let prev = format!("<sr-{}@counsel.test>", i - 1);
+            let refs =
+                serde_json::to_string(&vec!["<sr-1@counsel.test>".to_string(), prev.clone()])
+                    .expect("refs json");
+            insert_msg(
+                sr_t2,
+                &format!("gm-sr-{i}"),
+                Some(&format!("<sr-{i}@counsel.test>")),
+                Some(&prev),
+                &refs,
+                "Renamed Contract",
+                base + (i - 1) * 1_000,
+                &[inbox_id, all_mail_id],
+            );
+        }
+
+        // 2. Interleaved [6] + [9] split (should merge into 15 in chronological order, keeping pin + attachment).
+        insert_thread(
+            long_t1,
+            Some("gt-long-a"),
+            "Cloud Support #42",
+            0,
+            1,
+            base + 100_000,
+        );
+        insert_thread(
+            long_t2,
+            Some("gt-long-b"),
+            "Cloud Support #42",
+            1,
+            1,
+            base + 114_000,
+        );
+        let mut att_msg_id = None;
+        for i in 1..=15i64 {
+            let target_tid = if i <= 2 || (8..=11).contains(&i) {
+                long_t1
+            } else {
+                long_t2
+            };
+            let prev = (i > 1).then(|| format!("<long-{}@cloud.test>", i - 1));
+            let refs = if i == 1 {
+                "[]".to_string()
+            } else {
+                serde_json::to_string(&vec![
+                    "<long-1@cloud.test>".to_string(),
+                    prev.clone().unwrap(),
+                ])
+                .expect("refs")
+            };
+            let mid = insert_msg(
+                target_tid,
+                &format!("gm-long-{i}"),
+                Some(&format!("<long-{i}@cloud.test>")),
+                prev.as_deref(),
+                &refs,
+                "Cloud Support #42",
+                base + 100_000 + (i - 1) * 1_000,
+                &[inbox_id, all_mail_id],
+            );
+            if i == 5 {
+                att_msg_id = Some(mid);
+            }
+        }
+        conn.execute(
+            "INSERT INTO attachments (
+                id, message_id, thread_id, remote_part_id, filename, mime_type,
+                byte_size, content_id, is_inline, is_calendar_invite, sha256_hex, local_cache_relpath
+             ) VALUES (?1, ?2, ?3, 'p1', 'logs.txt', 'text/plain', 42, NULL, 0, 0, NULL, NULL)",
+            rusqlite::params![
+                pigeon_core::model::AttachmentId::new_v7().to_string(),
+                att_msg_id.expect("att msg").to_string(),
+                long_t2.to_string(),
+            ],
+        )
+        .expect("insert attachment");
+
+        // 3. Spam-only phishing message forging In-Reply-To into the Inbox conversation.
+        insert_thread(
+            spam_tid,
+            Some("gt-spam-forged"),
+            "Urgent Wire",
+            0,
+            0,
+            base + 20_000,
+        );
+        insert_msg(
+            spam_tid,
+            "gm-phish",
+            Some("<phish-1@evil.test>"),
+            Some("<sr-9@counsel.test>"),
+            "[\"<sr-1@counsel.test>\",\"<sr-9@counsel.test>\"]",
+            "Urgent Wire",
+            base + 20_000,
+            &[spam_id],
+        );
+        // Legacy poisoned thread_references row pointing to spam thread.
+        conn.execute(
+            "INSERT INTO thread_references (account_id, rfc_message_id, thread_id)
+             VALUES (?1, '<phish-1@evil.test>', ?2)",
+            rusqlite::params![&aid, spam_tid.to_string()],
+        )
+        .expect("insert legacy spam ref");
+
+        // 4. Two unrelated marketing emails with empty / invalid references.
+        insert_thread(mkt_t1, None, "Weekly Promo A", 0, 1, base + 30_000);
+        insert_msg(
+            mkt_t1,
+            "gm-mkt-1",
+            None,
+            Some("<>"),
+            "[\"\", \"   \", \"<>\"]",
+            "Weekly Promo A",
+            base + 30_000,
+            &[inbox_id, all_mail_id],
+        );
+        insert_thread(mkt_t2, None, "Weekly Promo B", 0, 1, base + 31_000);
+        insert_msg(
+            mkt_t2,
+            "gm-mkt-2",
+            None,
+            Some("   "),
+            "[]",
+            "Weekly Promo B",
+            base + 31_000,
+            &[inbox_id, all_mail_id],
+        );
+    }
+
+    // First PimStore::open must automatically heal both splits while isolating spam & unrelated mail.
+    let healed_sr_tid;
+    let healed_long_tid;
+    {
+        let store = PimStore::open(
+            StoreConfig::new(&db_path, &blobs_dir),
+            Arc::new(MemoryCredentialVault::new()),
+        )
+        .expect("open healed store");
+
+        let inbox = store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 50,
+                cursor: None,
+            })
+            .expect("list inbox");
+        assert_eq!(
+            inbox.items.len(),
+            4,
+            "expected 4 active inbox threads (9-msg contract, 15-msg cloud, 2 marketing), got {:?}",
+            inbox
+                .items
+                .iter()
+                .map(|t| (&t.subject, t.message_count))
+                .collect::<Vec<_>>()
+        );
+
+        let sr_summary = inbox
+            .items
+            .iter()
+            .find(|t| t.message_count == 9)
+            .expect("merged 9-message subject-rename thread");
+        healed_sr_tid = sr_summary.id;
+        assert_eq!(sr_summary.remote_thread_id.as_deref(), Some("gt-sr-new"));
+        let sr_detail = store
+            .get_thread_detail(healed_sr_tid)
+            .expect("sr detail")
+            .expect("exists");
+        let sr_rids: Vec<&str> = sr_detail
+            .messages
+            .iter()
+            .map(|m| m.remote_id.as_str())
+            .collect();
+        assert_eq!(
+            sr_rids,
+            vec![
+                "gm-sr-1", "gm-sr-2", "gm-sr-3", "gm-sr-4", "gm-sr-5", "gm-sr-6", "gm-sr-7",
+                "gm-sr-8", "gm-sr-9"
+            ]
+        );
+
+        let long_summary = inbox
+            .items
+            .iter()
+            .find(|t| t.message_count == 15)
+            .expect("merged 15-message interleaved thread");
+        healed_long_tid = long_summary.id;
+        assert!(
+            long_summary.is_pinned,
+            "pin flag must survive startup merge"
+        );
+        assert!(
+            long_summary.has_attachments,
+            "attachments must reparent to canonical thread"
+        );
+        let long_detail = store
+            .get_thread_detail(healed_long_tid)
+            .expect("long detail")
+            .expect("exists");
+        let long_rids: Vec<String> = long_detail
+            .messages
+            .iter()
+            .map(|m| m.remote_id.clone())
+            .collect();
+        let expected_long: Vec<String> = (1..=15).map(|i| format!("gm-long-{i}")).collect();
+        assert_eq!(long_rids, expected_long);
+
+        let spam = store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Spam),
+                Some(account_id),
+                20,
+                None,
+            )
+            .expect("spam list");
+        assert_eq!(spam.items.len(), 1);
+        assert_eq!(spam.items[0].id, spam_tid);
+        assert_eq!(spam.items[0].message_count, 1);
+
+        store.shutdown().expect("shutdown healed store");
+    }
+
+    // Verify SCHEMA_VERSION stays 5 and poisoned spam ref was removed.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("raw check");
+        let version: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .expect("version");
+        assert_eq!(version, 5);
+        let spam_ref_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM thread_references WHERE rfc_message_id = '<phish-1@evil.test>'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("spam ref count");
+        assert_eq!(spam_ref_count, 0);
+    }
+
+    // Second PimStore::open must be a pure no-op (zero changes, identical ThreadIds).
+    let db_mtime_before = std::fs::metadata(&db_path)
+        .expect("meta before")
+        .modified()
+        .expect("mtime before");
+    {
+        let store = PimStore::open(
+            StoreConfig::new(&db_path, &blobs_dir),
+            Arc::new(MemoryCredentialVault::new()),
+        )
+        .expect("reopen store");
+        assert_eq!(
+            store
+                .get_thread_summary(healed_sr_tid)
+                .expect("sr")
+                .expect("exists")
+                .message_count,
+            9
+        );
+        assert_eq!(
+            store
+                .get_thread_summary(healed_long_tid)
+                .expect("long")
+                .expect("exists")
+                .message_count,
+            15
+        );
+        store.shutdown().expect("shutdown second open");
+    }
+    let db_mtime_after = std::fs::metadata(&db_path)
+        .expect("meta after")
+        .modified()
+        .expect("mtime after");
+    assert_eq!(
+        db_mtime_before, db_mtime_after,
+        "second PimStore::open on clean DB must perform zero table writes"
+    );
+}
+
+#[test]
+fn hydrating_middle_messages_of_multi_subthread_conversation_never_splits_or_downgrades() {
+    let (_dir, store) = make_store();
+    let account_id = AccountId::new_v7();
+    store
+        .upsert_account(&Account {
+            id: account_id,
+            provider: ProviderKind::GoogleApi,
+            primary_email: "alice@example.test".to_string(),
+            display_name: "Alice".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::google_api_default(),
+            cal_capabilities: CalendarCapabilities::google_api_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        })
+        .expect("upsert account");
+
+    let inbox_id = CollectionId::new_v7();
+    let all_mail_id = CollectionId::new_v7();
+    let spam_id = CollectionId::new_v7();
+    for (id, remote_id, name, role) in [
+        (inbox_id, "INBOX", "Inbox", Some(SystemRole::Inbox)),
+        (
+            all_mail_id,
+            "ALL_MAIL",
+            "All Mail",
+            Some(SystemRole::AllMail),
+        ),
+        (spam_id, "SPAM", "Spam", Some(SystemRole::Spam)),
+    ] {
+        store
+            .upsert_collection(&Collection {
+                id,
+                account_id,
+                remote_id: remote_id.to_string(),
+                display_name: name.to_string(),
+                kind: CollectionKind::GmailLabel,
+                system_role: role,
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert collection");
+    }
+
+    let base_ms = 1_760_000_000_000i64;
+    let mut initial_items = Vec::new();
+    for i in 1..=15i64 {
+        let rtid = if i <= 2 {
+            "gt-sub-a"
+        } else if (11..=14).contains(&i) {
+            "gt-sub-c"
+        } else {
+            "gt-sub-b"
+        };
+        let mut ingest = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            &format!("gm-mid-{i}"),
+            "Support Case #15",
+            &format!("Snippet {i}"),
+            base_ms + i * 1_000,
+            vec![inbox_id, all_mail_id],
+        );
+        ingest.remote_thread_id = Some(rtid.to_string());
+        ingest.message.rfc_message_id = Some(format!("<mid-{i}@case.test>"));
+        if i > 1 {
+            ingest.message.in_reply_to = Some(format!("<mid-{}@case.test>", i - 1));
+            ingest.message.references = vec![
+                "<mid-1@case.test>".to_string(),
+                format!("<mid-{}@case.test>", i - 1),
+            ];
+        }
+        if (3..=7).contains(&i) {
+            ingest.message.body_cache_state = BodyCacheState::HeadersOnly;
+            ingest.message.plain_search_text = format!("Header snippet {i}");
+            ingest.message.sanitized_html_relpath = None;
+            ingest.message.raw_eml_relpath = None;
+        } else {
+            ingest.message.body_cache_state = BodyCacheState::BodyCached;
+            ingest.message.plain_search_text = format!("Full cached body text for message {i}");
+            ingest.message.sanitized_html_relpath = Some(format!("rendered/mid-{i}.ast.json"));
+            ingest.message.raw_eml_relpath = Some(format!("eml/mid-{i}.eml.zst"));
+        }
+        initial_items.push(ingest);
+    }
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: initial_items,
+                ..Default::default()
+            },
+        )
+        .expect("initial ingest");
+
+    let inbox_before = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account_id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox before");
+    assert_eq!(inbox_before.items.len(), 1);
+    let unified_tid = inbox_before.items[0].id;
+    assert_eq!(inbox_before.items[0].message_count, 15);
+
+    // Hydrate middle messages #3..#7 to BodyCached (with fresh ThreadId::new_v7 like store_adapter)
+    // AND re-upsert already-BodyCached #8..#14 as HeadersOnly (like threads.get).
+    let mut reupsert_items = Vec::new();
+    for i in 3..=7i64 {
+        let mut hydrated = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            &format!("gm-mid-{i}"),
+            "Support Case #15",
+            &format!("Hydrated snippet {i}"),
+            base_ms + i * 1_000,
+            vec![inbox_id, all_mail_id],
+        );
+        hydrated.remote_thread_id = Some("gt-sub-b".to_string());
+        hydrated.message.rfc_message_id = Some(format!("<mid-{i}@case.test>"));
+        hydrated.message.in_reply_to = Some(format!("<mid-{}@case.test>", i - 1));
+        hydrated.message.references = vec![
+            "<mid-1@case.test>".to_string(),
+            format!("<mid-{}@case.test>", i - 1),
+        ];
+        hydrated.message.body_cache_state = BodyCacheState::BodyCached;
+        hydrated.message.plain_search_text = format!("Hydrated full body {i}");
+        hydrated.message.sanitized_html_relpath = Some(format!("rendered/mid-{i}.ast.json"));
+        hydrated.message.raw_eml_relpath = Some(format!("eml/mid-{i}.eml.zst"));
+        reupsert_items.push(hydrated);
+    }
+    for i in 8..=14i64 {
+        let mut header_only = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            &format!("gm-mid-{i}"),
+            "Support Case #15",
+            &format!("Short header snippet {i}"),
+            base_ms + i * 1_000,
+            vec![inbox_id, all_mail_id],
+        );
+        header_only.remote_thread_id =
+            Some(if i >= 11 { "gt-sub-c" } else { "gt-sub-b" }.to_string());
+        header_only.message.rfc_message_id = Some(format!("<mid-{i}@case.test>"));
+        header_only.message.in_reply_to = Some(format!("<mid-{}@case.test>", i - 1));
+        header_only.message.references = vec![
+            "<mid-1@case.test>".to_string(),
+            format!("<mid-{}@case.test>", i - 1),
+        ];
+        header_only.message.body_cache_state = BodyCacheState::HeadersOnly;
+        header_only.message.plain_search_text = format!("Short header snippet {i}");
+        header_only.message.sanitized_html_relpath = None;
+        header_only.message.raw_eml_relpath = None;
+        reupsert_items.push(header_only);
+    }
+
+    // Also ingest a spam-only forged In-Reply-To message targeting #15.
+    let mut forged_spam = make_ingest_message(
+        account_id,
+        ThreadId::new_v7(),
+        "gm-forged-spam",
+        "Re: Support Case #15",
+        "Phishing",
+        base_ms + 20_000,
+        vec![spam_id],
+    );
+    forged_spam.remote_thread_id = Some("gt-sub-b".to_string());
+    forged_spam.message.rfc_message_id = Some("<forged@evil.test>".to_string());
+    forged_spam.message.in_reply_to = Some("<mid-15@case.test>".to_string());
+    forged_spam.message.references = vec![
+        "<mid-1@case.test>".to_string(),
+        "<mid-15@case.test>".to_string(),
+    ];
+    reupsert_items.push(forged_spam);
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: reupsert_items,
+                ..Default::default()
+            },
+        )
+        .expect("hydration and header-only re-upsert");
+
+    let inbox_after = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account_id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox after");
+    assert_eq!(
+        inbox_after.items.len(),
+        1,
+        "hydrating middle messages must never tear the 15-message conversation apart"
+    );
+    assert_eq!(inbox_after.items[0].id, unified_tid);
+    assert_eq!(inbox_after.items[0].message_count, 15);
+
+    let detail = store
+        .get_thread_detail(unified_tid)
+        .expect("detail")
+        .expect("exists");
+    assert_eq!(detail.messages.len(), 15);
+    for (idx, msg) in detail.messages.iter().enumerate() {
+        let num = idx + 1;
+        assert_eq!(msg.remote_id, format!("gm-mid-{num}"));
+        assert_eq!(
+            msg.body_cache_state,
+            BodyCacheState::BodyCached,
+            "message #{num} must be BodyCached and never downgraded"
+        );
+        assert_eq!(
+            msg.raw_eml_relpath.as_deref(),
+            Some(format!("eml/mid-{num}.eml.zst").as_str())
+        );
+        if (8..=14).contains(&num) {
+            assert_eq!(
+                msg.plain_search_text,
+                format!("Full cached body text for message {num}"),
+                "HeadersOnly re-upsert must never overwrite full plain_search_text on message #{num}"
+            );
+        }
+    }
+
+    let spam = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Spam),
+            Some(account_id),
+            20,
+            None,
+        )
+        .expect("spam");
+    assert_eq!(spam.items.len(), 1);
+    assert_ne!(spam.items[0].id, unified_tid);
+    assert_eq!(spam.items[0].message_count, 1);
 }

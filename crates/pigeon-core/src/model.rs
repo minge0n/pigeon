@@ -1692,7 +1692,11 @@ pub fn normalize_subject(subject: &str) -> String {
 
 pub fn normalize_message_id(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches(|ch| ch == '<' || ch == '>').trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return None;
     }
     Some(format!("<{}>", trimmed.to_ascii_lowercase()))

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 use pigeon_core::jwz::{
@@ -10,7 +10,7 @@ use pigeon_core::model::{
     AccountId, BodyCacheState, CollectionId, EmailAddress, FolderMove, MessageId, OutboxOp,
     ThreadId, normalize_message_id, normalize_subject,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::codec::{dt_to_ms, parse_id, parse_json};
 use crate::error::StoreResult;
@@ -55,17 +55,212 @@ pub(crate) fn is_spam_only_collections_tx(
             .flatten();
         match role.as_deref() {
             Some("spam") => saw_spam = true,
+            Some("starred" | "trash") => {}
             _ => return Ok(false),
         }
     }
     Ok(saw_spam)
 }
 
-pub(crate) fn resolve_jwz_thread_tx(
+pub(crate) fn is_thread_spam_only_tx(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+) -> StoreResult<bool> {
+    let tid = thread_id.to_string();
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM messages m
+             JOIN message_collections mc ON mc.message_id = m.id
+             JOIN collections c ON c.id = mc.collection_id
+             WHERE m.thread_id = ?1 AND m.orphaned_at_ms IS NULL
+               AND c.system_role = 'spam'
+         ) AND NOT EXISTS(
+             SELECT 1 FROM messages m
+             JOIN message_collections mc ON mc.message_id = m.id
+             JOIN collections c ON c.id = mc.collection_id
+             WHERE m.thread_id = ?1 AND m.orphaned_at_ms IS NULL
+               AND (c.system_role IS NULL OR c.system_role NOT IN ('spam', 'starred', 'trash'))
+         )",
+        [&tid],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
+fn thread_exists_tx(tx: &Transaction<'_>, thread_id: ThreadId) -> StoreResult<bool> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM threads WHERE id = ?1",
+            [thread_id.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn thread_exists_for_account_tx(
     tx: &Transaction<'_>,
     account_id: AccountId,
+    thread_id: ThreadId,
+) -> StoreResult<bool> {
+    Ok(tx
+        .query_row(
+            "SELECT 1 FROM threads WHERE id = ?1 AND account_id = ?2",
+            params![thread_id.to_string(), account_id.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn non_empty_remote_thread_id(item: &IngestMessage) -> Option<&str> {
+    item.remote_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn insert_thread_row_tx(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    account_id: AccountId,
+    remote_thread_id: Option<&str>,
+    item: &IngestMessage,
+) -> StoreResult<()> {
+    let participants_json = serde_json::to_string(&item.message.from)?;
+    tx.execute(
+        "INSERT INTO threads (
+            id, account_id, remote_thread_id, subject, normalized_subject, snippet,
+            participants_json, message_count, unread_count, in_inbox, is_done_archived,
+            in_trash_only, is_pinned, is_starred, is_muted, has_attachments,
+            has_calendar_invite, invite_rsvp_status, snoozed_until_ms, last_message_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6,
+            ?7, 0, 0, 0, 0,
+            0, 0, 0, 0, 0,
+            0, NULL, NULL, ?8
+         )",
+        params![
+            thread_id.to_string(),
+            account_id.to_string(),
+            remote_thread_id,
+            item.message.subject,
+            normalize_subject(&item.message.subject),
+            item.message.novel_snippet,
+            participants_json,
+            dt_to_ms(item.message.sent_at),
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_thread_remote_id_tx(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    remote_thread_id: Option<&str>,
+    incoming_sent_at_ms: i64,
+) -> StoreResult<()> {
+    let Some(rtid) = remote_thread_id else {
+        return Ok(());
+    };
+    let tid_str = thread_id.to_string();
+    let row: Option<(Option<String>, i64)> = tx
+        .query_row(
+            "SELECT remote_thread_id, last_message_at_ms FROM threads WHERE id = ?1",
+            [&tid_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((current_rtid, last_message_at_ms)) = row else {
+        return Ok(());
+    };
+    let is_missing = current_rtid
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    if is_missing
+        || (current_rtid.as_deref() != Some(rtid) && incoming_sent_at_ms >= last_message_at_ms)
+    {
+        tx.execute(
+            "UPDATE threads SET remote_thread_id = ?2 WHERE id = ?1",
+            params![&tid_str, rtid],
+        )?;
+    }
+    Ok(())
+}
+
+fn index_thread_references_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    thread_id: ThreadId,
+    ref_ids: &[String],
+) -> StoreResult<()> {
+    let aid_str = account_id.to_string();
+    let tid_str = thread_id.to_string();
+    for ref_id in ref_ids {
+        tx.execute(
+            "INSERT INTO thread_references (account_id, rfc_message_id, thread_id)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id, rfc_message_id) DO UPDATE SET thread_id = excluded.thread_id",
+            params![&aid_str, ref_id, &tid_str],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_unified_thread_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    known_thread_id: Option<ThreadId>,
     item: &IngestMessage,
 ) -> StoreResult<JwzStoreResolution> {
+    let aid_str = account_id.to_string();
+    let remote_tid = non_empty_remote_thread_id(item);
+    let incoming_sent_ms = dt_to_ms(item.message.sent_at);
+    let is_spam_only = is_spam_only_collections_tx(tx, &item.collection_ids)?;
+
+    if is_spam_only {
+        if let Some(ktid) = known_thread_id
+            && thread_exists_for_account_tx(tx, account_id, ktid)?
+        {
+            update_thread_remote_id_tx(tx, ktid, remote_tid, incoming_sent_ms)?;
+            return Ok(JwzStoreResolution {
+                thread_id: ktid,
+                merged_thread_ids: Vec::new(),
+                reference_ids_to_index: Vec::new(),
+            });
+        }
+        if let Some(rtid) = remote_tid {
+            let existing_tids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM threads WHERE account_id = ?1 AND remote_thread_id = ?2",
+                )?;
+                stmt.query_map(params![&aid_str, rtid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for tid_str in existing_tids {
+                let tid: ThreadId = parse_id(tid_str)?;
+                if is_thread_spam_only_tx(tx, tid)? {
+                    return Ok(JwzStoreResolution {
+                        thread_id: tid,
+                        merged_thread_ids: Vec::new(),
+                        reference_ids_to_index: Vec::new(),
+                    });
+                }
+            }
+        }
+        let fresh_tid = if !thread_exists_tx(tx, item.message.thread_id)? {
+            item.message.thread_id
+        } else {
+            ThreadId::new_v7()
+        };
+        insert_thread_row_tx(tx, fresh_tid, account_id, remote_tid, item)?;
+        return Ok(JwzStoreResolution {
+            thread_id: fresh_tid,
+            merged_thread_ids: Vec::new(),
+            reference_ids_to_index: Vec::new(),
+        });
+    }
+
     let input = JwzMessageInput {
         rfc_message_id: item.message.rfc_message_id.clone(),
         in_reply_to: item.message.in_reply_to.clone(),
@@ -83,8 +278,15 @@ pub(crate) fn resolve_jwz_thread_tx(
         &input.references,
     );
 
-    let aid_str = account_id.to_string();
-    let mut existing_ref_threads: BTreeMap<String, ThreadId> = BTreeMap::new();
+    let mut candidates: BTreeSet<ThreadId> = BTreeSet::new();
+
+    if let Some(ktid) = known_thread_id
+        && thread_exists_for_account_tx(tx, account_id, ktid)?
+        && !is_thread_spam_only_tx(tx, ktid)?
+    {
+        candidates.insert(ktid);
+    }
+
     for ref_id in &ref_ids {
         if let Some(tid_str) = tx
             .query_row(
@@ -94,91 +296,111 @@ pub(crate) fn resolve_jwz_thread_tx(
             )
             .optional()?
         {
-            existing_ref_threads.insert(ref_id.clone(), parse_id(tid_str)?);
+            let tid: ThreadId = parse_id(tid_str)?;
+            if thread_exists_for_account_tx(tx, account_id, tid)?
+                && !is_thread_spam_only_tx(tx, tid)?
+            {
+                candidates.insert(tid);
+            }
         }
     }
 
-    let is_spam_only = is_spam_only_collections_tx(tx, &item.collection_ids)?;
-    let subject_candidates =
-        if existing_ref_threads.is_empty() && !is_spam_only && is_subject_fallback_eligible(&input)
-        {
-            load_subject_candidates_tx(tx, account_id, &input)?
+    if let Some(rtid) = remote_tid {
+        let matching_tids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM threads WHERE account_id = ?1 AND remote_thread_id = ?2",
+            )?;
+            stmt.query_map(params![&aid_str, rtid], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for tid_str in matching_tids {
+            let tid: ThreadId = parse_id(tid_str)?;
+            if !is_thread_spam_only_tx(tx, tid)? {
+                candidates.insert(tid);
+            }
+        }
+    }
+
+    if candidates.is_empty()
+        && thread_exists_for_account_tx(tx, account_id, item.message.thread_id)?
+        && !is_thread_spam_only_tx(tx, item.message.thread_id)?
+    {
+        candidates.insert(item.message.thread_id);
+    }
+
+    if candidates.is_empty() {
+        if remote_tid.is_none() && is_subject_fallback_eligible(&input) {
+            let subject_candidates = load_subject_candidates_tx(tx, account_id, &input)?;
+            if !subject_candidates.is_empty() {
+                let anchor = thread_anchor_key(&input, &item.message.header_fingerprint);
+                let resolution =
+                    resolve_jwz_thread(&input, &BTreeMap::new(), &subject_candidates, || {
+                        deterministic_thread_id(account_id, &anchor)
+                    });
+                if !resolution.is_new_thread {
+                    index_thread_references_tx(
+                        tx,
+                        account_id,
+                        resolution.canonical_thread_id,
+                        &ref_ids,
+                    )?;
+                    return Ok(JwzStoreResolution {
+                        thread_id: resolution.canonical_thread_id,
+                        merged_thread_ids: Vec::new(),
+                        reference_ids_to_index: ref_ids,
+                    });
+                }
+            }
+        }
+
+        let new_tid = if remote_tid.is_none() {
+            let anchor = thread_anchor_key(&input, &item.message.header_fingerprint);
+            let det = deterministic_thread_id(account_id, &anchor);
+            if !thread_exists_tx(tx, det)? {
+                det
+            } else {
+                ThreadId::new_v7()
+            }
+        } else if !thread_exists_tx(tx, item.message.thread_id)? {
+            item.message.thread_id
         } else {
-            Vec::new()
+            ThreadId::new_v7()
         };
 
-    let anchor = thread_anchor_key(&input, &item.message.header_fingerprint);
-    let mut resolution =
-        resolve_jwz_thread(&input, &existing_ref_threads, &subject_candidates, || {
-            deterministic_thread_id(account_id, &anchor)
+        insert_thread_row_tx(tx, new_tid, account_id, remote_tid, item)?;
+        index_thread_references_tx(tx, account_id, new_tid, &ref_ids)?;
+        return Ok(JwzStoreResolution {
+            thread_id: new_tid,
+            merged_thread_ids: Vec::new(),
+            reference_ids_to_index: ref_ids,
         });
-
-    if !resolution.merged_thread_ids.is_empty() {
-        let mut all_matched = Vec::with_capacity(1 + resolution.merged_thread_ids.len());
-        all_matched.push(resolution.canonical_thread_id);
-        all_matched.extend(resolution.merged_thread_ids.iter().copied());
-
-        let canonical = choose_canonical_thread_tx(tx, &all_matched)?;
-        let secondaries: Vec<ThreadId> = all_matched
-            .into_iter()
-            .filter(|&tid| tid != canonical)
-            .collect();
-        merge_threads_tx(tx, account_id, canonical, &secondaries)?;
-        resolution.canonical_thread_id = canonical;
-        resolution.merged_thread_ids = secondaries;
     }
 
-    let tid_str = resolution.canonical_thread_id.to_string();
-    let thread_exists: bool = tx
-        .query_row(
-            "SELECT 1 FROM threads WHERE id = ?1",
-            [&tid_str],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-
-    if !thread_exists {
-        let participants_json = serde_json::to_string(&item.message.from)?;
-        tx.execute(
-            "INSERT INTO threads (
-                id, account_id, remote_thread_id, subject, normalized_subject, snippet,
-                participants_json, message_count, unread_count, in_inbox, is_done_archived,
-                in_trash_only, is_pinned, is_starred, is_muted, has_attachments,
-                has_calendar_invite, invite_rsvp_status, snoozed_until_ms, last_message_at_ms
-             ) VALUES (
-                ?1, ?2, NULL, ?3, ?4, ?5,
-                ?6, 0, 0, 0, 0,
-                0, 0, 0, 0, 0,
-                0, NULL, NULL, ?7
-             )",
-            params![
-                &tid_str,
-                &aid_str,
-                item.message.subject,
-                normalize_subject(&item.message.subject),
-                item.message.novel_snippet,
-                participants_json,
-                dt_to_ms(item.message.sent_at),
-            ],
-        )?;
+    if candidates.len() == 1 {
+        let canonical = *candidates.iter().next().expect("single candidate");
+        update_thread_remote_id_tx(tx, canonical, remote_tid, incoming_sent_ms)?;
+        index_thread_references_tx(tx, account_id, canonical, &ref_ids)?;
+        return Ok(JwzStoreResolution {
+            thread_id: canonical,
+            merged_thread_ids: Vec::new(),
+            reference_ids_to_index: ref_ids,
+        });
     }
 
-    if !is_spam_only {
-        for ref_id in &resolution.reference_ids_to_index {
-            tx.execute(
-                "INSERT INTO thread_references (account_id, rfc_message_id, thread_id)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(account_id, rfc_message_id) DO UPDATE SET thread_id = excluded.thread_id",
-                params![&aid_str, ref_id, &tid_str],
-            )?;
-        }
-    }
+    let all_matched: Vec<ThreadId> = candidates.into_iter().collect();
+    let canonical = choose_canonical_thread_tx(tx, &all_matched)?;
+    let secondaries: Vec<ThreadId> = all_matched
+        .into_iter()
+        .filter(|&tid| tid != canonical)
+        .collect();
+    merge_threads_tx(tx, account_id, canonical, &secondaries)?;
+    update_thread_remote_id_tx(tx, canonical, remote_tid, incoming_sent_ms)?;
+    index_thread_references_tx(tx, account_id, canonical, &ref_ids)?;
 
     Ok(JwzStoreResolution {
-        thread_id: resolution.canonical_thread_id,
-        merged_thread_ids: resolution.merged_thread_ids,
-        reference_ids_to_index: resolution.reference_ids_to_index,
+        thread_id: canonical,
+        merged_thread_ids: secondaries,
+        reference_ids_to_index: ref_ids,
     })
 }
 
@@ -211,6 +433,10 @@ fn load_subject_candidates_tx(
 
     let mut candidates = Vec::with_capacity(thread_rows.len());
     for (tid_str, last_ms) in thread_rows {
+        let tid: ThreadId = parse_id(tid_str.clone())?;
+        if is_thread_spam_only_tx(tx, tid)? {
+            continue;
+        }
         let mut participants = BTreeSet::new();
         {
             let mut mstmt = tx.prepare(
@@ -242,7 +468,7 @@ fn load_subject_candidates_tx(
             continue;
         };
         candidates.push(SubjectThreadCandidate {
-            thread_id: parse_id(tid_str)?,
+            thread_id: tid,
             normalized_subject: norm_subj.clone(),
             participants,
             last_message_at: last_dt,
@@ -279,22 +505,23 @@ pub(crate) fn merge_threads_tx(
     secondary_tids: &[ThreadId],
 ) -> StoreResult<()> {
     let primary_str = primary_tid.to_string();
-    let mut merged_pinned: i64 = tx
+    let (mut merged_pinned, mut merged_muted, primary_rtid, primary_last_ms): (
+        i64,
+        i64,
+        Option<String>,
+        i64,
+    ) = tx
         .query_row(
-            "SELECT is_pinned FROM threads WHERE id = ?1",
+            "SELECT is_pinned, is_muted, remote_thread_id, last_message_at_ms
+             FROM threads WHERE id = ?1",
             [&primary_str],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
-        .unwrap_or(0);
-    let mut merged_muted: i64 = tx
-        .query_row(
-            "SELECT is_muted FROM threads WHERE id = ?1",
-            [&primary_str],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
+        .unwrap_or((0, 0, None, i64::MIN));
+    let mut best_remote_tid: Option<(i64, String)> = primary_rtid
+        .filter(|s| !s.trim().is_empty())
+        .map(|rtid| (primary_last_ms, rtid));
 
     let mut primary_snooze_wake: Option<i64> = tx
         .query_row(
@@ -315,16 +542,31 @@ pub(crate) fn merge_threads_tx(
 
     for &sec_tid in &sec_set {
         let sec_str = sec_tid.to_string();
-        if let Some((pin, mute)) = tx
+        if let Some((pin, mute, sec_rtid, sec_last_ms)) = tx
             .query_row(
-                "SELECT is_pinned, is_muted FROM threads WHERE id = ?1",
+                "SELECT is_pinned, is_muted, remote_thread_id, last_message_at_ms
+                 FROM threads WHERE id = ?1",
                 [&sec_str],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
             )
             .optional()?
         {
             merged_pinned = merged_pinned.max(pin);
             merged_muted = merged_muted.max(mute);
+            if let Some(rtid) = sec_rtid.filter(|s| !s.trim().is_empty())
+                && best_remote_tid
+                    .as_ref()
+                    .is_none_or(|(best_ms, _)| sec_last_ms > *best_ms)
+            {
+                best_remote_tid = Some((sec_last_ms, rtid));
+            }
         }
 
         if let Some(sec_wake) = tx
@@ -381,12 +623,286 @@ pub(crate) fn merge_threads_tx(
         tx.execute("DELETE FROM threads WHERE id = ?1", [&sec_str])?;
     }
 
+    let merged_remote_tid = best_remote_tid.map(|(_, rtid)| rtid);
     tx.execute(
-        "UPDATE threads SET is_pinned = ?2, is_muted = ?3 WHERE id = ?1",
-        params![&primary_str, merged_pinned, merged_muted],
+        "UPDATE threads SET is_pinned = ?2, is_muted = ?3, remote_thread_id = ?4 WHERE id = ?1",
+        params![&primary_str, merged_pinned, merged_muted, merged_remote_tid],
     )?;
 
     recompute_thread_aggregates_tx(tx, primary_tid)?;
+    Ok(())
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+struct AccountReconcilePlan {
+    account_id: AccountId,
+    components_to_merge: Vec<(usize, Vec<ThreadId>)>,
+    idx_to_tid: Vec<String>,
+    token_owner: HashMap<String, usize>,
+    existing_refs: HashMap<String, String>,
+    spam_refs_to_delete: Vec<String>,
+    root_of_idx: Vec<usize>,
+}
+
+pub(crate) fn reconcile_split_threads_on_startup(conn: &mut Connection) -> StoreResult<()> {
+    let account_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM accounts")?;
+        stmt.query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if account_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut plans: Vec<AccountReconcilePlan> = Vec::new();
+    let mut needs_write = false;
+
+    for aid_str in account_ids {
+        let account_id: AccountId = parse_id(aid_str.clone())?;
+        let mut idx_to_tid: Vec<String> = Vec::new();
+        let mut idx_remote_tid: Vec<Option<String>> = Vec::new();
+        let mut tid_to_idx: HashMap<String, usize> = HashMap::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT id, remote_thread_id FROM threads WHERE account_id = ?1")?;
+            let mut rows = stmt.query([&aid_str])?;
+            while let Some(r) = rows.next()? {
+                let tid: String = r.get(0)?;
+                let rtid: Option<String> = r.get(1)?;
+                let idx = idx_to_tid.len();
+                tid_to_idx.insert(tid.clone(), idx);
+                idx_to_tid.push(tid);
+                idx_remote_tid.push(rtid);
+            }
+        }
+        if idx_to_tid.is_empty() {
+            continue;
+        }
+
+        let num_threads = idx_to_tid.len();
+        let mut is_spam_only = vec![false; num_threads];
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT m.thread_id
+                 FROM collections c_spam
+                 JOIN message_collections mc_spam ON mc_spam.collection_id = c_spam.id
+                 JOIN messages m ON m.id = mc_spam.message_id
+                 WHERE c_spam.account_id = ?1
+                   AND c_spam.system_role = 'spam'
+                   AND m.orphaned_at_ms IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM messages m2
+                       JOIN message_collections mc2 ON mc2.message_id = m2.id
+                       JOIN collections c2 ON c2.id = mc2.collection_id
+                       WHERE m2.thread_id = m.thread_id
+                         AND m2.orphaned_at_ms IS NULL
+                         AND (c2.system_role IS NULL OR c2.system_role NOT IN ('spam', 'starred', 'trash'))
+                   )",
+            )?;
+            let mut rows = stmt.query([&aid_str])?;
+            while let Some(r) = rows.next()? {
+                let tid: String = r.get(0)?;
+                if let Some(&idx) = tid_to_idx.get(&tid) {
+                    is_spam_only[idx] = true;
+                }
+            }
+        }
+
+        let mut uf = UnionFind::new(num_threads);
+        let mut has_live_non_spam = vec![false; num_threads];
+        let mut token_owner: HashMap<String, usize> = HashMap::with_capacity(num_threads);
+        {
+            let mut stmt = conn.prepare(
+                "SELECT thread_id, rfc_message_id, in_reply_to, references_json
+                 FROM messages
+                 WHERE account_id = ?1 AND orphaned_at_ms IS NULL",
+            )?;
+            let mut rows = stmt.query([&aid_str])?;
+            while let Some(r) = rows.next()? {
+                let tid: String = r.get(0)?;
+                let Some(&t_idx) = tid_to_idx.get(&tid) else {
+                    continue;
+                };
+                if is_spam_only[t_idx] {
+                    continue;
+                }
+                has_live_non_spam[t_idx] = true;
+                let rfc_mid: Option<String> = r.get(1)?;
+                let in_reply_to: Option<String> = r.get(2)?;
+                let refs_json: String = r.get(3)?;
+                let refs: Vec<String> = if refs_json.len() > 2 {
+                    serde_json::from_str(&refs_json).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if rfc_mid.is_none() && in_reply_to.is_none() && refs.is_empty() {
+                    continue;
+                }
+                for token in
+                    extract_normalized_references(rfc_mid.as_deref(), in_reply_to.as_deref(), &refs)
+                {
+                    match token_owner.get(&token).copied() {
+                        Some(owner) => uf.union(owner, t_idx),
+                        None => {
+                            token_owner.insert(token, t_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rtid_owner: HashMap<&str, usize> = HashMap::new();
+        for t_idx in 0..num_threads {
+            if !has_live_non_spam[t_idx] || is_spam_only[t_idx] {
+                continue;
+            }
+            if let Some(rtid) = idx_remote_tid[t_idx]
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match rtid_owner.get(rtid).copied() {
+                    Some(owner) => uf.union(owner, t_idx),
+                    None => {
+                        rtid_owner.insert(rtid, t_idx);
+                    }
+                }
+            }
+        }
+
+        let mut root_of_idx = vec![0usize; num_threads];
+        let mut by_root: HashMap<usize, Vec<usize>> = HashMap::new();
+        for t_idx in 0..num_threads {
+            let root = uf.find(t_idx);
+            root_of_idx[t_idx] = root;
+            if has_live_non_spam[t_idx] {
+                by_root.entry(root).or_default().push(t_idx);
+            }
+        }
+
+        let mut components_to_merge: Vec<(usize, Vec<ThreadId>)> = Vec::new();
+        for (root, members) in by_root {
+            if members.len() >= 2 {
+                let tids = members
+                    .into_iter()
+                    .map(|idx| parse_id(idx_to_tid[idx].clone()))
+                    .collect::<StoreResult<Vec<ThreadId>>>()?;
+                components_to_merge.push((root, tids));
+            }
+        }
+
+        let mut existing_refs: HashMap<String, String> = HashMap::with_capacity(token_owner.len());
+        {
+            let mut stmt = conn.prepare(
+                "SELECT rfc_message_id, thread_id FROM thread_references WHERE account_id = ?1",
+            )?;
+            let mut rows = stmt.query([&aid_str])?;
+            while let Some(r) = rows.next()? {
+                existing_refs.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+
+        let spam_refs_to_delete: Vec<String> = existing_refs
+            .iter()
+            .filter(|(token, tid_str)| {
+                !token_owner.contains_key(*token)
+                    && tid_to_idx
+                        .get(*tid_str)
+                        .is_some_and(|&idx| is_spam_only[idx])
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+
+        let has_missing_or_stale_refs = !components_to_merge.is_empty()
+            || token_owner.iter().any(|(token, &t_idx)| {
+                existing_refs.get(token).map(String::as_str) != Some(idx_to_tid[t_idx].as_str())
+            });
+
+        if !components_to_merge.is_empty()
+            || !spam_refs_to_delete.is_empty()
+            || has_missing_or_stale_refs
+        {
+            needs_write = true;
+            plans.push(AccountReconcilePlan {
+                account_id,
+                components_to_merge,
+                idx_to_tid,
+                token_owner,
+                existing_refs,
+                spam_refs_to_delete,
+                root_of_idx,
+            });
+        }
+    }
+
+    if !needs_write {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for plan in plans {
+        let aid_str = plan.account_id.to_string();
+        let mut canonical_by_root: HashMap<usize, String> = HashMap::new();
+        for (root, tids) in plan.components_to_merge {
+            let canonical = choose_canonical_thread_tx(&tx, &tids)?;
+            let secondaries: Vec<ThreadId> =
+                tids.into_iter().filter(|&tid| tid != canonical).collect();
+            merge_threads_tx(&tx, plan.account_id, canonical, &secondaries)?;
+            canonical_by_root.insert(root, canonical.to_string());
+        }
+
+        for token in plan.spam_refs_to_delete {
+            tx.execute(
+                "DELETE FROM thread_references WHERE account_id = ?1 AND rfc_message_id = ?2",
+                params![&aid_str, token],
+            )?;
+        }
+
+        for (token, t_idx) in plan.token_owner {
+            let root = plan.root_of_idx[t_idx];
+            let target_tid = canonical_by_root
+                .get(&root)
+                .map(String::as_str)
+                .unwrap_or(plan.idx_to_tid[t_idx].as_str());
+            if plan.existing_refs.get(&token).map(String::as_str) != Some(target_tid) {
+                tx.execute(
+                    "INSERT INTO thread_references (account_id, rfc_message_id, thread_id)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(account_id, rfc_message_id) DO UPDATE SET thread_id = excluded.thread_id",
+                    params![&aid_str, token, target_tid],
+                )?;
+            }
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 

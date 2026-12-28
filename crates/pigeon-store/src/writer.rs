@@ -36,8 +36,8 @@ use crate::folder_copies::{
 };
 use crate::imap_reconcile::{
     DeletedMessage, IdentifiedMessage, adopt_uid_validity_tx, find_message_by_identity,
-    merge_threads_tx, purge_expired_soft_orphans_tx, remove_missing_collections_tx,
-    resolve_jwz_thread_tx,
+    merge_threads_tx, purge_expired_soft_orphans_tx, reconcile_split_threads_on_startup,
+    remove_missing_collections_tx, resolve_unified_thread_tx,
 };
 use crate::invite_states::known_rsvp_of_thread;
 use crate::keychain::CredentialVault;
@@ -479,6 +479,7 @@ fn open_and_migrate_writer(db_path: &std::path::Path) -> StoreResult<Connection>
     )?;
     configure_writer_connection(&conn)?;
     migrate(&mut conn)?;
+    reconcile_split_threads_on_startup(&mut conn)?;
     Ok(conn)
 }
 
@@ -1513,25 +1514,32 @@ impl PimStore {
 
             for mut item in batch.upserted_messages {
                 let has_uids = item.collection_ids.iter().any(|(_, uid)| uid.is_some());
-                let is_stored: bool = !has_uids
-                    && tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM messages WHERE account_id = ?1 AND remote_id = ?2)",
-                        params![account_id.to_string(), item.message.remote_id],
-                        |r| r.get(0),
-                    )?;
-                let identified = if is_stored {
-                    None
-                } else if !has_uids && item.remote_thread_id.is_some() {
-                    match find_message_by_identity(
-                        tx,
-                        account_id,
-                        item.message.rfc_message_id.as_deref(),
-                        &item.message.header_fingerprint,
-                    )? {
-                        Some(known) if !stored_remote_is_server_assigned_tx(tx, known.message_id)? => {
+                let identified = if !has_uids {
+                    if let Some(known) =
+                        find_message_by_remote_id_tx(tx, account_id, &item.message.remote_id)?
+                    {
+                        Some(known)
+                    } else if item.remote_thread_id.is_some() {
+                        match find_message_by_identity(
+                            tx,
+                            account_id,
+                            item.message.rfc_message_id.as_deref(),
+                            &item.message.header_fingerprint,
+                        )? {
                             Some(known)
+                                if !stored_remote_is_server_assigned_tx(tx, known.message_id)? =>
+                            {
+                                Some(known)
+                            }
+                            _ => None,
                         }
-                        _ => None,
+                    } else {
+                        find_message_by_identity(
+                            tx,
+                            account_id,
+                            item.message.rfc_message_id.as_deref(),
+                            &item.message.header_fingerprint,
+                        )?
                     }
                 } else if item.remote_thread_id.is_some() {
                     None
@@ -1545,35 +1553,56 @@ impl PimStore {
                         &item.message.header_fingerprint,
                     )?
                 };
-                let already_exists = is_stored || identified.is_some();
+                let already_exists = identified.is_some();
                 if has_uids && identified.is_none() {
                     item.message.remote_id = imap_message_key(item.message.id);
                 }
 
-                let mut migrated_thread_id: Option<ThreadId> = None;
                 if let Some(known) = &identified
-                    && !has_uids
-                    && item.remote_thread_id.is_some()
+                    && !takes_new_content_tx(tx, known, &item.message)?
                 {
-                    let canonical_thread_id = adopt_migrated_server_identity_tx(
+                    let resolved = resolve_unified_thread_tx(
                         tx,
                         account_id,
-                        known,
-                        &mut item,
+                        Some(known.thread_id),
+                        &item,
                     )?;
-                    if canonical_thread_id != known.thread_id {
-                        touched_threads.remove(&known.thread_id);
-                        muted_threads_to_suppress.remove(&known.thread_id);
+                    for merged_tid in &resolved.merged_thread_ids {
+                        touched_threads.remove(merged_tid);
+                        muted_threads_to_suppress.remove(merged_tid);
                     }
-                    if !takes_new_content_tx(tx, known, &item.message)? {
-                        let message_key = known.message_id.to_string();
+                    let canonical_thread_id = resolved.thread_id;
+                    let message_key = known.message_id.to_string();
+                    if canonical_thread_id != known.thread_id {
+                        let canonical_str = canonical_thread_id.to_string();
+                        tx.execute(
+                            "UPDATE attachments SET thread_id = ?1 WHERE message_id = ?2",
+                            params![&canonical_str, &message_key],
+                        )?;
+                        tx.execute(
+                            "UPDATE invite_links SET thread_id = ?1 WHERE message_id = ?2",
+                            params![&canonical_str, &message_key],
+                        )?;
+                        if !resolved.merged_thread_ids.contains(&known.thread_id) {
+                            touched_threads.insert(known.thread_id);
+                        }
+                    }
+
+                    if !has_uids {
+                        let refs_json = serde_json::to_string(&item.message.references)?;
                         tx.execute(
                             "UPDATE messages
                              SET remote_id = ?2,
                                  thread_id = ?3,
-                                 is_unread = ?4,
-                                 is_starred = ?5,
-                                 is_draft = ?6,
+                                 rfc_message_id = COALESCE(?4, rfc_message_id),
+                                 in_reply_to = COALESCE(?5, in_reply_to),
+                                 references_json = CASE
+                                     WHEN ?6 != '[]' THEN ?6
+                                     ELSE references_json
+                                 END,
+                                 is_unread = ?7,
+                                 is_starred = ?8,
+                                 is_draft = ?9,
                                  is_optimistic_send = 0,
                                  orphaned_at_ms = NULL
                              WHERE id = ?1",
@@ -1581,6 +1610,9 @@ impl PimStore {
                                 &message_key,
                                 &item.message.remote_id,
                                 canonical_thread_id.to_string(),
+                                item.message.rfc_message_id,
+                                item.message.in_reply_to,
+                                refs_json,
                                 i64::from(item.message.is_unread),
                                 i64::from(item.message.is_starred),
                                 i64::from(item.message.is_draft),
@@ -1593,47 +1625,34 @@ impl PimStore {
                         for (collection_id, _) in &item.collection_ids {
                             add_membership_tx(tx, &message_key, &collection_id.to_string())?;
                         }
-                        if let Some(rfc_id) = &item.message.rfc_message_id {
+                    } else {
+                        if canonical_thread_id != known.thread_id {
                             tx.execute(
-                                "INSERT INTO thread_references (account_id, rfc_message_id, thread_id)
-                                 VALUES (?1, ?2, ?3)
-                                 ON CONFLICT(account_id, rfc_message_id) DO UPDATE SET thread_id = excluded.thread_id",
-                                params![account_id.to_string(), rfc_id, canonical_thread_id.to_string()],
+                                "UPDATE messages SET thread_id = ?2 WHERE id = ?1",
+                                params![&message_key, canonical_thread_id.to_string()],
                             )?;
                         }
-                        touched_threads.insert(canonical_thread_id);
-                        continue;
-                    }
-                    item.message.is_optimistic_send = false;
-                    item.message.orphaned_at = None;
-                    migrated_thread_id = Some(canonical_thread_id);
-                }
-
-                if migrated_thread_id.is_none()
-                    && let Some(known) = &identified
-                    && !takes_new_content_tx(tx, known, &item.message)?
-                {
-                    let message_id = known.message_id.to_string();
-                    let flags = CopyFlags {
-                        is_unread: item.message.is_unread,
-                        is_starred: item.message.is_starred,
-                    };
-                    for (collection_id, uid) in &item.collection_ids {
-                        let collection_id = collection_id.to_string();
-                        match uid {
-                            Some(uid) => {
-                                locate_copy_tx(tx, &message_id, &collection_id, *uid, flags)?;
-                            }
-                            None => {
-                                add_membership_tx(tx, &message_id, &collection_id)?;
-                                tx.execute(
-                                    "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
-                                    [&message_id],
-                                )?;
+                        let flags = CopyFlags {
+                            is_unread: item.message.is_unread,
+                            is_starred: item.message.is_starred,
+                        };
+                        for (collection_id, uid) in &item.collection_ids {
+                            let collection_id = collection_id.to_string();
+                            match uid {
+                                Some(uid) => {
+                                    locate_copy_tx(tx, &message_key, &collection_id, *uid, flags)?;
+                                }
+                                None => {
+                                    add_membership_tx(tx, &message_key, &collection_id)?;
+                                    tx.execute(
+                                        "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
+                                        [&message_key],
+                                    )?;
+                                }
                             }
                         }
                     }
-                    touched_threads.insert(known.thread_id);
+                    touched_threads.insert(canonical_thread_id);
                     continue;
                 }
 
@@ -1641,21 +1660,43 @@ impl PimStore {
                     is_unread: item.message.is_unread,
                     is_starred: item.message.is_starred,
                 };
-                let thread_id = if let Some(canonical_thread_id) = migrated_thread_id {
-                    canonical_thread_id
-                } else if let Some(known) = &identified {
-                    adopt_stored_identity_tx(tx, known, &mut item.message)?;
-                    known.thread_id
-                } else if item.remote_thread_id.is_none() {
-                    let jwz_res = resolve_jwz_thread_tx(tx, account_id, &item)?;
-                    for merged_tid in &jwz_res.merged_thread_ids {
-                        touched_threads.remove(merged_tid);
-                        muted_threads_to_suppress.remove(merged_tid);
+                if let Some(known) = &identified {
+                    if !has_uids {
+                        item.message.id = known.message_id;
+                        item.message.is_optimistic_send = false;
+                        item.message.orphaned_at = None;
+                    } else {
+                        adopt_stored_identity_tx(tx, known, &mut item.message)?;
                     }
-                    jwz_res.thread_id
-                } else {
-                    resolve_or_create_thread_tx(tx, account_id, &item)?
-                };
+                }
+                let resolved = resolve_unified_thread_tx(
+                    tx,
+                    account_id,
+                    identified.as_ref().map(|known| known.thread_id),
+                    &item,
+                )?;
+                for merged_tid in &resolved.merged_thread_ids {
+                    touched_threads.remove(merged_tid);
+                    muted_threads_to_suppress.remove(merged_tid);
+                }
+                let thread_id = resolved.thread_id;
+                if let Some(known) = &identified
+                    && thread_id != known.thread_id
+                {
+                    let canonical_str = thread_id.to_string();
+                    let message_key = known.message_id.to_string();
+                    tx.execute(
+                        "UPDATE attachments SET thread_id = ?1 WHERE message_id = ?2",
+                        params![&canonical_str, &message_key],
+                    )?;
+                    tx.execute(
+                        "UPDATE invite_links SET thread_id = ?1 WHERE message_id = ?2",
+                        params![&canonical_str, &message_key],
+                    )?;
+                    if !resolved.merged_thread_ids.contains(&known.thread_id) {
+                        touched_threads.insert(known.thread_id);
+                    }
+                }
                 let thread_is_muted: bool = tx
                     .query_row(
                         "SELECT is_muted FROM threads WHERE id = ?1",
@@ -1721,15 +1762,6 @@ impl PimStore {
                             )?;
                         }
                     }
-                }
-
-                if let Some(rfc_id) = &item.message.rfc_message_id {
-                    tx.execute(
-                        "INSERT INTO thread_references (account_id, rfc_message_id, thread_id)
-                         VALUES (?1, ?2, ?3)
-                         ON CONFLICT(account_id, rfc_message_id) DO UPDATE SET thread_id = excluded.thread_id",
-                        params![account_id.to_string(), rfc_id, thread_id.to_string()],
-                    )?;
                 }
 
                 if !item.attachments.is_empty()
@@ -3145,6 +3177,33 @@ impl PimStore {
             .read_pool
             .with_conn(|conn| remote_draft_id(conn, draft_message_id))
     }
+
+    pub fn known_remote_message_ids(
+        &self,
+        account_id: AccountId,
+        remote_ids: &[String],
+    ) -> StoreResult<HashSet<String>> {
+        if remote_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        self.inner.read_pool.with_conn(|conn| {
+            let aid = account_id.to_string();
+            let mut stmt = conn.prepare_cached(
+                "SELECT 1 FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            )?;
+            let mut known = HashSet::new();
+            for remote_id in remote_ids {
+                if stmt
+                    .query_row(params![&aid, remote_id], |_| Ok(()))
+                    .optional()?
+                    .is_some()
+                {
+                    known.insert(remote_id.clone());
+                }
+            }
+            Ok(known)
+        })
+    }
 }
 
 pub(crate) fn new_collection(account_id: AccountId, remote: RemoteCollection) -> Collection {
@@ -3328,6 +3387,30 @@ fn change_copy_flags_tx(
     thread_of_message_tx(tx, &message_id)
 }
 
+fn find_message_by_remote_id_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    remote_id: &str,
+) -> StoreResult<Option<IdentifiedMessage>> {
+    let row: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT id, thread_id, body_cache_state
+             FROM messages
+             WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id.to_string(), remote_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(message_id, thread_id, cache_state)| {
+        Ok(IdentifiedMessage {
+            message_id: parse_id(message_id)?,
+            thread_id: parse_id(thread_id)?,
+            body_cache_state: BodyCacheState::try_from(cache_state)?,
+        })
+    })
+    .transpose()
+}
+
 fn stored_remote_is_server_assigned_tx(
     tx: &Transaction<'_>,
     message_id: MessageId,
@@ -3340,43 +3423,6 @@ fn stored_remote_is_server_assigned_tx(
         )
         .optional()?;
     Ok(remote_id.is_some_and(|id| is_server_assigned(&id)))
-}
-
-fn adopt_migrated_server_identity_tx(
-    tx: &Transaction<'_>,
-    account_id: AccountId,
-    known: &IdentifiedMessage,
-    item: &mut IngestMessage,
-) -> StoreResult<ThreadId> {
-    item.message.id = known.message_id;
-    let Some(remote_tid) = item.remote_thread_id.as_deref() else {
-        return Ok(known.thread_id);
-    };
-    let existing_target: Option<String> = tx
-        .query_row(
-            "SELECT id FROM threads WHERE account_id = ?1 AND remote_thread_id = ?2 LIMIT 1",
-            params![account_id.to_string(), remote_tid],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let canonical_thread_id = match existing_target {
-        Some(target_str) => {
-            let target_tid: ThreadId = parse_id(target_str)?;
-            if target_tid != known.thread_id {
-                merge_threads_tx(tx, account_id, target_tid, &[known.thread_id])?;
-            }
-            target_tid
-        }
-        None => {
-            tx.execute(
-                "UPDATE threads SET remote_thread_id = ?2 WHERE id = ?1",
-                params![known.thread_id.to_string(), remote_tid],
-            )?;
-            known.thread_id
-        }
-    };
-    item.message.thread_id = canonical_thread_id;
-    Ok(canonical_thread_id)
 }
 
 fn change_remote_flags_tx(
@@ -3440,63 +3486,6 @@ fn percent_decode_segment(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn resolve_or_create_thread_tx(
-    tx: &Transaction<'_>,
-    account_id: AccountId,
-    item: &IngestMessage,
-) -> StoreResult<ThreadId> {
-    let candidate_id = item.message.thread_id;
-    let exists: bool = tx
-        .query_row(
-            "SELECT 1 FROM threads WHERE id = ?1",
-            [candidate_id.to_string()],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if exists {
-        return Ok(candidate_id);
-    }
-
-    if let Some(remote_tid) = &item.remote_thread_id
-        && let Some(existing_tid) = tx
-            .query_row(
-                "SELECT id FROM threads WHERE account_id = ?1 AND remote_thread_id = ?2 LIMIT 1",
-                params![account_id.to_string(), remote_tid],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-    {
-        return parse_id(existing_tid);
-    }
-
-    let participants_json = serde_json::to_string(&item.message.from)?;
-    tx.execute(
-        "INSERT INTO threads (
-            id, account_id, remote_thread_id, subject, normalized_subject, snippet,
-            participants_json, message_count, unread_count, in_inbox, is_done_archived,
-            in_trash_only, is_pinned, is_starred, is_muted, has_attachments,
-            has_calendar_invite, invite_rsvp_status, snoozed_until_ms, last_message_at_ms
-         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6,
-            ?7, 0, 0, 0, 0,
-            0, 0, 0, 0, 0,
-            0, NULL, NULL, ?8
-         )",
-        params![
-            candidate_id.to_string(),
-            account_id.to_string(),
-            item.remote_thread_id,
-            item.message.subject,
-            normalize_subject(&item.message.subject),
-            item.message.novel_snippet,
-            participants_json,
-            dt_to_ms(item.message.sent_at),
-        ],
-    )?;
-    Ok(candidate_id)
-}
-
 fn upsert_message_tx(
     tx: &Transaction<'_>,
     thread_id: ThreadId,
@@ -3539,16 +3528,24 @@ fn upsert_message_tx(
                 header_fingerprint = ?5,
                 orphaned_at_ms = ?6,
                 in_reply_to = COALESCE(?7, in_reply_to),
-                references_json = ?8,
+                references_json = CASE
+                    WHEN ?8 != '[]' THEN ?8
+                    ELSE references_json
+                END,
                 from_addr_json = ?9,
                 to_addrs_json = ?10,
                 cc_addrs_json = ?11,
                 bcc_addrs_json = ?12,
                 reply_to_json = ?13,
                 subject = ?14,
-                novel_snippet = ?15,
+                novel_snippet = CASE
+                    WHEN ?23 >= body_cache_state AND ?15 != '' THEN ?15
+                    WHEN novel_snippet = '' AND ?15 != '' THEN ?15
+                    ELSE novel_snippet
+                END,
                 plain_search_text = CASE
-                    WHEN ?16 != '' THEN ?16
+                    WHEN ?23 >= body_cache_state AND ?16 != '' THEN ?16
+                    WHEN plain_search_text = '' AND ?16 != '' THEN ?16
                     ELSE plain_search_text
                 END,
                 sent_at_ms = ?17,

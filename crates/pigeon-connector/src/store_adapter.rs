@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -173,6 +173,15 @@ impl MailStorePort for PimStoreMailAdapter {
             Ok(threads)
         })
         .await
+    }
+
+    async fn known_remote_message_ids(
+        &self,
+        account_id: AccountId,
+        remote_ids: Vec<String>,
+    ) -> Result<HashSet<String>, PortError> {
+        self.blocking(move |store| store.known_remote_message_ids(account_id, &remote_ids))
+            .await
     }
 
     async fn forget_server_copies(&self, account_id: AccountId) -> Result<(), PortError> {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -832,6 +832,14 @@ pub trait MailStorePort: Send + Sync {
         _remote_message_ids: Vec<String>,
     ) -> Result<Vec<ThreadId>, PortError> {
         Ok(Vec::new())
+    }
+
+    async fn known_remote_message_ids(
+        &self,
+        _account_id: AccountId,
+        _remote_ids: Vec<String>,
+    ) -> Result<HashSet<String>, PortError> {
+        Ok(HashSet::new())
     }
 
     /// Unlinks the stored mail from a server the account no longer uses.

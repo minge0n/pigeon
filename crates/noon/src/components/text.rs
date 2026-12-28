@@ -2,6 +2,7 @@ use gpui::{
     App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, TextOverflow, Window, div,
     px,
 };
+use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
 
 const FILE_NAME_MAX_WIDTH_PX: f32 = 260.0;
@@ -40,6 +41,7 @@ pub struct FileName {
 
 impl FileName {
     pub fn new(name: impl Into<SharedString>) -> Self {
+        let name: String = name.into().nfc().collect();
         Self { name: name.into() }
     }
 }
@@ -90,7 +92,13 @@ fn strip_extension(name: &str, max_chars: usize, allows: impl Fn(char) -> bool) 
 
 #[cfg(test)]
 mod tests {
-    use super::file_name_tail;
+    use super::{FileName, file_name_tail};
+
+    #[test]
+    fn a_name_from_finder_is_drawn_with_whole_syllables() {
+        let from_finder = "2026\u{1102}\u{1167}\u{11ab}_\u{1109}\u{1161}\u{110b}\u{1165}\u{11b8}\u{1100}\u{1168}\u{1112}\u{116c}\u{11a8}\u{1109}\u{1165}.pdf";
+        assert_eq!(FileName::new(from_finder).name, "2026년_사업계획서.pdf");
+    }
 
     #[test]
     fn the_tail_holds_the_whole_extension_and_the_characters_before_it() {

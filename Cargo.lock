@@ -3972,6 +3972,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "serde",
+ "unicode-normalization",
  "unicode-segmentation",
 ]
 

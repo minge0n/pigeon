@@ -65,6 +65,7 @@ use pigeon_store::{
     imap_password_key, microsoft_oauth_key, parse_search_query, set_vault_json, smtp_password_key,
 };
 use tokio_util::sync::CancellationToken;
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 use crate::bridge::{
@@ -3164,13 +3165,13 @@ impl MailUiBackend for SqliteMailUiBackend {
             id: account_id,
             provider: ProviderKind::ImapSmtpCalDav,
             primary_email: req.email.trim().to_string(),
-            display_name: req.display_name.trim().to_string(),
+            display_name: composed_name(&req.display_name),
             accent_color_hex: accent,
             mail_sync_cursor: SyncCursor::None,
             mail_capabilities: ProviderCapabilities::imap_smtp_default(),
             cal_capabilities: CalendarCapabilities::caldav_default(),
             settings: AccountSettings {
-                send_as_name: req.send_as_name.as_deref().map(|s| s.trim().to_string()),
+                send_as_name: req.send_as_name.as_deref().map(composed_name),
                 ..AccountSettings::default()
             },
             created_at: Utc::now(),
@@ -3259,9 +3260,9 @@ impl MailUiBackend for SqliteMailUiBackend {
                 switched_from_google_api = true;
             }
         }
-        account.display_name = req.display_name.trim().to_string();
+        account.display_name = composed_name(&req.display_name);
         if let Some(send_as_name) = req.send_as_name.as_deref() {
-            account.settings.send_as_name = Some(send_as_name.trim().to_string());
+            account.settings.send_as_name = Some(composed_name(send_as_name));
             self.store
                 .set_account_settings(account_id, &account.settings)
                 .map_err(map_store_err)?;
@@ -3315,15 +3316,19 @@ impl MailUiBackend for SqliteMailUiBackend {
             .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
 
         let previous_sender = account.outbound_sender_name().map(str::to_string);
-        let trimmed_display = display_name.trim();
-        account.display_name = if trimmed_display.is_empty() {
-            account.primary_email.clone()
-        } else {
-            trimmed_display.to_string()
+        account.display_name = match composed_name(&display_name) {
+            name if name.is_empty() => account.primary_email.clone(),
+            name => name,
         };
-        account.settings.send_as_name = send_as_name.map(|name| name.trim().to_string());
+        account.settings.send_as_name = send_as_name.as_deref().map(composed_name);
 
-        self.store.upsert_account(&account).map_err(map_store_err)?;
+        // A whole row would put back the sync cursor from before a sync that runs right now.
+        self.store
+            .set_account_display_name(account_id, &account.display_name)
+            .map_err(map_store_err)?;
+        self.store
+            .set_account_settings(account_id, &account.settings)
+            .map_err(map_store_err)?;
 
         let updated_sender = account.outbound_sender_name().map(str::to_string);
         if previous_sender != updated_sender
@@ -4612,6 +4617,11 @@ fn should_upgrade_account_to_google_api(store: &PimStore, account: &Account) -> 
 
 fn gmail_servers() -> AccountServers {
     MailProvider::Gmail.servers("", AddressDomain::ProviderOwned)
+}
+
+/// Names are compared and searched composed. macOS hands over decomposed Hangul in places.
+fn composed_name(raw: &str) -> String {
+    raw.trim().nfc().collect()
 }
 
 fn password_free_request(account: &Account, servers: AccountServers) -> ImapCalDavAccountRequest {

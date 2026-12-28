@@ -1830,3 +1830,86 @@ async fn imap_refused_earlier_move_before_mark_as_spam_preserves_spam_target_and
 
     client.quit().await;
 }
+
+#[tokio::test]
+async fn imap_refused_not_spam_before_move_reisolates_spam_and_moves_inbox_parent() {
+    use support::mail;
+
+    let server = MailServer::start().await;
+    server.add_folder("Projects", None);
+    server.deliver("INBOX", mail("not-spam-move-root", "Vendor Contract"));
+    server.deliver(
+        "Junk",
+        Mail {
+            id: "not-spam-move-reply",
+            subject: "Re: Vendor Contract",
+            in_reply_to: Some("not-spam-move-root"),
+            ..Mail::default()
+        }
+        .build(),
+    );
+
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+
+    let inbox_before = client.inbox();
+    assert_eq!(inbox_before.len(), 1);
+    let inbox_tid = inbox_before[0].id;
+    let spam_before = client.in_folder(FolderScope::Role(SystemRole::Spam));
+    assert_eq!(spam_before.len(), 1);
+    let spam_tid = spam_before[0].id;
+    assert_ne!(inbox_tid, spam_tid);
+    let projects_col = client.folder("Projects").id;
+
+    server.refuse("UID MOVE", 5);
+    client
+        .store
+        .set_thread_spam(client.account_id, spam_tid, false)
+        .expect("queue not spam");
+    let merged_inbox = client.inbox();
+    assert_eq!(merged_inbox.len(), 1);
+    let merged_tid = merged_inbox[0].id;
+    assert_eq!(client.detail(merged_tid).messages.len(), 2);
+    client
+        .store
+        .move_thread(client.account_id, merged_tid, projects_col, None)
+        .expect("queue move to projects");
+
+    client.handle.flush_outbox().await.expect("flush");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if client
+            .store
+            .list_pending_mail_outbox(client.account_id)
+            .expect("pending")
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "outbox did not drain after refused not spam before move"
+        );
+        let _ = client.handle.flush_outbox().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client.sync_ok().await;
+
+    assert_eq!(server.live_count("INBOX"), 0);
+    assert_eq!(server.live_count("Junk"), 1);
+    assert_eq!(server.live_count("Projects"), 1);
+
+    assert!(client.inbox().is_empty());
+    let spam_after = client.in_folder(FolderScope::Role(SystemRole::Spam));
+    assert_eq!(spam_after.len(), 1);
+    assert_eq!(spam_after[0].message_count, 1);
+    let projects_after = client.in_folder(FolderScope::Collection(projects_col));
+    assert_eq!(projects_after.len(), 1);
+    assert_eq!(projects_after[0].message_count, 1);
+    assert_ne!(spam_after[0].id, projects_after[0].id);
+    assert_eq!(client.detail(spam_after[0].id).messages.len(), 1);
+    assert_eq!(client.detail(projects_after[0].id).messages.len(), 1);
+
+    client.quit().await;
+}

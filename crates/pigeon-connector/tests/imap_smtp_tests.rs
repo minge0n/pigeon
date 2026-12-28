@@ -1617,3 +1617,144 @@ async fn imap_local_not_spam_and_remote_junk_to_inbox_rejoin_conversation_live()
         client.quit().await;
     }
 }
+
+#[tokio::test]
+async fn imap_not_spam_undo_preserves_inbox_sibling_across_timestamp_orders_and_delivery_states() {
+    let at = |secs: i64| chrono::DateTime::from_timestamp(1_790_000_000 + secs, 0).expect("ts");
+
+    for spam_is_older in [false, true] {
+        for wait_for_send in [false, true] {
+            let server = MailServer::start().await;
+            let (inbox_subj, spam_subj) = if spam_is_older {
+                server.deliver(
+                    "Junk",
+                    Mail {
+                        id: "undo-root",
+                        subject: "Plan",
+                        body: "Older spam root",
+                        sent_at: at(0),
+                        ..Mail::default()
+                    }
+                    .build(),
+                );
+                server.deliver(
+                    "INBOX",
+                    Mail {
+                        id: "undo-reply",
+                        subject: "Re: Plan",
+                        body: "Newer inbox reply",
+                        in_reply_to: Some("undo-root"),
+                        sent_at: at(100),
+                        ..Mail::default()
+                    }
+                    .build(),
+                );
+                ("Re: Plan", "Plan")
+            } else {
+                server.deliver(
+                    "INBOX",
+                    Mail {
+                        id: "undo-root",
+                        subject: "Plan",
+                        body: "Older inbox root",
+                        sent_at: at(0),
+                        ..Mail::default()
+                    }
+                    .build(),
+                );
+                server.deliver(
+                    "Junk",
+                    Mail {
+                        id: "undo-reply",
+                        subject: "Re: Plan",
+                        body: "Newer spam reply",
+                        in_reply_to: Some("undo-root"),
+                        sent_at: at(100),
+                        ..Mail::default()
+                    }
+                    .build(),
+                );
+                ("Plan", "Re: Plan")
+            };
+
+            let client = Client::connect(&server);
+            client.sync_ok().await;
+
+            let inbox_col = client.folder("INBOX").id;
+            let junk_col = client.folder("Junk").id;
+            let spam_before = client.in_folder(FolderScope::Role(SystemRole::Spam));
+            assert_eq!(spam_before.len(), 1);
+            let spam_tid = spam_before[0].id;
+
+            if !wait_for_send {
+                server.stop();
+            }
+
+            let outcome = client
+                .store
+                .set_thread_spam(client.account_id, spam_tid, false)
+                .expect("not spam");
+            assert_eq!(outcome.affected_message_ids.len(), 1);
+
+            if wait_for_send {
+                client.flush().await;
+                assert_eq!(server.live_count("INBOX"), 2);
+                assert_eq!(server.live_count("Junk"), 0);
+
+                assert!(
+                    !client
+                        .store
+                        .cancel_waiting_mutation(outcome.mutation_id)
+                        .expect("cancel already-sent op")
+                );
+                client
+                    .store
+                    .move_messages(
+                        client.account_id,
+                        outcome.affected_message_ids,
+                        junk_col,
+                        Some(inbox_col),
+                    )
+                    .expect("post-send undo move_messages");
+            } else {
+                let _ = client.handle.flush_outbox().await;
+                eventually("outbox pause while offline", || {
+                    client
+                        .store
+                        .outbox_pause(client.account_id)
+                        .ok()
+                        .flatten()
+                        .map(|_| ())
+                })
+                .await;
+                assert!(
+                    client
+                        .store
+                        .cancel_waiting_mutation(outcome.mutation_id)
+                        .expect("cancel waiting offline not-spam")
+                );
+                server.restart().await;
+            }
+
+            client.flush().await;
+            client.sync_ok().await;
+
+            assert_eq!(
+                (server.live_count("INBOX"), server.live_count("Junk")),
+                (1, 1),
+                "server folders must hold 1 INBOX and 1 Junk message (spam_is_older={spam_is_older}, sent={wait_for_send})"
+            );
+            let inbox_after = client.inbox();
+            let spam_after = client.in_folder(FolderScope::Role(SystemRole::Spam));
+            assert_eq!(inbox_after.len(), 1);
+            assert_eq!(inbox_after[0].message_count, 1);
+            assert_eq!(inbox_after[0].subject, inbox_subj);
+            assert_eq!(spam_after.len(), 1);
+            assert_eq!(spam_after[0].message_count, 1);
+            assert_eq!(spam_after[0].subject, spam_subj);
+            assert_ne!(inbox_after[0].id, spam_after[0].id);
+
+            client.quit().await;
+        }
+    }
+}

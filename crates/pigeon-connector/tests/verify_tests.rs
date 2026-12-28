@@ -378,16 +378,31 @@ async fn connection_problems_name_the_server_and_the_cause() {
     unknown_host.imap_smtp.imap_host = "imap.pigeon.invalid".to_string();
     let err = probe_failure(&unknown_host).await;
     assert_eq!(err.failure, ProbeFailure::HostNotFound);
+    assert!(
+        err.to_string()
+            .starts_with("Pigeon couldn't find imap.pigeon.invalid:"),
+        "{err}"
+    );
 
     let mut wrong_protocol = servers.connection();
     wrong_protocol.imap_smtp.imap_port = plaintext.port;
     let err = probe_failure(&wrong_protocol).await;
     assert_eq!(err.failure, ProbeFailure::NoSecureConnection);
+    assert!(
+        err.to_string()
+            .contains("didn't start a secure connection."),
+        "{err}"
+    );
 
     let mut swapped_ports = servers.connection();
     swapped_ports.imap_smtp.imap_port = servers.smtp.port;
     let err = probe_failure(&swapped_ports).await;
     assert_eq!(err.failure, ProbeFailure::NotMailServer);
+    assert!(
+        err.to_string()
+            .contains("doesn't answer like a mail server."),
+        "{err}"
+    );
 
     let mut untrusted = servers.connection();
     untrusted.imap_smtp.custom_ca_der = None;
@@ -395,6 +410,26 @@ async fn connection_problems_name_the_server_and_the_cause() {
     assert!(
         matches!(err.failure, ProbeFailure::UntrustedCertificate { .. }),
         "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("Pigeon can't trust the certificate of")
+            && err
+                .to_string()
+                .contains("this Mac doesn't trust its issuer"),
+        "{err}"
+    );
+
+    let unreachable = ConnectionProbeError {
+        service: ProbeService::CalDav,
+        endpoint: "https://cal.example.test/dav/".to_string(),
+        failure: ProbeFailure::Unreachable,
+    };
+    assert!(
+        unreachable.to_string().contains(
+            "Pigeon couldn't open calendars. Pigeon couldn't reach https://cal.example.test/dav/."
+        ),
+        "{unreachable}"
     );
 }
 
@@ -421,9 +456,10 @@ async fn a_silent_server_times_out() {
             .await
             .expect_err("the server never answers");
         assert_eq!(
-            (err.service, err.failure),
-            (service, ProbeFailure::TimedOut)
+            (err.service, &err.failure),
+            (service, &ProbeFailure::TimedOut)
         );
+        assert!(err.to_string().contains("didn't answer in time."), "{err}");
     }
 }
 

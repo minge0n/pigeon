@@ -114,7 +114,7 @@ impl ConnectionProbeError {
         match &self.failure {
             ProbeFailure::HostNotFound => write!(
                 f,
-                "Pigeon could not find {endpoint}. Check the server name and your internet connection."
+                "Pigeon couldn't find {endpoint}. Check the server name and your internet connection."
             ),
             ProbeFailure::Refused => write!(
                 f,
@@ -122,11 +122,11 @@ impl ConnectionProbeError {
             ),
             ProbeFailure::Unreachable => write!(
                 f,
-                "Pigeon could not reach {endpoint}. Check your internet connection."
+                "Pigeon couldn't reach {endpoint}. Check your internet connection."
             ),
             ProbeFailure::TimedOut => write!(
                 f,
-                "{endpoint} did not answer in time. Check the server name, the port, and your internet connection."
+                "{endpoint} didn't answer in time. Check the server name, the port, and your internet connection."
             ),
             ProbeFailure::Disconnected => write!(
                 f,
@@ -134,15 +134,15 @@ impl ConnectionProbeError {
             ),
             ProbeFailure::UntrustedCertificate { reason } => write!(
                 f,
-                "Pigeon cannot trust the certificate of {endpoint} because {reason}."
+                "Pigeon can't trust the certificate of {endpoint} because {reason}."
             ),
             ProbeFailure::NoSecureConnection => write!(
                 f,
-                "{endpoint} did not start a secure connection. Check the server name and port."
+                "{endpoint} didn't start a secure connection. Check the server name and port."
             ),
             ProbeFailure::NotMailServer => write!(
                 f,
-                "{endpoint} does not answer like a mail server. Check the server name and port."
+                "{endpoint} doesn't answer like a mail server. Check the server name and port."
             ),
             ProbeFailure::HttpStatus(status) => write!(f, "{endpoint} answered HTTP {status}."),
             ProbeFailure::NoCalendarService => {
@@ -634,7 +634,7 @@ async fn probe_caldav(
     timeouts: ProbeTimeouts,
 ) -> Result<usize, ProbeFailure> {
     let url = url::Url::parse(&config.base_url)
-        .map_err(|_| ProbeFailure::UnexpectedReply("the address is not a valid URL".to_string()))?;
+        .map_err(|_| ProbeFailure::UnexpectedReply("the address isn't a valid URL".to_string()))?;
     if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
         within(timeouts.connect, resolve_host(host, port)).await?;
     }
@@ -770,14 +770,14 @@ fn tls_failure(err: &TlsError) -> ProbeFailure {
     let reason = match problem {
         CertificateError::Expired | CertificateError::ExpiredContext { .. } => "it has expired",
         CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
-            "it is not valid yet. Check the date on this Mac"
+            "it isn't valid yet. Check the date on this Mac"
         }
         CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
             "it belongs to a different server name"
         }
-        CertificateError::UnknownIssuer => "this Mac does not trust its issuer",
+        CertificateError::UnknownIssuer => "this Mac doesn't trust its issuer",
         CertificateError::Revoked => "its issuer revoked it",
-        _ => "it is not valid",
+        _ => "it isn't valid",
     };
     ProbeFailure::UntrustedCertificate { reason }
 }

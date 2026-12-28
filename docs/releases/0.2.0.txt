@@ -1,8 +1,8 @@
-• Native Google (Gmail and Google Calendar) and Microsoft 365 (Outlook Mail and Calendar) sync alongside IMAP and CalDAV, with real-time push updates for new mail.
-• HTML-first email reader with Smart Dark Mode, expandable recipient headers, inline image and attachment previews, and Quick Look support.
-• Native macOS multi-window workflow with pop-out message viewer, standalone composer windows, and a dedicated Software Update window.
-• Redesigned 9-section sidebar Settings with customizable keyboard shortcuts, HTML signatures, custom sender display names, and Stable or Alpha update channels.
+• Direct Google (Gmail and Google Calendar) and Microsoft 365 (Outlook Mail and Calendar) sync alongside IMAP and CalDAV, with real-time push updates for new mail.
+• Full-fidelity email reader where Dark and True Black themes adapt HTML emails automatically, with a one-click Original colors switch, expandable recipient headers, inline image and attachment previews, and Quick Look support.
+• Native macOS multi-window workflow with pop-out message viewers, standalone composer windows, and a dedicated Software Update window.
+• Redesigned sidebar Settings with a keyboard shortcuts reference, HTML signatures, custom sender display names, and Stable or Alpha update channels.
 • Built-in privacy and security protection with remote image blocking, per-sender image trust, link-tracking removal, and isolated email rendering.
-• Integrated Calendar with day, work-week, week, and month views, recurring event editing, and native RSVP responses for invitations.
-• Fast offline-first search across subjects, senders, message bodies, and attachments, including Korean and multi-language text.
-• Reliable offline-first triage with instant Undo, draft autosave, and folder-accurate archive, trash, spam, and permanent delete actions.
+• Integrated Calendar with day, work-week, week, and month views, recurring event editing, and one-click RSVP responses for invitations.
+• Fast local search across subjects, senders, message bodies, and attachments, including Korean and multi-language text.
+• Reliable offline triage with instant Undo, draft autosave, and folder-accurate archive, trash, spam, and permanent delete actions.

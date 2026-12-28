@@ -2177,6 +2177,32 @@ mod tests {
     }
 
     #[test]
+    fn dropped_active_formatting_end_tags_preserve_outer_formatting_and_table_scope() {
+        let font_html = "<font face=Arial><font size=2><font color=navy><font color=red>A</font>B</font>C</font>D</font>E";
+        let font_page = OriginalHtml::read(font_html);
+        assert_eq!(
+            font_page.body,
+            "<font face=\"Arial\"><font size=\"2\"><font color=\"navy\">AB</font>C</font>D</font>E"
+        );
+        assert!(is_clean_html5_body(&font_page.body, true));
+
+        let bold_html = "<b><b><b><b>A</b>B</b>C</b>D</b>E";
+        let bold_page = OriginalHtml::read(bold_html);
+        assert_eq!(bold_page.body, "<b><b><b>AB</b>C</b>D</b>E");
+        assert!(is_clean_html5_body(&bold_page.body, true));
+
+        let scoped_table_html =
+            "<table><tbody><tr><td><b><b><b><b>X</td><td><b>Y</b>Z</td></tr></tbody></table>";
+        let scoped_page = OriginalHtml::read(scoped_table_html);
+        assert!(
+            scoped_page.body.contains("<td><b>Y</b>Z</td>"),
+            "unclosed dropped formatting opener in cell 1 must not consume cell 2's </b>: {}",
+            scoped_page.body
+        );
+        assert!(is_clean_html5_body(&scoped_page.body, true));
+    }
+
+    #[test]
     fn large_6000_row_table_preserves_trailing_marker_across_all_readers() {
         let mut html = String::from(
             "<!doctype html><html><head><style>td { padding: 4px; }</style></head><body><table>",

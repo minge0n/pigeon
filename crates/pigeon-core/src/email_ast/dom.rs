@@ -856,6 +856,7 @@ impl TreeSink for ArenaTreeSink {
 
 enum FormattingEntry {
     Tag(LocalName),
+    Dropped(LocalName, usize),
     Marker(LocalName),
     Table,
 }
@@ -908,10 +909,43 @@ impl DepthCappedTokenSink {
             match entry {
                 FormattingEntry::Tag(tag) if tag == name => count += 1,
                 FormattingEntry::Marker(_) | FormattingEntry::Table => break,
-                FormattingEntry::Tag(_) => {}
+                FormattingEntry::Tag(_) | FormattingEntry::Dropped(_, _) => {}
             }
         }
         count
+    }
+
+    fn record_dropped_formatting_tag(&self, name: &LocalName) {
+        let mut active = self.active_formatting.borrow_mut();
+        for entry in active.iter_mut().rev() {
+            match entry {
+                FormattingEntry::Dropped(tag, count) if tag == name => {
+                    *count = count.saturating_add(1);
+                    return;
+                }
+                FormattingEntry::Marker(_) | FormattingEntry::Table => break,
+                FormattingEntry::Tag(_) | FormattingEntry::Dropped(_, _) => {}
+            }
+        }
+        active.push(FormattingEntry::Dropped(name.clone(), 1));
+    }
+
+    fn consume_dropped_formatting_tag(&self, name: &LocalName) -> bool {
+        let mut active = self.active_formatting.borrow_mut();
+        for idx in (0..active.len()).rev() {
+            match &mut active[idx] {
+                FormattingEntry::Dropped(tag, count) if tag == name => {
+                    *count -= 1;
+                    if *count == 0 {
+                        active.remove(idx);
+                    }
+                    return true;
+                }
+                FormattingEntry::Marker(_) | FormattingEntry::Table => return false,
+                FormattingEntry::Tag(_) | FormattingEntry::Dropped(_, _) => {}
+            }
+        }
+        false
     }
 
     fn pop_formatting_tag(&self, name: &LocalName) {
@@ -923,7 +957,7 @@ impl DepthCappedTokenSink {
                     return;
                 }
                 FormattingEntry::Marker(_) | FormattingEntry::Table => return,
-                FormattingEntry::Tag(_) => {}
+                FormattingEntry::Tag(_) | FormattingEntry::Dropped(_, _) => {}
             }
         }
     }
@@ -1188,6 +1222,11 @@ impl TokenSink for DepthCappedTokenSink {
                     return TokenSinkResult::Continue;
                 }
                 if !in_foreign {
+                    if is_stackable_html_formatting_tag(&tag.name)
+                        && self.consume_dropped_formatting_tag(&tag.name)
+                    {
+                        return TokenSinkResult::Continue;
+                    }
                     self.update_formatting_state_for_end_tag(&tag.name);
                 }
                 if self.estimated_depth.get() >= depth_cap {
@@ -1235,6 +1274,9 @@ impl TokenSink for DepthCappedTokenSink {
                         || self.active_formatting_same_tag_count(&tag.name)
                             >= MAX_ACTIVE_FORMATTING_PER_TAG)
                 {
+                    if !in_foreign {
+                        self.record_dropped_formatting_tag(&tag.name);
+                    }
                     return TokenSinkResult::Continue;
                 }
 

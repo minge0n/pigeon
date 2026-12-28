@@ -4476,11 +4476,11 @@ async fn mail_coordinator_reopen_snooze_preserves_sent_custom_and_orphans_remote
                 .strip_prefix("/v1.0/me/messages/")
                 .unwrap_or_default();
             let guard = self.state.lock().expect("lock");
-            let msg = guard
-                .messages
-                .iter()
-                .find(|m| m.id == msg_id)
-                .expect("known mock message");
+            let Some(msg) = guard.messages.iter().find(|m| m.id == msg_id) else {
+                return ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                }));
+            };
             ResponseTemplate::new(200).set_body_json(json!({
                 "id": msg.id,
                 "conversationId": msg.conv_id,
@@ -5570,6 +5570,477 @@ async fn mail_coordinator_bulk_done_push_undo_restored_draft_and_404_delete() {
             .find(|m| m.id == "p2")
             .expect("p2 on server")
             .is_read
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn mail_coordinator_graph_404_move_confirms_existence_and_unrelated_sent_delete_orphans() {
+    use std::collections::HashSet;
+    use wiremock::matchers::path_regex;
+
+    const ME: &str = "alex@contoso.example";
+    const PEER: &str = "peer@fabrikam.example";
+
+    #[derive(Clone)]
+    struct MockMsg {
+        id: String,
+        conv_id: String,
+        folder: String,
+        received: String,
+    }
+    #[derive(Default)]
+    struct GraphState {
+        messages: Vec<MockMsg>,
+        synced: HashMap<String, Vec<String>>,
+        fail_ids: HashSet<String>,
+        gone_dest: Option<(String, String)>,
+    }
+
+    fn message_json(m: &MockMsg) -> serde_json::Value {
+        json!({
+            "id": m.id,
+            "conversationId": m.conv_id,
+            "parentFolderId": m.folder,
+            "internetMessageId": format!("<{}@contoso.example>", m.id),
+            "subject": format!("Subj {}", m.conv_id),
+            "from": {"emailAddress": {"address": if m.folder == "fld-sent" { ME } else { PEER }}},
+            "toRecipients": [{"emailAddress": {"address": ME}}],
+            "isRead": true,
+            "isDraft": false,
+            "flag": {"flagStatus": "notFlagged"},
+            "receivedDateTime": m.received,
+            "bodyPreview": m.conv_id,
+            "body": {"contentType": "text", "content": m.conv_id},
+            "attachments": []
+        })
+    }
+
+    struct StatefulDelta {
+        folder: String,
+        base: String,
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulDelta {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let mut guard = self.state.lock().expect("lock");
+            let current: Vec<MockMsg> = guard
+                .messages
+                .iter()
+                .filter(|m| m.folder == self.folder)
+                .cloned()
+                .collect();
+            let ids: Vec<String> = current.iter().map(|m| m.id.clone()).collect();
+            let prev = guard
+                .synced
+                .insert(self.folder.clone(), ids.clone())
+                .unwrap_or_default();
+            let mut value: Vec<serde_json::Value> = current
+                .iter()
+                .filter(|m| !prev.contains(&m.id))
+                .map(message_json)
+                .collect();
+            for old in prev {
+                if !ids.contains(&old) {
+                    value.push(json!({"id": old, "@removed": {"reason": "deleted"}}));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": value,
+                "@odata.deltaLink": format!("{}/me/mailFolders/{}/messages/delta?deltatoken=next", self.base, self.folder)
+            }))
+        }
+    }
+
+    struct FullMsg(Arc<Mutex<GraphState>>);
+    impl Respond for FullMsg {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default();
+            match self
+                .0
+                .lock()
+                .expect("lock")
+                .messages
+                .iter()
+                .find(|m| m.id == id)
+            {
+                Some(m) => ResponseTemplate::new(200).set_body_json(message_json(m)),
+                None => ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                })),
+            }
+        }
+    }
+
+    struct StatefulMove(Arc<Mutex<GraphState>>);
+    impl Respond for StatefulMove {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .and_then(|rest| rest.strip_suffix("/move"))
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("move body");
+            let dest = body["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = self.0.lock().expect("lock");
+            if guard.fail_ids.contains(&id) || guard.fail_ids.contains("*") {
+                return ResponseTemplate::new(503);
+            }
+            if let Some((gone_folder, code)) = guard.gone_dest.clone()
+                && dest == gone_folder
+            {
+                return ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": code, "message": "Destination folder does not exist"}
+                }));
+            }
+            let Some(msg) = guard.messages.iter_mut().find(|m| m.id == id) else {
+                return ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                }));
+            };
+            msg.folder = dest;
+            ResponseTemplate::new(201).set_body_json(json!({"id": id}))
+        }
+    }
+
+    async fn mount_server(
+        msgs: Vec<MockMsg>,
+    ) -> (
+        MockServer,
+        String,
+        Arc<Mutex<GraphState>>,
+        tempfile::TempDir,
+        PimStore,
+        Account,
+    ) {
+        let server = MockServer::start().await;
+        let base = format!("{}/v1.0", server.uri());
+        let state = Arc::new(Mutex::new(GraphState {
+            messages: msgs,
+            ..GraphState::default()
+        }));
+        let folders = [
+            ("fld-inbox", "Inbox", Some("inbox")),
+            ("fld-archive", "Archive", Some("archive")),
+            ("fld-sent", "Sent Items", Some("sentitems")),
+            ("fld-drafts", "Drafts", Some("drafts")),
+            ("fld-trash", "Deleted Items", Some("deleteditems")),
+            ("fld-junk", "Junk Email", Some("junkemail")),
+            ("fld-proj", "Projects", None),
+        ];
+        let folder_values: Vec<serde_json::Value> = folders
+            .iter()
+            .map(|(id, name, well_known)| {
+                let mut obj = json!({"id": id, "displayName": name, "childFolderCount": 0});
+                if let Some(wk) = well_known {
+                    obj["wellKnownName"] = json!(wk);
+                }
+                obj
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/mailFolders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": folder_values})))
+            .mount(&server)
+            .await;
+        for (folder, _, _) in folders {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v1.0/me/mailFolders/{folder}/messages/delta"
+                )))
+                .respond_with(StatefulDelta {
+                    folder: folder.to_string(),
+                    base: base.clone(),
+                    state: Arc::clone(&state),
+                })
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+$"))
+            .respond_with(FullMsg(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+/move$"))
+            .respond_with(StatefulMove(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        let (dir, store) = open_test_store();
+        let account = microsoft_account(ME, "Work", Some("Alex Park"));
+        store.upsert_account(&account).expect("upsert account");
+        (server, base, state, dir, store, account)
+    }
+
+    let tid_of = |store: &PimStore, conv: &str| -> pigeon_core::model::ThreadId {
+        let id: String = store
+            .read_pool()
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT id FROM threads WHERE remote_thread_id = ?1",
+                    [conv],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("tid");
+        serde_json::from_value(json!(id)).expect("parse tid")
+    };
+    let local_rows = |store: &PimStore, conv: &str| -> Vec<(String, String, bool)> {
+        store
+            .read_pool()
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT m.remote_id,
+                            COALESCE((
+                                SELECT group_concat(col.remote_id, '+')
+                                FROM message_collections mc
+                                JOIN collections col ON col.id = mc.collection_id
+                                WHERE mc.message_id = m.id
+                            ), 'NONE'),
+                            m.orphaned_at_ms IS NOT NULL
+                     FROM messages m
+                     JOIN threads t ON t.id = m.thread_id
+                     WHERE t.remote_thread_id = ?1
+                     ORDER BY m.remote_id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([conv], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("local rows")
+    };
+    let col_id = |store: &PimStore, account: &Account, rid: &str| {
+        store
+            .list_collections(account.id)
+            .expect("cols")
+            .into_iter()
+            .find(|c| c.remote_id == rid)
+            .expect("col")
+            .id
+    };
+
+    // 1. [P2-1] Move to a deleted destination folder returns 404 (ErrorFolderNotFound,
+    //    ErrorToFolderNotFound, or ErrorItemNotFound), while GET /me/messages/{id}?$select=id
+    //    returns 200 OK: move fails without hiding/orphaning the existing Inbox message.
+    for code in [
+        "ErrorFolderNotFound",
+        "ErrorToFolderNotFound",
+        "ErrorItemNotFound",
+    ] {
+        let (_server, base, state, _dir, store, account) = mount_server(vec![MockMsg {
+            id: "m1".to_string(),
+            conv_id: "c-dest-404".to_string(),
+            folder: "fld-inbox".to_string(),
+            received: "2026-12-24T10:01:00Z".to_string(),
+        }])
+        .await;
+        let driver = MicrosoftGraphMailDriver::new(
+            MicrosoftGraphMailConfig::new(
+                &account.primary_email,
+                Arc::new(StaticTokenProvider("tok".to_string())),
+            )
+            .with_base_url(&base),
+        )
+        .expect("driver");
+        let (dirty_tx, dirty_rx) = async_channel::bounded(256);
+        let (handle, join) = AccountCoordinator::spawn(
+            account.id,
+            Box::new(driver),
+            Arc::new(PimStoreMailAdapter::new(store.clone())),
+            dirty_tx,
+            CoordinatorConfig {
+                base_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(40),
+                ..CoordinatorConfig::default()
+            },
+        );
+        handle.sync_now().await.expect("initial sync");
+        wait_for_idle(&dirty_rx).await;
+
+        state.lock().expect("lock").gone_dest = Some(("fld-proj".to_string(), code.to_string()));
+        let tid = tid_of(&store, "c-dest-404");
+        store
+            .move_thread(account.id, tid, col_id(&store, &account, "fld-proj"), None)
+            .expect("queue move");
+        let _ = handle.flush_all_holds_and_drain().await;
+        while dirty_rx.try_recv().is_ok() {}
+        handle.sync_now().await.expect("sync after failed move");
+        wait_for_idle(&dirty_rx).await;
+
+        assert_eq!(
+            state.lock().expect("lock").messages[0].folder,
+            "fld-inbox",
+            "server copy must remain in Inbox for {code}"
+        );
+        assert_eq!(
+            local_rows(&store, "c-dest-404"),
+            vec![("m1".to_string(), "fld-inbox".to_string(), false)],
+            "local copy must not be orphaned when move returns 404 {code} for an existing message"
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        let _ = join.await;
+    }
+
+    // 2. [P2-1] Companion: moving a 2-message thread where g1 was genuinely deleted (404 on BOTH
+    //    POST .../move and GET /me/messages/g1?$select=id) soft-orphans g1 and moves g2 to Projects.
+    // 3. [P3-1] Unrelated Sent message deleted elsewhere (Sent @removed delta) while Reopen is
+    //    pending on the thread immediately soft-orphans Sent and keeps only the reopened message.
+    let (_server, base, state, _dir, store, account) = mount_server(vec![
+        MockMsg {
+            id: "g1".to_string(),
+            conv_id: "c-real-404".to_string(),
+            folder: "fld-inbox".to_string(),
+            received: "2026-12-24T10:02:00Z".to_string(),
+        },
+        MockMsg {
+            id: "g2".to_string(),
+            conv_id: "c-real-404".to_string(),
+            folder: "fld-inbox".to_string(),
+            received: "2026-12-24T10:03:00Z".to_string(),
+        },
+        MockMsg {
+            id: "a1".to_string(),
+            conv_id: "c-sent-del".to_string(),
+            folder: "fld-archive".to_string(),
+            received: "2026-12-24T10:04:00Z".to_string(),
+        },
+        MockMsg {
+            id: "s1".to_string(),
+            conv_id: "c-sent-del".to_string(),
+            folder: "fld-sent".to_string(),
+            received: "2026-12-24T10:05:00Z".to_string(),
+        },
+    ])
+    .await;
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("tok".to_string())),
+        )
+        .with_base_url(&base),
+    )
+    .expect("driver");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(256);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig {
+            base_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(40),
+            ..CoordinatorConfig::default()
+        },
+    );
+    handle.sync_now().await.expect("initial sync");
+    wait_for_idle(&dirty_rx).await;
+
+    // 2. Confirmed 404 on g1 during Move to Projects.
+    let real_404_tid = tid_of(&store, "c-real-404");
+    state
+        .lock()
+        .expect("lock")
+        .messages
+        .retain(|m| m.id != "g1");
+    store
+        .move_thread(
+            account.id,
+            real_404_tid,
+            col_id(&store, &account, "fld-proj"),
+            None,
+        )
+        .expect("queue move");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain move");
+    while dirty_rx.try_recv().is_ok() {}
+    handle.sync_now().await.expect("sync real 404");
+    wait_for_idle(&dirty_rx).await;
+    assert_eq!(
+        local_rows(&store, "c-real-404"),
+        vec![
+            ("g1".to_string(), "NONE".to_string(), true),
+            ("g2".to_string(), "fld-proj".to_string(), false),
+        ]
+    );
+
+    // 3. Sent message s1 deleted elsewhere while Reopen is pending on Archive message a1.
+    let sent_del_tid = tid_of(&store, "c-sent-del");
+    state.lock().expect("lock").fail_ids.insert("*".to_string());
+    store
+        .reopen_to_inbox(account.id, sent_del_tid)
+        .expect("queue reopen");
+    let _ = handle.flush_all_holds_and_drain().await;
+    state
+        .lock()
+        .expect("lock")
+        .messages
+        .retain(|m| m.id != "s1");
+    while dirty_rx.try_recv().is_ok() {}
+    handle.sync_now().await.expect("sync sent delete");
+    wait_for_idle(&dirty_rx).await;
+
+    // Even before Reopen drains, s1 is not targeted by Reopen and must already be soft-orphaned.
+    assert_eq!(
+        local_rows(&store, "c-sent-del"),
+        vec![
+            ("a1".to_string(), "fld-inbox".to_string(), false),
+            ("s1".to_string(), "NONE".to_string(), true),
+        ]
+    );
+    assert_eq!(
+        store
+            .get_thread_detail(sent_del_tid)
+            .expect("detail")
+            .expect("exists")
+            .messages
+            .len(),
+        1
+    );
+
+    state.lock().expect("lock").fail_ids.clear();
+    for _ in 0..3 {
+        let _ = handle.flush_all_holds_and_drain().await;
+        while dirty_rx.try_recv().is_ok() {}
+        handle.sync_now().await.expect("sync after reopen drain");
+        wait_for_idle(&dirty_rx).await;
+    }
+    assert!(
+        store
+            .list_pending_mail_outbox(account.id)
+            .expect("pending")
+            .is_empty()
+    );
+    assert_eq!(
+        local_rows(&store, "c-sent-del"),
+        vec![
+            ("a1".to_string(), "fld-inbox".to_string(), false),
+            ("s1".to_string(), "NONE".to_string(), true),
+        ]
+    );
+    assert_eq!(
+        store
+            .get_thread_detail(sent_del_tid)
+            .expect("detail")
+            .expect("exists")
+            .messages
+            .len(),
+        1
     );
 
     handle.shutdown().await.expect("shutdown");

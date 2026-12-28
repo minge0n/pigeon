@@ -1201,3 +1201,175 @@ async fn imap_chained_ops_with_auto_created_folders_and_refused_move() {
         assert_eq!(server.live_count("Trash"), 1);
     }
 }
+
+#[tokio::test]
+async fn imap_one_inbox_one_sent_preserves_sent_across_remote_moves_and_lost_reply() {
+    use pigeon_connector::coordinator::CoordinatorConfig;
+    use support::imap_server::ServerOptions;
+    use support::{mail, open_store};
+
+    async fn connect(server: &MailServer) -> (tempfile::TempDir, Client) {
+        let (dir, store, account_id) = open_store();
+        let client = Client::resume(
+            store,
+            account_id,
+            imap_config(server),
+            CoordinatorConfig {
+                focused_poll_interval: Duration::from_millis(60),
+                ..quiet_config()
+            },
+        );
+        client.sync_ok().await;
+        (dir, client)
+    }
+
+    fn sent_reply(id: &'static str, subj: &'static str, to: &'static str) -> Vec<u8> {
+        Mail {
+            id,
+            subject: subj,
+            in_reply_to: Some(to),
+            from: ME,
+            ..Mail::default()
+        }
+        .build()
+    }
+
+    // 1. Offline Trash while another device already moved the INBOX copy to Trash.
+    {
+        let server = MailServer::start().await;
+        let uid = server.deliver("INBOX", mail("r8-t1", "Lunch"));
+        server.deliver_with_flags(
+            "Sent",
+            sent_reply("r8-t1-s", "Re: Lunch", "r8-t1"),
+            &["\\Seen"],
+        );
+        let (_dir, client) = connect(&server).await;
+        let tid = client.inbox()[0].id;
+        assert_eq!(client.detail(tid).messages.len(), 2);
+        server.stop();
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("offline trash");
+        server.move_mail("INBOX", uid, "Trash");
+        server.restart().await;
+        client.sync_ok().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Sent"), 1);
+        assert_eq!(server.live_count("Trash"), 1);
+        assert_eq!(server.live_count("INBOX"), 0);
+    }
+
+    // 2. Trash ran on server, reply was lost (refused after move), retry must not move Sent.
+    {
+        let server = MailServer::start().await;
+        let uid = server.deliver("INBOX", mail("r8-u1", "Dinner"));
+        server.deliver_with_flags(
+            "Sent",
+            sent_reply("r8-u1-s", "Re: Dinner", "r8-u1"),
+            &["\\Seen"],
+        );
+        let (_dir, client) = connect(&server).await;
+        let tid = client.inbox()[0].id;
+        server.refuse("UID MOVE", 1);
+        server.move_mail("INBOX", uid, "Trash");
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("trash");
+        let _ = client.handle.flush_outbox().await;
+        client.sync_ok().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Sent"), 1);
+        assert_eq!(server.live_count("Trash"), 1);
+        assert_eq!(server.live_count("INBOX"), 0);
+    }
+
+    // 3. Offline Move to Projects while another device already moved the INBOX copy to Projects.
+    {
+        let server = MailServer::start().await;
+        server.add_folder("Projects", None);
+        let uid = server.deliver("INBOX", mail("r8-v1", "Plan"));
+        server.deliver_with_flags(
+            "Sent",
+            sent_reply("r8-v1-s", "Re: Plan", "r8-v1"),
+            &["\\Seen"],
+        );
+        let (_dir, client) = connect(&server).await;
+        let tid = client.inbox()[0].id;
+        let proj = client.folder("Projects").id;
+        server.stop();
+        client
+            .store
+            .move_thread(client.account_id, tid, proj, None)
+            .expect("offline move");
+        server.move_mail("INBOX", uid, "Projects");
+        server.restart().await;
+        client.sync_ok().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Sent"), 1);
+        assert_eq!(server.live_count("Projects"), 1);
+        assert_eq!(server.live_count("INBOX"), 0);
+    }
+
+    // 4. Offline Trash while another device expunged the INBOX copy for good.
+    {
+        let server = MailServer::start().await;
+        let uid = server.deliver("INBOX", mail("r8-w1", "Gone"));
+        server.deliver_with_flags(
+            "Sent",
+            sent_reply("r8-w1-s", "Re: Gone", "r8-w1"),
+            &["\\Seen"],
+        );
+        let (_dir, client) = connect(&server).await;
+        let tid = client.inbox()[0].id;
+        server.stop();
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("offline trash");
+        server.expunge("INBOX", uid);
+        server.restart().await;
+        client.sync_ok().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Sent"), 1);
+        assert_eq!(server.live_count("Trash"), 0);
+        assert_eq!(server.live_count("INBOX"), 0);
+    }
+
+    // 5. No Archive folder yet on 1 Inbox + 1 Sent: offline Done -> Trash moves INBOX to Trash
+    //    without pulling Sent into Trash.
+    {
+        let server = MailServer::start_empty(ServerOptions::default()).await;
+        server.add_folder("Sent", Some("\\Sent"));
+        server.add_folder("Trash", Some("\\Trash"));
+        server.deliver("INBOX", mail("r8-x1", "No Archive Sent"));
+        server.deliver_with_flags(
+            "Sent",
+            sent_reply("r8-x1-s", "Re: No Archive Sent", "r8-x1"),
+            &["\\Seen"],
+        );
+        let (_dir, client) = connect(&server).await;
+        let tid = client.inbox()[0].id;
+        server.stop();
+        client
+            .store
+            .mark_done_archive(client.account_id, tid)
+            .expect("done");
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("trash");
+        server.restart().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Sent"), 1);
+        assert_eq!(server.live_count("Trash"), 1);
+        assert_eq!(server.live_count("Archive"), 0);
+        assert_eq!(server.live_count("INBOX"), 0);
+    }
+}

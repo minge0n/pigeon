@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-162"
+type = "criterion"
+title = "Expandable Envelope Grid, Per-Address Actions, Per-Message State & Folded-Details Copy Hygiene"
+description = "Clicking or activating the envelope toggle (via mouse, Tab+Enter, or Space in both main and viewer windows) expands From, Reply-To (omitted when identical to From), To, Cc, Bcc, and Date with full email addresses that wrap cleanly inside the envelope bounds. Each address supports left- and right-click menus for Copy Email Address and New Message without collapsing the message, each message in a conversation tracks its own expanded state until the conversation changes, and rich-text copies from WKWebView omit folded details elements."
+status = "active"
+created_at = 2026-12-28T12:15:00+09:00
+updated_at = 2026-12-28T12:15:00+09:00

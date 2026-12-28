@@ -1,0 +1,30 @@
+schema = 1
+id = "API-162"
+type = "interface"
+title = "pigeon-ui::reader::envelope & conversation_page: Expandable Message Envelope Headers"
+description = "pigeon-ui::reader::envelope builds MessageEnvelope (From, distinct Reply-To, To, Cc, Bcc, formatted Date) and renders the compact labeled recipient summary and expandable full-address grid with per-address Copy Email Address and New Message menus. pigeon-ui::conversation_page renders the matching disclosure details grid inside full multi-message HTML conversation pages, and pigeon-ui::webview_selection.js omits closed details elements during rich-text copy."
+status = "active"
+created_at = 2026-12-28T12:15:00+09:00
+updated_at = 2026-12-28T12:15:00+09:00
+
+[metadata]
+crate = "pigeon-ui"
+paths = [
+  "crates/pigeon-ui/src/reader/envelope.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/conversation_page.rs",
+  "crates/pigeon-ui/src/webview_selection.js",
+]
+
+[[relations]]
+to = "API-005"
+type = "depends_on"
+
+[[relations]]
+to = "API-043"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-162"
+type = "implements"

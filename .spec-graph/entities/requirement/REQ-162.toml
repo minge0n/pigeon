@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-162"
+type = "requirement"
+title = "Expandable Message Envelope Headers With Full Email Addresses"
+description = "Every message header in both the native GPUI reader and full multi-message conversation pages shows a compact labeled recipient summary that expands inline into a full envelope grid (From, Reply-To when distinct from From, To, Cc, Bcc, and full Date) with complete email addresses, per-address copy and compose menus, keyboard access, and clean rich-text copy that omits folded details."
+status = "active"
+created_at = 2026-12-28T12:15:00+09:00
+updated_at = 2026-12-28T12:15:00+09:00
+
+[metadata]
+source = "Owner request: show expandable From/Reply-To/To/Cc/Bcc/Date envelope headers with full email addresses in both reader and conversation page, and omit closed details from rich-text copy (PHS-011, TSK-044)"
+
+[[relations]]
+to = "ACT-162"
+type = "has_criterion"

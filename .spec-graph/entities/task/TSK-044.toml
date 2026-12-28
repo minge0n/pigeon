@@ -1,0 +1,75 @@
+schema = 1
+id = "TSK-044"
+type = "task"
+title = "Expandable Message Envelope Headers & Folded-Details Copy Hygiene"
+description = "Replace the compact prose recipient line below the sender with a labeled summary that expands into a full From, Reply-To, To, Cc, Bcc, and Date grid with full email addresses and per-address copy/compose menus in both the native GPUI reader and full conversation pages, while excluding closed details elements from WKWebView rich-text copies."
+status = "active"
+created_at = 2026-12-28T12:15:00+09:00
+updated_at = 2026-12-28T12:15:00+09:00
+
+[metadata]
+acceptance = [
+  "Clicking or keyboard-activating the envelope toggle expands From, distinct Reply-To, To, Cc, Bcc, and Date with wrapped full email addresses and collapses cleanly back to the summary (reader_envelope.rs).",
+  "Every address opens Copy Email Address and New Message menus on left- or right-click without collapsing the message, and each message tracks its own expanded state until the conversation changes (reader_envelope.rs).",
+  "WKWebView conversation pages render matching expandable recipient details and rich-text copies omit folded details elements (webview_sandbox.rs).",
+  "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push passes.",
+]
+instructions = [
+  "Rebase and fast-forward feat/expandable-message-headers linearly onto main and prune the finished worktree.",
+  "Map crates/pigeon-ui/src/reader/envelope.rs and crates/pigeon-ui/tests/reader_envelope.rs in .spec-graph/ as REQ-162/ACT-162/API-162/TST-162/TSK-044 and align README.md.",
+  "Run the locked pre-push gate and updater hygiene/signer tests with PIGEON_QA_BACKGROUND=1 and record redacted evidence in .spec-graph/evidence/TSK-044.md.",
+]
+must_not = [
+  "Never steal macOS focus during tests or verification runs.",
+  "Never include folded details text in WKWebView rich-text copies.",
+]
+order = 11.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "All checks passed (full)."},
+]
+references = [
+  "crates/pigeon-ui/src/reader/envelope.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/conversation_page.rs",
+  "crates/pigeon-ui/src/webview_selection.js",
+  "crates/pigeon-ui/tests/reader_envelope.rs",
+  "crates/pigeon-ui/tests/webview_sandbox.rs",
+  "README.md",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-162"
+type = "covers"
+
+[[relations]]
+to = "ACT-162"
+type = "covers"
+
+[[relations]]
+to = "API-162"
+type = "covers"
+
+[[relations]]
+to = "TST-162"
+type = "covers"
+
+[[relations]]
+to = "REQ-162"
+type = "delivers"
+
+[[relations]]
+to = "ACT-162"
+type = "delivers"
+
+[[relations]]
+to = "API-162"
+type = "delivers"
+
+[[relations]]
+to = "TST-162"
+type = "delivers"

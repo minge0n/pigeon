@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-162"
+type = "test"
+title = "#[gpui::test] Expandable Message Envelope & Folded-Details Copy Suite"
+description = "cargo test -p pigeon-ui --test reader_envelope --test webview_sandbox: verifies envelope expansion/collapse, long address wrapping, redundant Reply-To omission, per-address copy/compose menus, per-message independent state, keyboard activation in main and viewer windows, and omission of closed details elements during WKWebView rich-text copy."
+status = "active"
+created_at = 2026-12-28T12:15:00+09:00
+updated_at = 2026-12-28T12:15:00+09:00
+
+[metadata]
+command = "cargo test -p pigeon-ui --test reader_envelope --test webview_sandbox"
+paths = [
+  "crates/pigeon-ui/tests/reader_envelope.rs",
+  "crates/pigeon-ui/tests/webview_sandbox.rs",
+]
+
+[[relations]]
+to = "ACT-162"
+type = "verifies"
+
+[[relations]]
+to = "API-162"
+type = "verifies"

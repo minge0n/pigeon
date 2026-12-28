@@ -5,22 +5,25 @@ title = "Fix Draft Move-to-Trash Across pigeon-store and pigeon-connector"
 description = "Close all five backend root causes preventing standalone and reply drafts from moving cleanly out of Drafts into Trash across SQLite queries/counts, thread aggregate computation, MemberScope::Trash and Graph mutation remote-ID selection, unfiled local draft refiling, and Gmail [\"DRAFT\", \"TRASH\"] sync."
 status = "active"
 created_at = 2026-12-28T12:45:00+09:00
-updated_at = 2026-12-28T13:42:00+09:00
+updated_at = 2026-12-28T14:10:00+09:00
 
 [metadata]
 acceptance = [
   "Standalone draft move_to_trash removes the thread from UnifiedDrafts, per-account Drafts, in:drafts search, and Drafts badge count (1 -> 0) and places it in Trash with in_trash_only = 1 and Trash count (0 -> 1).",
   "Trashing a thread containing an Inbox message and a reply draft moves both messages to Trash and removes the thread from Inbox and Drafts across SQLite, IMAP copy selection, Microsoft Graph message_remote_ids_for_mutation, and Gmail.",
   "Saving an unsynced local draft (including when Drafts does not exist yet), immediately calling move_to_trash, flushing UpsertDraft then TrashThreads (with UpsertDraft ordered ahead of dependent ThreadOp retries), and syncing Gmail [\"DRAFT\", \"TRASH\"] keeps the draft in Trash and out of Drafts.",
-  "Untrashing standalone and mixed draft threads routes undo through UntrashThreads (restoring drafts to Drafts and received mail to Inbox across SQLite, IMAP, Gmail, and Microsoft Graph), bulk Graph coalesced mutations resolve message IDs for every conversation, and composer save failures keep the thread untrashed and composer open.",
+  "Untrashing standalone and mixed draft threads routes undo through UntrashThreads (restoring drafts to Drafts, sent messages to Sent/SentItems when restore_to_inbox is false, and received mail to Inbox/Archive across SQLite, IMAP, Gmail, and Microsoft Graph), bulk Graph coalesced mutations resolve message IDs for every conversation, and composer save failures keep the thread untrashed and composer open.",
+  "Split-conversation mutations across Microsoft Graph and Gmail strictly respect pre-mutation MemberScope: EmptyFolder and DeleteThreadsForever from Trash or Spam never delete Inbox, Archive, or Sent messages, and Archive/Reopen/Untrash/Unspam/Move/Trash only target in-scope folder members with no un-scoped conversation deletion fallback.",
+  "scripts/generate-release-notes.sh supports curated user-facing highlights (docs/releases/0.2.0.txt) for in-app plain-text updater notes and top-of-release Markdown highlights while preserving the full categorized Conventional Commits changelog and fallback behavior.",
   "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null and PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked pass.",
 ]
 instructions = [
-  "Update pigeon-store::mail_queries (Drafts/Collection folder_condition and count_mailbox_folders), writer (recompute_thread_aggregates_tx), folder_copies (MemberScope::Trash, MemberScope::Untrash, and message_remote_ids_for_mutation), and outbox (show_thread_refiled_tx, untrash restoration, and UpsertDraft -> ThreadOp ordering).",
-  "Update pigeon-connector::google_api::gmail (map_message_labels_to_collections and incremental history label delta so TRASH/SPAM excludes DRAFT), imap_smtp::connector, microsoft_graph::{driver,mail}, driver, coordinator, and store_adapter for 3-provider untrash and Graph coalesced bulk mutation ID resolution.",
+  "Update pigeon-store::mail_queries (Drafts/Collection folder_condition and count_mailbox_folders), writer (recompute_thread_aggregates_tx), folder_copies (pre-mutation MemberScope for mutation_target_messages, is_sent tracking, MemberScope::Trash, MemberScope::Untrash), and outbox (show_thread_refiled_tx, Sent restoration on untrash, file_unlinked_thread_tx scoping, and UpsertDraft -> ThreadOp ordering).",
+  "Update pigeon-connector::google_api::gmail (map_message_labels_to_collections, incremental history label delta, and scoped DeleteForever), imap_smtp::connector (Sent restoration on untrash), microsoft_graph::{driver,mail} (remove un-scoped EmptyFolder/DeleteForever fallbacks, scope conversation fallbacks by parentFolderId, SentItems restoration on untrash), driver, coordinator, and store_adapter (scoped DeleteThreadsForever remote IDs).",
   "Route UI draft trash undo through untrash and guard open composer edits against save failures in pigeon-ui.",
+  "Add curated 0.2.0 release highlights in docs/releases/0.2.0.txt and wire optional curated highlights support into scripts/generate-release-notes.sh and crates/pigeon-updater/tests/release_signer.rs.",
   "Clarify Round-1 Verifier [P2-4] and update release version examples in README.md and REQ-162.toml.",
-  "Add regression tests in crates/pigeon-store/tests/, crates/pigeon-connector/tests/, and crates/pigeon-ui/tests/ and record redacted verification evidence in .spec-graph/evidence/TSK-045.md.",
+  "Add regression tests in crates/pigeon-store/tests/, crates/pigeon-connector/tests/, crates/pigeon-ui/tests/, and crates/pigeon-updater/tests/ and record redacted verification evidence in .spec-graph/evidence/TSK-045.md.",
 ]
 must_not = [
   "Never steal macOS focus during tests or verification runs.",
@@ -54,6 +57,9 @@ references = [
   "crates/pigeon-connector/tests/microsoft_graph_tests.rs",
   "crates/pigeon-ui/tests/mail_triage.rs",
   "crates/pigeon-ui/tests/sqlite_drafts.rs",
+  "crates/pigeon-updater/tests/release_signer.rs",
+  "scripts/generate-release-notes.sh",
+  "docs/releases/0.2.0.txt",
   "README.md",
 ]
 

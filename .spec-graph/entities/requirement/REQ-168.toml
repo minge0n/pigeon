@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-168"
+type = "requirement"
+title = "OAuth Account Editing, In-Place App Password to Google OAuth Upgrade, GitHub Funding, and Fast Parallel Verification Pipeline"
+description = "Offer Edit Account… for Google and Microsoft OAuth accounts in Settings -> Accounts so users can rename account/sender display names without touching server settings or losing sync cursors; offer in-place Switch to Google OAuth… for eligible App Password accounts (keeping account ID, local mail, and display names while replacing credentials and verifying returned OAuth identity); add .github/FUNDING.yml; and parallelize workspace test execution with cargo-nextest, tuned dev/test profiles, and clean hook environment variables."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00
+
+[metadata]
+source = "Pigeon 0.2.1 account management, funding, and verification pipeline wave (PHS-011, TSK-050)"
+
+[[relations]]
+to = "ACT-168"
+type = "has_criterion"

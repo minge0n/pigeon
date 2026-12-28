@@ -1,0 +1,49 @@
+schema = 1
+id = "API-167"
+type = "interface"
+title = "pigeon-core, pigeon-store, pigeon-connector, noon & pigeon-ui: End-to-End Unicode NFC Normalization"
+description = "Composes decomposed Unicode (macOS NFD Hangul) to canonical NFC across pigeon-core::{model, mime, markdown_mime, ical, itip, itip::organizer}, pigeon-store::{message_sources, outbox}, pigeon-connector::{google_api::gcal, microsoft_graph::{calendar, mail}}, noon::components::text::FileName, and pigeon-ui::{attachment_files, composer, multiline_input, text_input}."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00
+
+[metadata]
+crate = "pigeon-core"
+paths = [
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-core/src/mime.rs",
+  "crates/pigeon-core/src/markdown_mime.rs",
+  "crates/pigeon-core/src/ical.rs",
+  "crates/pigeon-core/src/itip.rs",
+  "crates/pigeon-core/src/itip/organizer.rs",
+  "crates/pigeon-store/src/message_sources.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-connector/src/google_api/gcal.rs",
+  "crates/pigeon-connector/src/microsoft_graph/calendar.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/noon/src/components/text.rs",
+  "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/src/composer.rs",
+  "crates/pigeon-ui/src/multiline_input.rs",
+  "crates/pigeon-ui/src/text_input.rs",
+]
+
+[[relations]]
+to = "API-001"
+type = "depends_on"
+
+[[relations]]
+to = "API-002"
+type = "depends_on"
+
+[[relations]]
+to = "API-005"
+type = "depends_on"
+
+[[relations]]
+to = "API-164"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-167"
+type = "implements"

@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-167"
+type = "criterion"
+title = "Outgoing Mail, Drafts, Calendar Payloads, Pasted Text, and Attachment Names Stay Composed in NFC"
+description = "(1) Pasting decomposed macOS NFD Hangul into single-line and multiline inputs (composer subject, recipients, body, preferences, calendar fields) inserts canonical NFC text; (2) attached and forwarded filenames and noon::FileName compose NFD Hangul to NFC before width measurement, truncation, storage, and MIME encoding; (3) SQLite draft, outbox, message-source, and attachment metadata persist NFC text; (4) outgoing MIME headers/bodies, markdown MIME output, iCal/iTIP invite payloads, and native Google Calendar and Microsoft Graph mail/calendar JSON payloads emit canonical NFC text."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00

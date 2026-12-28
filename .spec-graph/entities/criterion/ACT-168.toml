@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-168"
+type = "criterion"
+title = "OAuth Accounts Edit Cleanly, App Password Accounts Upgrade to Google OAuth In Place, and Nextest Speeds Up Workspace Verification"
+description = "(1) Settings -> Accounts offers Edit Account… for Google and Microsoft OAuth accounts, displaying names and sign-in method without IMAP/SMTP server or password fields, composing NFD names to NFC, and preserving sync cursors on rename; (2) eligible App Password accounts (Google-hosted mail in the account menu, or unrecognized custom-domain servers in Edit Account) offer Switch to Google OAuth… to upgrade in place while preserving account ID, mail, and names, storing OAuth tokens before switching provider, removing app password/IMAP servers, and rejecting tokens whose Google account email cannot be verified or mismatches; (3) .github/FUNDING.yml configures GitHub Sponsors; (4) cargo-nextest, tuned Cargo dev/test profiles, CI/release workflow integration, and Xcode shim env cleanup in git hooks execute the full workspace gate cleanly."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00

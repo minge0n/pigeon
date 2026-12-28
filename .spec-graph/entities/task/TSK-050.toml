@@ -1,0 +1,85 @@
+schema = 1
+id = "TSK-050"
+type = "task"
+title = "Add OAuth Edit Account, In-Place App Password to Google OAuth Upgrade, GitHub Funding, and Fast Parallel Test Pipeline"
+description = "Enable Edit Account… for Google and Microsoft OAuth accounts and in-place Switch to Google OAuth… upgrades for App Password accounts in Settings -> Accounts, configure .github/FUNDING.yml, and accelerate workspace verification with cargo-nextest, tuned dev/test profiles, and warm-cache git hooks."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00
+
+[metadata]
+acceptance = [
+  "Google and Microsoft OAuth accounts expose Edit Account… in Settings -> Accounts to update display and sender names in NFC without exposing server/password fields or resetting sync cursors.",
+  "Google-hosted App Password accounts expose Switch to Google OAuth… in the account menu, and unrecognized custom-domain accounts expose it in Edit Account, upgrading the account in place while preserving account ID, mail, and names and rejecting unverified or mismatched OAuth tokens.",
+  ".github/FUNDING.yml enables GitHub Sponsors metadata.",
+  "scripts/check.sh, .config/nextest.toml, Cargo.toml, git hooks, and CI/release workflows run the full verification gate cleanly with cargo-nextest and preserve warm Cargo caches across hooks.",
+]
+instructions = [
+  "Wire Edit Account… for Google/Microsoft OAuth accounts and in-place Switch to Google OAuth… migration in pigeon-ui.",
+  "Add .github/FUNDING.yml and parallelize workspace tests via cargo-nextest with tuned dev/test profiles and clean git hook env vars.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-050.md and keep TSK-050 active with empty qa[].evidence until independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never modify the live user database or steal macOS focus during tests.",
+]
+order = 17.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test google_sign_in --test microsoft_sign_in_ui --locked", evidence = "", expected = "Google and Microsoft Edit Account and Switch to Google OAuth UI suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --lib mail_provider --locked", evidence = "", expected = "Provider detection unit tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes with nextest, clippy, shellcheck, actionlint, and spec-graph."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test webview_sandbox --locked -- -AppleShowScrollBars Always", evidence = "", expected = "Classic scrollbar WebView sandbox harness passes."},
+]
+references = [
+  "crates/pigeon-ui/src/account_card.rs",
+  "crates/pigeon-ui/src/account_settings.rs",
+  "crates/pigeon-ui/src/account_setup.rs",
+  "crates/pigeon-ui/src/google_sign_in.rs",
+  "crates/pigeon-ui/src/mail_provider.rs",
+  "crates/pigeon-ui/src/microsoft_sign_in.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+  ".config/nextest.toml",
+  ".githooks/pre-commit",
+  ".githooks/pre-push",
+  ".github/FUNDING.yml",
+  ".github/workflows/ci.yml",
+  ".github/workflows/release.yml",
+  "Cargo.toml",
+  "scripts/check.sh",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-168"
+type = "covers"
+
+[[relations]]
+to = "ACT-168"
+type = "covers"
+
+[[relations]]
+to = "API-168"
+type = "covers"
+
+[[relations]]
+to = "TST-168"
+type = "covers"
+
+[[relations]]
+to = "REQ-168"
+type = "delivers"
+
+[[relations]]
+to = "ACT-168"
+type = "delivers"
+
+[[relations]]
+to = "API-168"
+type = "delivers"
+
+[[relations]]
+to = "TST-168"
+type = "delivers"

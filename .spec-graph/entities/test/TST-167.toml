@@ -1,0 +1,35 @@
+schema = 1
+id = "TST-167"
+type = "test"
+title = "Unicode NFC Normalization Suites Across Core, Store, Connector, Noon, and UI"
+description = "Production-path tests verifying NFC composition for outgoing MIME, markdown MIME, iCal/iTIP invites, SQLite draft/outbox/attachment storage, Google Calendar and Microsoft Graph mail/calendar JSON payloads, noon::FileName measurement, composer/text/multiline paste, and attached/forwarded file names."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test itip_tests --test markdown_mime_tests --test mime_tests --test model_tests --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --lib nfc --locked && PIGEON_QA_BACKGROUND=1 cargo test -p noon --lib --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test calendar_keyboard --test composer_writing --test preferences --test text_fields --locked"
+paths = [
+  "crates/pigeon-core/tests/itip_tests.rs",
+  "crates/pigeon-core/tests/markdown_mime_tests.rs",
+  "crates/pigeon-core/tests/mime_tests.rs",
+  "crates/pigeon-core/tests/model_tests.rs",
+  "crates/pigeon-store/tests/outbox_and_shadowing.rs",
+  "crates/pigeon-connector/src/google_api/gcal.rs",
+  "crates/pigeon-connector/src/microsoft_graph/calendar.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/noon/src/components/text.rs",
+  "crates/pigeon-ui/tests/attachment_names.rs",
+  "crates/pigeon-ui/tests/calendar_keyboard.rs",
+  "crates/pigeon-ui/tests/composer_writing.rs",
+  "crates/pigeon-ui/tests/preferences.rs",
+  "crates/pigeon-ui/tests/text_fields.rs",
+]
+
+[[relations]]
+to = "ACT-167"
+type = "verifies"
+
+[[relations]]
+to = "API-167"
+type = "verifies"

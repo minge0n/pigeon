@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-167"
+type = "requirement"
+title = "Unicode NFC Normalization Across Outgoing Mail, Drafts, Calendar Payloads, Paste, and File Names"
+description = "Normalize decomposed Unicode (such as macOS NFD Hangul) to canonical NFC across the entire outbound and UI authoring path: composer/text/multiline paste, attached and forwarded filenames, noon::FileName rendering, SQLite draft/outbox/attachment metadata, outgoing RFC 5322 MIME headers and bodies, markdown MIME conversion, iCal/iTIP event payloads, and Google Calendar / Microsoft Graph API mail and calendar payloads."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00
+
+[metadata]
+source = "Pigeon 0.2.1 Unicode NFC normalization wave (PHS-011, TSK-049)"
+
+[[relations]]
+to = "ACT-167"
+type = "has_criterion"

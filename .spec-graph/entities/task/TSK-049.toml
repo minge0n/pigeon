@@ -1,0 +1,85 @@
+schema = 1
+id = "TSK-049"
+type = "task"
+title = "Normalize Unicode Text and Filenames to NFC Across UI Paste, Attachments, Outgoing Mail, Drafts, and Calendar"
+description = "Prevent decomposed macOS NFD Hangul jamo from leaking into pasted UI text, rendered file chips, attached/forwarded filenames, stored drafts and outbox items, outgoing MIME/markdown/iCal payloads, and native Google Calendar and Microsoft Graph API requests."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00
+
+[metadata]
+acceptance = [
+  "Pasting decomposed Hangul into single-line and multiline inputs (composer, calendar editor, preferences) inserts canonical NFC text.",
+  "noon::FileName and attached/forwarded attachment paths compose NFD filenames to NFC before measurement, display, and MIME encoding.",
+  "SQLite draft, outbox, and attachment metadata persist NFC strings without altering SCHEMA_VERSION.",
+  "Outgoing RFC 5322 MIME headers/bodies, markdown MIME conversion, iCal/iTIP invites, and Google Calendar / Microsoft Graph mail and calendar payloads emit canonical NFC text.",
+]
+instructions = [
+  "Normalize outgoing MIME, markdown, iCal/iTIP, SQLite draft/outbox/attachment metadata, and Google/Graph API payloads to NFC.",
+  "Compose decomposed Hangul in noon::FileName, attachment/forward filename handling, and single-line/multiline paste handlers.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-049.md and keep TSK-049 active with empty qa[].evidence until independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never modify the live user database or steal macOS focus during tests.",
+]
+order = 16.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test itip_tests --test markdown_mime_tests --test mime_tests --test model_tests --locked", evidence = "", expected = "Core MIME, markdown, iCal/iTIP, and model NFC suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --lib nfc --locked", evidence = "", expected = "Store draft/outbox/attachment and Google/Graph connector NFC tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p noon --lib --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test calendar_keyboard --test composer_writing --test preferences --test text_fields --locked", evidence = "", expected = "Noon FileName and pigeon-ui paste and attachment NFC tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked workspace verification gate passes."},
+]
+references = [
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-core/src/mime.rs",
+  "crates/pigeon-core/src/markdown_mime.rs",
+  "crates/pigeon-core/src/ical.rs",
+  "crates/pigeon-core/src/itip.rs",
+  "crates/pigeon-core/src/itip/organizer.rs",
+  "crates/pigeon-store/src/message_sources.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-connector/src/google_api/gcal.rs",
+  "crates/pigeon-connector/src/microsoft_graph/calendar.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/noon/src/components/text.rs",
+  "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/src/composer.rs",
+  "crates/pigeon-ui/src/multiline_input.rs",
+  "crates/pigeon-ui/src/text_input.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-167"
+type = "covers"
+
+[[relations]]
+to = "ACT-167"
+type = "covers"
+
+[[relations]]
+to = "API-167"
+type = "covers"
+
+[[relations]]
+to = "TST-167"
+type = "covers"
+
+[[relations]]
+to = "REQ-167"
+type = "delivers"
+
+[[relations]]
+to = "ACT-167"
+type = "delivers"
+
+[[relations]]
+to = "API-167"
+type = "delivers"
+
+[[relations]]
+to = "TST-167"
+type = "delivers"

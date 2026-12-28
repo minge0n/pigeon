@@ -1,0 +1,26 @@
+schema = 1
+id = "TST-168"
+type = "test"
+title = "OAuth Edit Account, In-Place Google Upgrade, and Nextest Verification Suites"
+description = "Production-path UI and backend tests covering Google and Microsoft Edit Account… flows, sync-cursor-preserving NFC renames, Google-hosted and custom-domain Switch to Google OAuth… in-place migration and identity mismatch rejection, plus full locked workspace verification via scripts/check.sh and .githooks/pre-push."
+status = "active"
+created_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-28T21:35:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test google_sign_in --test microsoft_sign_in_ui --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --lib mail_provider --locked && PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null"
+paths = [
+  "crates/pigeon-ui/tests/google_sign_in.rs",
+  "crates/pigeon-ui/tests/microsoft_sign_in_ui.rs",
+  "crates/pigeon-ui/tests/support/google.rs",
+  "crates/pigeon-ui/src/mail_provider.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "ACT-168"
+type = "verifies"
+
+[[relations]]
+to = "API-168"
+type = "verifies"

@@ -10,7 +10,7 @@ use gpui::{
 };
 use pigeon_core::email_ast::{EmailBlock, InlineSpan};
 use pigeon_core::mime::parse_mime_message;
-use pigeon_core::model::{OutboxOp, ThreadSummary};
+use pigeon_core::model::{AttachmentId, AttachmentMeta, DirtyEvent, OutboxOp, ThreadSummary};
 use pigeon_ui::attachment_files::MAX_TOTAL_ATTACHMENT_BYTES;
 use pigeon_ui::composer::{
     AUTOSAVE_DELAY, Composer, ComposerPane, DraftStatus, draft_from_saved_message,
@@ -21,6 +21,7 @@ use pigeon_ui::{
     ThreadListQuery,
 };
 use support::Mailbox;
+use unicode_normalization::UnicodeNormalization;
 
 struct Harness<'a> {
     backend: Arc<InMemoryDemoBackend>,
@@ -422,6 +423,42 @@ async fn forwarding_brings_the_attachments_along(cx: &mut TestAppContext) {
             .is_empty(),
         "an untouched forward is not a draft"
     );
+}
+
+#[gpui::test]
+async fn a_forwarded_name_is_composed_and_cannot_disguise_its_extension(cx: &mut TestAppContext) {
+    let mut app = open_demo(cx);
+    let (thread, message_id) = app.workspace.read_with(app.cx, |ws, _| {
+        let thread = ws.selected_detail().expect("open conversation");
+        let newest = thread.messages.last().expect("a message");
+        (thread.summary.clone(), newest.message.id)
+    });
+    let attachment = AttachmentMeta {
+        id: AttachmentId::new_v7(),
+        message_id,
+        thread_id: thread.id,
+        remote_part_id: "9".to_string(),
+        filename: "사업\u{202E}계획서.pdf".nfd().collect(),
+        mime_type: "application/pdf".to_string(),
+        byte_size: 4,
+        content_id: None,
+        is_inline: false,
+        is_calendar_invite: false,
+        sha256_hex: None,
+        local_cache_relpath: None,
+    };
+    app.backend
+        .add_demo_attachment(thread.id, attachment, b"%PDF".to_vec());
+    app.backend.emit_dirty_event(DirtyEvent::ThreadsChanged {
+        account_id: thread.account_id,
+        thread_ids: vec![thread.id],
+    });
+    app.cx.run_until_parked();
+    app.front().simulate_keystrokes("f");
+    app.composer().read_with(app.cx, |composer, _| {
+        let names = composer.attachment_names();
+        assert!(names.contains(&"사업계획서.pdf".to_string()), "{names:?}");
+    });
 }
 
 #[gpui::test]

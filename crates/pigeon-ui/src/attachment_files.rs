@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::ClipboardItem;
 use pigeon_core::mime::OutgoingAttachment;
+use pigeon_core::model::normalize_filename_nfc;
 use unicode_normalization::UnicodeNormalization;
 
 /// What Gmail, iCloud, and most other servers accept for one message.
@@ -165,7 +166,7 @@ pub fn read_attachments(paths: Vec<PathBuf>, mut budget: u64) -> AttachmentBatch
     for path in paths {
         let filename = path.file_name().map_or_else(
             || "attachment".to_string(),
-            |name| name.to_string_lossy().nfc().collect(),
+            |name| normalize_filename_nfc(&name.to_string_lossy()),
         );
         let label = filename_label(&filename);
         match std::fs::metadata(&path) {
@@ -245,6 +246,17 @@ mod tests {
         let batch = read_attachments(vec![small, dir.path().to_path_buf()], 4);
         assert!(batch.files.is_empty(), "the budget counts earlier files");
         assert!(batch.problem.expect("problem").contains("notes.txt"));
+    }
+
+    #[test]
+    fn attached_names_are_composed_and_cannot_disguise_their_extension() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name: String = "사업계획서\u{202E}fdp.exe".nfd().collect();
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"hello").expect("write");
+
+        let batch = read_attachments(vec![path], MAX_TOTAL_ATTACHMENT_BYTES);
+        assert_eq!(batch.files[0].filename, "사업계획서fdp.exe");
     }
 
     #[test]

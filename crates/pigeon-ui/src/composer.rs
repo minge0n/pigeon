@@ -15,7 +15,7 @@ use pigeon_core::markdown_mime::{ComposeMode, compile_markdown_to_mime};
 use pigeon_core::mime::OutgoingAttachment;
 use pigeon_core::model::{
     Account, AccountId, AttachmentMeta, EmailAddress, MessageId, SignatureTemplate, ThreadId,
-    ThreadSummary,
+    ThreadSummary, normalize_filename_nfc,
 };
 use pigeon_core::text_buffer::TextEdit;
 
@@ -1096,6 +1096,7 @@ impl Composer {
         let load = async move {
             let mut batch = AttachmentBatch::default();
             for attachment in attachments {
+                let filename = normalize_filename_nfc(&attachment.filename);
                 let loaded = backend
                     .stage_attachment_for_preview(attachment.id)
                     .and_then(|staged| {
@@ -1106,7 +1107,7 @@ impl Composer {
                     Ok(bytes) => batch.push_within(
                         &mut budget,
                         OutgoingAttachment {
-                            filename: attachment.filename,
+                            filename,
                             mime_type: attachment.mime_type,
                             bytes,
                         },
@@ -1114,8 +1115,7 @@ impl Composer {
                     Err(err) => {
                         tracing::warn!(error = %err, "an attachment was not forwarded");
                         batch.problem.get_or_insert(format!(
-                            "Couldn't add \"{}\". Close this message and forward it again.",
-                            attachment.filename
+                            "Couldn't add \"{filename}\". Close this message and forward it again."
                         ));
                     }
                 }

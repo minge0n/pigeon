@@ -13,6 +13,7 @@ use gpui::{
     px, size,
 };
 use noon::{FileName, NoonAppExt, ThemePreference, TypeScale};
+use pigeon_core::model::normalize_filename_nfc;
 use pigeon_ui::{
     ComposerWindow, LaunchOptions, MailUiBackend, MessageView, PigeonWorkspace, Preferences,
     SqliteMailUiBackend, TokioRuntime,
@@ -183,7 +184,7 @@ impl Render for Candidates {
     }
 }
 
-/// What a person reads when `name` is drawn in a box of each width.
+/// What a person reads when `name`, decomposed like Finder does, is drawn in a box of each width.
 fn read_name(
     cx: &mut HeadlessAppContext,
     (name, tail): (&str, &str),
@@ -196,7 +197,7 @@ fn read_name(
     let row_count = widths.len() + labels.len();
     let window_size = size(px(720.0), px(ROW_HEIGHT * row_count as f32));
     let view = Candidates {
-        name: name.to_string(),
+        name: name.nfd().collect(),
         widths: widths.to_vec(),
         labels: labels.clone(),
         text,
@@ -241,14 +242,19 @@ fn names_that_fit_are_whole(cx: &mut HeadlessAppContext) {
 }
 
 /// Returns the long names as they read in a chip.
-fn long_names_lose_their_middle(cx: &mut HeadlessAppContext, text: ChipText) -> Vec<String> {
+fn long_names_lose_their_middle(
+    cx: &mut HeadlessAppContext,
+    text: ChipText,
+    shown: fn(&str) -> String,
+) -> Vec<String> {
     let digits = read_name(cx, ("12345678901.pdf", "01.pdf"), &[75.0], text);
     assert!(digits[0].starts_with("123") && digits[0].ends_with("…01.pdf"));
     let names = LONG_NAMES.iter().map(|(name, tail, start)| {
+        let (name, start) = (shown(name), shown(start));
         let widths = [NAME_MAX_WIDTH, 110.0, 143.5, 200.0];
-        let mut labels = read_name(cx, (name, tail), &widths, text);
-        assert!(labels.iter().all(|label| label != name), "{labels:?}");
-        assert!(labels[0].starts_with(start), "{labels:?}");
+        let mut labels = read_name(cx, (&name, tail), &widths, text);
+        assert!(labels.iter().all(|label| *label != name), "{labels:?}");
+        assert!(labels[0].starts_with(&start), "{labels:?}");
         labels.swap_remove(0)
     });
     names.collect()
@@ -450,8 +456,8 @@ fn chips_show_the_shortened_names(
 fn main() {
     let cx = &mut app(ThemePreference::Light, MessageView::Clean);
     names_that_fit_are_whole(cx);
-    let reader_labels = long_names_lose_their_middle(cx, READER_TEXT);
-    let composer_labels = long_names_lose_their_middle(cx, COMPOSER_TEXT);
+    let reader_labels = long_names_lose_their_middle(cx, READER_TEXT, str::to_string);
+    let composer_labels = long_names_lose_their_middle(cx, COMPOSER_TEXT, normalize_filename_nfc);
     for theme in [
         ThemePreference::Light,
         ThemePreference::Dark,

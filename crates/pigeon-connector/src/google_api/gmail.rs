@@ -2068,10 +2068,28 @@ impl GmailApiDriver {
         }
 
         let mut scoped_ids: HashSet<String> = targets.iter().map(|t| t.remote_id.clone()).collect();
+        let scoped_sent_ids: HashSet<String> = targets
+            .iter()
+            .filter(|t| t.is_sent)
+            .map(|t| t.remote_id.clone())
+            .collect();
         let mut candidates: Vec<GmailStructuredMessage> = Vec::new();
         let mut seen_candidates = HashSet::new();
         for thread in threads {
             self.expanded_thread_ids.insert(thread.id);
+            let thread_has_non_sent_kept = thread.messages.iter().any(|m| {
+                let in_trash = m.label_ids.iter().any(|l| l == "TRASH");
+                let in_spam = m.label_ids.iter().any(|l| l == "SPAM");
+                let is_draft = m.label_ids.iter().any(|l| l == "DRAFT");
+                let is_sent = m.label_ids.iter().any(|l| l == "SENT");
+                let in_inbox = m.label_ids.iter().any(|l| l == "INBOX");
+                !in_trash && !in_spam && !is_draft && (!is_sent || in_inbox)
+            });
+            let thread_targets_sent = thread
+                .messages
+                .iter()
+                .any(|m| scoped_sent_ids.contains(&m.id));
+            let allow_sent_only = thread_targets_sent && !thread_has_non_sent_kept;
             for msg in thread.messages {
                 if scoped_ids.contains(&msg.id) || !seen_candidates.insert(msg.id.clone()) {
                     continue;
@@ -2090,9 +2108,14 @@ impl GmailApiDriver {
                     continue;
                 }
                 let is_draft = msg.label_ids.iter().any(|l| l == "DRAFT");
+                let in_inbox = msg.label_ids.iter().any(|l| l == "INBOX");
                 if inbox_only {
-                    let in_inbox = msg.label_ids.iter().any(|l| l == "INBOX");
                     if !in_inbox || is_draft {
+                        continue;
+                    }
+                } else {
+                    let is_sent = msg.label_ids.iter().any(|l| l == "SENT");
+                    if is_sent && !in_inbox && !allow_sent_only {
                         continue;
                     }
                 }

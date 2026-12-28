@@ -6495,3 +6495,255 @@ async fn gmail_live_sync_static_message_id_stays_separate_and_history_unspam_rej
     handle.shutdown().await.expect("shutdown");
     join.await.expect("join");
 }
+
+#[tokio::test]
+async fn gmail_trash_threads_preserves_unstored_sent_only_siblings_unless_trashing_sent_thread() {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> =
+        Arc::new(StaticToken("ya29.trash-sent-filter".to_string()));
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+
+    struct PathRecorder {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl Respond for PathRecorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            if let Ok(mut guard) = self.calls.try_lock() {
+                guard.push((req.method.to_string(), req.url.path().to_string()));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "ok" }))
+        }
+    }
+
+    let older_ms = (Utc::now().timestamp_millis() - 3_600_000).to_string();
+    let recent_ms = (Utc::now().timestamp_millis() - 60_000).to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/gt-inbox-with-sent"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gt-inbox-with-sent",
+            "messages": [
+                { "id": "gm-in-old", "threadId": "gt-inbox-with-sent", "labelIds": ["INBOX"], "internalDate": older_ms },
+                { "id": "gm-in-sent-only", "threadId": "gt-inbox-with-sent", "labelIds": ["SENT"], "internalDate": older_ms },
+                { "id": "gm-in-self-inbox", "threadId": "gt-inbox-with-sent", "labelIds": ["SENT", "INBOX"], "internalDate": older_ms },
+                { "id": "gm-in-new", "threadId": "gt-inbox-with-sent", "labelIds": ["INBOX"], "internalDate": recent_ms }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/gt-sent-only"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gt-sent-only",
+            "messages": [
+                { "id": "gm-sent-old", "threadId": "gt-sent-only", "labelIds": ["SENT"], "internalDate": older_ms },
+                { "id": "gm-sent-new", "threadId": "gt-sent-only", "labelIds": ["SENT"], "internalDate": recent_ms }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    for mid in [
+        "gm-in-old",
+        "gm-in-sent-only",
+        "gm-in-self-inbox",
+        "gm-in-new",
+        "gm-sent-old",
+        "gm-sent-new",
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/gmail/v1/users/me/messages/{mid}/trash")))
+            .respond_with(PathRecorder {
+                calls: Arc::clone(&recorded),
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let inbox_col = pigeon_core::model::CollectionId::new_v7();
+    let sent_col = pigeon_core::model::CollectionId::new_v7();
+    let all_mail_col = pigeon_core::model::CollectionId::new_v7();
+    let trash_col = pigeon_core::model::CollectionId::new_v7();
+    for (id, remote_id, name, role) in [
+        (inbox_col, "INBOX", "Inbox", Some(SystemRole::Inbox)),
+        (sent_col, "SENT", "Sent", Some(SystemRole::Sent)),
+        (
+            all_mail_col,
+            "ALL_MAIL",
+            "All Mail",
+            Some(SystemRole::AllMail),
+        ),
+        (trash_col, "TRASH", "Trash", Some(SystemRole::Trash)),
+    ] {
+        store
+            .upsert_collection(&pigeon_core::model::Collection {
+                id,
+                account_id: account.id,
+                remote_id: remote_id.to_string(),
+                display_name: name.to_string(),
+                kind: pigeon_core::model::CollectionKind::GmailLabel,
+                system_role: role,
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert col");
+    }
+
+    let seed_msg = |remote_id: &str,
+                    rtid: &str,
+                    from: &str,
+                    subj: &str,
+                    cols: Vec<pigeon_core::model::CollectionId>| {
+        let now = Utc::now();
+        pigeon_store::IngestMessage {
+            message: pigeon_core::model::Message {
+                id: pigeon_core::model::MessageId::new_v7(),
+                thread_id: pigeon_core::model::ThreadId::new_v7(),
+                account_id: account.id,
+                remote_id: remote_id.to_string(),
+                rfc_message_id: Some(format!("<{remote_id}@trash-sent.test>")),
+                header_fingerprint: format!("fp-{remote_id}"),
+                orphaned_at: None,
+                in_reply_to: None,
+                references: Vec::new(),
+                from: vec![pigeon_core::model::EmailAddress::new(None::<String>, from)],
+                to: vec![pigeon_core::model::EmailAddress::new(
+                    None::<String>,
+                    "bob@example.test",
+                )],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                subject: subj.to_string(),
+                novel_snippet: subj.to_string(),
+                plain_search_text: subj.to_string(),
+                sent_at: now - chrono::Duration::minutes(1),
+                received_at: now - chrono::Duration::minutes(1),
+                is_unread: false,
+                is_starred: false,
+                is_draft: false,
+                is_optimistic_send: false,
+                body_cache_state: pigeon_core::model::BodyCacheState::BodyCached,
+                sanitized_html_relpath: None,
+                quoted_html_relpath: None,
+                raw_eml_relpath: None,
+            },
+            remote_thread_id: Some(rtid.to_string()),
+            collection_ids: cols.into_iter().map(|c| (c, None)).collect(),
+            attachments: Vec::new(),
+            invite_links: Vec::new(),
+        }
+    };
+
+    store
+        .apply_mail_sync_batch(
+            account.id,
+            pigeon_store::MailSyncBatch {
+                upserted_messages: vec![
+                    seed_msg(
+                        "gm-in-new",
+                        "gt-inbox-with-sent",
+                        "bob@example.test",
+                        "Inbox Thread",
+                        vec![inbox_col, all_mail_col],
+                    ),
+                    seed_msg(
+                        "gm-sent-new",
+                        "gt-sent-only",
+                        "alice@example.test",
+                        "Sent Only Thread",
+                        vec![sent_col, all_mail_col],
+                    ),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("seed threads");
+
+    let inbox_tid = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("list inbox")
+        .items[0]
+        .id;
+    let sent_tid = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Sent),
+            Some(account.id),
+            20,
+            None,
+        )
+        .expect("list sent")
+        .items[0]
+        .id;
+
+    store
+        .move_to_trash(account.id, inbox_tid)
+        .expect("trash inbox");
+    store
+        .move_to_trash(account.id, sent_tid)
+        .expect("trash sent");
+
+    let (dirty_tx, _dirty_rx) = async_channel::bounded(64);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.flush_outbox().await.expect("flush outbox");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    let trashed_paths: std::collections::BTreeSet<String> = recorded
+        .lock()
+        .await
+        .iter()
+        .filter(|(m, p)| m == "POST" && p.ends_with("/trash"))
+        .map(|(_, p)| p.clone())
+        .collect();
+
+    assert_eq!(
+        trashed_paths,
+        [
+            "/gmail/v1/users/me/messages/gm-in-new/trash",
+            "/gmail/v1/users/me/messages/gm-in-old/trash",
+            "/gmail/v1/users/me/messages/gm-in-self-inbox/trash",
+            "/gmail/v1/users/me/messages/gm-sent-new/trash",
+            "/gmail/v1/users/me/messages/gm-sent-old/trash",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        "trashing an Inbox thread must keep unstored SENT-only replies intact while trashing a Sent-only thread covers its older Sent siblings"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}

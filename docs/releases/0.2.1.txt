@@ -1,4 +1,4 @@
 - Keeps email conversations together when a reply changes the subject line or older messages load on demand, loads full active Gmail conversations during sync, and rejoins split conversations automatically on launch while keeping Spam separate.
 - Applies Gmail Archive, Reopen, Move, Trash, and Spam actions per message so split conversations update cleanly while Sent replies stay intact.
-- Normalizes Korean Hangul and other Unicode text to NFC across pasted text, attachment filenames, outgoing mail headers and bodies, drafts, and calendar invites.
-- Adds Edit Account… for Google and Microsoft accounts to update display names without resetting sync, plus an in-place Switch to Google OAuth… option for App Password accounts in Settings → Accounts.
+- Korean text pasted or attached from Finder no longer breaks into separate letters in messages, file names, drafts, and invites.
+- Adds Edit Account… for Google and Microsoft accounts to update display names without resetting sync, plus an in-place Switch to Google OAuth… option for app password accounts in Settings → Accounts.

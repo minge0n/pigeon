@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use chrono::{Duration, TimeZone, Utc};
 use pigeon_core::model::{
-    Account, AccountId, AccountSettings, BodyCacheState, Calendar, CalendarCapabilities,
-    CalendarEvent, CalendarId, CalendarOccurrence, Collection, CollectionId, CollectionKind,
-    DirtyEvent, EmailAddress, EventAttendee, EventId, EventStatus, InboxFilterMode, Message,
-    MessageId, OutboxOp, OutboxStatus, ProviderCapabilities, ProviderKind, RecurrenceScope,
-    RsvpStatus, SyncCursor, SystemRole, ThreadId,
+    Account, AccountId, AccountSettings, AttachmentId, AttachmentMeta, BodyCacheState, Calendar,
+    CalendarCapabilities, CalendarEvent, CalendarId, CalendarOccurrence, Collection, CollectionId,
+    CollectionKind, DirtyEvent, EmailAddress, EventAttendee, EventId, EventStatus, InboxFilterMode,
+    Message, MessageId, OutboxOp, OutboxStatus, ProviderCapabilities, ProviderKind,
+    RecurrenceScope, RsvpStatus, SyncCursor, SystemRole, ThreadId,
 };
 use pigeon_store::keychain::MemoryCredentialVault;
 use pigeon_store::mail_queries::{FolderScope, ThreadListQuery};
@@ -4858,4 +4858,122 @@ fn thread_merge_ranks_active_snooze_above_completed_or_cancelled_snooze() {
     assert_eq!(state_b, "waking");
     assert_eq!(wake_b, waking_wake_b);
     assert_eq!(restore_b, format!("[\"{inbox_id}\"]"));
+}
+
+#[test]
+fn draft_optimistic_send_and_attachment_metadata_normalize_nfd_hangul_to_nfc() {
+    use unicode_normalization::UnicodeNormalization as _;
+
+    let nfd = |s: &str| -> String { s.nfd().collect() };
+    let has_nfd_jamo = |s: &str| s.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c));
+
+    let (_dir, store) = make_store();
+    let (account_id, _inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let _drafts_id =
+        upsert_role_collection(&store, account_id, "Drafts", "Drafts", SystemRole::Drafts);
+    let _sent_id = upsert_role_collection(&store, account_id, "Sent", "Sent", SystemRole::Sent);
+    let now = Utc.timestamp_millis_opt(1_700_005_000_000).unwrap();
+
+    let subject_nfc = "2026년 사업계획서";
+    let snippet_nfc = "첨부한 자료 검토 부탁드립니다.";
+    let from_nfc = "김민건";
+    let to_nfc = "이수진";
+    let cc_nfc = "박영희";
+    let bcc_nfc = "최지훈";
+    let filename_nfc = "2026년_사업계획서.pdf";
+
+    let saved = store
+        .save_draft(DraftSaveRequest {
+            account_id,
+            draft_message_id: None,
+            thread_id: None,
+            remote_draft_id: None,
+            from: EmailAddress::new(Some(nfd(from_nfc)), "min@example.com"),
+            to: vec![EmailAddress::new(Some(nfd(to_nfc)), "sujin@example.com")],
+            cc: vec![EmailAddress::new(Some(nfd(cc_nfc)), "younghee@example.com")],
+            bcc: vec![EmailAddress::new(Some(nfd(bcc_nfc)), "jihoon@example.com")],
+            subject: nfd(subject_nfc),
+            snippet: nfd(snippet_nfc),
+            raw_eml_relpath: "acc/eml/00/draft-nfc.eml.zst".to_string(),
+            now,
+        })
+        .expect("save nfd draft");
+
+    store
+        .replace_message_attachments(
+            saved.draft_message_id,
+            vec![AttachmentMeta {
+                id: AttachmentId::new_v7(),
+                message_id: saved.draft_message_id,
+                thread_id: saved.thread_id,
+                remote_part_id: "1".to_string(),
+                filename: nfd(filename_nfc),
+                mime_type: "application/pdf".to_string(),
+                byte_size: 128,
+                content_id: None,
+                is_inline: false,
+                is_calendar_invite: false,
+                sha256_hex: None,
+                local_cache_relpath: None,
+            }],
+        )
+        .expect("replace message attachments");
+
+    let draft_detail = store
+        .get_thread_detail(saved.thread_id)
+        .expect("query draft detail")
+        .expect("draft thread exists");
+    assert_eq!(draft_detail.thread.subject, subject_nfc);
+    assert_eq!(draft_detail.thread.snippet, snippet_nfc);
+    assert_eq!(
+        draft_detail.thread.participants_preview[0].name.as_deref(),
+        Some(from_nfc)
+    );
+    assert_eq!(
+        draft_detail.thread.participants_preview[1].name.as_deref(),
+        Some(to_nfc)
+    );
+    let draft_msg = &draft_detail.messages[0];
+    assert_eq!(draft_msg.subject, subject_nfc);
+    assert_eq!(draft_msg.novel_snippet, snippet_nfc);
+    assert_eq!(draft_msg.from[0].name.as_deref(), Some(from_nfc));
+    assert_eq!(draft_msg.to[0].name.as_deref(), Some(to_nfc));
+    assert_eq!(draft_msg.cc[0].name.as_deref(), Some(cc_nfc));
+    assert_eq!(draft_msg.bcc[0].name.as_deref(), Some(bcc_nfc));
+    assert_eq!(draft_detail.attachments[0].filename, filename_nfc);
+    assert!(!has_nfd_jamo(&draft_detail.attachments[0].filename));
+
+    store
+        .enqueue_send_with_hold(SendHoldRequest {
+            account_id,
+            thread_id: None,
+            from: EmailAddress::new(Some(nfd(from_nfc)), "min@example.com"),
+            to: vec![EmailAddress::new(Some(nfd(to_nfc)), "sujin@example.com")],
+            subject: nfd(subject_nfc),
+            snippet: nfd(snippet_nfc),
+            rfc_message_id: "<opt-nfc@example.com>".to_string(),
+            raw_eml_relpath: "acc/eml/00/opt-nfc.eml.zst".to_string(),
+            associated_remote_draft_id: None,
+            hold_duration_secs: 10,
+            now: now + Duration::seconds(1),
+        })
+        .expect("enqueue nfd optimistic send");
+
+    let sent_threads = store
+        .list_folder_threads(FolderScope::Role(SystemRole::Sent), None, 10, None)
+        .expect("list sent threads");
+    assert_eq!(sent_threads.items.len(), 1);
+    let sent_summary = &sent_threads.items[0];
+    assert_eq!(sent_summary.subject, subject_nfc);
+    assert_eq!(sent_summary.snippet, snippet_nfc);
+    assert_eq!(
+        sent_summary.participants_preview[0].name.as_deref(),
+        Some(from_nfc)
+    );
+    assert_eq!(
+        sent_summary.participants_preview[1].name.as_deref(),
+        Some(to_nfc)
+    );
+    assert!(!has_nfd_jamo(&sent_summary.subject));
+    assert!(!has_nfd_jamo(&sent_summary.snippet));
 }

@@ -6,7 +6,7 @@ use pigeon_core::model::{
     CalendarOutboxOp, CollectionId, DirtyEvent, EmailAddress, EventAttendee, EventId, MessageId,
     MutationId, MutationReceipt, OutboxMutation, OutboxOp, OutboxStatus, OutboxTargetKind,
     RecurrenceScope, RsvpStatus, SnoozeEntry, SnoozeState, SyncCursor, SystemRole, ThreadId,
-    normalize_subject,
+    normalize_subject, normalize_text_nfc,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -1138,8 +1138,20 @@ pub(crate) fn unsnooze_thread_tx(
 
 pub(crate) fn save_draft_tx(
     tx: &Transaction<'_>,
-    req: DraftSaveRequest,
+    mut req: DraftSaveRequest,
 ) -> StoreResult<(DraftSaveOutcome, Vec<DirtyEvent>)> {
+    req.subject = normalize_text_nfc(&req.subject);
+    req.snippet = normalize_text_nfc(&req.snippet);
+    req.from = req.from.with_nfc_name();
+    for addr in req
+        .to
+        .iter_mut()
+        .chain(req.cc.iter_mut())
+        .chain(req.bcc.iter_mut())
+    {
+        *addr = addr.with_nfc_name();
+    }
+
     let now_ms = dt_to_ms(req.now);
     let aid_str = req.account_id.to_string();
 
@@ -1518,10 +1530,17 @@ pub(crate) fn enqueue_send_once_tx(
 
 pub(crate) fn enqueue_send_with_hold_and_draft_tx(
     tx: &Transaction<'_>,
-    req: SendHoldRequest,
+    mut req: SendHoldRequest,
     associated_draft_message_id: Option<MessageId>,
     invite_answer: Option<MailedAnswerUndo>,
 ) -> StoreResult<(MutationOutcome, Vec<DirtyEvent>)> {
+    req.subject = normalize_text_nfc(&req.subject);
+    req.snippet = normalize_text_nfc(&req.snippet);
+    req.from = req.from.with_nfc_name();
+    for addr in &mut req.to {
+        *addr = addr.with_nfc_name();
+    }
+
     let now_ms = dt_to_ms(req.now);
     let hold_ms = i64::from(req.hold_duration_secs) * 1000;
     let not_before_ms = now_ms + hold_ms;

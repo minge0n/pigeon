@@ -1,4 +1,6 @@
-use pigeon_core::model::{AttachmentId, AttachmentMeta, DirtyEvent, MessageId};
+use pigeon_core::model::{
+    AttachmentId, AttachmentMeta, DirtyEvent, MessageId, normalize_filename_nfc,
+};
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::{StoreError, StoreResult};
@@ -114,6 +116,7 @@ impl PimStore {
             };
             tx.execute("DELETE FROM attachments WHERE message_id = ?1", [&message])?;
             for attachment in &attachments {
+                let filename = normalize_filename_nfc(&attachment.filename);
                 tx.execute(
                     "INSERT INTO attachments (
                         id, message_id, thread_id, remote_part_id, filename, mime_type,
@@ -125,7 +128,7 @@ impl PimStore {
                         message,
                         thread,
                         attachment.remote_part_id,
-                        attachment.filename,
+                        filename,
                         attachment.mime_type,
                         i64::try_from(attachment.byte_size).unwrap_or(i64::MAX),
                         attachment.content_id,

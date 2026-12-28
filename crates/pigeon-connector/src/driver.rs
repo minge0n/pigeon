@@ -369,13 +369,65 @@ impl RemoteMutation {
     }
 }
 
+pub(crate) fn can_coalesce_ops(first: &OutboxOp, next: &OutboxOp) -> bool {
+    match (first, next) {
+        (
+            OutboxOp::SetThreadsDone { is_done: a, .. },
+            OutboxOp::SetThreadsDone { is_done: b, .. },
+        ) => a == b,
+        (
+            OutboxOp::MoveThreads {
+                add_collections: add_a,
+                remove_collections: remove_a,
+                ..
+            },
+            OutboxOp::MoveThreads {
+                add_collections: add_b,
+                remove_collections: remove_b,
+                ..
+            },
+        ) => add_a == add_b && remove_a == remove_b,
+        (
+            OutboxOp::SetReadState { is_unread: a, .. },
+            OutboxOp::SetReadState { is_unread: b, .. },
+        ) => a == b,
+        (
+            OutboxOp::SetStarredState { is_starred: a, .. },
+            OutboxOp::SetStarredState { is_starred: b, .. },
+        ) => a == b,
+        (OutboxOp::TrashThreads { .. }, OutboxOp::TrashThreads { .. })
+        | (OutboxOp::DeleteThreadsForever { .. }, OutboxOp::DeleteThreadsForever { .. }) => true,
+        (
+            OutboxOp::UntrashThreads {
+                restore_to_inbox: a,
+                ..
+            },
+            OutboxOp::UntrashThreads {
+                restore_to_inbox: b,
+                ..
+            },
+        ) => a == b,
+        (
+            OutboxOp::SetThreadsSpam { is_spam: a, .. },
+            OutboxOp::SetThreadsSpam { is_spam: b, .. },
+        ) => a == b,
+        _ => false,
+    }
+}
+
 fn add_copies(folders: &mut Vec<FolderCopies>, more: Vec<FolderCopies>) {
     for folder in more {
         match folders
             .iter_mut()
             .find(|known| known.collection_remote_id == folder.collection_remote_id)
         {
-            Some(known) => known.copies.extend(folder.copies),
+            Some(known) => {
+                for copy in folder.copies {
+                    if !known.copies.iter().any(|existing| existing.uid == copy.uid) {
+                        known.copies.push(copy);
+                    }
+                }
+            }
             None => folders.push(folder),
         }
     }

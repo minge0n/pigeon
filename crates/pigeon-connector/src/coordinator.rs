@@ -21,6 +21,7 @@ use crate::driver::{
     AccountSyncDriver, CalendarDeltaApplyReport, CalendarExpansionWindow, ConnectorError,
     DeltaApplyReport, MailStorePort, PortError, PullScope, RealtimeWakeReason, RemoteAttachmentRef,
     RemoteMutation, RemoteSearchQuery, SyncBatchSink, SyncContext, SyncProgressSink,
+    can_coalesce_ops,
 };
 use crate::google_api::GoogleCalendarConnector;
 use crate::microsoft_graph::MicrosoftGraphCalendarConnector;
@@ -1483,44 +1484,58 @@ impl AccountCoordinator {
         if self.driver.is_none() {
             return;
         }
-        if let Err(err) = self.store.coalesce_pending_mutations(self.account_id).await {
-            warn!(account_id = %self.account_id, error = %err, "failed coalescing outbox");
-            return;
-        }
-        let due = match self
-            .store
-            .list_due_outbox_mutations(self.account_id, Utc::now())
-            .await
-        {
-            Ok(list) => list,
-            Err(err) => {
-                warn!(account_id = %self.account_id, error = %err, "failed listing outbox");
+        let mut attempted: BTreeSet<MutationId> = BTreeSet::new();
+        loop {
+            if let Err(err) = self.store.coalesce_pending_mutations(self.account_id).await {
+                warn!(account_id = %self.account_id, error = %err, "failed coalescing outbox");
                 return;
             }
-        };
-
-        let mut due = due.into_iter().peekable();
-        while let Some(first) = due.next() {
-            let Some(mut remote) = self.resolve_or_rollback(&first).await else {
-                continue;
+            let due = match self
+                .store
+                .list_due_outbox_mutations(self.account_id, Utc::now())
+                .await
+            {
+                Ok(list) => list,
+                Err(err) => {
+                    warn!(account_id = %self.account_id, error = %err, "failed listing outbox");
+                    return;
+                }
             };
-            let kind = std::mem::discriminant(&first.op);
-            let mut together = vec![first];
-            while let Some(next) = due.next_if(|next| std::mem::discriminant(&next.op) == kind) {
-                let Some(more) = self.resolve_or_rollback(&next).await else {
+            if due.is_empty() {
+                break;
+            }
+            let mut has_new = false;
+            for mutation in &due {
+                has_new |= attempted.insert(mutation.id);
+            }
+            if !has_new {
+                break;
+            }
+
+            let mut due = due.into_iter().peekable();
+            while let Some(first) = due.next() {
+                let Some(mut remote) = self.resolve_or_rollback(&first).await else {
                     continue;
                 };
-                if let Err(other) = remote.merge(more) {
-                    if let Sent::Stop = self.send_all(&together, &remote).await {
-                        return;
+                let mut together = vec![first];
+                while let Some(next) =
+                    due.next_if(|next| can_coalesce_ops(&together[0].op, &next.op))
+                {
+                    let Some(more) = self.resolve_or_rollback(&next).await else {
+                        continue;
+                    };
+                    if let Err(other) = remote.merge(more) {
+                        if let Sent::Stop = self.send_all(&together, &remote).await {
+                            return;
+                        }
+                        remote = *other;
+                        together.clear();
                     }
-                    remote = *other;
-                    together.clear();
+                    together.push(next);
                 }
-                together.push(next);
-            }
-            if let Sent::Stop = self.send_all(&together, &remote).await {
-                return;
+                if let Sent::Stop = self.send_all(&together, &remote).await {
+                    return;
+                }
             }
         }
         let was_waiting = self.mail_hold.take().is_some();

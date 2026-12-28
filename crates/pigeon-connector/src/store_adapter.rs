@@ -27,7 +27,7 @@ use crate::cal_store_adapter::apply_calendar_delta_blocking;
 use crate::caldav::sync::parsed_event_to_model;
 use crate::driver::{
     CalendarExpansionWindow, DeltaApplyReport, MailStorePort, PortError, RemoteMutation,
-    well_known_system_role,
+    can_coalesce_ops, well_known_system_role,
 };
 
 fn map_store_err(err: StoreError) -> PortError {
@@ -441,8 +441,8 @@ impl MailStorePort for PimStoreMailAdapter {
 }
 
 /// The changes to send now, in the order they were made. A change waits behind an earlier one on
-/// the same target or conversation (including draft uploads waiting to retry). Paused ones are due
-/// whenever the outbox runs: the coordinator decides when to try an unreachable server again.
+/// the same target or conversation unless it can coalesce with that earlier due change. Paused ones
+/// are due whenever the outbox runs: the coordinator decides when to try an unreachable server again.
 fn due_mutations(
     pending: Vec<OutboxMutation>,
     thread_ids_by_mutation: &HashMap<MutationId, Vec<ThreadId>>,
@@ -450,6 +450,8 @@ fn due_mutations(
 ) -> Vec<OutboxMutation> {
     let mut blocked_targets: BTreeSet<String> = BTreeSet::new();
     let mut blocked_threads: BTreeSet<ThreadId> = BTreeSet::new();
+    let mut accepted_target_op: HashMap<String, OutboxOp> = HashMap::new();
+    let mut accepted_thread_op: HashMap<ThreadId, OutboxOp> = HashMap::new();
     pending
         .into_iter()
         .filter(|mutation| {
@@ -467,14 +469,31 @@ fn due_mutations(
                 .get(&mutation.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let conflicts_with_accepted = accepted_target_op
+                .get(&mutation.target_entity_id)
+                .is_some_and(|prev| !can_coalesce_ops(prev, &mutation.op))
+                || mutation_threads.iter().any(|thread_id| {
+                    accepted_thread_op
+                        .get(thread_id)
+                        .is_some_and(|prev| !can_coalesce_ops(prev, &mutation.op))
+                });
             let is_blocked = blocked_targets.contains(&mutation.target_entity_id)
                 || mutation_threads
                     .iter()
-                    .any(|thread_id| blocked_threads.contains(thread_id));
+                    .any(|thread_id| blocked_threads.contains(thread_id))
+                || conflicts_with_accepted;
             if !is_due || is_blocked {
                 blocked_targets.insert(mutation.target_entity_id.clone());
                 blocked_threads.extend(mutation_threads.iter().copied());
                 return false;
+            }
+            accepted_target_op
+                .entry(mutation.target_entity_id.clone())
+                .or_insert_with(|| mutation.op.clone());
+            for &thread_id in mutation_threads {
+                accepted_thread_op
+                    .entry(thread_id)
+                    .or_insert_with(|| mutation.op.clone());
             }
             true
         })
@@ -1220,7 +1239,11 @@ fn resolve_remote_mutation_blocking(
             .resolve_thread_remote_ids(thread_ids)
             .map_err(map_store_err)
     };
-    let copies = || store.copies_for_op(op).map_err(map_store_err);
+    let copies = || {
+        store
+            .copies_for_mutation(mutation_id)
+            .map_err(map_store_err)
+    };
     match op {
         OutboxOp::SetThreadsDone {
             thread_ids,

@@ -767,7 +767,7 @@ mod macos_sandbox_tests {
               return [
                 boxes.every((box, index) => index === 0 || box.top >= boxes[index - 1].bottom),
                 covers.bottom <= boxes[0].bottom,
-                document.documentElement.scrollWidth <= innerWidth,
+                document.documentElement.scrollWidth <= document.documentElement.clientWidth,
                 document.querySelectorAll(".gpui-frame")[1].scrollWidth >= 3000,
               ].join("\n");
             })()"#,
@@ -966,14 +966,17 @@ mod macos_sandbox_tests {
               const [sender, address, time] = heading.children;
               const [start, middle, end] = [sender, address, time].map((it) => it.getBoundingClientRect());
               const isWhole = (it) => it.scrollWidth <= it.clientWidth;
+              const room = document.documentElement.clientWidth;
               return [
                 isWhole(sender), isWhole(address), end.top < start.bottom,
-                Math.round(middle.left - start.right), Math.round(innerWidth - end.right),
-                start.width > innerWidth * 0.5, middle.width > 0,
+                Math.round(middle.left - start.right), Math.round(room - end.right),
+                start.width > room * 0.5, middle.width > 0,
               ].join(" ");
             }).join("\n")"#;
         let mut page = conversation(ThemeMode::Light, &["<p>x</p>"; 4]);
-        let room: usize = ask(webview, "String(innerWidth)")[0].parse().expect("px");
+        let room: usize = ask(webview, "String(document.documentElement.clientWidth)")[0]
+            .parse()
+            .expect("px");
         let long = "n".repeat(room * 3 / 4 / 8);
         let endless = "n".repeat(room);
         for (message, sender) in page

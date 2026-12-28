@@ -6,25 +6,29 @@ mod support;
 
 use std::sync::Arc;
 
-use google::{APP_PASSWORD, AuthorizePage, CLIENT_ID, FakeGoogle};
+use google::{APP_PASSWORD, ApiLetter, AuthorizePage, CLIENT_ID, FakeGoogle};
 use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 use pigeon_connector::google_cal_oauth::{
     GOOGLE_CALENDAR_OAUTH_SCOPE, GOOGLE_GMAIL_MODIFY_SCOPE, GOOGLE_GMAIL_SEND_SCOPE,
     GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE, GOOGLE_MAIL_OAUTH_SCOPE, GoogleOAuthClientConfig,
 };
-use pigeon_core::model::{Account, SyncState};
+use pigeon_core::model::{
+    Account, InboxFilterMode, ProviderKind, SyncCursor, SyncState, ThreadSummary,
+};
 use pigeon_store::{
     CalDavOAuthCredentials, CredentialVault, MemoryCredentialVault, PimStore, StoreConfig,
-    imap_password_key,
+    ThreadListQuery, caldav_password_key, imap_password_key, smtp_password_key,
 };
 use pigeon_ui::{
     AccountField, ComposerWindow, GoogleSignInServices, ImapCalDavAccountRequest, LaunchOptions,
     MailUiBackend, OnboardingWindow, PigeonWorkspace, SettingsTab, SettingsWindow,
     SqliteMailUiBackend, TokioRuntime, WorkspaceMode, open_launch_window, show_settings,
 };
+use servers::imap_server::MailServer;
 use support::{eventually, wait_until};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
+use unicode_normalization::UnicodeNormalization;
 
 struct App {
     _dir: TempDir,
@@ -107,6 +111,7 @@ impl App {
         let store = PimStore::open(config, vault.clone()).expect("open store");
         let backend = SqliteMailUiBackend::new(store, runtime.clone())
             .with_google_services(google.services(client(&google)))
+            .with_google_api_endpoints(google.api_base_url(), google.api_base_url())
             .with_connection_verifier(google.password_verifier());
         Self {
             _dir: dir,
@@ -155,15 +160,19 @@ impl App {
     }
 
     fn add_password_account(&self) -> Account {
+        self.add_password_account_on("Min", "min@gmail.com", "imap.gmail.com")
+    }
+
+    fn add_password_account_on(&self, name: &str, email: &str, imap_host: &str) -> Account {
         self.backend
             .add_imap_caldav_account(ImapCalDavAccountRequest {
-                display_name: "Min".to_string(),
+                display_name: name.to_string(),
                 send_as_name: None,
-                email: "min@gmail.com".to_string(),
+                email: email.to_string(),
                 username: None,
-                imap_host: "imap.gmail.com".to_string(),
+                imap_host: imap_host.to_string(),
                 imap_port: 993,
-                smtp_host: "smtp.gmail.com".to_string(),
+                smtp_host: imap_host.replace("imap.", "smtp."),
                 smtp_port: 465,
                 caldav_url: None,
                 app_password: APP_PASSWORD.to_string(),
@@ -192,6 +201,24 @@ impl App {
                 services,
             )
             .expect("add account")
+    }
+
+    fn saved_password(&self, account: &Account) -> Option<String> {
+        let saved = self.vault.get_password(&imap_password_key(account.id));
+        saved
+            .expect("read vault")
+            .map(|password| password.to_string())
+    }
+
+    fn inbox(&self) -> Vec<ThreadSummary> {
+        let query = ThreadListQuery {
+            account_id: None,
+            filter_mode: InboxFilterMode::All,
+            limit: 50,
+            cursor: None,
+        };
+        let page = self.backend.store().list_threads(&query);
+        page.expect("list threads").items
     }
 
     /// What the only account connects.
@@ -463,22 +490,237 @@ fn a_google_account_switches_to_an_app_password_and_keeps_its_calendar(cx: &mut 
     assert!(servers.caldav_url.is_some());
 }
 
+/// A rename touches nothing but the names: not the tokens, the sync cursor, or a sign-in that
+/// Google already refused.
 #[gpui::test]
 fn a_google_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext) {
     let app = App::start(cx);
-    let account = app.add_google_account();
-    app.launch(cx);
+    let account = Account {
+        mail_sync_cursor: SyncCursor::Gmail {
+            history_id: Some("300".to_string()),
+            backfill_page_token: None,
+        },
+        ..app.add_google_account()
+    };
+    app.backend.store().upsert_account(&account).expect("sync");
+    app.backend.require_sign_in(account.id, "invalid_grant");
+    let refused = app.backend.sync_states();
     let settings = open_account_settings(&app, cx);
 
-    settings
-        .update(cx, |settings, window, cx| {
-            settings.start_editing_account(account.id, window, cx)
-        })
-        .expect("Settings is open");
+    choose(settings, "menu-item-Edit Account…", cx);
+    assert!(shows(settings, "Signs in with Google", cx));
+    assert!(!shows(settings, "account-password", cx));
+    assert!(!shows(settings, "toggle-servers", cx));
+    assert!(!shows(settings, "switch-to-google", cx));
+    let decomposed = |text: &str| text.nfd().collect::<String>();
     keys(settings, "cmd-a", cx);
-    type_text(settings, "Min at work", cx);
+    type_text(settings, &decomposed(" 회사 메일 "), cx);
+    keys(settings, "tab cmd-a", cx);
+    type_text(settings, &decomposed("김민"), cx);
     keys(settings, "enter", cx);
-    assert_eq!(app.only_account().display_name, "Min at work");
+
+    wait_to_see(settings, "min@gmail.com · Google · Mail & Calendar", cx);
+    let reopened = SqliteMailUiBackend::new(app.backend.store().clone(), app.runtime.clone());
+    let renamed = reopened.accounts().remove(0);
+    assert_eq!(renamed.display_name, "회사 메일");
+    assert_eq!(renamed.outbound_sender_name(), Some("김민"));
+    assert_eq!(renamed.provider, ProviderKind::GoogleApi);
+    assert_eq!(renamed.mail_sync_cursor, account.mail_sync_cursor);
+    assert_eq!(app.refresh_token(&account).as_deref(), Some("expired"));
+    assert_eq!(app.backend.sync_states(), refused);
+    assert_eq!(cx.opened_url(), None);
+}
+
+#[gpui::test]
+fn a_google_account_that_the_keychain_forgot_still_asks_google(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let account = app.add_google_account();
+    app.vault.delete_caldav_oauth(account.id).expect("forget");
+    let settings = open_account_settings(&app, cx);
+    choose(settings, "menu-item-Edit Account…", cx);
+    assert!(shows(settings, "Signs in with Google", cx));
+    assert!(!shows(settings, "account-password", cx));
+    keys(settings, "escape", cx);
+
+    choose(settings, "menu-item-Reconnect…", cx);
+    let page = app.browser(None, cx);
+    assert_eq!(asks_for(&page), GoogleSignInServices::ALL);
+}
+
+/// The coordinator that ran the account over IMAP goes on with the Google APIs, on the same mail.
+#[gpui::test]
+fn an_app_password_account_switches_to_google_in_place(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let letters = [
+        ApiLetter {
+            id: "gm-1",
+            rfc_message_id: "<kept@example.com>",
+            subject: "Before the switch",
+        },
+        ApiLetter {
+            id: "gm-2",
+            rfc_message_id: "<new@example.com>",
+            subject: "After the switch",
+        },
+    ];
+    app.runtime
+        .block_on(app.google.serve_api("min@gmail.com", &letters));
+    let account = app.add_password_account();
+    let imap = app.runtime.block_on(MailServer::start());
+    imap.deliver("INBOX", servers::mail("kept", "Before the switch"));
+    app.backend
+        .spawn_imap_caldav_coordinator(
+            account.id,
+            servers::imap_config(&imap),
+            servers::auth(),
+            None,
+            servers::quiet_config(),
+        )
+        .expect("start syncing");
+    app.backend.trigger_sync(Some(account.id)).expect("sync");
+    wait_until(cx, "mail over IMAP", || app.inbox().len() == 1);
+    let kept = app.inbox().remove(0).id;
+
+    app.launch(cx);
+    let settings = open_account_settings(&app, cx);
+    choose(settings, "menu-item-Switch to Google OAuth…", cx);
+    let page = app.browser(None, cx);
+    assert_eq!(page.param("login_hint"), "min@gmail.com");
+    assert_eq!(asks_for(&page), GoogleSignInServices::ALL);
+    app.approve(&page, "min@gmail.com");
+
+    wait_to_see(settings, "mail-switch-on-0", cx);
+    assert!(shows(settings, "calendar-switch-on-0", cx));
+    let switched = app.only_account();
+    assert_eq!(switched.id, account.id);
+    assert_eq!(switched.provider, ProviderKind::GoogleApi);
+    assert_eq!(switched.display_name, "Min", "Google calls them Min Kim");
+    assert_eq!(app.refresh_token(&account).as_deref(), Some("refresh-1"));
+    for key in [imap_password_key, smtp_password_key, caldav_password_key] {
+        let password = app.vault.get_password(&key(account.id));
+        assert!(
+            password.expect("read vault").is_none(),
+            "{}",
+            key(account.id)
+        );
+    }
+
+    wait_until(cx, "mail over the Gmail API", || app.inbox().len() == 2);
+    let conversation = app.inbox().into_iter().find(|thread| thread.id == kept);
+    assert_eq!(
+        conversation.expect("the same conversation").subject,
+        "Before the switch"
+    );
+    let synced_at = |app: &App| {
+        let details = app.backend.account_sync_details();
+        details.get(&account.id).and_then(|it| it.last_synced_at)
+    };
+    wait_until(cx, "the first sync to end", || {
+        app.backend.sync_states().get(&account.id) == Some(&SyncState::Idle)
+    });
+    let before = synced_at(&app);
+    imap.clear_log();
+    app.backend.trigger_sync(Some(account.id)).expect("sync");
+    wait_until(cx, "another sync", || synced_at(&app) > before);
+    assert_eq!(imap.log(), Vec::<String>::new(), "IMAP is out of use");
+
+    assert!(!offers(settings, "menu-item-Switch to Google OAuth…", cx));
+    assert!(offers(settings, "menu-item-Reconnect…", cx));
+}
+
+#[gpui::test]
+fn only_an_app_password_account_of_google_offers_the_switch(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    for (email, imap_host, in_menu, in_form) in [
+        ("issac@gmail.com", "imap.gmail.com", true, true),
+        ("user@corp.io", "imap.gmail.com", true, true),
+        ("user@corp.io", "imap.googlemail.com", true, true),
+        // Nothing says who runs these servers, so only the form asks.
+        ("user@corp.io", "imap.corp.io", false, true),
+        ("user@me.com", "imap.mail.me.com", false, false),
+        ("user@corp.io", "outlook.office365.com", false, false),
+    ] {
+        let account = app.add_password_account_on("User", email, imap_host);
+        let settings = open_account_settings(&app, cx);
+        let is_offered = offers(settings, "menu-item-Switch to Google OAuth…", cx);
+        assert_eq!(is_offered, in_menu, "{email} on {imap_host}");
+        choose(settings, "menu-item-Edit Account…", cx);
+        assert!(shows(settings, "account-password", cx));
+        let is_offered = shows(settings, "switch-to-google", cx);
+        assert_eq!(is_offered, in_form, "{email} on {imap_host}");
+        settings
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("Settings is open");
+        app.backend.remove_account(account.id).expect("remove");
+    }
+}
+
+#[gpui::test]
+fn the_edit_form_switches_an_account_that_has_no_name_yet(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    for name in ["user@corp.io", "user"] {
+        let account = app.add_password_account_on(name, "user@corp.io", "imap.corp.io");
+        let settings = open_account_settings(&app, cx);
+        choose(settings, "menu-item-Edit Account…", cx);
+        let before = cx.opened_url();
+        click(settings, "switch-to-google", cx);
+        let page = app.browser(before, cx);
+        assert_eq!(page.param("login_hint"), "user@corp.io");
+        app.approve(&page, "user@corp.io");
+        wait_to_see(settings, "mail-switch-on-0", cx);
+
+        let switched = app.only_account();
+        assert_eq!(switched.id, account.id);
+        assert_eq!(switched.display_name, "Min Kim", "Google knows the name");
+        let servers = app.backend.account_servers(account.id).expect("servers");
+        assert_eq!(servers.imap_host, "imap.gmail.com");
+        settings
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("Settings is open");
+        app.backend.remove_account(account.id).expect("remove");
+    }
+}
+
+#[gpui::test]
+fn a_switch_takes_only_the_google_account_of_the_same_address(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    app.add_password_account_on("Issac", "issac@gmail.com", "imap.gmail.com");
+    let account = app.only_account();
+    let is_untouched = || {
+        app.only_account() == account
+            && app.refresh_token(&account).is_none()
+            && app.saved_password(&account).as_deref() == Some(APP_PASSWORD)
+    };
+    let settings = open_account_settings(&app, cx);
+    choose(settings, "menu-item-Switch to Google OAuth…", cx);
+    let page = app.browser(None, cx);
+    app.approve(&page, "work@company.com");
+    let problem = eventually(cx, "a reason", |cx| setup_problem(settings, cx));
+    assert_eq!(
+        problem,
+        "Signed in as work@company.com. Sign in with issac@gmail.com to switch this account."
+    );
+    assert!(is_untouched());
+
+    app.google.hide_identity();
+    let before = cx.opened_url();
+    click(settings, "switch-to-google", cx);
+    let page = app.browser(before, cx);
+    app.approve(&page, "issac@gmail.com");
+    eventually(cx, "a reason", |cx| setup_problem(settings, cx));
+    assert!(is_untouched(), "nobody knows whose sign-in it is");
+}
+
+#[gpui::test]
+fn a_switch_without_a_google_client_asks_for_one(cx: &mut TestAppContext) {
+    let app = App::with_client(|_| None, cx);
+    app.add_password_account();
+    let settings = open_account_settings(&app, cx);
+    choose(settings, "menu-item-Switch to Google OAuth…", cx);
+    assert_eq!(
+        setup_problem(settings, cx).as_deref(),
+        Some("Enter a client ID")
+    );
     assert_eq!(cx.opened_url(), None);
 }
 

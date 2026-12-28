@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use url::Url;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use zeroize::Zeroizing;
 
@@ -32,6 +32,7 @@ struct Session {
     email: String,
     challenge: String,
     sign_ins: usize,
+    hides_identity: bool,
 }
 
 impl Session {
@@ -48,6 +49,13 @@ pub struct FakeGoogle {
     imap_port: u16,
     smtp_port: u16,
     session: Shared,
+}
+
+/// A letter in the inbox that the Gmail API serves.
+pub struct ApiLetter {
+    pub id: &'static str,
+    pub rfc_message_id: &'static str,
+    pub subject: &'static str,
 }
 
 /// What the browser was asked to open.
@@ -244,8 +252,11 @@ fn token_reply(session: &Shared, request: &Request) -> ResponseTemplate {
 }
 
 fn userinfo_reply(session: &Shared) -> ResponseTemplate {
-    let email = session.lock().expect("session").email.clone();
-    ResponseTemplate::new(200).set_body_json(json!({ "email": email, "name": "Min Kim" }))
+    let session = session.lock().expect("session");
+    if session.hides_identity {
+        return ResponseTemplate::new(503);
+    }
+    ResponseTemplate::new(200).set_body_json(json!({ "email": session.email, "name": "Min Kim" }))
 }
 
 impl FakeGoogle {
@@ -295,6 +306,79 @@ impl FakeGoogle {
         GoogleOAuthClientConfig {
             token_endpoint: format!("{}/token", self.web.uri()),
             ..GoogleOAuthClientConfig::new(CLIENT_ID, Some("desktop-secret".to_string()))
+        }
+    }
+
+    /// Where the Gmail and Google Calendar APIs answer.
+    pub fn api_base_url(&self) -> String {
+        self.web.uri()
+    }
+
+    /// Google no longer says who a token belongs to.
+    pub fn hide_identity(&self) {
+        self.session.lock().expect("session").hides_identity = true;
+    }
+
+    /// Serves an inbox and an empty calendar over the Google APIs, to whoever signs in first.
+    pub async fn serve_api(&self, owner: &str, letters: &[ApiLetter]) {
+        let listed: Vec<_> = letters
+            .iter()
+            .map(|letter| json!({ "id": letter.id, "threadId": letter.id }))
+            .collect();
+        let mut replies = vec![
+            (
+                "/gmail/v1/users/me/profile".to_string(),
+                json!({ "emailAddress": owner, "historyId": "300" }),
+            ),
+            (
+                "/gmail/v1/users/me/labels".to_string(),
+                json!({ "labels": [{ "id": "INBOX", "name": "INBOX", "type": "system" }] }),
+            ),
+            (
+                "/gmail/v1/users/me/messages".to_string(),
+                json!({ "messages": listed }),
+            ),
+            (
+                "/users/me/calendarList".to_string(),
+                json!({ "items": [{
+                    "id": owner, "summary": "Min", "timeZone": "UTC",
+                    "accessRole": "owner", "primary": true
+                }]}),
+            ),
+            (
+                format!("/calendars/{}/events", owner.replace('@', "%40")),
+                json!({ "timeZone": "UTC", "nextSyncToken": "sync-1", "items": [] }),
+            ),
+        ];
+        replies.extend(letters.iter().map(|letter| {
+            let message = json!({
+                "id": letter.id,
+                "threadId": letter.id,
+                "labelIds": ["INBOX"],
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [
+                        { "name": "From", "value": "alice@example.com" },
+                        { "name": "To", "value": owner },
+                        { "name": "Subject", "value": letter.subject },
+                        { "name": "Date", "value": "Mon, 21 Sep 2026 14:13:20 +0000" },
+                        { "name": "Message-ID", "value": letter.rfc_message_id }
+                    ],
+                    "body": { "size": 4, "data": "Qm9keQ" }
+                }
+            });
+            (
+                format!("/gmail/v1/users/me/messages/{}", letter.id),
+                message,
+            )
+        }));
+        for (at, body) in replies {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .and(header("authorization", "Bearer access-1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&self.web)
+                .await;
         }
     }
 

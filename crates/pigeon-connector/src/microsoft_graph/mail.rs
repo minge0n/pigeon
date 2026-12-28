@@ -729,25 +729,32 @@ pub(crate) async fn list_folder_message_ids(
     Ok(ids)
 }
 
-pub(crate) async fn list_conversation_message_ids(
+#[derive(Deserialize)]
+struct ConversationMessageRef {
+    id: String,
+    #[serde(rename = "isDraft", default)]
+    is_draft: bool,
+}
+
+pub(crate) async fn list_conversation_messages(
     client: &GraphHttpClient,
     conversation_id: &str,
-) -> Result<Vec<String>, ConnectorError> {
+) -> Result<Vec<(String, bool)>, ConnectorError> {
     let escaped = conversation_id.replace('\'', "''");
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("$filter", &format!("conversationId eq '{escaped}'"))
-        .append_pair("$select", "id")
+        .append_pair("$select", "id,isDraft")
         .append_pair("$top", "100")
         .finish();
     let mut next_url = Some(format!("/me/messages?{query}"));
-    let mut ids = Vec::new();
+    let mut messages = Vec::new();
     while let Some(url) = next_url {
-        let page: GraphPagedList<MessageIdOnly> =
+        let page: GraphPagedList<ConversationMessageRef> =
             client.get_json(&url, &IMMUTABLE_ID_HEADERS).await?;
-        ids.extend(page.value.into_iter().map(|item| item.id));
+        messages.extend(page.value.into_iter().map(|item| (item.id, item.is_draft)));
         next_url = page.next_link;
     }
-    Ok(ids)
+    Ok(messages)
 }
 
 pub(crate) async fn send_mime_mail(

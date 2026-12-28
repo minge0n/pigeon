@@ -1384,3 +1384,212 @@ fn unfiled_local_draft_trashed_before_drafts_collection_exists_and_rollback_rest
             .in_trash_only
     );
 }
+
+#[test]
+fn untrash_restores_standalone_and_mixed_drafts_to_drafts_and_includes_spam_targets() {
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let trash_id = upsert_role_collection(&store, account_id, "Trash", "Trash", SystemRole::Trash);
+    let spam_id = upsert_role_collection(&store, account_id, "Spam", "Spam", SystemRole::Spam);
+    let now = Utc.timestamp_millis_opt(1_700_007_000_000).unwrap();
+    let now_ms = now.timestamp_millis();
+
+    let unfiled_blob = store
+        .blobs()
+        .write_raw_eml(account_id, b"Subject: Unfiled Untrash\r\n\r\nLocal only")
+        .expect("write blob");
+    let unfiled = store
+        .save_draft(DraftSaveRequest {
+            account_id,
+            draft_message_id: None,
+            thread_id: None,
+            remote_draft_id: None,
+            from: EmailAddress::new(Some("Me"), "me@example.com"),
+            to: vec![EmailAddress::new(Some("Bob"), "bob@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Unfiled Untrash".to_string(),
+            snippet: "Local only".to_string(),
+            raw_eml_relpath: unfiled_blob.relpath,
+            now,
+        })
+        .expect("save unfiled draft");
+    let trash_unfiled = store
+        .move_to_trash(account_id, unfiled.thread_id)
+        .expect("trash unfiled draft");
+    store
+        .complete_mail_mutation(trash_unfiled.mutation_id)
+        .expect("complete trash");
+    assert_eq!(store.count_mailbox_folders().expect("counts").drafts, 0);
+    assert_eq!(store.count_mailbox_folders().expect("counts").trash, 1);
+
+    let untrash_unfiled = store
+        .untrash_thread(account_id, unfiled.thread_id, false)
+        .expect("untrash unfiled draft without Drafts collection");
+    let unfiled_summary = store
+        .get_thread_summary(unfiled.thread_id)
+        .expect("summary")
+        .expect("unfiled draft must not be orphaned");
+    assert!(!unfiled_summary.in_inbox);
+    assert!(!unfiled_summary.in_trash_only);
+    assert!(!unfiled_summary.is_done_archived);
+    let counts = store.count_mailbox_folders().expect("counts after untrash");
+    assert_eq!(counts.drafts, 1);
+    assert_eq!(counts.trash, 0);
+    assert_eq!(counts.active_inbox, 0);
+    store
+        .complete_mail_mutation(untrash_unfiled.mutation_id)
+        .expect("complete untrash");
+
+    let drafts_id =
+        upsert_role_collection(&store, account_id, "Drafts", "Drafts", SystemRole::Drafts);
+
+    let mixed_tid = ThreadId::new_v7();
+    let received = make_ingest_message(
+        account_id,
+        mixed_tid,
+        "graph-mixed-inbox-1",
+        "Mixed Thread",
+        "Incoming message",
+        now_ms + 1_000,
+        vec![inbox_id],
+    );
+    let mut reply_draft = make_ingest_message(
+        account_id,
+        mixed_tid,
+        "graph-mixed-draft-1",
+        "Re: Mixed Thread",
+        "Reply draft body",
+        now_ms + 2_000,
+        vec![drafts_id],
+    );
+    reply_draft.message.is_draft = true;
+    reply_draft.message.is_unread = false;
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![received, reply_draft],
+                ..Default::default()
+            },
+        )
+        .expect("ingest mixed thread");
+
+    let mixed_trash = store
+        .move_to_trash(account_id, mixed_tid)
+        .expect("trash mixed");
+    store
+        .complete_mail_mutation(mixed_trash.mutation_id)
+        .expect("complete mixed trash");
+    assert!(
+        store
+            .get_thread_summary(mixed_tid)
+            .expect("summary")
+            .expect("exists")
+            .in_trash_only
+    );
+
+    let mixed_untrash = store
+        .untrash_thread(account_id, mixed_tid, true)
+        .expect("untrash mixed");
+    let untrash_targets = store
+        .mutation_target_messages(mixed_untrash.mutation_id)
+        .expect("untrash targets");
+    assert!(
+        untrash_targets
+            .iter()
+            .any(|m| { m.remote_id == "graph-mixed-inbox-1" && !m.is_draft })
+    );
+    assert!(
+        untrash_targets
+            .iter()
+            .any(|m| { m.remote_id == "graph-mixed-draft-1" && m.is_draft })
+    );
+    let mixed_summary = store
+        .get_thread_summary(mixed_tid)
+        .expect("summary")
+        .expect("exists");
+    assert!(mixed_summary.in_inbox);
+    assert!(!mixed_summary.in_trash_only);
+    assert_eq!(
+        store
+            .list_folder_threads(
+                FolderScope::Collection(drafts_id),
+                Some(account_id),
+                20,
+                None
+            )
+            .expect("drafts folder")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![mixed_tid, unfiled.thread_id]
+    );
+    assert!(
+        store
+            .list_folder_threads(
+                FolderScope::Collection(trash_id),
+                Some(account_id),
+                20,
+                None
+            )
+            .expect("trash empty")
+            .items
+            .is_empty()
+    );
+    store
+        .complete_mail_mutation(mixed_untrash.mutation_id)
+        .expect("complete mixed untrash");
+
+    let mixed_spam = store
+        .set_thread_spam(account_id, mixed_tid, true)
+        .expect("spam mixed");
+    let spam_targets = store
+        .mutation_target_messages(mixed_spam.mutation_id)
+        .expect("spam targets");
+    assert!(
+        spam_targets
+            .iter()
+            .any(|m| { m.remote_id == "graph-mixed-inbox-1" && !m.is_draft })
+    );
+    assert!(
+        spam_targets
+            .iter()
+            .any(|m| { m.remote_id == "graph-mixed-draft-1" && m.is_draft })
+    );
+    store
+        .complete_mail_mutation(mixed_spam.mutation_id)
+        .expect("complete spam");
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Collection(spam_id), Some(account_id), 20, None)
+            .expect("spam folder")
+            .items
+            .len(),
+        1
+    );
+
+    let mixed_unspam = store
+        .set_thread_spam(account_id, mixed_tid, false)
+        .expect("unspam mixed");
+    let unspam_targets = store
+        .mutation_target_messages(mixed_unspam.mutation_id)
+        .expect("unspam targets");
+    assert!(
+        unspam_targets
+            .iter()
+            .any(|m| { m.remote_id == "graph-mixed-inbox-1" && !m.is_draft })
+    );
+    assert!(
+        unspam_targets
+            .iter()
+            .any(|m| { m.remote_id == "graph-mixed-draft-1" && m.is_draft })
+    );
+    let restored_mixed = store
+        .get_thread_summary(mixed_tid)
+        .expect("summary")
+        .expect("exists");
+    assert!(restored_mixed.in_inbox);
+    assert!(!restored_mixed.in_trash_only);
+}

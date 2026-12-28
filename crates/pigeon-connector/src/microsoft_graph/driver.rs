@@ -10,6 +10,7 @@ use pigeon_core::model::{
     HydratedPayload, HydrationMode, MutationId, MutationReceipt, ProviderCapabilities,
     RemoteCollection, RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress, SystemRole,
 };
+use pigeon_store::MutationTargetMessage;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::{
@@ -22,7 +23,7 @@ use crate::microsoft_graph::GraphHttpClient;
 use crate::microsoft_graph::mail::{
     self, GraphMessageItem, discover_folders, fetch_attachment_bytes, fetch_message_delta_page,
     fetch_message_full, fetch_message_metadata, fetch_messages_full_bounded, fetch_raw_mime,
-    initial_folder_delta_url, list_conversation_message_ids, list_folder_message_ids, move_message,
+    initial_folder_delta_url, list_conversation_messages, list_folder_message_ids, move_message,
     search_messages, send_mime_mail, set_message_flagged, set_message_read, upsert_draft,
 };
 use crate::microsoft_graph::oauth::{MICROSOFT_GRAPH_BASE_URL, fetch_microsoft_userinfo_from};
@@ -141,36 +142,39 @@ impl MicrosoftGraphMailDriver {
         Ok(())
     }
 
-    async fn resolve_target_message_ids(
+    async fn resolve_target_messages(
         &self,
         mutation_ids: &[MutationId],
         remote_thread_ids: &[String],
         store: Option<&dyn MailStorePort>,
-    ) -> Result<Vec<String>, ConnectorError> {
-        let mut ids: Vec<String> = Vec::new();
+    ) -> Result<Vec<MutationTargetMessage>, ConnectorError> {
+        let mut targets: Vec<MutationTargetMessage> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
 
         if let Some(store) = store {
             for &mutation_id in mutation_ids {
-                for id in store.mutation_message_remote_ids(mutation_id).await? {
-                    if seen.insert(id.clone()) {
-                        ids.push(id);
+                for target in store.mutation_target_messages(mutation_id).await? {
+                    if seen.insert(target.remote_id.clone()) {
+                        targets.push(target);
                     }
                 }
             }
         }
-        if !ids.is_empty() {
-            return Ok(ids);
+        if !targets.is_empty() {
+            return Ok(targets);
         }
 
         for conv_id in remote_thread_ids {
-            for id in list_conversation_message_ids(&self.client, conv_id).await? {
-                if seen.insert(id.clone()) {
-                    ids.push(id);
+            for (remote_id, is_draft) in list_conversation_messages(&self.client, conv_id).await? {
+                if seen.insert(remote_id.clone()) {
+                    targets.push(MutationTargetMessage {
+                        remote_id,
+                        is_draft,
+                    });
                 }
             }
         }
-        Ok(ids)
+        Ok(targets)
     }
 
     async fn apply_mutation_inner(
@@ -185,16 +189,16 @@ impl MicrosoftGraphMailDriver {
                 is_done,
                 ..
             } => {
-                let ids = self
-                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
+                let targets = self
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
                     .await?;
                 let destination = if *is_done {
                     self.destination_for_role(SystemRole::Archive, "archive")
                 } else {
                     self.destination_for_role(SystemRole::Inbox, "inbox")
                 };
-                for id in ids {
-                    let _ = move_message(&self.client, &id, &destination).await?;
+                for target in targets {
+                    let _ = move_message(&self.client, &target.remote_id, &destination).await?;
                 }
                 Ok(MutationReceipt::default())
             }
@@ -206,11 +210,11 @@ impl MicrosoftGraphMailDriver {
                 let Some(destination) = add_collection_remote_ids.first() else {
                     return Ok(MutationReceipt::default());
                 };
-                let ids = self
-                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
+                let targets = self
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
                     .await?;
-                for id in ids {
-                    let _ = move_message(&self.client, &id, destination).await?;
+                for target in targets {
+                    let _ = move_message(&self.client, &target.remote_id, destination).await?;
                 }
                 Ok(MutationReceipt::default())
             }
@@ -235,12 +239,12 @@ impl MicrosoftGraphMailDriver {
             RemoteMutation::TrashThreads {
                 remote_thread_ids, ..
             } => {
-                let ids = self
-                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
+                let targets = self
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
                     .await?;
                 let destination = self.destination_for_role(SystemRole::Trash, "deleteditems");
-                for id in ids {
-                    let _ = move_message(&self.client, &id, &destination).await?;
+                for target in targets {
+                    let _ = move_message(&self.client, &target.remote_id, &destination).await?;
                 }
                 Ok(MutationReceipt::default())
             }
@@ -249,16 +253,22 @@ impl MicrosoftGraphMailDriver {
                 restore_to_inbox,
                 ..
             } => {
-                let ids = self
-                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
+                let targets = self
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
                     .await?;
-                let destination = if *restore_to_inbox {
+                let regular_dest = if *restore_to_inbox {
                     self.destination_for_role(SystemRole::Inbox, "inbox")
                 } else {
                     self.destination_for_role(SystemRole::Archive, "archive")
                 };
-                for id in ids {
-                    let _ = move_message(&self.client, &id, &destination).await?;
+                let drafts_dest = self.destination_for_role(SystemRole::Drafts, "drafts");
+                for target in targets {
+                    let destination = if target.is_draft {
+                        &drafts_dest
+                    } else {
+                        &regular_dest
+                    };
+                    let _ = move_message(&self.client, &target.remote_id, destination).await?;
                 }
                 Ok(MutationReceipt::default())
             }
@@ -267,16 +277,25 @@ impl MicrosoftGraphMailDriver {
                 is_spam,
                 ..
             } => {
-                let ids = self
-                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
+                let targets = self
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
                     .await?;
-                let destination = if *is_spam {
-                    self.destination_for_role(SystemRole::Spam, "junkemail")
+                if *is_spam {
+                    let destination = self.destination_for_role(SystemRole::Spam, "junkemail");
+                    for target in targets {
+                        let _ = move_message(&self.client, &target.remote_id, &destination).await?;
+                    }
                 } else {
-                    self.destination_for_role(SystemRole::Inbox, "inbox")
-                };
-                for id in ids {
-                    let _ = move_message(&self.client, &id, &destination).await?;
+                    let regular_dest = self.destination_for_role(SystemRole::Inbox, "inbox");
+                    let drafts_dest = self.destination_for_role(SystemRole::Drafts, "drafts");
+                    for target in targets {
+                        let destination = if target.is_draft {
+                            &drafts_dest
+                        } else {
+                            &regular_dest
+                        };
+                        let _ = move_message(&self.client, &target.remote_id, destination).await?;
+                    }
                 }
                 Ok(MutationReceipt::default())
             }
@@ -285,14 +304,19 @@ impl MicrosoftGraphMailDriver {
                 remote_message_ids,
                 ..
             } => {
-                let mut ids = self
-                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
+                let mut targets = self
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
                     .await?;
-                if ids.is_empty() {
-                    ids.extend(remote_message_ids.iter().cloned());
+                if targets.is_empty() {
+                    targets.extend(remote_message_ids.iter().cloned().map(|remote_id| {
+                        MutationTargetMessage {
+                            remote_id,
+                            is_draft: false,
+                        }
+                    }));
                 }
-                for id in ids {
-                    mail::delete_message(&self.client, &id).await?;
+                for target in targets {
+                    mail::delete_message(&self.client, &target.remote_id).await?;
                 }
                 Ok(MutationReceipt::default())
             }

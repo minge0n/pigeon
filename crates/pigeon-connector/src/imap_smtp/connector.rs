@@ -12,7 +12,7 @@ use pigeon_core::model::{
     PushTransportMode, RemoteCollection, RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress,
     SystemRole, imap_copy_id, parse_imap_copy_id,
 };
-use pigeon_store::{CopyFlags, FolderCopies, MessageIdentity};
+use pigeon_store::{CopyFlags, CopyRef, FolderCopies, MessageIdentity};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -710,6 +710,62 @@ impl ImapSmtpConnector {
         })
     }
 
+    async fn move_restored_copies(
+        &mut self,
+        session: &mut ImapSession,
+        copies: &[FolderCopies],
+        regular_role: SystemRole,
+    ) -> Result<MutationReceipt, ConnectorError> {
+        let mut draft_folders = Vec::new();
+        let mut regular_folders = Vec::new();
+        for folder in copies {
+            let (drafts, regular): (Vec<CopyRef>, Vec<CopyRef>) = folder
+                .copies
+                .iter()
+                .cloned()
+                .partition(|copy| copy.is_draft);
+            if !drafts.is_empty() {
+                draft_folders.push(FolderCopies {
+                    collection_remote_id: folder.collection_remote_id.clone(),
+                    copies: drafts,
+                });
+            }
+            if !regular.is_empty() {
+                regular_folders.push(FolderCopies {
+                    collection_remote_id: folder.collection_remote_id.clone(),
+                    copies: regular,
+                });
+            }
+        }
+
+        let mut receipt = MutationReceipt::default();
+        if !regular_folders.is_empty() {
+            let moved = self
+                .move_to_role(session, &regular_folders, regular_role)
+                .await?;
+            receipt.moves.extend(moved.moves);
+            receipt
+                .created_collections
+                .extend(moved.created_collections);
+        }
+        if !draft_folders.is_empty() {
+            let moved = self
+                .move_to_role(session, &draft_folders, SystemRole::Drafts)
+                .await?;
+            receipt.moves.extend(moved.moves);
+            for created in moved.created_collections {
+                if !receipt
+                    .created_collections
+                    .iter()
+                    .any(|known| known.remote_id == created.remote_id)
+                {
+                    receipt.created_collections.push(created);
+                }
+            }
+        }
+        Ok(receipt)
+    }
+
     async fn delete_copies(
         &mut self,
         session: &mut ImapSession,
@@ -762,17 +818,17 @@ impl ImapSmtpConnector {
                 } else {
                     SystemRole::Archive
                 };
-                self.move_to_role(session, copies, role).await
+                self.move_restored_copies(session, copies, role).await
             }
             RemoteMutation::SetThreadsSpam {
                 copies, is_spam, ..
             } => {
-                let role = if *is_spam {
-                    SystemRole::Spam
+                if *is_spam {
+                    self.move_to_role(session, copies, SystemRole::Spam).await
                 } else {
-                    SystemRole::Inbox
-                };
-                self.move_to_role(session, copies, role).await
+                    self.move_restored_copies(session, copies, SystemRole::Inbox)
+                        .await
+                }
             }
             RemoteMutation::MoveThreads {
                 copies,

@@ -1,15 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use pigeon_core::model::{
-    AccountId, BodyCacheState, CollectionId, MessageId, MutationId, OutboxOp, RemoteMessageRef,
-    SyncCursor, SystemRole, ThreadId, imap_copy_id,
+    AccountId, BodyCacheState, CollectionId, MessageId, MutationId, OutboxMutation, OutboxOp,
+    RemoteMessageRef, SyncCursor, SystemRole, ThreadId, imap_copy_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::codec::{dt_to_ms, parse_id, parse_json, parse_opt_id};
 use crate::error::StoreResult;
-use crate::outbox::apply_pending_thread_overlays_tx;
+use crate::outbox::{UndoSnapshot, apply_pending_thread_overlays_tx};
 use crate::writer::{PimStore, recompute_thread_aggregates_tx};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +36,13 @@ pub struct FolderCopies {
 pub struct CopyRef {
     pub uid: u32,
     pub rfc_message_id: Option<String>,
+    pub is_draft: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationTargetMessage {
+    pub remote_id: String,
+    pub is_draft: bool,
 }
 
 /// Marks the `remote_id` of a message that is only known by its copies.
@@ -258,6 +265,7 @@ pub(crate) struct FolderMember {
     role: Option<SystemRole>,
     uids: Vec<u32>,
     rfc_message_id: Option<String>,
+    pub is_draft: bool,
 }
 
 /// Which side of a thread to look at. A mutation is sent for the copies the server holds; what
@@ -284,11 +292,12 @@ fn thread_members(
         Option<String>,
         Option<i64>,
         Option<String>,
+        bool,
     );
     let rows: Vec<Row> = conn
         .prepare(&format!(
             "SELECT member.message_id, member.collection_id, c.remote_id, c.system_role, {uid},
-                    m.rfc_message_id
+                    m.rfc_message_id, m.is_draft
              FROM messages m
              JOIN {table} member ON member.message_id = m.id
              JOIN collections c ON c.id = member.collection_id
@@ -303,12 +312,15 @@ fn thread_members(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
             ))
         })?
         .collect::<Result<_, _>>()?;
 
     let mut members: Vec<FolderMember> = Vec::new();
-    for (message_id, collection_id, collection_remote_id, role, uid, rfc_message_id) in rows {
+    for (message_id, collection_id, collection_remote_id, role, uid, rfc_message_id, is_draft) in
+        rows
+    {
         let collection_id = parse_id(collection_id)?;
         let uid = uid.and_then(|uid| u32::try_from(uid).ok());
         match members.last_mut() {
@@ -322,6 +334,7 @@ fn thread_members(
                 role: parse_opt_id(role)?,
                 uids: uid.into_iter().collect(),
                 rfc_message_id,
+                is_draft,
             }),
         }
     }
@@ -535,6 +548,19 @@ pub(crate) fn show_members_moved_tx(
         if !is_shown {
             orphan_message_tx(tx, &member.message_id, now)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_memberships_tx(
+    tx: &Transaction<'_>,
+    members: &[FolderMember],
+) -> StoreResult<()> {
+    for member in members {
+        tx.execute(
+            "DELETE FROM message_collections WHERE message_id = ?1 AND collection_id = ?2",
+            [&member.message_id, &member.collection_id.to_string()],
+        )?;
     }
     Ok(())
 }
@@ -754,6 +780,7 @@ impl PimStore {
                     copies.extend(member.uids.iter().map(|uid| CopyRef {
                         uid: *uid,
                         rfc_message_id: member.rfc_message_id.clone(),
+                        is_draft: member.is_draft,
                     }));
                 }
             }
@@ -873,6 +900,17 @@ impl PimStore {
         &self,
         mutation_id: MutationId,
     ) -> StoreResult<Vec<String>> {
+        Ok(self
+            .mutation_target_messages(mutation_id)?
+            .into_iter()
+            .map(|target| target.remote_id)
+            .collect())
+    }
+
+    pub fn mutation_target_messages(
+        &self,
+        mutation_id: MutationId,
+    ) -> StoreResult<Vec<MutationTargetMessage>> {
         self.read_pool().with_conn(|conn| {
             let op_json: Option<String> = conn
                 .query_row(
@@ -895,7 +933,13 @@ impl PimStore {
                 | OutboxOp::EmptyCollection { thread_ids, .. } => thread_ids.as_slice(),
                 OutboxOp::SetReadState { message_ids, .. }
                 | OutboxOp::SetStarredState { message_ids, .. } => {
-                    return remote_ids_of_messages(conn, message_ids);
+                    return Ok(remote_ids_of_messages(conn, message_ids)?
+                        .into_iter()
+                        .map(|remote_id| MutationTargetMessage {
+                            remote_id,
+                            is_draft: false,
+                        })
+                        .collect());
                 }
                 OutboxOp::UpsertDraft { .. }
                 | OutboxOp::DeleteDraft { .. }
@@ -926,38 +970,128 @@ impl PimStore {
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
 
-                let primary: Vec<&str> = rows
+                let primary: Vec<(&str, bool)> = rows
                     .iter()
                     .filter(|(rid, is_draft, sent_only)| {
                         is_server_assigned(rid) && !is_draft && !sent_only
                     })
-                    .map(|(rid, _, _)| rid.as_str())
+                    .map(|(rid, is_draft, _)| (rid.as_str(), *is_draft))
                     .collect();
-                let mut chosen: Vec<&str> = if !primary.is_empty() {
+                let mut chosen: Vec<(&str, bool)> = if !primary.is_empty() {
                     primary
                 } else {
                     rows.iter()
                         .filter(|(rid, _, _)| is_server_assigned(rid))
-                        .map(|(rid, _, _)| rid.as_str())
+                        .map(|(rid, is_draft, _)| (rid.as_str(), *is_draft))
                         .collect()
                 };
                 if matches!(
                     op,
-                    OutboxOp::TrashThreads { .. } | OutboxOp::DeleteThreadsForever { .. }
+                    OutboxOp::TrashThreads { .. }
+                        | OutboxOp::UntrashThreads { .. }
+                        | OutboxOp::SetThreadsSpam { .. }
+                        | OutboxOp::DeleteThreadsForever { .. }
                 ) {
                     chosen.extend(
                         rows.iter()
                             .filter(|(rid, is_draft, _)| is_server_assigned(rid) && *is_draft)
-                            .map(|(rid, _, _)| rid.as_str()),
+                            .map(|(rid, is_draft, _)| (rid.as_str(), *is_draft)),
                     );
                 }
-                for rid in chosen {
+                for (rid, is_draft) in chosen {
                     if seen.insert(rid.to_string()) {
-                        out.push(rid.to_string());
+                        out.push(MutationTargetMessage {
+                            remote_id: rid.to_string(),
+                            is_draft,
+                        });
                     }
                 }
             }
             Ok(out)
+        })
+    }
+
+    pub fn outbox_mutation_thread_ids(
+        &self,
+        mutations: &[OutboxMutation],
+    ) -> StoreResult<HashMap<MutationId, Vec<ThreadId>>> {
+        self.read_pool().with_conn(|conn| {
+            let mut result = HashMap::with_capacity(mutations.len());
+            let mut msg_stmt = conn.prepare("SELECT thread_id FROM messages WHERE id = ?1")?;
+            let mut snap_stmt =
+                conn.prepare("SELECT undo_snapshot_json FROM outbox_mutations WHERE id = ?1")?;
+            for mutation in mutations {
+                let mut threads: Vec<ThreadId> = Vec::new();
+                match &mutation.op {
+                    OutboxOp::SetThreadsDone { thread_ids, .. }
+                    | OutboxOp::MoveThreads { thread_ids, .. }
+                    | OutboxOp::TrashThreads { thread_ids }
+                    | OutboxOp::UntrashThreads { thread_ids, .. }
+                    | OutboxOp::SetThreadsSpam { thread_ids, .. }
+                    | OutboxOp::DeleteThreadsForever { thread_ids }
+                    | OutboxOp::EmptyCollection { thread_ids, .. } => {
+                        threads.extend(thread_ids.iter().copied());
+                    }
+                    OutboxOp::UpsertDraft {
+                        draft_message_id, ..
+                    } => {
+                        if let Some(tid) = msg_stmt
+                            .query_row([draft_message_id.to_string()], |r| r.get::<_, String>(0))
+                            .optional()?
+                        {
+                            threads.push(parse_id(tid)?);
+                        }
+                    }
+                    OutboxOp::DeleteDraft {
+                        draft_message_id, ..
+                    } => {
+                        if let Some(tid) = msg_stmt
+                            .query_row([draft_message_id.to_string()], |r| r.get::<_, String>(0))
+                            .optional()?
+                        {
+                            threads.push(parse_id(tid)?);
+                        } else if let Some(snap_json) = snap_stmt
+                            .query_row([mutation.id.to_string()], |r| r.get::<_, String>(0))
+                            .optional()?
+                            && let Ok(UndoSnapshot::DraftThread { thread_id }) =
+                                parse_json::<UndoSnapshot>(&snap_json)
+                        {
+                            threads.push(thread_id);
+                        }
+                    }
+                    OutboxOp::SendMessage {
+                        optimistic_message_id,
+                        ..
+                    } => {
+                        if let Some(tid) = msg_stmt
+                            .query_row([optimistic_message_id.to_string()], |r| {
+                                r.get::<_, String>(0)
+                            })
+                            .optional()?
+                        {
+                            threads.push(parse_id(tid)?);
+                        }
+                    }
+                    OutboxOp::SetReadState { message_ids, .. }
+                    | OutboxOp::SetStarredState { message_ids, .. } => {
+                        for message_id in message_ids {
+                            if let Some(tid) = msg_stmt
+                                .query_row([message_id.to_string()], |r| r.get::<_, String>(0))
+                                .optional()?
+                            {
+                                let tid = parse_id(tid)?;
+                                if !threads.contains(&tid) {
+                                    threads.push(tid);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !threads.is_empty() {
+                    result.insert(mutation.id, threads);
+                }
+            }
+            Ok(result)
         })
     }
 

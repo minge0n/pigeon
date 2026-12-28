@@ -14,7 +14,7 @@ use pigeon_core::model::{
     RemoteCollection, RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress, SystemRole,
     ThreadId, ThreadSummary, normalize_subject,
 };
-use pigeon_store::{CopyFlags, FolderCopies, MessageIdentity};
+use pigeon_store::{CopyFlags, FolderCopies, MessageIdentity, MutationTargetMessage};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -830,6 +830,21 @@ pub trait MailStorePort: Send + Sync {
         _mutation_id: MutationId,
     ) -> Result<Vec<String>, PortError> {
         Ok(Vec::new())
+    }
+
+    async fn mutation_target_messages(
+        &self,
+        mutation_id: MutationId,
+    ) -> Result<Vec<MutationTargetMessage>, PortError> {
+        Ok(self
+            .mutation_message_remote_ids(mutation_id)
+            .await?
+            .into_iter()
+            .map(|remote_id| MutationTargetMessage {
+                remote_id,
+                is_draft: false,
+            })
+            .collect())
     }
 
     async fn mark_mutation_in_flight(&self, mutation_id: MutationId) -> Result<(), PortError>;

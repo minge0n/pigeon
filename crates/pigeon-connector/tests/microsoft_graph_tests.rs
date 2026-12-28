@@ -1824,3 +1824,400 @@ async fn mail_coordinator_bulk_outbox_mutations_update_all_three_conversations()
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;
 }
+
+#[tokio::test]
+async fn mail_coordinator_untrash_and_spam_route_drafts_and_received_messages_cleanly() {
+    use pigeon_store::FolderScope;
+    use wiremock::matchers::path_regex;
+
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account("alex@contoso.example", "Work", Some("Alex Park"));
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-inbox", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
+                {"id": "fld-archive", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0},
+                {"id": "fld-sent", "displayName": "Sent Items", "wellKnownName": "sentitems", "childFolderCount": 0},
+                {"id": "fld-drafts", "displayName": "Drafts", "wellKnownName": "drafts", "childFolderCount": 0},
+                {"id": "fld-trash", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0},
+                {"id": "fld-junk", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    #[derive(Clone)]
+    struct MockMsg {
+        id: &'static str,
+        conv_id: &'static str,
+        folder: String,
+        is_draft: bool,
+        subject: &'static str,
+        received: &'static str,
+    }
+    struct GraphState {
+        messages: Vec<MockMsg>,
+        moves: Vec<(String, String)>,
+        synced_folder_snapshot: HashMap<String, Vec<String>>,
+    }
+    let state = Arc::new(Mutex::new(GraphState {
+        messages: vec![
+            MockMsg {
+                id: "msg-standalone-draft",
+                conv_id: "conv-standalone",
+                folder: "fld-drafts".to_string(),
+                is_draft: true,
+                subject: "Standalone Graph Draft",
+                received: "2026-12-24T10:00:00Z",
+            },
+            MockMsg {
+                id: "msg-mixed-inbox",
+                conv_id: "conv-mixed",
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                subject: "Mixed Graph Thread",
+                received: "2026-12-24T10:01:00Z",
+            },
+            MockMsg {
+                id: "msg-mixed-draft",
+                conv_id: "conv-mixed",
+                folder: "fld-drafts".to_string(),
+                is_draft: true,
+                subject: "Re: Mixed Graph Thread",
+                received: "2026-12-24T10:02:00Z",
+            },
+        ],
+        moves: Vec::new(),
+        synced_folder_snapshot: HashMap::new(),
+    }));
+
+    struct StatefulDeltaResponder {
+        folder: String,
+        base: String,
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulDeltaResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let mut guard = self.state.lock().expect("lock");
+            let current: Vec<MockMsg> = guard
+                .messages
+                .iter()
+                .filter(|m| m.folder == self.folder)
+                .cloned()
+                .collect();
+            let current_ids: Vec<String> = current.iter().map(|m| m.id.to_string()).collect();
+            let previous_ids = guard
+                .synced_folder_snapshot
+                .insert(self.folder.clone(), current_ids.clone())
+                .unwrap_or_default();
+
+            let mut value = Vec::new();
+            for msg in &current {
+                value.push(json!({
+                    "id": msg.id,
+                    "conversationId": msg.conv_id,
+                    "parentFolderId": msg.folder,
+                    "isRead": !msg.is_draft,
+                    "isDraft": msg.is_draft,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "receivedDateTime": msg.received
+                }));
+            }
+            for old_id in previous_ids {
+                if !current_ids.contains(&old_id) {
+                    value.push(json!({
+                        "id": old_id,
+                        "@removed": {"reason": "deleted"}
+                    }));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": value,
+                "@odata.deltaLink": format!("{}/me/mailFolders/{}/messages/delta?deltatoken=next", self.base, self.folder)
+            }))
+        }
+    }
+
+    for folder in [
+        "fld-inbox",
+        "fld-archive",
+        "fld-sent",
+        "fld-drafts",
+        "fld-trash",
+        "fld-junk",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/me/mailFolders/{folder}/messages/delta"
+            )))
+            .respond_with(StatefulDeltaResponder {
+                folder: folder.to_string(),
+                base: base.clone(),
+                state: Arc::clone(&state),
+            })
+            .mount(&server)
+            .await;
+    }
+
+    struct FullMsgResponder {
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for FullMsgResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let msg_id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default();
+            let guard = self.state.lock().expect("lock");
+            let msg = guard
+                .messages
+                .iter()
+                .find(|m| m.id == msg_id)
+                .expect("known mock message");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": msg.id,
+                "conversationId": msg.conv_id,
+                "parentFolderId": msg.folder,
+                "internetMessageId": format!("<{}@contoso.example>", msg.id),
+                "subject": msg.subject,
+                "from": {"emailAddress": {"name": "Sender", "address": "sender@contoso.example"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex Park", "address": "alex@contoso.example"}}],
+                "isRead": !msg.is_draft,
+                "isDraft": msg.is_draft,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": msg.received,
+                "bodyPreview": msg.subject,
+                "body": {"contentType": "text", "content": msg.subject},
+                "attachments": []
+            }))
+        }
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v1\.0/me/messages/msg-[a-z-]+$"))
+        .respond_with(FullMsgResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    struct StatefulMoveResponder {
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulMoveResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let msg_id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .and_then(|rest| rest.strip_suffix("/move"))
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("move json");
+            let dest = body["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = self.state.lock().expect("lock");
+            if let Some(msg) = guard.messages.iter_mut().find(|m| m.id == msg_id) {
+                msg.folder = dest.clone();
+            }
+            guard.moves.push((msg_id.clone(), dest));
+            ResponseTemplate::new(201).set_body_json(json!({"id": msg_id}))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1\.0/me/messages/msg-[a-z-]+/move$"))
+        .respond_with(StatefulMoveResponder {
+            state: Arc::clone(&state),
+        })
+        .mount(&server)
+        .await;
+
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("ms-token".to_string())),
+        )
+        .with_base_url(&base),
+    )
+    .expect("mail driver");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig::default(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_idle(&dirty_rx).await;
+
+    let standalone_tid = store
+        .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+        .expect("drafts")
+        .items
+        .into_iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("conv-standalone"))
+        .expect("standalone thread")
+        .id;
+    let mixed_tid = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox")
+        .items
+        .into_iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("conv-mixed"))
+        .expect("mixed thread")
+        .id;
+
+    // 1. Standalone draft: trash -> flush -> untrash(false) -> flush -> sync.
+    store
+        .move_to_trash(account.id, standalone_tid)
+        .expect("trash standalone");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush standalone trash");
+    store
+        .untrash_thread(account.id, standalone_tid, false)
+        .expect("untrash standalone");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush standalone untrash");
+    handle.sync_now().await.expect("sync standalone");
+    wait_for_idle(&dirty_rx).await;
+
+    {
+        let guard = state.lock().expect("lock");
+        let standalone = guard
+            .messages
+            .iter()
+            .find(|m| m.id == "msg-standalone-draft")
+            .expect("exists");
+        assert_eq!(standalone.folder, "fld-drafts");
+    }
+    let counts = store.count_mailbox_folders().expect("counts");
+    assert_eq!(counts.drafts, 2);
+    assert_eq!(counts.trash, 0);
+    assert_eq!(counts.active_inbox, 1);
+
+    // 2. Mixed thread: trash -> flush -> untrash(true) -> flush -> sync.
+    store
+        .move_to_trash(account.id, mixed_tid)
+        .expect("trash mixed");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush mixed trash");
+    store
+        .untrash_thread(account.id, mixed_tid, true)
+        .expect("untrash mixed");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush mixed untrash");
+    handle.sync_now().await.expect("sync mixed untrash");
+    wait_for_idle(&dirty_rx).await;
+
+    {
+        let guard = state.lock().expect("lock");
+        let inbox_msg = guard
+            .messages
+            .iter()
+            .find(|m| m.id == "msg-mixed-inbox")
+            .expect("exists");
+        let draft_msg = guard
+            .messages
+            .iter()
+            .find(|m| m.id == "msg-mixed-draft")
+            .expect("exists");
+        assert_eq!(inbox_msg.folder, "fld-inbox");
+        assert_eq!(draft_msg.folder, "fld-drafts");
+    }
+    let counts = store.count_mailbox_folders().expect("counts after mixed");
+    assert_eq!(counts.active_inbox, 1);
+    assert_eq!(counts.drafts, 2);
+    assert_eq!(counts.trash, 0);
+
+    // 3. Mixed thread spam -> moves both received message and reply draft to JunkEmail;
+    //    unspam -> restores received message to Inbox and reply draft to Drafts.
+    store
+        .set_thread_spam(account.id, mixed_tid, true)
+        .expect("spam mixed");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush mixed spam");
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-mixed-inbox")
+                .expect("exists")
+                .folder,
+            "fld-junk"
+        );
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-mixed-draft")
+                .expect("exists")
+                .folder,
+            "fld-junk"
+        );
+    }
+
+    store
+        .set_thread_spam(account.id, mixed_tid, false)
+        .expect("unspam mixed");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("flush mixed unspam");
+    handle.sync_now().await.expect("sync after unspam");
+    wait_for_idle(&dirty_rx).await;
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-mixed-inbox")
+                .expect("exists")
+                .folder,
+            "fld-inbox"
+        );
+        assert_eq!(
+            guard
+                .messages
+                .iter()
+                .find(|m| m.id == "msg-mixed-draft")
+                .expect("exists")
+                .folder,
+            "fld-drafts"
+        );
+    }
+    let counts = store.count_mailbox_folders().expect("counts after unspam");
+    assert_eq!(counts.active_inbox, 1);
+    assert_eq!(counts.drafts, 2);
+    assert_eq!(counts.spam, 0);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}

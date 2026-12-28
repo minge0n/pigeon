@@ -19,8 +19,8 @@ use pigeon_core::model::{
 use pigeon_core::recurrence::{EventSeries, OccurrenceWindow};
 use pigeon_store::{
     CalendarSeriesKey, CopyFlagChange, CopyFlags, IngestMessage, InviteKey, InviteRevision,
-    LocatedCopy, MailSyncBatch, MessageCollectionDelta, MessageIdentity, PimStore,
-    RemoteFlagChange, StoreError,
+    LocatedCopy, MailSyncBatch, MessageCollectionDelta, MessageIdentity, MutationTargetMessage,
+    PimStore, RemoteFlagChange, StoreError,
 };
 
 use crate::cal_store_adapter::apply_calendar_delta_blocking;
@@ -259,7 +259,10 @@ impl MailStorePort for PimStoreMailAdapter {
             let pending = store
                 .list_pending_mail_outbox(account_id)
                 .map_err(map_store_err)?;
-            let due = due_mutations(pending, now);
+            let thread_ids = store
+                .outbox_mutation_thread_ids(&pending)
+                .map_err(map_store_err)?;
+            let due = due_mutations(pending, &thread_ids, now);
             Ok(due)
         })
         .await
@@ -282,6 +285,14 @@ impl MailStorePort for PimStoreMailAdapter {
         mutation_id: MutationId,
     ) -> Result<Vec<String>, PortError> {
         self.blocking(move |store| store.message_remote_ids_for_mutation(mutation_id))
+            .await
+    }
+
+    async fn mutation_target_messages(
+        &self,
+        mutation_id: MutationId,
+    ) -> Result<Vec<MutationTargetMessage>, PortError> {
+        self.blocking(move |store| store.mutation_target_messages(mutation_id))
             .await
     }
 
@@ -426,11 +437,16 @@ impl MailStorePort for PimStoreMailAdapter {
     }
 }
 
-/// The changes to send now, in the order they were made. A change waits behind an earlier one of
-/// the same conversation. Paused ones are due whenever the outbox runs: the coordinator decides
-/// when to try an unreachable server again.
-fn due_mutations(pending: Vec<OutboxMutation>, now: DateTime<Utc>) -> Vec<OutboxMutation> {
-    let mut blocked: BTreeSet<String> = BTreeSet::new();
+/// The changes to send now, in the order they were made. A change waits behind an earlier one on
+/// the same target or conversation (including draft uploads waiting to retry). Paused ones are due
+/// whenever the outbox runs: the coordinator decides when to try an unreachable server again.
+fn due_mutations(
+    pending: Vec<OutboxMutation>,
+    thread_ids_by_mutation: &HashMap<MutationId, Vec<ThreadId>>,
+    now: DateTime<Utc>,
+) -> Vec<OutboxMutation> {
+    let mut blocked_targets: BTreeSet<String> = BTreeSet::new();
+    let mut blocked_threads: BTreeSet<ThreadId> = BTreeSet::new();
     pending
         .into_iter()
         .filter(|mutation| {
@@ -444,10 +460,20 @@ fn due_mutations(pending: Vec<OutboxMutation>, now: DateTime<Utc>) -> Vec<Outbox
                 OutboxStatus::Paused => true,
                 OutboxStatus::InFlight | OutboxStatus::FailedPermanent => false,
             };
-            if !is_due {
-                blocked.insert(mutation.target_entity_id.clone());
+            let mutation_threads = thread_ids_by_mutation
+                .get(&mutation.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let is_blocked = blocked_targets.contains(&mutation.target_entity_id)
+                || mutation_threads
+                    .iter()
+                    .any(|thread_id| blocked_threads.contains(thread_id));
+            if !is_due || is_blocked {
+                blocked_targets.insert(mutation.target_entity_id.clone());
+                blocked_threads.extend(mutation_threads.iter().copied());
+                return false;
             }
-            is_due && !blocked.contains(&mutation.target_entity_id)
+            true
         })
         .collect()
 }

@@ -3714,3 +3714,522 @@ async fn gmail_local_draft_trashed_before_flush_and_resynced_with_draft_trash_la
     handle.shutdown().await.expect("shutdown");
     join.await.expect("join");
 }
+
+#[tokio::test]
+async fn gmail_untrash_restores_standalone_and_mixed_drafts_without_touching_draft_label() {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.untrash".to_string()));
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+    let history_pass = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "alice@example.test",
+            "historyId": "300"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "SENT", "name": "SENT", "type": "system" },
+                { "id": "DRAFT", "name": "DRAFT", "type": "system" },
+                { "id": "TRASH", "name": "TRASH", "type": "system" },
+                { "id": "SPAM", "name": "SPAM", "type": "system" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [
+                { "id": "gm-standalone-draft", "threadId": "gt-standalone" },
+                { "id": "gm-mixed-inbox", "threadId": "gt-mixed" },
+                { "id": "gm-mixed-draft", "threadId": "gt-mixed" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let standalone_raw = sample_rfc5322(
+        "alice@example.test",
+        "bob@example.test",
+        "Standalone Gmail Draft",
+        "<standalone-gmail-draft@example.test>",
+        "Draft body",
+    );
+    let mixed_inbox_raw = sample_rfc5322(
+        "bob@example.test",
+        "alice@example.test",
+        "Mixed Gmail Thread",
+        "<mixed-gmail-inbox@example.test>",
+        "Incoming message",
+    );
+    let mixed_draft_raw = sample_rfc5322(
+        "alice@example.test",
+        "bob@example.test",
+        "Re: Mixed Gmail Thread",
+        "<mixed-gmail-draft@example.test>",
+        "Reply draft",
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/gm-standalone-draft"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gm-standalone-draft",
+            "threadId": "gt-standalone",
+            "labelIds": ["DRAFT"],
+            "raw": standalone_raw
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/gm-mixed-inbox"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gm-mixed-inbox",
+            "threadId": "gt-mixed",
+            "labelIds": ["INBOX"],
+            "raw": mixed_inbox_raw
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/gm-mixed-draft"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gm-mixed-draft",
+            "threadId": "gt-mixed",
+            "labelIds": ["DRAFT"],
+            "raw": mixed_draft_raw
+        })))
+        .mount(&server)
+        .await;
+
+    for tid in ["gt-standalone", "gt-mixed"] {
+        Mock::given(method("POST"))
+            .and(path(format!("/gmail/v1/users/me/threads/{tid}/trash")))
+            .respond_with(RecordingResponder {
+                calls: Arc::clone(&recorded),
+                status: 200,
+                body: json!({ "id": tid }),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/gmail/v1/users/me/threads/{tid}/untrash")))
+            .respond_with(RecordingResponder {
+                calls: Arc::clone(&recorded),
+                status: 200,
+                body: json!({ "id": tid }),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/gmail/v1/users/me/threads/{tid}/modify")))
+            .respond_with(RecordingResponder {
+                calls: Arc::clone(&recorded),
+                status: 200,
+                body: json!({ "id": tid }),
+            })
+            .mount(&server)
+            .await;
+    }
+
+    struct UntrashHistoryResponder {
+        pass: Arc<AtomicUsize>,
+    }
+    impl Respond for UntrashHistoryResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.pass.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "historyId": "301",
+                    "history": [
+                        {
+                            "labelsRemoved": [
+                                {
+                                    "message": {
+                                        "id": "gm-standalone-draft",
+                                        "threadId": "gt-standalone",
+                                        "labelIds": ["DRAFT"]
+                                    },
+                                    "labelIds": ["TRASH"]
+                                }
+                            ]
+                        }
+                    ]
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "historyId": "302",
+                    "history": [
+                        {
+                            "labelsRemoved": [
+                                {
+                                    "message": {
+                                        "id": "gm-mixed-inbox",
+                                        "threadId": "gt-mixed",
+                                        "labelIds": ["INBOX"]
+                                    },
+                                    "labelIds": ["TRASH"]
+                                },
+                                {
+                                    "message": {
+                                        "id": "gm-mixed-draft",
+                                        "threadId": "gt-mixed",
+                                        "labelIds": ["DRAFT"]
+                                    },
+                                    "labelIds": ["TRASH"]
+                                }
+                            ]
+                        }
+                    ]
+                }))
+            }
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(UntrashHistoryResponder {
+            pass: Arc::clone(&history_pass),
+        })
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let standalone_tid = store
+        .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+        .expect("drafts")
+        .items
+        .into_iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-standalone"))
+        .expect("standalone draft thread")
+        .id;
+    let mixed_tid = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox")
+        .items
+        .into_iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-mixed"))
+        .expect("mixed thread")
+        .id;
+
+    // 1. Standalone draft: trash -> flush -> untrash(false) -> flush -> sync.
+    store
+        .move_to_trash(account.id, standalone_tid)
+        .expect("trash standalone");
+    handle.flush_outbox().await.expect("flush standalone trash");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    store
+        .untrash_thread(account.id, standalone_tid, false)
+        .expect("untrash standalone");
+    handle
+        .flush_outbox()
+        .await
+        .expect("flush standalone untrash");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+    handle
+        .sync_now()
+        .await
+        .expect("sync after standalone untrash");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let standalone_summary = store
+        .get_thread_summary(standalone_tid)
+        .expect("summary")
+        .expect("exists");
+    assert!(!standalone_summary.in_inbox);
+    assert!(!standalone_summary.in_trash_only);
+    assert!(!standalone_summary.is_done_archived);
+    let counts = store.count_mailbox_folders().expect("counts");
+    assert_eq!(counts.drafts, 2);
+    assert_eq!(counts.trash, 0);
+    assert_eq!(counts.active_inbox, 1);
+
+    // 2. Mixed Inbox + reply draft: trash -> flush -> untrash(true) -> flush -> sync.
+    store
+        .move_to_trash(account.id, mixed_tid)
+        .expect("trash mixed");
+    handle.flush_outbox().await.expect("flush mixed trash");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    store
+        .untrash_thread(account.id, mixed_tid, true)
+        .expect("untrash mixed");
+    handle.flush_outbox().await.expect("flush mixed untrash");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+    handle.sync_now().await.expect("sync after mixed untrash");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let mixed_summary = store
+        .get_thread_summary(mixed_tid)
+        .expect("summary")
+        .expect("exists");
+    assert!(mixed_summary.in_inbox);
+    assert!(!mixed_summary.in_trash_only);
+    let final_counts = store.count_mailbox_folders().expect("final counts");
+    assert_eq!(final_counts.active_inbox, 1);
+    assert_eq!(final_counts.drafts, 2);
+    assert_eq!(final_counts.trash, 0);
+
+    let calls = recorded.lock().await;
+    assert!(
+        !calls
+            .iter()
+            .any(|(_, p, _)| p == "/gmail/v1/users/me/threads/gt-standalone/modify"),
+        "standalone draft untrash must not call threads.modify: {calls:?}"
+    );
+    for (_, path, body) in calls.iter() {
+        if path.ends_with("/modify") {
+            let add = body["addLabelIds"].as_array().cloned().unwrap_or_default();
+            let rem = body["removeLabelIds"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !add.iter().any(|v| v.as_str() == Some("DRAFT"))
+                    && !rem.iter().any(|v| v.as_str() == Some("DRAFT")),
+                "Gmail modify must never touch DRAFT label: {body}"
+            );
+        }
+    }
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}
+
+#[tokio::test]
+async fn gmail_retrying_upsert_draft_blocks_trash_threads_until_upload_succeeds() {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.retry-order".to_string()));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let draft_attempts = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "alice@example.test",
+            "historyId": "400"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "DRAFT", "name": "DRAFT", "type": "system" },
+                { "id": "TRASH", "name": "TRASH", "type": "system" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "messages": [] })))
+        .mount(&server)
+        .await;
+
+    struct FlakyDraftResponder {
+        attempts: Arc<AtomicUsize>,
+        recorded: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+    impl Respond for FlakyDraftResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.recorded
+                .lock()
+                .expect("recorded lock")
+                .push((req.method.to_string(), req.url.path().to_string()));
+            if attempt == 0 {
+                ResponseTemplate::new(403).set_body_json(json!({
+                    "error": { "code": 403, "message": "temporary refusal" }
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "draft-remote-retry",
+                    "message": { "id": "gm-retry-draft", "threadId": "gt-retry-draft" }
+                }))
+            }
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/drafts"))
+        .respond_with(FlakyDraftResponder {
+            attempts: Arc::clone(&draft_attempts),
+            recorded: Arc::clone(&recorded),
+        })
+        .mount(&server)
+        .await;
+
+    struct TrashCallResponder {
+        recorded: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+    impl Respond for TrashCallResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            self.recorded
+                .lock()
+                .expect("recorded lock")
+                .push((req.method.to_string(), req.url.path().to_string()));
+            ResponseTemplate::new(200).set_body_json(json!({ "id": "gt-retry-draft" }))
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/threads/gt-retry-draft/trash"))
+        .respond_with(TrashCallResponder {
+            recorded: Arc::clone(&recorded),
+        })
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let mut cfg = fast_coordinator_config();
+    cfg.base_backoff = Duration::from_millis(200);
+    cfg.max_backoff = Duration::from_millis(400);
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        cfg,
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let raw_draft = store
+        .blobs()
+        .write_raw_eml(
+            account.id,
+            b"From: alice@example.test\r\nTo: bob@example.test\r\nSubject: Retry Draft\r\n\r\nWait before trash",
+        )
+        .expect("blob");
+    let saved = store
+        .save_draft(DraftSaveRequest {
+            account_id: account.id,
+            draft_message_id: None,
+            thread_id: None,
+            remote_draft_id: None,
+            from: EmailAddress::new(Some("Alice"), "alice@example.test"),
+            to: vec![EmailAddress::new(None::<String>, "bob@example.test")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Retry Draft".to_string(),
+            snippet: "Wait before trash".to_string(),
+            raw_eml_relpath: raw_draft.relpath,
+            now: Utc::now(),
+        })
+        .expect("save draft");
+
+    // First flush hits 403 Refused -> UpsertDraft enters RetryBackoff with future next_retry_at.
+    handle.flush_outbox().await.expect("first flush");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let pending = store
+            .list_pending_mail_outbox(account.id)
+            .expect("pending outbox");
+        if pending
+            .iter()
+            .any(|m| m.status == pigeon_core::model::OutboxStatus::RetryBackoff)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected UpsertDraft to enter RetryBackoff, got {pending:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Trash while UpsertDraft is in RetryBackoff and flush immediately; TrashThreads must wait.
+    store
+        .move_to_trash(account.id, saved.thread_id)
+        .expect("trash retrying draft");
+    handle.flush_outbox().await.expect("flush while retrying");
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        store
+            .list_pending_mail_outbox(account.id)
+            .expect("still blocked")
+            .len(),
+        2,
+        "TrashThreads must stay queued behind retrying UpsertDraft"
+    );
+
+    // Both mutations must eventually complete in strict order: retry UpsertDraft -> TrashThreads.
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    let calls = recorded.lock().expect("recorded lock").clone();
+    assert_eq!(
+        calls.as_slice(),
+        &[
+            ("POST".to_string(), "/gmail/v1/users/me/drafts".to_string()),
+            ("POST".to_string(), "/gmail/v1/users/me/drafts".to_string()),
+            (
+                "POST".to_string(),
+                "/gmail/v1/users/me/threads/gt-retry-draft/trash".to_string()
+            ),
+        ]
+    );
+    let counts = store.count_mailbox_folders().expect("counts");
+    assert_eq!(counts.drafts, 0);
+    assert_eq!(counts.trash, 1);
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}

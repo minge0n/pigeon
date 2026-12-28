@@ -610,3 +610,107 @@ async fn trashing_reply_draft_and_unsynced_local_draft_moves_copies_to_trash() {
     assert_eq!(counts.drafts, 0);
     assert_eq!(counts.trash, 2);
 }
+
+#[tokio::test]
+async fn untrashing_standalone_and_reply_drafts_restores_drafts_to_drafts_not_inbox() {
+    let server = MailServer::start().await;
+    server.deliver_with_flags(
+        "Drafts",
+        Mail {
+            id: "standalone-draft-1",
+            subject: "Standalone IMAP Draft",
+            body: "Draft only",
+            from: ME,
+            ..Mail::default()
+        }
+        .build(),
+        &["\\Draft"],
+    );
+    server.deliver(
+        "INBOX",
+        Mail {
+            id: "mixed-orig-1",
+            subject: "Roadmap",
+            body: "Original inbox message",
+            ..Mail::default()
+        }
+        .build(),
+    );
+    server.deliver_with_flags(
+        "Drafts",
+        Mail {
+            id: "mixed-reply-draft-1",
+            subject: "Re: Roadmap",
+            body: "Reply draft body",
+            from: ME,
+            in_reply_to: Some("mixed-orig-1"),
+            ..Mail::default()
+        }
+        .build(),
+        &["\\Draft"],
+    );
+
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+
+    let mixed_tid = client.inbox()[0].id;
+    let standalone_tid = client
+        .in_folder(FolderScope::Role(SystemRole::Drafts))
+        .into_iter()
+        .find(|t| t.id != mixed_tid)
+        .expect("standalone draft thread")
+        .id;
+
+    // 1. Standalone draft: trash -> flush -> untrash(false) -> flush -> sync.
+    client
+        .store
+        .move_to_trash(client.account_id, standalone_tid)
+        .expect("trash standalone");
+    client.flush().await;
+    assert_eq!(server.live_count("Trash"), 1);
+    assert_eq!(server.live_count("Drafts"), 1);
+
+    client
+        .store
+        .untrash_thread(client.account_id, standalone_tid, false)
+        .expect("untrash standalone");
+    client.flush().await;
+    client.sync_ok().await;
+
+    assert_eq!(server.live_count("Drafts"), 2);
+    assert_eq!(server.live_count("Trash"), 0);
+    assert_eq!(server.live_count("INBOX"), 1);
+    let standalone_summary = client
+        .store
+        .get_thread_summary(standalone_tid)
+        .expect("summary")
+        .expect("exists");
+    assert!(!standalone_summary.in_inbox);
+    assert!(!standalone_summary.in_trash_only);
+    assert!(!standalone_summary.is_done_archived);
+
+    // 2. Mixed INBOX + reply draft: trash -> flush -> untrash(true) -> flush -> sync.
+    client
+        .store
+        .move_to_trash(client.account_id, mixed_tid)
+        .expect("trash mixed");
+    client.flush().await;
+    assert_eq!(server.live_count("INBOX"), 0);
+    assert_eq!(server.live_count("Drafts"), 1);
+    assert_eq!(server.live_count("Trash"), 2);
+
+    client
+        .store
+        .untrash_thread(client.account_id, mixed_tid, true)
+        .expect("untrash mixed");
+    client.flush().await;
+    client.sync_ok().await;
+
+    assert_eq!(server.live_count("INBOX"), 1);
+    assert_eq!(server.live_count("Drafts"), 2);
+    assert_eq!(server.live_count("Trash"), 0);
+    let counts = client.store.count_mailbox_folders().expect("final counts");
+    assert_eq!(counts.active_inbox, 1);
+    assert_eq!(counts.drafts, 2);
+    assert_eq!(counts.trash, 0);
+}

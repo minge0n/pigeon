@@ -22,7 +22,7 @@ pub use cal_queries::{
 };
 pub use calendar_series::{CalendarSeriesKey, CalendarSeriesReceipt, CalendarSeriesUndoSnapshot};
 pub use error::{StoreError, StoreResult};
-pub use folder_copies::{CopyFlags, CopyRef, FolderCopies, MessageIdentity};
+pub use folder_copies::{CopyFlags, CopyRef, FolderCopies, MessageIdentity, MutationTargetMessage};
 pub use imap_reconcile::SOFT_ORPHAN_RETENTION_DAYS;
 pub use invite_states::{InviteKey, InviteRevision, InviteStatus, MailedAnswer, MailedAnswerUndo};
 pub use keychain::{

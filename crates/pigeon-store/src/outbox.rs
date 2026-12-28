@@ -22,9 +22,10 @@ use crate::codec::{
 };
 use crate::error::{StoreError, StoreResult};
 use crate::folder_copies::{
-    CopyFlags, MemberScope, MemberSource, add_membership_tx, bind_copy_tx, collection_with_role_tx,
-    has_copies_tx, members_in_scope, refresh_thread_tx, remote_draft_id, remove_copy_tx, scope_of,
-    show_members_moved_tx, thread_has_copies_tx, thread_of_message_tx,
+    CopyFlags, FolderMember, MemberScope, MemberSource, add_membership_tx, bind_copy_tx,
+    collection_with_role_tx, has_copies_tx, members_in_scope, refresh_thread_tx, remote_draft_id,
+    remove_copy_tx, remove_memberships_tx, scope_of, show_members_moved_tx, thread_has_copies_tx,
+    thread_of_message_tx,
 };
 use crate::imap_reconcile::{
     DeletedMessage, adopt_uid_validity_tx, delete_message_tx, follow_folder_move_tx,
@@ -158,6 +159,9 @@ pub enum UndoSnapshot {
     /// Written before edits covered whole series. Rows queued by those builds still hold it.
     CalendarEvent(Box<CalendarEventUndoSnapshot>),
     CalendarSeries(CalendarSeriesUndoSnapshot),
+    DraftThread {
+        thread_id: ThreadId,
+    },
     None,
 }
 
@@ -1205,8 +1209,10 @@ pub(crate) fn delete_draft_tx(
     )?;
 
     let mut dirty = Vec::new();
+    let mut deleted_thread_id = None;
     if let Some(tid_str) = row {
         let thread_id: ThreadId = parse_id(tid_str.clone())?;
+        deleted_thread_id = Some(thread_id);
         tx.execute("DELETE FROM messages WHERE id = ?1", [&mid_str])?;
         let remaining: i64 = tx.query_row(
             "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
@@ -1239,6 +1245,9 @@ pub(crate) fn delete_draft_tx(
             draft_message_id,
             remote_draft_id: Some(remote_id),
         };
+        let undo_snapshot = deleted_thread_id.map_or(UndoSnapshot::None, |thread_id| {
+            UndoSnapshot::DraftThread { thread_id }
+        });
         insert_mail_outbox_row(
             tx,
             mutation_id,
@@ -1247,7 +1256,7 @@ pub(crate) fn delete_draft_tx(
             &mid_str,
             seq,
             &op,
-            &UndoSnapshot::None,
+            &undo_snapshot,
             OutboxStatus::Queued,
             None,
             now,
@@ -2097,6 +2106,7 @@ pub(crate) fn rollback_mail_mutation_tx(
         UndoSnapshot::CalendarRsvp(_)
         | UndoSnapshot::CalendarEvent(_)
         | UndoSnapshot::CalendarSeries(_)
+        | UndoSnapshot::DraftThread { .. }
         | UndoSnapshot::None => {
             if let OutboxOp::EmptyCollection { thread_ids, .. } = parse_json(&op_json)? {
                 for thread_id in &thread_ids {
@@ -2262,6 +2272,12 @@ fn show_thread_refiled_tx(
             },
             _,
         ) => add_collections.first().copied(),
+        (_, Some(SystemRole::Archive)) => {
+            match collection_with_role_tx(tx, account_id, SystemRole::Archive)? {
+                Some(id) => Some(id),
+                None => collection_with_role_tx(tx, account_id, SystemRole::AllMail)?,
+            }
+        }
         (_, Some(role)) => collection_with_role_tx(tx, account_id, role)?,
         _ => None,
     };
@@ -2281,8 +2297,30 @@ fn show_thread_refiled_tx(
     };
 
     let members = members_in_scope(tx, thread_id, MemberSource::ShownFolders, scope)?;
-    show_members_moved_tx(tx, &members, target, now)?;
-    let mut moved_any = !members.is_empty();
+    let is_restore_from_discard = matches!(
+        op,
+        OutboxOp::UntrashThreads { .. } | OutboxOp::SetThreadsSpam { is_spam: false, .. }
+    );
+    let mut moved_regular = false;
+    if is_restore_from_discard {
+        let (draft_members, regular_members): (Vec<FolderMember>, Vec<FolderMember>) =
+            members.into_iter().partition(|member| member.is_draft);
+        if !regular_members.is_empty() {
+            show_members_moved_tx(tx, &regular_members, target, now)?;
+            moved_regular = true;
+        }
+        if !draft_members.is_empty() {
+            match collection_with_role_tx(tx, account_id, SystemRole::Drafts)? {
+                Some(drafts_target) => {
+                    show_members_moved_tx(tx, &draft_members, Some(drafts_target), now)?;
+                }
+                None => remove_memberships_tx(tx, &draft_members)?,
+            }
+        }
+    } else {
+        show_members_moved_tx(tx, &members, target, now)?;
+        moved_regular = !members.is_empty();
+    }
     if matches!(
         op,
         OutboxOp::TrashThreads { .. } | OutboxOp::SetThreadsSpam { is_spam: true, .. }
@@ -2303,13 +2341,13 @@ fn show_thread_refiled_tx(
         let target_key = target_id.to_string();
         for message_id in unfiled_drafts {
             add_membership_tx(tx, &message_id, &target_key)?;
-            moved_any = true;
+            moved_regular = true;
         }
     }
     recompute_thread_aggregates_tx(tx, thread_id)?;
 
     let is_folder_missing = target.is_none() && target_role.is_some();
-    if is_folder_missing && moved_any {
+    if is_folder_missing && moved_regular {
         let is_trash = target_role == Some(SystemRole::Trash);
         let is_archive = target_role == Some(SystemRole::Archive);
         tx.execute(
@@ -2701,7 +2739,10 @@ pub(crate) fn rollback_calendar_mutation_tx(
                 calendar_id: snapshot.calendar_id,
             });
         }
-        UndoSnapshot::Thread(_) | UndoSnapshot::SendHold(_) | UndoSnapshot::None => {}
+        UndoSnapshot::Thread(_)
+        | UndoSnapshot::SendHold(_)
+        | UndoSnapshot::DraftThread { .. }
+        | UndoSnapshot::None => {}
     }
 
     Ok(dirty)

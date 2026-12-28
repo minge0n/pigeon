@@ -1567,11 +1567,12 @@ impl AccountCoordinator {
             }
         }
 
+        let mutation_ids: Vec<MutationId> = mutations.iter().map(|m| m.id).collect();
         let Some(driver) = self.driver.as_mut() else {
             return Sent::Stop;
         };
         let sent = driver
-            .apply_mutation_for_store(first.id, remote, self.store.as_ref())
+            .apply_mutation_for_store(&mutation_ids, remote, self.store.as_ref())
             .await;
         match sent {
             Ok(receipt) => {

@@ -143,17 +143,19 @@ impl MicrosoftGraphMailDriver {
 
     async fn resolve_target_message_ids(
         &self,
-        mutation_id: Option<MutationId>,
+        mutation_ids: &[MutationId],
         remote_thread_ids: &[String],
         store: Option<&dyn MailStorePort>,
     ) -> Result<Vec<String>, ConnectorError> {
         let mut ids: Vec<String> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
 
-        if let (Some(mutation_id), Some(store)) = (mutation_id, store) {
-            for id in store.mutation_message_remote_ids(mutation_id).await? {
-                if seen.insert(id.clone()) {
-                    ids.push(id);
+        if let Some(store) = store {
+            for &mutation_id in mutation_ids {
+                for id in store.mutation_message_remote_ids(mutation_id).await? {
+                    if seen.insert(id.clone()) {
+                        ids.push(id);
+                    }
                 }
             }
         }
@@ -173,7 +175,7 @@ impl MicrosoftGraphMailDriver {
 
     async fn apply_mutation_inner(
         &mut self,
-        mutation_id: Option<MutationId>,
+        mutation_ids: &[MutationId],
         mutation: &RemoteMutation,
         store: Option<&dyn MailStorePort>,
     ) -> Result<MutationReceipt, ConnectorError> {
@@ -184,7 +186,7 @@ impl MicrosoftGraphMailDriver {
                 ..
             } => {
                 let ids = self
-                    .resolve_target_message_ids(mutation_id, remote_thread_ids, store)
+                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
                     .await?;
                 let destination = if *is_done {
                     self.destination_for_role(SystemRole::Archive, "archive")
@@ -205,7 +207,7 @@ impl MicrosoftGraphMailDriver {
                     return Ok(MutationReceipt::default());
                 };
                 let ids = self
-                    .resolve_target_message_ids(mutation_id, remote_thread_ids, store)
+                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
                     .await?;
                 for id in ids {
                     let _ = move_message(&self.client, &id, destination).await?;
@@ -234,7 +236,7 @@ impl MicrosoftGraphMailDriver {
                 remote_thread_ids, ..
             } => {
                 let ids = self
-                    .resolve_target_message_ids(mutation_id, remote_thread_ids, store)
+                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
                     .await?;
                 let destination = self.destination_for_role(SystemRole::Trash, "deleteditems");
                 for id in ids {
@@ -248,7 +250,7 @@ impl MicrosoftGraphMailDriver {
                 ..
             } => {
                 let ids = self
-                    .resolve_target_message_ids(mutation_id, remote_thread_ids, store)
+                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
                     .await?;
                 let destination = if *restore_to_inbox {
                     self.destination_for_role(SystemRole::Inbox, "inbox")
@@ -260,9 +262,13 @@ impl MicrosoftGraphMailDriver {
                 }
                 Ok(MutationReceipt::default())
             }
-            RemoteMutation::SetThreadsSpam { is_spam, .. } => {
+            RemoteMutation::SetThreadsSpam {
+                remote_thread_ids,
+                is_spam,
+                ..
+            } => {
                 let ids = self
-                    .resolve_target_message_ids(mutation_id, &[], store)
+                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
                     .await?;
                 let destination = if *is_spam {
                     self.destination_for_role(SystemRole::Spam, "junkemail")
@@ -274,10 +280,17 @@ impl MicrosoftGraphMailDriver {
                 }
                 Ok(MutationReceipt::default())
             }
-            RemoteMutation::DeleteForever { .. } => {
-                let ids = self
-                    .resolve_target_message_ids(mutation_id, &[], store)
+            RemoteMutation::DeleteForever {
+                remote_thread_ids,
+                remote_message_ids,
+                ..
+            } => {
+                let mut ids = self
+                    .resolve_target_message_ids(mutation_ids, remote_thread_ids, store)
                     .await?;
+                if ids.is_empty() {
+                    ids.extend(remote_message_ids.iter().cloned());
+                }
                 for id in ids {
                     mail::delete_message(&self.client, &id).await?;
                 }
@@ -292,8 +305,10 @@ impl MicrosoftGraphMailDriver {
                         .await?
                         .into_iter()
                         .collect();
-                if let (Some(mutation_id), Some(store)) = (mutation_id, store) {
-                    ids.extend(store.mutation_message_remote_ids(mutation_id).await?);
+                if let Some(store) = store {
+                    for &mutation_id in mutation_ids {
+                        ids.extend(store.mutation_message_remote_ids(mutation_id).await?);
+                    }
                 }
                 for id in ids {
                     mail::delete_message(&self.client, &id).await?;
@@ -724,16 +739,16 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
         &mut self,
         mutation: &RemoteMutation,
     ) -> Result<MutationReceipt, ConnectorError> {
-        self.apply_mutation_inner(None, mutation, None).await
+        self.apply_mutation_inner(&[], mutation, None).await
     }
 
     async fn apply_mutation_for_store(
         &mut self,
-        mutation_id: MutationId,
+        mutation_ids: &[MutationId],
         mutation: &RemoteMutation,
         store: &dyn MailStorePort,
     ) -> Result<MutationReceipt, ConnectorError> {
-        self.apply_mutation_inner(Some(mutation_id), mutation, Some(store))
+        self.apply_mutation_inner(mutation_ids, mutation, Some(store))
             .await
     }
 

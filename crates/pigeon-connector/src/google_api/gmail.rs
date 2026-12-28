@@ -1569,11 +1569,11 @@ impl AccountSyncDriver for GmailApiDriver {
 
     async fn apply_mutation_for_store(
         &mut self,
-        mutation_id: MutationId,
+        mutation_ids: &[MutationId],
         mutation: &RemoteMutation,
         store: &dyn MailStorePort,
     ) -> Result<MutationReceipt, ConnectorError> {
-        self.apply_mutation_inner(Some(mutation_id), mutation, Some(store))
+        self.apply_mutation_inner(mutation_ids.first().copied(), mutation, Some(store))
             .await
     }
 

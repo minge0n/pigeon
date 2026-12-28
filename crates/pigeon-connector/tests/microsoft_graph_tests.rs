@@ -1510,3 +1510,317 @@ async fn calendar_coordinator_discovery_readonly_guard_delta_crud_and_native_rsv
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;
 }
+
+#[tokio::test]
+async fn mail_coordinator_bulk_outbox_mutations_update_all_three_conversations() {
+    use std::collections::BTreeSet;
+    use wiremock::matchers::path_regex;
+
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account("alex@contoso.example", "Work", Some("Alex Park"));
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-inbox", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0},
+                {"id": "fld-archive", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0},
+                {"id": "fld-sent", "displayName": "Sent Items", "wellKnownName": "sentitems", "childFolderCount": 0},
+                {"id": "fld-drafts", "displayName": "Drafts", "wellKnownName": "drafts", "childFolderCount": 0},
+                {"id": "fld-trash", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0},
+                {"id": "fld-junk", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0},
+                {"id": "fld-projects", "displayName": "Projects", "childFolderCount": 0}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    for folder in [
+        "fld-archive",
+        "fld-sent",
+        "fld-drafts",
+        "fld-trash",
+        "fld-junk",
+        "fld-projects",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/me/mailFolders/{folder}/messages/delta")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [],
+                "@odata.deltaLink": format!("{base}/me/mailFolders/{folder}/messages/delta?deltatoken=d0")
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-inbox/messages/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "msg-bulk-1",
+                    "conversationId": "conv-bulk-1",
+                    "parentFolderId": "fld-inbox",
+                    "isRead": false,
+                    "isDraft": false,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "receivedDateTime": "2026-12-24T10:00:00Z"
+                },
+                {
+                    "id": "msg-bulk-2",
+                    "conversationId": "conv-bulk-2",
+                    "parentFolderId": "fld-inbox",
+                    "isRead": false,
+                    "isDraft": false,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "receivedDateTime": "2026-12-24T10:01:00Z"
+                },
+                {
+                    "id": "msg-bulk-3",
+                    "conversationId": "conv-bulk-3",
+                    "parentFolderId": "fld-inbox",
+                    "isRead": false,
+                    "isDraft": false,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "receivedDateTime": "2026-12-24T10:02:00Z"
+                }
+            ],
+            "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d1")
+        })))
+        .mount(&server)
+        .await;
+
+    for (idx, received) in [
+        (1, "2026-12-24T10:00:00Z"),
+        (2, "2026-12-24T10:01:00Z"),
+        (3, "2026-12-24T10:02:00Z"),
+    ] {
+        let msg_id = format!("msg-bulk-{idx}");
+        let conv_id = format!("conv-bulk-{idx}");
+        Mock::given(method("GET"))
+            .and(path(format!("/v1.0/me/messages/{msg_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": msg_id,
+                "conversationId": conv_id,
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": format!("<bulk-{idx}@fabrikam.example>"),
+                "subject": format!("Bulk thread {idx}"),
+                "from": {"emailAddress": {"name": "Partner", "address": "partner@fabrikam.example"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex Park", "address": "alex@contoso.example"}}],
+                "isRead": false,
+                "isDraft": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": received,
+                "bodyPreview": format!("Body {idx}"),
+                "body": {"contentType": "text", "content": format!("Body {idx}")},
+                "attachments": []
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    let moves = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let moves_clone = Arc::clone(&moves);
+    struct RecordMoveResponder {
+        moves: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl Respond for RecordMoveResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let msg_id = request
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .and_then(|rest| rest.strip_suffix("/move"))
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&request.body).expect("move json");
+            let dest = body["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            self.moves
+                .lock()
+                .expect("lock")
+                .push((msg_id.clone(), dest));
+            ResponseTemplate::new(201).set_body_json(json!({"id": msg_id}))
+        }
+    }
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1\.0/me/messages/msg-bulk-[123]/move$"))
+        .respond_with(RecordMoveResponder { moves: moves_clone })
+        .mount(&server)
+        .await;
+
+    let deletes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let deletes_clone = Arc::clone(&deletes);
+    struct RecordDeleteResponder {
+        deletes: Arc<Mutex<Vec<String>>>,
+    }
+    impl Respond for RecordDeleteResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let msg_id = request
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default()
+                .to_string();
+            self.deletes.lock().expect("lock").push(msg_id);
+            ResponseTemplate::new(204)
+        }
+    }
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/v1\.0/me/messages/msg-bulk-[123]$"))
+        .respond_with(RecordDeleteResponder {
+            deletes: deletes_clone,
+        })
+        .mount(&server)
+        .await;
+
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("ms-token".to_string())),
+        )
+        .with_base_url(&base),
+    )
+    .expect("mail driver");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig::default(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_idle(&dirty_rx).await;
+
+    let threads = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("list threads")
+        .items;
+    assert_eq!(threads.len(), 3);
+    let thread_ids: Vec<_> = threads.iter().map(|t| t.id).collect();
+    let projects_col = store
+        .list_collections(account.id)
+        .expect("collections")
+        .into_iter()
+        .find(|c| c.remote_id == "fld-projects")
+        .expect("projects folder")
+        .id;
+
+    let expected_ids: BTreeSet<String> = ["msg-bulk-1", "msg-bulk-2", "msg-bulk-3"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let take_moves = |moves: &Arc<Mutex<Vec<(String, String)>>>| {
+        std::mem::take(&mut *moves.lock().expect("lock"))
+    };
+
+    for &tid in &thread_ids {
+        store.mark_done_archive(account.id, tid).expect("done");
+    }
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain done");
+    let batch = take_moves(&moves);
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(|(_, dest)| dest == "fld-archive"));
+    assert_eq!(
+        batch.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>(),
+        expected_ids
+    );
+
+    for &tid in &thread_ids {
+        store
+            .move_thread(account.id, tid, projects_col, None)
+            .expect("move");
+    }
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain move");
+    let batch = take_moves(&moves);
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(|(_, dest)| dest == "fld-projects"));
+    assert_eq!(
+        batch.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>(),
+        expected_ids
+    );
+
+    for &tid in &thread_ids {
+        store.set_thread_spam(account.id, tid, true).expect("spam");
+    }
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain spam");
+    let batch = take_moves(&moves);
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(|(_, dest)| dest == "fld-junk"));
+    assert_eq!(
+        batch.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>(),
+        expected_ids
+    );
+
+    for &tid in &thread_ids {
+        store.move_to_trash(account.id, tid).expect("trash");
+    }
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain trash");
+    let batch = take_moves(&moves);
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(|(_, dest)| dest == "fld-trash"));
+    assert_eq!(
+        batch.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>(),
+        expected_ids
+    );
+
+    for &tid in &thread_ids {
+        store
+            .untrash_thread(account.id, tid, true)
+            .expect("untrash");
+    }
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain untrash");
+    let batch = take_moves(&moves);
+    assert_eq!(batch.len(), 3);
+    assert!(batch.iter().all(|(_, dest)| dest == "fld-inbox"));
+    assert_eq!(
+        batch.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>(),
+        expected_ids
+    );
+
+    for &tid in &thread_ids {
+        store
+            .delete_thread_forever(account.id, tid)
+            .expect("delete forever");
+    }
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain delete forever");
+    let deleted: BTreeSet<String> = std::mem::take(&mut *deletes.lock().expect("lock"))
+        .into_iter()
+        .collect();
+    assert_eq!(deleted, expected_ids);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}

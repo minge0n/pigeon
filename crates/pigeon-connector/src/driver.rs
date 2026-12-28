@@ -318,6 +318,21 @@ impl RemoteMutation {
                 add_copies(copies, more_copies);
             }
             (
+                Self::UntrashThreads {
+                    remote_thread_ids,
+                    copies,
+                    restore_to_inbox,
+                },
+                Self::UntrashThreads {
+                    remote_thread_ids: more_threads,
+                    copies: more_copies,
+                    restore_to_inbox: other_restore,
+                },
+            ) if *restore_to_inbox == other_restore => {
+                remote_thread_ids.extend(more_threads);
+                add_copies(copies, more_copies);
+            }
+            (
                 Self::SetThreadsSpam {
                     remote_thread_ids,
                     copies,
@@ -672,11 +687,11 @@ pub trait AccountSyncDriver: Send {
 
     async fn apply_mutation_for_store(
         &mut self,
-        mutation_id: MutationId,
+        mutation_ids: &[MutationId],
         mutation: &RemoteMutation,
         store: &dyn MailStorePort,
     ) -> Result<MutationReceipt, ConnectorError> {
-        let _ = (mutation_id, store);
+        let _ = (mutation_ids, store);
         self.apply_mutation(mutation).await
     }
 

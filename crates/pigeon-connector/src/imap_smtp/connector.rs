@@ -1594,12 +1594,12 @@ impl AccountSyncDriver for ImapSmtpConnector {
 
     async fn apply_mutation_for_store(
         &mut self,
-        mutation_id: MutationId,
+        mutation_ids: &[MutationId],
         mutation: &RemoteMutation,
         store: &dyn MailStorePort,
     ) -> Result<MutationReceipt, ConnectorError> {
-        self.apply_checkpointed(mutation, Some((mutation_id, store)))
-            .await
+        let checkpoint = mutation_ids.first().copied().map(|id| (id, store));
+        self.apply_checkpointed(mutation, checkpoint).await
     }
 
     async fn wait_for_realtime_wake(

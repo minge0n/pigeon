@@ -653,18 +653,27 @@ fn an_expired_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestAppConte
 fn a_microsoft_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext) {
     let app = App::start(cx);
     let account = app.add_microsoft_account("min@contoso.example");
-    app.launch(cx);
     let settings = open_account_settings(&app, cx);
 
-    settings
-        .update(cx, |settings, window, cx| {
-            settings.start_editing_account(account.id, window, cx)
-        })
-        .expect("Settings is open");
+    click(settings, "account-menu-0", cx);
+    assert!(!shows(settings, "menu-item-Switch to Google OAuth…", cx));
+    click(settings, "menu-item-Edit Account…", cx);
+    assert!(shows(settings, "Signs in with Microsoft", cx));
+    assert!(!shows(settings, "account-password", cx));
+    assert!(!shows(settings, "toggle-servers", cx));
+    assert!(!shows(settings, "switch-to-google", cx));
     keys(settings, "cmd-a", cx);
     type_text(settings, "Min at work", cx);
     keys(settings, "enter", cx);
-    assert_eq!(app.only_account().display_name, "Min at work");
+    wait_to_see(
+        settings,
+        "min@contoso.example · Microsoft · Mail & Calendar",
+        cx,
+    );
+    let renamed = app.only_account();
+    assert_eq!(renamed.display_name, "Min at work");
+    assert_eq!(renamed.provider, ProviderKind::MicrosoftGraph);
+    assert_eq!(app.refresh_token(&account), "expired");
     assert_eq!(cx.opened_url(), None);
     assert_eq!(app.services(), GoogleSignInServices::ALL);
     assert_eq!(

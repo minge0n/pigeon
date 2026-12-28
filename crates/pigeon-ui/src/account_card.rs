@@ -8,7 +8,7 @@ use noon::{
     MenuEntry, MenuEntryItem, NoonAppExt, Radius, SettingRow, Spinner, Switch, TypeScale,
     step_menu_index, tooltip_view,
 };
-use pigeon_core::model::{Account, AccountId, SyncState};
+use pigeon_core::model::{Account, AccountId, ProviderKind, SyncState};
 
 use crate::account_settings::{AccountQuestion, AccountSignIn};
 use crate::actions::{CTX_POPOVER, ConfirmItem, Dismiss, SelectNextItem, SelectPrevItem};
@@ -212,8 +212,12 @@ fn account_status(
 }
 
 /// Whether signing in with Google, not a new password, ends a refused sign-in.
-pub(crate) fn needs_google(services: AccountServiceStatus, reason: &str) -> bool {
-    signs_in_only_with_google(services)
+pub(crate) fn needs_google(
+    provider: ProviderKind,
+    services: AccountServiceStatus,
+    reason: &str,
+) -> bool {
+    signs_in_only_with_google(provider, services)
         || (services.calendar_uses_google_oauth && is_calendar_sign_in(reason))
 }
 
@@ -258,15 +262,12 @@ pub(crate) struct AccountMenu {
 impl SettingsWindow {
     /// `None` separates what removes something from the rest.
     fn account_commands(&self, account_id: AccountId) -> Vec<Option<AccountCommand>> {
-        let mut commands = vec![Some(AccountCommand::Sync)];
+        let mut commands = vec![Some(AccountCommand::Sync), Some(AccountCommand::Edit)];
         if let Some(sign_in) = self.sign_ins.get(&account_id) {
             let services = sign_in.services;
             let is_microsoft = sign_in.microsoft.is_some();
-            let has_password = services.mail_enabled && !services.mail_uses_google_oauth;
-            if has_password && !is_microsoft {
-                commands.push(Some(AccountCommand::Edit));
-            }
-            if is_microsoft || services.uses_google_oauth() {
+            let is_google_api = sign_in.provider == ProviderKind::GoogleApi;
+            if is_microsoft || is_google_api || services.uses_google_oauth() {
                 commands.push(Some(AccountCommand::Reconnect));
             }
             if services.mail_uses_google_oauth {
@@ -564,7 +565,7 @@ impl SettingsWindow {
         };
         let sign_in = self.sign_ins.get(&account_id)?;
         let signs_in_in_browser =
-            sign_in.microsoft.is_some() || needs_google(sign_in.services, reason);
+            sign_in.microsoft.is_some() || needs_google(sign_in.provider, sign_in.services, reason);
         let button = if signs_in_in_browser {
             Button::primary(("account-reconnect", index), "Reconnect").on_click(cx.listener(
                 move |this, _: &ClickEvent, window, cx| this.reconnect(account_id, window, cx),
@@ -805,6 +806,7 @@ mod tests {
                 ..AccountServiceStatus::default()
             },
             is_google: false,
+            provider: ProviderKind::ImapSmtpCalDav,
             microsoft: None,
         }
     }
@@ -931,7 +933,8 @@ mod tests {
             (password, wrong_password, false),
             (calendar_only, "Forbidden", true),
         ] {
-            assert_eq!(needs_google(services, reason), expected, "{services:?}");
+            let is_asked = needs_google(ProviderKind::ImapSmtpCalDav, services, reason);
+            assert_eq!(is_asked, expected, "{services:?}");
         }
     }
 }

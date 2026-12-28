@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use gpui::{AnyElement, Context, Entity, Focusable, Subscription, Window, div, prelude::*, px};
-use pigeon_core::model::{Account, AccountId, GoogleSignInServices};
+use pigeon_core::model::{Account, AccountId, GoogleSignInServices, ProviderKind};
 
 use crate::account_card::ConnectedService;
 use crate::account_setup::{AccountSetup, AccountSetupEvent, SetupStep};
@@ -27,6 +27,7 @@ pub(crate) struct AccountSignIn {
     pub(crate) servers: Option<AccountServers>,
     pub(crate) services: AccountServiceStatus,
     pub(crate) is_google: bool,
+    pub(crate) provider: ProviderKind,
     /// What Microsoft connects, for a Microsoft account.
     pub(crate) microsoft: Option<GoogleSignInServices>,
 }
@@ -47,7 +48,9 @@ fn is_google_account(
         Some(servers) => Some(MailProvider::for_imap_host(&servers.imap_host)),
         None => MailProvider::detect(&account.primary_email),
     };
-    services.uses_google_oauth() || provider == Some(MailProvider::Gmail)
+    account.provider == ProviderKind::GoogleApi
+        || services.uses_google_oauth()
+        || provider == Some(MailProvider::Gmail)
 }
 
 impl SettingsWindow {
@@ -85,7 +88,7 @@ impl SettingsWindow {
         let has_app_password = self
             .sign_ins
             .get(&account_id)
-            .is_some_and(|sign_in| !signs_in_only_with_google(sign_in.services));
+            .is_some_and(|sign_in| !signs_in_only_with_google(sign_in.provider, sign_in.services));
         if has_app_password {
             self.connect_google(account_id, GoogleService::Calendar, window, cx);
             return;
@@ -201,11 +204,15 @@ impl SettingsWindow {
         }
     }
 
+    /// Runs after the fields of a new form report the text they were filled with. That report
+    /// clears whatever problem the form shows.
     fn sign_in_with_google(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(form) = &self.form {
-            form.setup
-                .update(cx, |setup, cx| setup.sign_in_with_google(window, cx));
-        }
+        cx.defer_in(window, |this, window, cx| {
+            if let Some(form) = &this.form {
+                form.setup
+                    .update(cx, |setup, cx| setup.sign_in_with_google(window, cx));
+            }
+        });
     }
 
     pub(crate) fn switch_to_app_password(
@@ -328,6 +335,7 @@ impl SettingsWindow {
                     // A Microsoft account may have a Gmail address.
                     is_google: microsoft.is_none()
                         && is_google_account(account, servers.as_ref(), services),
+                    provider: account.provider,
                     microsoft,
                     servers,
                     services,

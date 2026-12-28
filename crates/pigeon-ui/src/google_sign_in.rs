@@ -6,7 +6,7 @@ use noon::{
     MotionDuration, MotionExt, NoonAppExt, Radius, SETTLE_RISE_PX, TypeScale, tooltip_view,
 };
 use pigeon_connector::google_cal_oauth::{GoogleOAuthClientConfig, GoogleOAuthScopes};
-use pigeon_core::model::GoogleSignInServices;
+use pigeon_core::model::{Account, GoogleSignInServices, ProviderKind};
 
 use crate::account_setup::{
     AccountField, AccountSetup, AccountSetupEvent, SetupProblem, SetupStep,
@@ -14,7 +14,7 @@ use crate::account_setup::{
 use crate::actions::ConfirmItem;
 use crate::bridge::{
     AccountServiceStatus, BackendError, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
-    default_is_alpha_build,
+    MailUiBackend, default_is_alpha_build,
 };
 use crate::mail_provider::MailProvider;
 
@@ -22,8 +22,13 @@ const SERVICE_TILE_HEIGHT: f32 = 44.0;
 const APP_PASSWORD_HELP: &str = "App passwords connect mail only.";
 
 /// Whether an account has no password, so only Google can let it in again.
-pub(crate) fn signs_in_only_with_google(status: AccountServiceStatus) -> bool {
-    status.mail_uses_google_oauth || (!status.mail_enabled && status.calendar_uses_google_oauth)
+pub(crate) fn signs_in_only_with_google(
+    provider: ProviderKind,
+    status: AccountServiceStatus,
+) -> bool {
+    provider == ProviderKind::GoogleApi
+        || status.mail_uses_google_oauth
+        || (!status.mail_enabled && status.calendar_uses_google_oauth)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,17 +144,24 @@ impl GoogleSignIn {
         }
     }
 
-    pub(crate) fn for_account(status: AccountServiceStatus) -> Self {
+    pub(crate) fn for_account(account: &Account, backend: &dyn MailUiBackend) -> Self {
+        let status = backend.account_services(account.id);
         let connected = status.google_services();
-        let (method, goal, scopes) = match GoogleOAuthScopes::from_services(connected) {
-            Some(scopes) if signs_in_only_with_google(status) => {
-                (GoogleMethod::Browser, GoogleGoal::Reconnect, scopes)
-            }
-            _ => (
+        let (method, goal, scopes) = if signs_in_only_with_google(account.provider, status) {
+            // A sign-in that is missing from the Keychain does not say what it was for.
+            let expected = if status.mail_enabled {
+                GoogleOAuthScopes::MailAndCalendar
+            } else {
+                GoogleOAuthScopes::CalendarOnly
+            };
+            let scopes = GoogleOAuthScopes::from_services(connected).unwrap_or(expected);
+            (GoogleMethod::Browser, GoogleGoal::Reconnect, scopes)
+        } else {
+            (
                 GoogleMethod::AppPassword,
                 GoogleGoal::Connect(GoogleService::Calendar),
                 GoogleOAuthScopes::CalendarOnly,
-            ),
+            )
         };
         Self {
             method,
@@ -308,14 +320,7 @@ impl AccountSetup {
         });
         match connected {
             Ok(event) => cx.emit(event),
-            Err(err) => {
-                self.problem = Some(SetupProblem {
-                    title: Some("Google sign-in failed"),
-                    message: err.message().to_string().into(),
-                    mail_only_request: None,
-                });
-                self.focus_handle(cx).focus(window, cx);
-            }
+            Err(err) => self.report_problem(Some("Google sign-in failed"), err, window, cx),
         }
         cx.notify();
     }

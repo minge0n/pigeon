@@ -9,9 +9,7 @@ use noon::{
 use pigeon_connector::microsoft_graph::MicrosoftOAuthScopes;
 use pigeon_core::model::{Account, GoogleSignInServices, ProviderKind};
 
-use crate::account_setup::{
-    AccountField, AccountSetup, AccountSetupEvent, SetupProblem, SetupStep,
-};
+use crate::account_setup::{AccountSetup, AccountSetupEvent, SetupStep};
 use crate::actions::ConfirmItem;
 use crate::bridge::{BackendError, MailUiBackend, MicrosoftOAuthOutcome, MicrosoftOAuthRequest};
 use crate::mail_provider::{MailProvider, needs_oauth};
@@ -346,44 +344,9 @@ impl AccountSetup {
         });
         match connected {
             Ok(event) => cx.emit(event),
-            Err(err) => {
-                self.report_microsoft_problem(Some("Microsoft sign-in failed"), err, window, cx)
-            }
+            Err(err) => self.report_problem(Some("Microsoft sign-in failed"), err, window, cx),
         }
         cx.notify();
-    }
-
-    /// Saves the names of a Microsoft account. It has no servers and no password to save.
-    pub(crate) fn save_names(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(account_id) = self.editing.as_ref().map(|account| account.id) else {
-            return;
-        };
-        let text = |field| self.input(field).read(cx).text().trim().to_string();
-        let saved = self.backend.update_account_identity(
-            account_id,
-            text(AccountField::DisplayName),
-            Some(text(AccountField::SendAsName)),
-        );
-        match saved {
-            Ok(account) => cx.emit(AccountSetupEvent::AccountUpdated(account)),
-            Err(err) => self.report_microsoft_problem(None, err, window, cx),
-        }
-        cx.notify();
-    }
-
-    fn report_microsoft_problem(
-        &mut self,
-        title: Option<&'static str>,
-        err: BackendError,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.problem = Some(SetupProblem {
-            title,
-            message: err.message().to_string().into(),
-            mail_only_request: None,
-        });
-        self.focus_handle(cx).focus(window, cx);
     }
 
     /// The way back to Microsoft sign-in from the password form.

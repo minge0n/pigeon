@@ -604,7 +604,11 @@ impl PigeonWorkspace {
                 == Some(OAuthProviderKind::Microsoft);
         let renewal = if is_microsoft {
             SignInRenewal::Microsoft
-        } else if needs_google(self.backend.account_services(account.id), reason) {
+        } else if needs_google(
+            account.provider,
+            self.backend.account_services(account.id),
+            reason,
+        ) {
             SignInRenewal::Google
         } else {
             SignInRenewal::Password

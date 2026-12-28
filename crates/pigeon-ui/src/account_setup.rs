@@ -12,7 +12,7 @@ use noon::{
 use pigeon_connector::{
     ConnectionProbeError, ConnectionProbeReport, DetectedProvider, ProbeService,
 };
-use pigeon_core::model::Account;
+use pigeon_core::model::{Account, ProviderKind};
 
 use crate::account_identity::{ACCOUNT_LABEL_PLACEHOLDER, SEND_AS_PLACEHOLDER};
 use crate::actions::{
@@ -22,9 +22,7 @@ use crate::bridge::{
     AccountServers, AccountVerificationError, BackendError, ImapCalDavAccountRequest,
     MailUiBackend, reject_duplicate_account,
 };
-use crate::google_sign_in::{
-    GoogleGoal, GoogleMethod, GoogleService, GoogleSignIn, signs_in_only_with_google,
-};
+use crate::google_sign_in::{GoogleGoal, GoogleMethod, GoogleService, GoogleSignIn};
 use crate::mail_provider::{
     AddressDomain, DomainHost, MailProvider, email_domain, needs_oauth, proton_bridge_servers,
 };
@@ -275,12 +273,13 @@ impl AccountSetup {
             // The address may be from anywhere, such as Gmail.
             _ if microsoft.is_some() => MailProvider::Outlook,
             Some(servers) => MailProvider::for_imap_host(&servers.imap_host),
+            None if account.provider == ProviderKind::GoogleApi => MailProvider::Gmail,
             None => MailProvider::detect(&email).unwrap_or(MailProvider::Manual),
         };
-        let services = backend.account_services(account.id);
+        let google = GoogleSignIn::for_account(&account, backend.as_ref());
         let servers =
             saved.unwrap_or_else(|| provider.servers(&email, AddressDomain::ProviderOwned));
-        let has_no_password = signs_in_only_with_google(services);
+        let has_no_password = google.goal == GoogleGoal::Reconnect;
         let password_placeholder = if has_no_password {
             REQUIRED
         } else {
@@ -304,7 +303,7 @@ impl AccountSetup {
         }
         setup.step = SetupStep::SignIn(provider);
         setup.shows_servers = !has_no_password;
-        setup.google = GoogleSignIn::for_account(services);
+        setup.google = google;
         setup.microsoft = microsoft;
         setup.editing = Some(account);
         setup
@@ -758,10 +757,7 @@ impl AccountSetup {
                 GoogleGoal::NewAccount | GoogleGoal::Connect(_) => {
                     self.sign_in_with_google(window, cx)
                 }
-                GoogleGoal::Reconnect => {
-                    let request = self.form.request(MailProvider::Gmail, cx);
-                    self.save(request, window, cx);
-                }
+                GoogleGoal::Reconnect => self.save_names(window, cx),
             },
             SetupStep::SignIn(provider) => {
                 let request = self.form.request(provider, cx);
@@ -897,6 +893,40 @@ impl AccountSetup {
             }
             Err(err) => self.report_backend_error(err, window, cx),
         }
+    }
+
+    /// Saves the names of an account that signs in with a browser. It has no servers and no
+    /// password to save.
+    fn save_names(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account_id) = self.editing.as_ref().map(|account| account.id) else {
+            return;
+        };
+        let text = |field| self.input(field).read(cx).text().trim().to_string();
+        let saved = self.backend.update_account_identity(
+            account_id,
+            text(AccountField::DisplayName),
+            Some(text(AccountField::SendAsName)),
+        );
+        match saved {
+            Ok(account) => cx.emit(AccountSetupEvent::AccountUpdated(account)),
+            Err(err) => self.report_problem(None, err, window, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn report_problem(
+        &mut self,
+        title: Option<&'static str>,
+        err: BackendError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.problem = Some(SetupProblem {
+            title,
+            message: err.message().to_string().into(),
+            mail_only_request: None,
+        });
+        self.focus_handle(cx).focus(window, cx);
     }
 
     pub fn connect_mail_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1282,11 +1312,23 @@ impl AccountSetup {
                         .child(change),
                 )
             });
+        let method = if self.microsoft_browser_goal() == Some(MicrosoftGoal::Reconnect) {
+            Some("Signs in with Microsoft")
+        } else if self.signs_in_with_browser() && self.google.goal == GoogleGoal::Reconnect {
+            Some("Signs in with Google")
+        } else {
+            None
+        };
         div()
             .flex()
             .flex_col()
             .gap(px(4.0))
             .child(identity)
+            .children(method.map(|method| {
+                div()
+                    .debug_selector(move || method.to_string())
+                    .child(HelpText::new(method))
+            }))
             .when(self.has_found_servers, |el| {
                 let text = |field| self.form.input(field).read(cx).text().to_string();
                 let imap = text(AccountField::ImapHost);
@@ -1369,6 +1411,7 @@ impl AccountSetup {
             .child(
                 Field::new().label(Label::new(password_label)).control(
                     div()
+                        .debug_selector(|| "account-password".to_string())
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
@@ -1435,6 +1478,7 @@ impl AccountSetup {
         }
         let toggle = div()
             .id("toggle-servers")
+            .debug_selector(|| "toggle-servers".to_string())
             .flex()
             .items_center()
             .gap(px(6.0))

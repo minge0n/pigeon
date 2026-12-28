@@ -9,7 +9,7 @@ use pigeon_core::model::{
     AccountId, Calendar, CalendarCapabilities, CalendarDeltaItem, CalendarEvent, CalendarId,
     CalendarMutationReceipt, CalendarOutboxMutation, CalendarOutboxOp, CalendarSeriesMember,
     CalendarSyncCursor, EmailAddress, EventAttendee, EventId, EventStatus, RecurrenceScope,
-    RemoteCalendar, RsvpStatus,
+    RemoteCalendar, RsvpStatus, normalize_text_nfc,
 };
 use reqwest::header::IF_MATCH;
 use serde::{Deserialize, Serialize};
@@ -1226,7 +1226,10 @@ impl GoogleCalendarConnector {
 
         let identity = self.identity_set();
         let response_str = rsvp_to_google_status(response);
-        let comment_clean = comment.map(str::trim).filter(|c| !c.is_empty());
+        let comment_clean = comment
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(normalize_text_nfc);
 
         let (mut remote_attendees, fresh_etag) = match self
             .client
@@ -1246,8 +1249,8 @@ impl GoogleCalendarConnector {
         for att in &mut remote_attendees {
             if att.is_self.unwrap_or(false) || identity.matches_address(&att.email) {
                 att.response_status = Some(response_str.to_string());
-                if let Some(c) = comment_clean {
-                    att.comment = Some(c.to_string());
+                if let Some(c) = comment_clean.as_ref() {
+                    att.comment = Some(c.clone());
                 }
                 updated_self = true;
             }
@@ -1255,11 +1258,11 @@ impl GoogleCalendarConnector {
         if !updated_self {
             remote_attendees.push(GoogleEventAttendee {
                 email: self.self_email.clone(),
-                display_name: self.display_name.clone(),
+                display_name: self.display_name.as_deref().map(normalize_text_nfc),
                 organizer: None,
                 is_self: Some(true),
                 response_status: Some(response_str.to_string()),
-                comment: comment_clean.map(str::to_string),
+                comment: comment_clean,
                 optional: None,
             });
         }
@@ -1749,10 +1752,16 @@ fn event_to_google_payload(event: &CalendarEvent, attendees: &[EventAttendee]) -
     };
 
     let mut map = serde_json::Map::new();
-    map.insert("summary".to_string(), json!(event.summary));
-    map.insert("description".to_string(), json!(event.description));
+    map.insert(
+        "summary".to_string(),
+        json!(normalize_text_nfc(&event.summary)),
+    );
+    map.insert(
+        "description".to_string(),
+        json!(normalize_text_nfc(&event.description)),
+    );
     if let Some(location) = &event.location {
-        map.insert("location".to_string(), json!(location));
+        map.insert("location".to_string(), json!(normalize_text_nfc(location)));
     }
     map.insert("start".to_string(), json!(start));
     map.insert("end".to_string(), json!(end));
@@ -1805,11 +1814,11 @@ fn event_to_google_payload(event: &CalendarEvent, attendees: &[EventAttendee]) -
 fn model_attendee_to_google(att: &EventAttendee) -> GoogleEventAttendee {
     GoogleEventAttendee {
         email: att.email.clone(),
-        display_name: att.display_name.clone(),
+        display_name: att.display_name.as_deref().map(normalize_text_nfc),
         organizer: att.is_organizer.then_some(true),
         is_self: att.is_self.then_some(true),
         response_status: Some(rsvp_to_google_status(att.partstat).to_string()),
-        comment: att.comment.clone(),
+        comment: att.comment.as_deref().map(normalize_text_nfc),
         optional: None,
     }
 }
@@ -1820,6 +1829,7 @@ fn synthesize_ics(
     transparency: Option<&str>,
     reminders: &[GoogleReminderOverride],
 ) -> String {
+    let summary_nfc = normalize_text_nfc(&event.summary);
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
         "VERSION:2.0".to_string(),
@@ -1827,16 +1837,19 @@ fn synthesize_ics(
         "BEGIN:VEVENT".to_string(),
         format!("UID:{}", escape_ics_text(&event.ical_uid)),
         format!("SEQUENCE:{}", event.sequence),
-        format!("SUMMARY:{}", escape_ics_text(&event.summary)),
+        format!("SUMMARY:{}", escape_ics_text(&summary_nfc)),
     ];
     if !event.description.is_empty() {
         lines.push(format!(
             "DESCRIPTION:{}",
-            escape_ics_text(&event.description)
+            escape_ics_text(&normalize_text_nfc(&event.description))
         ));
     }
     if let Some(loc) = &event.location {
-        lines.push(format!("LOCATION:{}", escape_ics_text(loc)));
+        lines.push(format!(
+            "LOCATION:{}",
+            escape_ics_text(&normalize_text_nfc(loc))
+        ));
     }
     if let Some(url) = &event.conference_url {
         lines.push(format!("X-GOOGLE-CONFERENCE:{url}"));
@@ -1885,7 +1898,7 @@ fn synthesize_ics(
         if let Some(name) = &org.name {
             lines.push(format!(
                 "ORGANIZER;CN={}:mailto:{}",
-                escape_ics_param(name),
+                escape_ics_param(&normalize_text_nfc(name)),
                 org.email
             ));
         } else {
@@ -1895,7 +1908,10 @@ fn synthesize_ics(
     for att in attendees {
         let mut params = vec![format!("PARTSTAT={}", att.partstat.as_ical_partstat())];
         if let Some(name) = &att.display_name {
-            params.push(format!("CN={}", escape_ics_param(name)));
+            params.push(format!(
+                "CN={}",
+                escape_ics_param(&normalize_text_nfc(name))
+            ));
         }
         lines.push(format!(
             "ATTENDEE;{}:mailto:{}",
@@ -1907,7 +1923,7 @@ fn synthesize_ics(
         if rem.minutes >= 0 {
             lines.push("BEGIN:VALARM".to_string());
             lines.push("ACTION:DISPLAY".to_string());
-            lines.push(format!("DESCRIPTION:{}", escape_ics_text(&event.summary)));
+            lines.push(format!("DESCRIPTION:{}", escape_ics_text(&summary_nfc)));
             lines.push(format!("TRIGGER:-PT{}M", rem.minutes));
             lines.push("END:VALARM".to_string());
         }
@@ -1932,5 +1948,95 @@ fn escape_ics_param(input: &str) -> String {
         format!("\"{cleaned}\"")
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use unicode_normalization::UnicodeNormalization as _;
+
+    use super::*;
+
+    fn contains_nfd_hangul_jamo(text: &str) -> bool {
+        text.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c))
+    }
+
+    #[test]
+    fn event_to_google_payload_and_synthesized_ics_normalize_nfd_hangul_to_nfc() {
+        let nfd = |s: &str| -> String { s.nfd().collect() };
+        let summary_nfc = "2026년 사업계획서";
+        let description_nfc = "분기별 목표 점검";
+        let location_nfc = "서울 본사 9층";
+        let organizer_nfc = "김민건";
+        let attendee_nfc = "이수진";
+        let comment_nfc = "참석합니다";
+
+        let start = Utc.with_ymd_and_hms(2026, 12, 29, 5, 0, 0).unwrap();
+        let end = start + Duration::hours(1);
+        let event = CalendarEvent {
+            id: EventId::new_v7(),
+            calendar_id: CalendarId::new_v7(),
+            account_id: AccountId::new_v7(),
+            remote_id_or_href: "local-ev-1".to_string(),
+            remote_etag: None,
+            ical_uid: "gcal-nfc@acme.io".to_string(),
+            recurrence_id_utc: None,
+            sequence: 0,
+            summary: nfd(summary_nfc),
+            description: nfd(description_nfc),
+            location: Some(nfd(location_nfc)),
+            conference_url: None,
+            start_utc: start,
+            end_utc: end,
+            timezone_iana: "Asia/Seoul".to_string(),
+            is_all_day: false,
+            all_day_start_date: None,
+            all_day_end_date: None,
+            rrule: None,
+            rdates_utc: Vec::new(),
+            exdates_utc: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: Some(EmailAddress::new(Some(nfd(organizer_nfc)), "min@acme.io")),
+            organizer_dtstamp_utc: None,
+            self_rsvp: None,
+            raw_ics_relpath: None,
+        };
+        let attendees = vec![EventAttendee {
+            event_id: event.id,
+            email: "sujin@acme.io".to_string(),
+            display_name: Some(nfd(attendee_nfc)),
+            is_organizer: false,
+            is_self: false,
+            partstat: RsvpStatus::Accepted,
+            rsvp_requested: true,
+            attendee_dtstamp_utc: None,
+            comment: Some(nfd(comment_nfc)),
+        }];
+
+        let payload = event_to_google_payload(&event, &attendees);
+        assert_eq!(payload["summary"].as_str(), Some(summary_nfc));
+        assert_eq!(payload["description"].as_str(), Some(description_nfc));
+        assert_eq!(payload["location"].as_str(), Some(location_nfc));
+        assert_eq!(
+            payload["attendees"][0]["displayName"].as_str(),
+            Some(attendee_nfc)
+        );
+        assert_eq!(
+            payload["attendees"][0]["comment"].as_str(),
+            Some(comment_nfc)
+        );
+        assert!(!contains_nfd_hangul_jamo(&payload.to_string()));
+
+        let ics = synthesize_ics(&event, &attendees, None, &[]);
+        assert!(ics.contains(&format!("SUMMARY:{summary_nfc}")), "{ics}");
+        assert!(
+            ics.contains(&format!("DESCRIPTION:{description_nfc}")),
+            "{ics}"
+        );
+        assert!(ics.contains(&format!("LOCATION:{location_nfc}")), "{ics}");
+        assert!(ics.contains(&format!("CN={organizer_nfc}")), "{ics}");
+        assert!(ics.contains(&format!("CN={attendee_nfc}")), "{ics}");
+        assert!(!contains_nfd_hangul_jamo(&ics));
     }
 }

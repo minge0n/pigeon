@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use pigeon_core::mime::parse_mime_message;
 use pigeon_core::model::{
     CollectionKind, DeferredAttachmentMeta, EmailAddress, FolderPath, HydratedPayload,
-    RemoteCollection, SystemRole, normalize_filename_nfc,
+    RemoteCollection, SystemRole, normalize_filename_nfc, normalize_text_nfc,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -859,17 +859,13 @@ struct CreatedDraftResponse {
     conversation_id: Option<String>,
 }
 
-pub(crate) async fn upsert_draft(
-    client: &GraphHttpClient,
-    remote_draft_id: Option<&str>,
-    raw_rfc5322: &[u8],
-) -> Result<(String, Option<String>), ConnectorError> {
+fn build_graph_draft_payload(raw_rfc5322: &[u8]) -> Result<GraphDraftPayload, ConnectorError> {
     let parsed = parse_mime_message(raw_rfc5322).map_err(|err| {
         ConnectorError::Permanent(format!("failed parsing draft RFC 5322 MIME: {err}"))
     })?;
     let (content_type, content) = match (&parsed.text_html, &parsed.text_plain) {
-        (Some(html), _) => ("HTML", html.clone()),
-        (None, Some(plain)) => ("Text", plain.clone()),
+        (Some(html), _) => ("HTML", normalize_text_nfc(html)),
+        (None, Some(plain)) => ("Text", normalize_text_nfc(plain)),
         (None, None) => ("Text", String::new()),
     };
 
@@ -879,7 +875,7 @@ pub(crate) async fn upsert_draft(
             .filter(|addr| !addr.email.trim().is_empty())
             .map(|addr| GraphRecipient {
                 email_address: GraphEmailAddress {
-                    name: addr.name.clone(),
+                    name: addr.name.as_deref().map(normalize_text_nfc),
                     address: addr.email.clone(),
                 },
             })
@@ -900,8 +896,8 @@ pub(crate) async fn upsert_draft(
         });
     }
 
-    let payload = GraphDraftPayload {
-        subject: parsed.subject,
+    Ok(GraphDraftPayload {
+        subject: normalize_text_nfc(&parsed.subject),
         body: GraphItemBody {
             content_type,
             content,
@@ -910,7 +906,15 @@ pub(crate) async fn upsert_draft(
         cc_recipients: map_recipients(&parsed.cc),
         bcc_recipients: map_recipients(&parsed.bcc),
         internet_message_headers,
-    };
+    })
+}
+
+pub(crate) async fn upsert_draft(
+    client: &GraphHttpClient,
+    remote_draft_id: Option<&str>,
+    raw_rfc5322: &[u8],
+) -> Result<(String, Option<String>), ConnectorError> {
+    let payload = build_graph_draft_payload(raw_rfc5322)?;
 
     if let Some(existing_id) = remote_draft_id.filter(|id| !id.trim().is_empty()) {
         let encoded = percent_encode_segment(existing_id);
@@ -1067,5 +1071,63 @@ mod tests {
         assert_eq!(payload.deferred_attachments[2].filename, "invite.ics");
         assert!(payload.deferred_attachments[2].is_calendar_invite);
         assert_eq!(payload.deferred_attachments[3].filename, "attachment");
+    }
+
+    #[test]
+    fn build_graph_draft_payload_normalizes_nfd_hangul_subject_body_and_recipients_to_nfc() {
+        let nfd = |s: &str| -> String { s.nfd().collect() };
+        let subject_nfc = "2026년 사업계획서 초안";
+        let to_nfc = "이수진";
+        let cc_nfc = "박영희";
+        let bcc_nfc = "최지훈";
+        let html_nfc = "<p>2026년 사업계획서 공유드립니다.</p>";
+
+        let raw = format!(
+            concat!(
+                "From: min@acme.io\r\n",
+                "To: \"{to}\" <sujin@acme.io>\r\n",
+                "Cc: \"{cc}\" <younghee@acme.io>\r\n",
+                "Bcc: \"{bcc}\" <jihoon@acme.io>\r\n",
+                "Subject: {subject}\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "\r\n",
+                "{html}\r\n"
+            ),
+            to = nfd(to_nfc),
+            cc = nfd(cc_nfc),
+            bcc = nfd(bcc_nfc),
+            subject = nfd(subject_nfc),
+            html = nfd(html_nfc),
+        );
+
+        let payload = build_graph_draft_payload(raw.as_bytes()).expect("build graph draft payload");
+        let json = serde_json::to_value(&payload).expect("serialize graph draft payload");
+
+        assert_eq!(json["subject"].as_str(), Some(subject_nfc));
+        assert_eq!(json["body"]["contentType"].as_str(), Some("HTML"));
+        assert!(
+            json["body"]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(html_nfc))
+        );
+        assert_eq!(
+            json["toRecipients"][0]["emailAddress"]["name"].as_str(),
+            Some(to_nfc)
+        );
+        assert_eq!(
+            json["ccRecipients"][0]["emailAddress"]["name"].as_str(),
+            Some(cc_nfc)
+        );
+        assert_eq!(
+            json["bccRecipients"][0]["emailAddress"]["name"].as_str(),
+            Some(bcc_nfc)
+        );
+        assert!(
+            !json
+                .to_string()
+                .chars()
+                .any(|c| ('\u{1100}'..='\u{11FF}').contains(&c))
+        );
     }
 }

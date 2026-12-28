@@ -10,7 +10,7 @@ use pigeon_core::model::{
     AccountId, Calendar, CalendarCapabilities, CalendarDeltaItem, CalendarEvent, CalendarId,
     CalendarMutationReceipt, CalendarOutboxMutation, CalendarOutboxOp, CalendarSeriesChange,
     CalendarSyncCursor, EmailAddress, EventAttendee, EventId, EventStatus, RecurrenceScope,
-    RemoteCalendar, RsvpStatus,
+    RemoteCalendar, RsvpStatus, normalize_text_nfc,
 };
 use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
@@ -552,11 +552,11 @@ impl MicrosoftGraphCalendarConnector {
         };
 
         #[derive(Serialize)]
-        struct RsvpBody<'a> {
+        struct RsvpBody {
             #[serde(rename = "sendResponse")]
             send_response: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
-            comment: Option<&'a str>,
+            comment: Option<String>,
         }
 
         let encoded = percent_encode_segment(&target_remote_id);
@@ -567,7 +567,10 @@ impl MicrosoftGraphCalendarConnector {
                 &[],
                 &RsvpBody {
                     send_response: true,
-                    comment: comment.map(str::trim).filter(|text| !text.is_empty()),
+                    comment: comment
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(normalize_text_nfc),
                 },
             )
             .await?;
@@ -1072,7 +1075,7 @@ fn build_graph_event_payload(
         .filter(|att| !att.is_organizer && !att.email.trim().is_empty())
         .map(|att| GraphEventAttendee {
             email_address: GraphEventEmailAddress {
-                name: att.display_name.clone(),
+                name: att.display_name.as_deref().map(normalize_text_nfc),
                 address: Some(att.email.clone()),
             },
             attendee_type: Some("required".to_string()),
@@ -1081,10 +1084,10 @@ fn build_graph_event_payload(
         .collect();
 
     UpsertGraphEventBody {
-        subject: event.summary.clone(),
+        subject: normalize_text_nfc(&event.summary),
         body: GraphEventBody {
             content_type: "text".to_string(),
-            content: event.description.clone(),
+            content: normalize_text_nfc(&event.description),
         },
         start: GraphDateTimeTimeZone {
             date_time: start_dt,
@@ -1096,7 +1099,7 @@ fn build_graph_event_payload(
         },
         is_all_day: event.is_all_day,
         location: event.location.as_ref().map(|loc| GraphLocation {
-            display_name: Some(loc.clone()),
+            display_name: Some(normalize_text_nfc(loc)),
         }),
         attendees: graph_attendees,
         recurrence,
@@ -1464,4 +1467,79 @@ fn synthesize_alarm_ics(
 fn is_unsynced_remote_id(remote_id: &str) -> bool {
     let trimmed = remote_id.trim();
     trimmed.is_empty() || trimmed.starts_with("local-ev-")
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{TimeZone, Utc};
+    use unicode_normalization::UnicodeNormalization as _;
+
+    use super::*;
+
+    fn contains_nfd_hangul_jamo(text: &str) -> bool {
+        text.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c))
+    }
+
+    #[test]
+    fn build_graph_event_payload_normalizes_nfd_hangul_fields_to_nfc() {
+        let nfd = |s: &str| -> String { s.nfd().collect() };
+        let summary_nfc = "2026년 사업계획서";
+        let description_nfc = "팀별 검토 회의";
+        let location_nfc = "서울 본사 9층";
+        let attendee_nfc = "이수진";
+
+        let start = Utc.with_ymd_and_hms(2026, 12, 29, 5, 0, 0).unwrap();
+        let end = start + ChronoDuration::hours(1);
+        let event = CalendarEvent {
+            id: EventId::new_v7(),
+            calendar_id: CalendarId::new_v7(),
+            account_id: AccountId::new_v7(),
+            remote_id_or_href: "local-ev-1".to_string(),
+            remote_etag: None,
+            ical_uid: "graph-nfc@acme.io".to_string(),
+            recurrence_id_utc: None,
+            sequence: 0,
+            summary: nfd(summary_nfc),
+            description: nfd(description_nfc),
+            location: Some(nfd(location_nfc)),
+            conference_url: None,
+            start_utc: start,
+            end_utc: end,
+            timezone_iana: "Asia/Seoul".to_string(),
+            is_all_day: false,
+            all_day_start_date: None,
+            all_day_end_date: None,
+            rrule: None,
+            rdates_utc: Vec::new(),
+            exdates_utc: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: Some(EmailAddress::new(Some(nfd("김민건")), "min@acme.io")),
+            organizer_dtstamp_utc: None,
+            self_rsvp: None,
+            raw_ics_relpath: None,
+        };
+        let attendees = vec![EventAttendee {
+            event_id: event.id,
+            email: "sujin@acme.io".to_string(),
+            display_name: Some(nfd(attendee_nfc)),
+            is_organizer: false,
+            is_self: false,
+            partstat: RsvpStatus::NeedsAction,
+            rsvp_requested: true,
+            attendee_dtstamp_utc: None,
+            comment: None,
+        }];
+
+        let body = build_graph_event_payload(&event, &attendees, true);
+        let json = serde_json::to_value(&body).expect("serialize graph event body");
+
+        assert_eq!(json["subject"].as_str(), Some(summary_nfc));
+        assert_eq!(json["body"]["content"].as_str(), Some(description_nfc));
+        assert_eq!(json["location"]["displayName"].as_str(), Some(location_nfc));
+        assert_eq!(
+            json["attendees"][0]["emailAddress"]["name"].as_str(),
+            Some(attendee_nfc)
+        );
+        assert!(!contains_nfd_hangul_jamo(&json.to_string()));
+    }
 }

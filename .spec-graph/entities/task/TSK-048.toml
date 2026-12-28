@@ -3,9 +3,9 @@ id = "TSK-048"
 type = "task"
 title = "Unify Conversation Threading, Whole-Thread Gmail Fetch, Startup Self-Heal, and Scoped Gmail Mutations"
 description = "Eliminate split and mid-sync broken conversations across Gmail, Microsoft Graph, and IMAP-to-OAuth migrations for Pigeon 0.2.1 while keeping SQLite SCHEMA_VERSION = 5 unchanged. Includes Round-2 through Round-5 audit closures: PimStore::move_messages message-scoped moves and Not Spam undo re-isolation, spam-snapshot and pending spam-adding overlay (op_adds_spam_tx with PendingOverlayFilter) guards in rollback_mail_mutation_tx / isolate_spam_messages_tx, non-IMAP post-split folder restoration on rolled-back Not Spam, full-resync stored spam isolation in writer.rs, Gmail move-to-Spam unstored inbox skip, and migrated IMAP sent-date proximity guard."
-status = "active"
+status = "resolved"
 created_at = 2026-12-28T19:55:00+09:00
-updated_at = 2026-12-29T00:35:00+09:00
+updated_at = 2026-12-29T00:45:00+09:00
 
 [metadata]
 acceptance = [
@@ -26,11 +26,11 @@ must_not = [
 ]
 order = 15.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test jwz_tests --test model_tests --locked", evidence = "", expected = "RFC 822 prose rejection and JWZ tokenization suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --test mail_and_cal_queries --locked", evidence = "", expected = "Store threading, static ID guard, migrated sent-date proximity guard, spam+label and full-resync spam isolation, rollback guard, message-scoped moves, snooze merge, hydration stability, and startup self-healing suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --test microsoft_graph_tests --locked", evidence = "", expected = "Gmail whole-thread fetch, subject-rename threading, scoped per-message mutations, IMAP Not Spam offline/post-send undo, refused-op rollback before Mark as Spam, and IMAP/Graph refused Not Spam before Move/Archive/Trash suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked workspace check, clippy, tests, shellcheck, actionlint, and spec-graph checks pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = "", expected = "Public repository hygiene and release signer checks pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test jwz_tests --test model_tests --locked", evidence = ".spec-graph/evidence/TSK-048.md", expected = "RFC 822 prose rejection and JWZ tokenization suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --test mail_and_cal_queries --locked", evidence = ".spec-graph/evidence/TSK-048.md", expected = "Store threading, static ID guard, migrated sent-date proximity guard, spam+label and full-resync spam isolation, rollback guard, message-scoped moves, snooze merge, hydration stability, and startup self-healing suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --test microsoft_graph_tests --locked", evidence = ".spec-graph/evidence/TSK-048.md", expected = "Gmail whole-thread fetch, subject-rename threading, scoped per-message mutations, IMAP Not Spam offline/post-send undo, refused-op rollback before Mark as Spam, and IMAP/Graph refused Not Spam before Move/Archive/Trash suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-048.md", expected = "Full locked workspace check, clippy, tests, shellcheck, actionlint, and spec-graph checks pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = ".spec-graph/evidence/TSK-048.md", expected = "Public repository hygiene and release signer checks pass."},
 ]
 references = [
   "crates/pigeon-core/src/jwz.rs",

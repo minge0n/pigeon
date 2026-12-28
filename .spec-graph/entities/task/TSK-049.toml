@@ -3,9 +3,9 @@ id = "TSK-049"
 type = "task"
 title = "Normalize Unicode Text and Filenames to NFC Across UI Paste, Attachments, Outgoing Mail, Drafts, and Calendar"
 description = "Prevent decomposed macOS NFD Hangul jamo from leaking into pasted UI text, rendered file chips, attached/forwarded filenames, stored drafts and outbox items, outgoing MIME/markdown/iCal payloads, and native Google Calendar and Microsoft Graph API requests."
-status = "active"
+status = "resolved"
 created_at = 2026-12-28T21:35:00+09:00
-updated_at = 2026-12-28T21:35:00+09:00
+updated_at = 2026-12-29T00:45:00+09:00
 
 [metadata]
 acceptance = [
@@ -24,10 +24,10 @@ must_not = [
 ]
 order = 16.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test itip_tests --test markdown_mime_tests --test mime_tests --test model_tests --locked", evidence = "", expected = "Core MIME, markdown, iCal/iTIP, and model NFC suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --lib nfc --locked", evidence = "", expected = "Store draft/outbox/attachment and Google/Graph connector NFC tests pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p noon --lib --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test calendar_keyboard --test composer_writing --test preferences --test text_fields --locked", evidence = "", expected = "Noon FileName and pigeon-ui paste and attachment NFC tests pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked workspace verification gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test itip_tests --test markdown_mime_tests --test mime_tests --test model_tests --locked", evidence = ".spec-graph/evidence/TSK-049.md", expected = "Core MIME, markdown, iCal/iTIP, and model NFC suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --lib nfc --locked", evidence = ".spec-graph/evidence/TSK-049.md", expected = "Store draft/outbox/attachment and Google/Graph connector NFC tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p noon --lib --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test calendar_keyboard --test composer_writing --test preferences --test text_fields --locked", evidence = ".spec-graph/evidence/TSK-049.md", expected = "Noon FileName and pigeon-ui paste and attachment NFC tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-049.md", expected = "Full locked workspace verification gate passes."},
 ]
 references = [
   "crates/pigeon-core/src/model.rs",

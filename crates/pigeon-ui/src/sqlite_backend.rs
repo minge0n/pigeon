@@ -5449,6 +5449,7 @@ mod tests {
 
     #[test]
     fn startup_auto_upgrades_legacy_google_oauth_account_with_zero_duplicates() {
+        const MAIL_DATE: &str = "Fri, 25 Dec 2026 09:00:00 +0000";
         use base64::Engine as _;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use pigeon_core::model::{
@@ -5530,6 +5531,9 @@ mod tests {
         let inbox_id = CollectionId::new_v7();
         let existing_msg_id = MessageId::new_v7();
         let now = Utc::now();
+        let sent_at = chrono::DateTime::parse_from_rfc2822(MAIL_DATE)
+            .expect("a mail date")
+            .to_utc();
         store
             .apply_mail_sync_batch(
                 account_id,
@@ -5568,8 +5572,8 @@ mod tests {
                             subject: "Migrated Subject".to_string(),
                             novel_snippet: "Hello before migration".to_string(),
                             plain_search_text: "Hello before migration".to_string(),
-                            sent_at: now,
-                            received_at: now,
+                            sent_at,
+                            received_at: sent_at,
                             is_unread: true,
                             is_starred: false,
                             is_draft: false,
@@ -5685,7 +5689,7 @@ mod tests {
                             { "name": "From", "value": "Sender <sender@example.test>" },
                             { "name": "To", "value": "min@gmail.com" },
                             { "name": "Subject", "value": "Migrated Subject" },
-                            { "name": "Date", "value": "Fri, 25 Dec 2026 09:00:00 +0000" },
+                            { "name": "Date", "value": MAIL_DATE },
                             { "name": "Message-ID", "value": "<existing@example.test>" }
                         ],
                         "body": {

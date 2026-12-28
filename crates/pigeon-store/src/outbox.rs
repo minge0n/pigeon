@@ -2119,6 +2119,9 @@ fn restore_unlinked_folders_tx(
     snapshot: &ThreadUndoSnapshot,
 ) -> StoreResult<()> {
     let mut folders: BTreeMap<MessageId, Vec<CollectionId>> = BTreeMap::new();
+    for msg in &snapshot.message_flags {
+        folders.entry(msg.message_id).or_default();
+    }
     for (message_id, collection_id) in &snapshot.folders {
         folders.entry(*message_id).or_default().push(*collection_id);
     }
@@ -2279,10 +2282,34 @@ fn show_thread_refiled_tx(
 
     let members = members_in_scope(tx, thread_id, MemberSource::ShownFolders, scope)?;
     show_members_moved_tx(tx, &members, target, now)?;
+    let mut moved_any = !members.is_empty();
+    if matches!(
+        op,
+        OutboxOp::TrashThreads { .. } | OutboxOp::SetThreadsSpam { is_spam: true, .. }
+    ) && let Some(target_id) = target
+    {
+        let unfiled_drafts: Vec<String> = tx
+            .prepare(
+                "SELECT m.id FROM messages m
+                 WHERE m.thread_id = ?1
+                   AND m.is_draft = 1
+                   AND m.orphaned_at_ms IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM message_collections mc WHERE mc.message_id = m.id
+                   )",
+            )?
+            .query_map([thread_id.to_string()], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let target_key = target_id.to_string();
+        for message_id in unfiled_drafts {
+            add_membership_tx(tx, &message_id, &target_key)?;
+            moved_any = true;
+        }
+    }
     recompute_thread_aggregates_tx(tx, thread_id)?;
 
     let is_folder_missing = target.is_none() && target_role.is_some();
-    if is_folder_missing && !members.is_empty() {
+    if is_folder_missing && moved_any {
         let is_trash = target_role == Some(SystemRole::Trash);
         let is_archive = target_role == Some(SystemRole::Archive);
         tx.execute(

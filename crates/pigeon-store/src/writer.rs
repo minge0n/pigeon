@@ -3802,8 +3802,9 @@ pub(crate) fn recompute_thread_aggregates_tx(
                 participants.push(addr.clone());
             }
         }
-        if !m.is_draft {
-            placements.push(m.placement());
+        let placement = m.placement();
+        if !m.is_draft || matches!(placement, Placement::Trash | Placement::Spam) {
+            placements.push(placement);
         }
     }
 

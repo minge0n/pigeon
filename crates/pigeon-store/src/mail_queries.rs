@@ -81,6 +81,12 @@ pub(crate) const MAIL_ENABLED_ACCOUNT_PREDICATE: &str = "EXISTS (
       AND COALESCE(json_extract(a.settings_json, '$.mail_enabled'), 1) != 0
 )";
 
+const NOT_IN_TRASH_OR_SPAM_PREDICATE: &str = "NOT EXISTS (
+    SELECT 1 FROM message_collections tm
+    JOIN collections tc ON tc.id = tm.collection_id
+    WHERE tm.message_id = m.id AND tc.system_role IN ('trash', 'spam')
+)";
+
 fn build_thread_list_sql(query: &ThreadListQuery) -> (String, Vec<Value>) {
     let fetch_limit = i64::try_from(query.limit.saturating_add(1)).unwrap_or(i64::MAX);
     let mut params: Vec<Value> = Vec::with_capacity(6);
@@ -258,32 +264,49 @@ pub(crate) fn folder_condition(
         FolderScope::Trash => "in_trash_only = 1".to_string(),
         FolderScope::Role(role) => {
             let role_name = bind(Value::Text(role.as_str().to_string()));
-            let in_folder = format!(
-                "id IN (
-                     SELECT m.thread_id FROM collections c
-                     JOIN message_collections member ON member.collection_id = c.id
-                     JOIN messages m ON m.id = member.message_id
-                     WHERE c.system_role = {role_name} AND m.orphaned_at_ms IS NULL
-                 )"
-            );
             if role == SystemRole::Drafts {
                 format!(
-                    "({in_folder} OR id IN (
-                         SELECT thread_id FROM messages WHERE is_draft = 1 AND orphaned_at_ms IS NULL
+                    "(id IN (
+                         SELECT m.thread_id FROM collections c
+                         JOIN message_collections member ON member.collection_id = c.id
+                         JOIN messages m ON m.id = member.message_id
+                         WHERE c.system_role = {role_name} AND m.orphaned_at_ms IS NULL
+                           AND {NOT_IN_TRASH_OR_SPAM_PREDICATE}
+                     ) OR id IN (
+                         SELECT m.thread_id FROM messages m
+                         WHERE m.is_draft = 1 AND m.orphaned_at_ms IS NULL
+                           AND {NOT_IN_TRASH_OR_SPAM_PREDICATE}
                      ))"
                 )
             } else {
-                in_folder
+                format!(
+                    "id IN (
+                         SELECT m.thread_id FROM collections c
+                         JOIN message_collections member ON member.collection_id = c.id
+                         JOIN messages m ON m.id = member.message_id
+                         WHERE c.system_role = {role_name} AND m.orphaned_at_ms IS NULL
+                     )"
+                )
             }
         }
         FolderScope::Collection(collection_id) => {
             let collection_id = bind(Value::Text(collection_id.to_string()));
             format!(
-                "id IN (
+                "(id IN (
                      SELECT m.thread_id FROM message_collections member
+                     JOIN collections c ON c.id = member.collection_id
                      JOIN messages m ON m.id = member.message_id
                      WHERE member.collection_id = {collection_id} AND m.orphaned_at_ms IS NULL
-                 )"
+                       AND (c.system_role IN ('trash', 'spam') OR {NOT_IN_TRASH_OR_SPAM_PREDICATE})
+                 ) OR EXISTS (
+                     SELECT 1 FROM collections c
+                     JOIN messages m ON m.thread_id = threads.id AND m.account_id = c.account_id
+                     WHERE c.id = {collection_id}
+                       AND c.system_role = 'drafts'
+                       AND m.is_draft = 1
+                       AND m.orphaned_at_ms IS NULL
+                       AND {NOT_IN_TRASH_OR_SPAM_PREDICATE}
+                 ))"
             )
         }
     }
@@ -556,18 +579,23 @@ impl PimStore {
                 [],
                 |r| r.get(0),
             )?;
-            let drafts: i64 = conn.query_row(
+            let drafts_sql = format!(
                 "SELECT COUNT(DISTINCT t.id)
                  FROM threads t
                  JOIN accounts a ON a.id = t.account_id
                  JOIN messages m ON m.thread_id = t.id AND m.orphaned_at_ms IS NULL
-                 JOIN message_collections mc ON mc.message_id = m.id
-                 JOIN collections c ON c.id = mc.collection_id
-                 WHERE c.system_role = 'drafts'
-                   AND COALESCE(json_extract(a.settings_json, '$.mail_enabled'), 1) != 0",
-                [],
-                |r| r.get(0),
-            )?;
+                 WHERE COALESCE(json_extract(a.settings_json, '$.mail_enabled'), 1) != 0
+                   AND (
+                       m.is_draft = 1
+                       OR EXISTS (
+                           SELECT 1 FROM message_collections mc
+                           JOIN collections c ON c.id = mc.collection_id
+                           WHERE mc.message_id = m.id AND c.system_role = 'drafts'
+                       )
+                   )
+                   AND {NOT_IN_TRASH_OR_SPAM_PREDICATE}"
+            );
+            let drafts: i64 = conn.query_row(&drafts_sql, [], |r| r.get(0))?;
             let spam: i64 = conn.query_row(
                 "SELECT COUNT(DISTINCT m.thread_id)
                  FROM collections c

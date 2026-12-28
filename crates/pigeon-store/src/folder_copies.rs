@@ -384,6 +384,23 @@ fn first_tier(members: Vec<FolderMember>, tiers: &[&[SystemRole]]) -> Vec<Folder
         .unwrap_or_default()
 }
 
+fn append_draft_members(
+    mut chosen: Vec<FolderMember>,
+    members: Vec<FolderMember>,
+) -> Vec<FolderMember> {
+    for member in members {
+        if member.role == Some(SystemRole::Drafts)
+            && !chosen.iter().any(|existing| {
+                existing.message_id == member.message_id
+                    && existing.collection_id == member.collection_id
+            })
+        {
+            chosen.push(member);
+        }
+    }
+    chosen
+}
+
 pub(crate) fn members_in_scope(
     conn: &Connection,
     thread_id: ThreadId,
@@ -428,11 +445,13 @@ pub(crate) fn members_in_scope(
         MemberScope::NotSpam => with_role(members, &[Spam]),
         MemberScope::Trash => {
             members.retain(|member| member.role != Some(Trash));
-            first_tier(members, &[&[Spam], &[Sent], &[Drafts]])
+            let chosen = first_tier(members.clone(), &[&[Spam], &[Sent], &[Drafts]]);
+            append_draft_members(chosen, members)
         }
         MemberScope::Spam => {
             members.retain(|member| member.role != Some(Spam));
-            first_tier(members, &[&[Trash]])
+            let chosen = first_tier(members.clone(), &[&[Trash], &[Drafts]]);
+            append_draft_members(chosen, members)
         }
         MemberScope::Delete => {
             let discarded = with_role(members.clone(), &[Trash, Spam]);
@@ -914,7 +933,7 @@ impl PimStore {
                     })
                     .map(|(rid, _, _)| rid.as_str())
                     .collect();
-                let chosen: Vec<&str> = if !primary.is_empty() {
+                let mut chosen: Vec<&str> = if !primary.is_empty() {
                     primary
                 } else {
                     rows.iter()
@@ -922,6 +941,16 @@ impl PimStore {
                         .map(|(rid, _, _)| rid.as_str())
                         .collect()
                 };
+                if matches!(
+                    op,
+                    OutboxOp::TrashThreads { .. } | OutboxOp::DeleteThreadsForever { .. }
+                ) {
+                    chosen.extend(
+                        rows.iter()
+                            .filter(|(rid, is_draft, _)| is_server_assigned(rid) && *is_draft)
+                            .map(|(rid, _, _)| rid.as_str()),
+                    );
+                }
                 for rid in chosen {
                     if seen.insert(rid.to_string()) {
                         out.push(rid.to_string());

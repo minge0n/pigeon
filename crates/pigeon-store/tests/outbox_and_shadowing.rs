@@ -9,7 +9,9 @@ use pigeon_core::model::{
     ThreadId,
 };
 use pigeon_store::keychain::MemoryCredentialVault;
-use pigeon_store::outbox::{CalendarRsvpRequest, SendHoldRequest};
+use pigeon_store::mail_queries::FolderScope;
+use pigeon_store::outbox::{CalendarRsvpRequest, DraftSaveRequest, SendHoldRequest};
+use pigeon_store::search::parse_search_query;
 use pigeon_store::writer::{
     CalendarSyncBatch, IngestCalendarEvent, IngestMessage, MailSyncBatch, MessageCollectionDelta,
     PimStore, StoreConfig,
@@ -917,4 +919,468 @@ fn clear_local_sync_cache_refuses_when_mail_or_calendar_outbox_has_pending_chang
     assert!(store.get_thread_summary(thread_id).unwrap().is_none());
     assert!(store.get_calendar_event(event_id).unwrap().is_none());
     assert_eq!(store.blobs().total_bytes(), 0);
+}
+
+fn upsert_role_collection(
+    store: &PimStore,
+    account_id: AccountId,
+    remote_id: &str,
+    display_name: &str,
+    role: SystemRole,
+) -> CollectionId {
+    let id = CollectionId::new_v7();
+    store
+        .upsert_collection(&Collection {
+            id,
+            account_id,
+            remote_id: remote_id.to_string(),
+            display_name: display_name.to_string(),
+            kind: CollectionKind::ImapFolder,
+            system_role: Some(role),
+            unread_threads: 0,
+            total_threads: 0,
+            imap_uid_validity: None,
+            imap_uid_next: None,
+            imap_highest_modseq: None,
+            imap_min_synced_uid: None,
+            path: Default::default(),
+        })
+        .expect("upsert role collection");
+    id
+}
+
+#[test]
+fn standalone_draft_move_to_trash_updates_drafts_trash_search_and_counts() {
+    let (_dir, store) = make_store();
+    let (account_id, _inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let drafts_id =
+        upsert_role_collection(&store, account_id, "Drafts", "Drafts", SystemRole::Drafts);
+    let trash_id = upsert_role_collection(&store, account_id, "Trash", "Trash", SystemRole::Trash);
+    let _spam_id = upsert_role_collection(&store, account_id, "Spam", "Spam", SystemRole::Spam);
+    let now = Utc.timestamp_millis_opt(1_700_004_000_000).unwrap();
+
+    let draft_blob = store
+        .blobs()
+        .write_raw_eml(account_id, b"Subject: Standalone Draft\r\n\r\nHello draft")
+        .expect("write draft blob");
+    let saved = store
+        .save_draft(DraftSaveRequest {
+            account_id,
+            draft_message_id: None,
+            thread_id: None,
+            remote_draft_id: None,
+            from: EmailAddress::new(Some("Me"), "me@example.com"),
+            to: vec![EmailAddress::new(Some("Bob"), "bob@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Standalone Draft".to_string(),
+            snippet: "Hello draft".to_string(),
+            raw_eml_relpath: draft_blob.relpath,
+            now,
+        })
+        .expect("save draft");
+
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+            .expect("unified drafts")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![saved.thread_id]
+    );
+    assert_eq!(
+        store
+            .list_folder_threads(
+                FolderScope::Collection(drafts_id),
+                Some(account_id),
+                20,
+                None
+            )
+            .expect("account drafts")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![saved.thread_id]
+    );
+    assert_eq!(
+        store
+            .search_threads(&parse_search_query("in:drafts"), 20)
+            .expect("search in:drafts")
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![saved.thread_id]
+    );
+    let before = store.count_mailbox_folders().expect("counts before trash");
+    assert_eq!(before.drafts, 1);
+    assert_eq!(before.trash, 0);
+    let summary_before = store
+        .get_thread_summary(saved.thread_id)
+        .expect("summary")
+        .expect("exists");
+    assert!(!summary_before.in_inbox);
+    assert!(!summary_before.is_done_archived);
+    assert!(!summary_before.in_trash_only);
+
+    store
+        .move_to_trash(account_id, saved.thread_id)
+        .expect("trash standalone draft");
+
+    assert!(
+        store
+            .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+            .expect("unified drafts after trash")
+            .items
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_folder_threads(
+                FolderScope::Collection(drafts_id),
+                Some(account_id),
+                20,
+                None
+            )
+            .expect("account drafts after trash")
+            .items
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_threads(&parse_search_query("in:drafts"), 20)
+            .expect("search in:drafts after trash")
+            .is_empty()
+    );
+    let after = store.count_mailbox_folders().expect("counts after trash");
+    assert_eq!(after.drafts, 0);
+    assert_eq!(after.trash, 1);
+    let summary_after = store
+        .get_thread_summary(saved.thread_id)
+        .expect("summary")
+        .expect("exists");
+    assert!(summary_after.in_trash_only);
+    assert!(!summary_after.in_inbox);
+    assert!(!summary_after.is_done_archived);
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Trash, None, 20, None)
+            .expect("trash list")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![saved.thread_id]
+    );
+    assert_eq!(
+        store
+            .list_folder_threads(
+                FolderScope::Collection(trash_id),
+                Some(account_id),
+                20,
+                None
+            )
+            .expect("account trash list")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![saved.thread_id]
+    );
+    assert_eq!(
+        store
+            .search_threads(&parse_search_query("in:trash"), 20)
+            .expect("search in:trash")
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![saved.thread_id]
+    );
+
+    let spam_blob = store
+        .blobs()
+        .write_raw_eml(account_id, b"Subject: Spam Draft\r\n\r\nJunk draft")
+        .expect("write spam draft blob");
+    let spam_saved = store
+        .save_draft(DraftSaveRequest {
+            account_id,
+            draft_message_id: None,
+            thread_id: None,
+            remote_draft_id: None,
+            from: EmailAddress::new(Some("Me"), "me@example.com"),
+            to: vec![EmailAddress::new(Some("Bob"), "bob@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Spam Draft".to_string(),
+            snippet: "Junk draft".to_string(),
+            raw_eml_relpath: spam_blob.relpath,
+            now: now + Duration::seconds(1),
+        })
+        .expect("save spam draft");
+    store
+        .set_thread_spam(account_id, spam_saved.thread_id, true)
+        .expect("mark draft spam");
+    let spam_counts = store.count_mailbox_folders().expect("counts after spam");
+    assert_eq!(spam_counts.drafts, 0);
+    assert_eq!(spam_counts.spam, 1);
+    assert!(
+        store
+            .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+            .expect("drafts after spam")
+            .items
+            .is_empty()
+    );
+}
+
+#[test]
+fn reply_draft_moves_to_trash_with_inbox_thread_for_store_imap_and_graph() {
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let drafts_id =
+        upsert_role_collection(&store, account_id, "Drafts", "Drafts", SystemRole::Drafts);
+    let _trash_id = upsert_role_collection(&store, account_id, "Trash", "Trash", SystemRole::Trash);
+    let now_ms = 1_700_005_000_000;
+
+    let imap_thread_id = ThreadId::new_v7();
+    let mut imap_inbox = make_ingest_message(
+        account_id,
+        imap_thread_id,
+        "INBOX:10",
+        "Project Update",
+        "Incoming body",
+        now_ms,
+        vec![inbox_id],
+    );
+    imap_inbox.collection_ids = vec![(inbox_id, Some(10))];
+
+    let mut imap_reply_draft = make_ingest_message(
+        account_id,
+        imap_thread_id,
+        "Drafts:20",
+        "Re: Project Update",
+        "WIP reply",
+        now_ms + 1_000,
+        vec![drafts_id],
+    );
+    imap_reply_draft.message.is_draft = true;
+    imap_reply_draft.message.is_unread = false;
+    imap_reply_draft.collection_ids = vec![(drafts_id, Some(20))];
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![imap_inbox, imap_reply_draft],
+                ..Default::default()
+            },
+        )
+        .expect("ingest imap inbox + reply draft");
+
+    let before = store.count_mailbox_folders().expect("counts before trash");
+    assert_eq!(before.active_inbox, 1);
+    assert_eq!(before.drafts, 1);
+    assert_eq!(before.trash, 0);
+
+    store
+        .move_to_trash(account_id, imap_thread_id)
+        .expect("trash imap thread");
+    let after = store.count_mailbox_folders().expect("counts after trash");
+    assert_eq!(after.active_inbox, 0);
+    assert_eq!(after.drafts, 0);
+    assert_eq!(after.trash, 1);
+    assert!(
+        store
+            .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+            .expect("drafts")
+            .items
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_folder_threads(
+                FolderScope::Collection(drafts_id),
+                Some(account_id),
+                20,
+                None
+            )
+            .expect("account drafts")
+            .items
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_thread_summary(imap_thread_id)
+            .expect("summary")
+            .expect("exists")
+            .in_trash_only
+    );
+
+    let copies = store
+        .copies_for_op(&OutboxOp::TrashThreads {
+            thread_ids: vec![imap_thread_id],
+        })
+        .expect("imap copies for trash");
+    let mut flat_copies: Vec<(String, u32)> = copies
+        .into_iter()
+        .flat_map(|fc| {
+            fc.copies
+                .into_iter()
+                .map(move |c| (fc.collection_remote_id.clone(), c.uid))
+        })
+        .collect();
+    flat_copies.sort();
+    assert_eq!(
+        flat_copies,
+        vec![("Drafts".to_string(), 20), ("INBOX".to_string(), 10)]
+    );
+
+    let graph_thread_id = ThreadId::new_v7();
+    let graph_inbox = make_ingest_message(
+        account_id,
+        graph_thread_id,
+        "graph-inbox-1",
+        "Graph Thread",
+        "Incoming graph body",
+        now_ms + 2_000,
+        vec![inbox_id],
+    );
+    let mut graph_draft = make_ingest_message(
+        account_id,
+        graph_thread_id,
+        "graph-draft-1",
+        "Re: Graph Thread",
+        "Draft reply on Graph",
+        now_ms + 3_000,
+        vec![drafts_id],
+    );
+    graph_draft.message.is_draft = true;
+    graph_draft.message.is_unread = false;
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![graph_inbox, graph_draft],
+                ..Default::default()
+            },
+        )
+        .expect("ingest graph inbox + reply draft");
+
+    let graph_trash = store
+        .move_to_trash(account_id, graph_thread_id)
+        .expect("trash graph thread");
+    let mut trash_remote_ids = store
+        .message_remote_ids_for_mutation(graph_trash.mutation_id)
+        .expect("graph trash remote ids");
+    trash_remote_ids.sort();
+    assert_eq!(
+        trash_remote_ids,
+        vec!["graph-draft-1".to_string(), "graph-inbox-1".to_string()]
+    );
+
+    let graph_delete = store
+        .delete_thread_forever(account_id, graph_thread_id)
+        .expect("delete graph thread forever");
+    let mut delete_remote_ids = store
+        .message_remote_ids_for_mutation(graph_delete.mutation_id)
+        .expect("graph delete remote ids");
+    delete_remote_ids.sort();
+    assert_eq!(
+        delete_remote_ids,
+        vec!["graph-draft-1".to_string(), "graph-inbox-1".to_string()]
+    );
+}
+
+#[test]
+fn unfiled_local_draft_trashed_before_drafts_collection_exists_and_rollback_restores() {
+    let (_dir, store) = make_store();
+    let (account_id, _inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let _trash_id = upsert_role_collection(&store, account_id, "Trash", "Trash", SystemRole::Trash);
+    let now = Utc.timestamp_millis_opt(1_700_006_000_000).unwrap();
+
+    let draft_blob = store
+        .blobs()
+        .write_raw_eml(account_id, b"Subject: Unfiled Draft\r\n\r\nLocal only")
+        .expect("write blob");
+    let saved = store
+        .save_draft(DraftSaveRequest {
+            account_id,
+            draft_message_id: None,
+            thread_id: None,
+            remote_draft_id: None,
+            from: EmailAddress::new(Some("Me"), "me@example.com"),
+            to: vec![EmailAddress::new(Some("Bob"), "bob@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Unfiled Draft".to_string(),
+            snippet: "Local only".to_string(),
+            raw_eml_relpath: draft_blob.relpath,
+            now,
+        })
+        .expect("save unfiled draft");
+
+    let before = store.count_mailbox_folders().expect("counts before");
+    assert_eq!(before.drafts, 1);
+    assert_eq!(before.trash, 0);
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+            .expect("unified drafts")
+            .items
+            .len(),
+        1
+    );
+
+    let trash_outcome = store
+        .move_to_trash(account_id, saved.thread_id)
+        .expect("trash unfiled draft");
+    let after = store.count_mailbox_folders().expect("counts after");
+    assert_eq!(after.drafts, 0);
+    assert_eq!(after.trash, 1);
+    assert!(
+        store
+            .list_folder_threads(FolderScope::Role(SystemRole::Drafts), None, 20, None)
+            .expect("drafts empty")
+            .items
+            .is_empty()
+    );
+    assert!(
+        store
+            .search_threads(&parse_search_query("in:drafts"), 20)
+            .expect("in:drafts empty")
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_thread_summary(saved.thread_id)
+            .expect("summary")
+            .expect("exists")
+            .in_trash_only
+    );
+    assert_eq!(
+        store
+            .list_folder_threads(FolderScope::Trash, None, 20, None)
+            .expect("trash list")
+            .items
+            .iter()
+            .map(|t| t.id)
+            .collect::<Vec<_>>(),
+        vec![saved.thread_id]
+    );
+
+    store
+        .rollback_mutation(trash_outcome.mutation_id, "server rejected trash")
+        .expect("rollback trash");
+    let restored = store.count_mailbox_folders().expect("counts restored");
+    assert_eq!(restored.drafts, 1);
+    assert_eq!(restored.trash, 0);
+    assert!(
+        !store
+            .get_thread_summary(saved.thread_id)
+            .expect("summary")
+            .expect("exists")
+            .in_trash_only
+    );
 }

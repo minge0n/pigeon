@@ -20,6 +20,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$SCRIPT_DIR/.." && pwd))"
 
 CHANNEL="alpha"
 VERSION=""
@@ -126,6 +127,23 @@ if [[ -z "$CURR_REF" ]]; then
     else
         CURR_REF="v${VERSION}"
     fi
+fi
+
+HIGHLIGHTS_FILE="${REPO_ROOT}/docs/releases/${VERSION}.txt"
+curated_highlights=()
+if [[ -f "$HIGHLIGHTS_FILE" && -s "$HIGHLIGHTS_FILE" ]]; then
+    while IFS= read -r raw_hl || [[ -n "$raw_hl" ]]; do
+        raw_hl="${raw_hl%$'\r'}"
+        [[ -n "${raw_hl//[[:space:]]/}" ]] || continue
+        [[ "$raw_hl" == \#* ]] && continue
+        if [[ "$raw_hl" == "• "* ]]; then
+            curated_highlights+=("${raw_hl#• }")
+        elif [[ "$raw_hl" == "- "* ]]; then
+            curated_highlights+=("${raw_hl#- }")
+        else
+            curated_highlights+=("$raw_hl")
+        fi
+    done < "$HIGHLIGHTS_FILE"
 fi
 
 BEST_SHA=""
@@ -443,6 +461,18 @@ emit_section() {
 }
 
 render_notes() {
+    if [[ ${#curated_highlights[@]} -gt 0 ]]; then
+        printf '### Highlights\n\n'
+        local hl
+        for hl in "${curated_highlights[@]}"; do
+            printf -- '- %s\n' "$(escape_markdown_comments "$hl")"
+        done
+        if [[ "$CHANNEL" == stable ]]; then
+            printf "\n> Want rolling pre-release builds after \`%s\`? Choose the **Alpha** update channel in **Settings → General**.\n" "$VERSION"
+        fi
+        printf '\n---\n\n'
+    fi
+
     local count_word="commits"
     if [[ "$commit_count" == 1 ]]; then
         count_word="commit"
@@ -475,6 +505,14 @@ render_notes() {
 }
 
 render_plain_notes() {
+    if [[ ${#curated_highlights[@]} -gt 0 ]]; then
+        local hl
+        for hl in "${curated_highlights[@]}"; do
+            printf '• %s\n' "$hl"
+        done
+        return 0
+    fi
+
     local emitted=0
     local item
     for item in \

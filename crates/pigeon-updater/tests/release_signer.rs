@@ -2157,3 +2157,173 @@ fn plain_updater_notes_omit_markdown_shas_and_internal_commits() {
         "release.yml must feed plain-text updater notes into latest.json"
     );
 }
+
+#[test]
+fn curated_release_highlights_feed_plain_updater_notes_and_top_markdown_section() {
+    let repo = TempDir::new().expect("repo");
+    let git = |args: &[&str]| -> String {
+        succeed(
+            Command::new("git")
+                .current_dir(repo.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .expect("git"),
+        )
+    };
+    let commit = |msg: &str| -> (String, String) {
+        git(&["commit", "--quiet", "--allow-empty", "--message", msg]);
+        let full = git(&["rev-parse", "HEAD"]).trim().to_string();
+        let short = git(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+        (full, short)
+    };
+
+    git(&["init", "--quiet"]);
+    commit("Pigeon 0.0.1");
+    git(&["tag", "v0.0.1"]);
+
+    let c1 = commit("feat(mail): native Google and Microsoft Graph sync");
+    let c2 = commit("fix(core): eliminate foreign-content mXSS (0.0.2-alpha.2)");
+
+    fs::create_dir_all(repo.path().join("docs/releases")).expect("docs/releases");
+    fs::write(
+        repo.path().join("docs/releases/0.2.0.txt"),
+        "• Native Google and Microsoft 365 mail and calendar sync.\n• HTML-first email reader with Smart Dark Mode.\n",
+    )
+    .expect("curated highlights");
+
+    let md_out = repo.path().join("notes-0.2.0.md");
+    let plain_out = repo.path().join("updater-0.2.0.txt");
+    succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .args([
+                "--channel",
+                "stable",
+                "--version",
+                "0.2.0",
+                "--repo",
+                "owner/pigeon",
+                "--out",
+                md_out.to_str().expect("utf8"),
+                "--plain-out",
+                plain_out.to_str().expect("utf8"),
+                "--offline",
+            ])
+            .output()
+            .expect("generate-release-notes.sh curated"),
+    );
+
+    let md = fs::read_to_string(&md_out).expect("notes-0.2.0.md");
+    let plain = fs::read_to_string(&plain_out).expect("updater-0.2.0.txt");
+
+    assert_eq!(
+        plain,
+        "• Native Google and Microsoft 365 mail and calendar sync.\n• HTML-first email reader with Smart Dark Mode.\n"
+    );
+    for forbidden in ["mXSS", "0.0.2-alpha.2", "###", "**", "<!--", "https://"] {
+        assert!(
+            !plain.contains(forbidden),
+            "unexpected {forbidden:?}:\n{plain}"
+        );
+    }
+
+    assert!(
+        md.starts_with("### Highlights\n\n- Native Google and Microsoft 365"),
+        "{md}"
+    );
+    assert!(
+        md.contains("Alpha** update channel in **Settings → General**"),
+        "curated stable release must mention Alpha update channel:\n{md}"
+    );
+    assert!(
+        md.contains(&c1.0) && md.contains(&c2.0),
+        "full changelog must stay intact:\n{md}"
+    );
+    assert!(
+        md.contains("**Full Changelog**: https://github.com/owner/pigeon/compare/v0.0.1...v0.2.0"),
+        "{md}"
+    );
+    assert!(
+        md.contains("<!-- pigeon-release-version: 0.2.0 -->"),
+        "{md}"
+    );
+    assert!(
+        md.contains(&format!("<!-- pigeon-release-sha: {} -->", c2.0)),
+        "{md}"
+    );
+
+    // Without a curated file for 0.2.1, script falls back to auto-generated notes.
+    let fallback_md_out = repo.path().join("notes-0.2.1.md");
+    let fallback_plain_out = repo.path().join("updater-0.2.1.txt");
+    succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(repo.path())
+            .args([
+                "--channel",
+                "stable",
+                "--version",
+                "0.2.1",
+                "--repo",
+                "owner/pigeon",
+                "--out",
+                fallback_md_out.to_str().expect("utf8"),
+                "--plain-out",
+                fallback_plain_out.to_str().expect("utf8"),
+                "--offline",
+            ])
+            .output()
+            .expect("generate-release-notes.sh fallback"),
+    );
+    let fallback_md = fs::read_to_string(&fallback_md_out).expect("fallback md");
+    let fallback_plain = fs::read_to_string(&fallback_plain_out).expect("fallback plain");
+    assert!(!fallback_md.contains("### Highlights"), "{fallback_md}");
+    assert!(
+        fallback_md.starts_with("2 commits since `v0.0.1`"),
+        "{fallback_md}"
+    );
+    assert!(
+        fallback_plain.contains("• Native Google and Microsoft Graph sync"),
+        "{fallback_plain}"
+    );
+
+    // Verify the tracked 0.2.0 highlights file produces clean user-facing updater notes.
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let live_md_out = repo.path().join("live-0.2.0.md");
+    let live_plain_out = repo.path().join("live-0.2.0.txt");
+    succeed(
+        Command::new("bash")
+            .arg(GENERATE_RELEASE_NOTES)
+            .current_dir(&workspace_root)
+            .args([
+                "--channel",
+                "stable",
+                "--version",
+                "0.2.0",
+                "--out",
+                live_md_out.to_str().expect("utf8"),
+                "--plain-out",
+                live_plain_out.to_str().expect("utf8"),
+                "--offline",
+            ])
+            .output()
+            .expect("generate-release-notes.sh live 0.2.0"),
+    );
+    let live_plain = fs::read_to_string(&live_plain_out).expect("live plain");
+    let live_md = fs::read_to_string(&live_md_out).expect("live md");
+    assert!(
+        live_plain.lines().count() >= 5 && live_plain.lines().all(|line| line.starts_with("• ")),
+        "expected crisp bullet lines in live 0.2.0 plain notes:\n{live_plain}"
+    );
+    for forbidden in ["mXSS", "0.0.2-alpha", "SVG use bombs", "###", "**", "<!--"] {
+        assert!(
+            !live_plain.contains(forbidden),
+            "forbidden jargon {forbidden:?} in live 0.2.0 plain notes:\n{live_plain}"
+        );
+    }
+    assert!(live_md.starts_with("### Highlights\n"), "{live_md}");
+    assert!(live_md.contains("Settings → General"), "{live_md}");
+}

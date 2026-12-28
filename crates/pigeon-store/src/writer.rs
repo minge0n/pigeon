@@ -35,7 +35,7 @@ use crate::folder_copies::{
     remote_ids_of_messages, thread_of_message_tx, unbind_copy_tx,
 };
 use crate::imap_reconcile::{
-    DeletedMessage, IdentifiedMessage, adopt_uid_validity_tx,
+    DeletedMessage, IdentifiedMessage, adopt_uid_validity_tx, collection_is_spam_tx,
     delete_thread_references_for_thread_tx, find_message_by_identity, is_spam_isolated_thread_tx,
     merge_threads_tx, message_is_in_spam_tx, purge_expired_soft_orphans_tx,
     reconcile_split_threads_on_startup, reconcile_unspammed_message_tx,
@@ -1502,6 +1502,7 @@ impl PimStore {
             let mut muted_threads_to_suppress: BTreeSet<ThreadId> = BTreeSet::new();
 
             let now = Utc::now();
+            let mut unspammed_candidates: Vec<MessageId> = Vec::new();
             for (collection_id, uid_validity) in batch.uid_validities {
                 touched_threads.extend(adopt_uid_validity_tx(
                     tx,
@@ -1511,7 +1512,20 @@ impl PimStore {
                 )?);
             }
             for (collection_id, uid) in batch.vanished_copies {
-                touched_threads.extend(unbind_copy_tx(tx, &collection_id.to_string(), uid, now)?);
+                let col_str = collection_id.to_string();
+                if collection_is_spam_tx(tx, &col_str)?
+                    && let Some(msg_id_str) = tx
+                        .query_row(
+                            "SELECT message_id FROM message_copies
+                             WHERE collection_id = ?1 AND imap_uid = ?2",
+                            params![&col_str, i64::from(uid)],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                {
+                    unspammed_candidates.push(parse_id(msg_id_str)?);
+                }
+                touched_threads.extend(unbind_copy_tx(tx, &col_str, uid, now)?);
             }
 
             for mut item in batch.upserted_messages {
@@ -1864,6 +1878,15 @@ impl PimStore {
                 let Some(thread_id) = thread_of_message_tx(tx, &message_id)? else {
                     continue;
                 };
+                let was_in_spam = message_is_in_spam_tx(tx, &message_id)?;
+                let was_orphaned: bool = tx
+                    .query_row(
+                        "SELECT orphaned_at_ms IS NOT NULL FROM messages WHERE id = ?1",
+                        [&message_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
                 locate_copy_tx(
                     tx,
                     &message_id,
@@ -1871,7 +1894,51 @@ impl PimStore {
                     located.uid,
                     located.flags,
                 )?;
+                let now_in_spam = message_is_in_spam_tx(tx, &message_id)?;
+                if (was_in_spam || was_orphaned) && !now_in_spam {
+                    unspammed_candidates.push(located.message_id);
+                } else if !was_in_spam
+                    && now_in_spam
+                    && is_spam_isolated_thread_tx(tx, thread_id)?
+                {
+                    delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
+                }
                 touched_threads.insert(thread_id);
+            }
+
+            let mut seen_unspammed = BTreeSet::new();
+            for msg_id in unspammed_candidates {
+                if !seen_unspammed.insert(msg_id) {
+                    continue;
+                }
+                let msg_id_str = msg_id.to_string();
+                let is_filed: bool = tx.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM message_collections mc
+                         JOIN messages m ON m.id = mc.message_id
+                         WHERE mc.message_id = ?1 AND m.orphaned_at_ms IS NULL
+                     )",
+                    [&msg_id_str],
+                    |r| r.get(0),
+                )?;
+                if !is_filed || message_is_in_spam_tx(tx, &msg_id_str)? {
+                    continue;
+                }
+                let Some(current_tid) = thread_of_message_tx(tx, &msg_id_str)? else {
+                    continue;
+                };
+                let resolved =
+                    reconcile_unspammed_message_tx(tx, account_id, msg_id, current_tid)?;
+                for merged_tid in &resolved.merged_thread_ids {
+                    touched_threads.remove(merged_tid);
+                    muted_threads_to_suppress.remove(merged_tid);
+                }
+                if resolved.thread_id != current_tid
+                    && !resolved.merged_thread_ids.contains(&current_tid)
+                {
+                    touched_threads.insert(current_tid);
+                }
+                touched_threads.insert(resolved.thread_id);
             }
 
             for change in batch.flag_changes {

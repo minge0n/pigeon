@@ -36,20 +36,27 @@ pub struct JwzStoreResolution {
     pub reference_ids_to_index: Vec<String>,
 }
 
+pub(crate) fn collection_is_spam_tx(
+    tx: &Transaction<'_>,
+    collection_id: &str,
+) -> StoreResult<bool> {
+    let role: Option<String> = tx
+        .query_row(
+            "SELECT system_role FROM collections WHERE id = ?1",
+            [collection_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(role.as_deref() == Some("spam"))
+}
+
 pub(crate) fn has_spam_collection_tx(
     tx: &Transaction<'_>,
     collection_ids: &[(CollectionId, Option<u32>)],
 ) -> StoreResult<bool> {
     for (cid, _) in collection_ids {
-        let role: Option<String> = tx
-            .query_row(
-                "SELECT system_role FROM collections WHERE id = ?1",
-                [cid.to_string()],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if role.as_deref() == Some("spam") {
+        if collection_is_spam_tx(tx, &cid.to_string())? {
             return Ok(true);
         }
     }
@@ -1499,6 +1506,8 @@ pub(crate) fn follow_folder_move_tx(
         return Ok(threads);
     };
     let (source, target) = (source.to_string(), target.to_string());
+    let source_is_spam = collection_is_spam_tx(tx, &source)?;
+    let target_is_spam = collection_is_spam_tx(tx, &target)?;
     if let Some(uid_validity) = folder_move.target_uid_validity {
         threads.extend(adopt_uid_validity_tx(tx, &target, uid_validity, now)?);
     }
@@ -1529,7 +1538,27 @@ pub(crate) fn follow_folder_move_tx(
             Some(target_uid) => bind_copy_tx(tx, &message_id, &target, target_uid, flags)?,
             None => add_membership_tx(tx, &message_id, &target)?,
         }
-        threads.extend(thread_of_message_tx(tx, &message_id)?);
+        if let Some(mut thread_id) = thread_of_message_tx(tx, &message_id)? {
+            if source_is_spam && !target_is_spam && !message_is_in_spam_tx(tx, &message_id)? {
+                let msg_id: MessageId = parse_id(message_id.clone())?;
+                let resolved = reconcile_unspammed_message_tx(tx, account_id, msg_id, thread_id)?;
+                for merged_tid in &resolved.merged_thread_ids {
+                    threads.remove(merged_tid);
+                }
+                if resolved.thread_id != thread_id {
+                    if !resolved.merged_thread_ids.contains(&thread_id) {
+                        threads.insert(thread_id);
+                    }
+                    thread_id = resolved.thread_id;
+                }
+            } else if !source_is_spam
+                && target_is_spam
+                && is_spam_isolated_thread_tx(tx, thread_id)?
+            {
+                delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
+            }
+            threads.insert(thread_id);
+        }
     }
     Ok(threads)
 }

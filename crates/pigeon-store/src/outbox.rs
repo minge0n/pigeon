@@ -28,7 +28,9 @@ use crate::folder_copies::{
     thread_of_message_tx,
 };
 use crate::imap_reconcile::{
-    DeletedMessage, adopt_uid_validity_tx, delete_message_tx, follow_folder_move_tx,
+    DeletedMessage, adopt_uid_validity_tx, delete_message_tx,
+    delete_thread_references_for_thread_tx, follow_folder_move_tx, is_spam_isolated_thread_tx,
+    message_is_in_spam_tx, reconcile_unspammed_message_tx,
 };
 use crate::invite_states::{MailedAnswerUndo, undo_mailed_answer_tx};
 use crate::search::index_message_tx;
@@ -820,6 +822,21 @@ pub(crate) fn enqueue_thread_op_tx(
     now: DateTime<Utc>,
 ) -> StoreResult<(MutationOutcome, Vec<DirtyEvent>)> {
     let tid = thread_id.to_string();
+    let was_in_spam_ids: Vec<MessageId> = tx
+        .prepare(
+            "SELECT DISTINCT m.id
+             FROM messages m
+             JOIN message_collections mc ON mc.message_id = m.id
+             JOIN collections c ON c.id = mc.collection_id
+             WHERE m.thread_id = ?1
+               AND m.orphaned_at_ms IS NULL
+               AND c.system_role = 'spam'",
+        )?
+        .query_map([&tid], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(parse_id)
+        .collect::<StoreResult<_>>()?;
     let snapshot = capture_thread_snapshot(tx, thread_id)?;
     cancel_snooze_tx(tx, &tid)?;
 
@@ -840,6 +857,56 @@ pub(crate) fn enqueue_thread_op_tx(
     )?;
     refresh_thread_tx(tx, thread_id)?;
 
+    let mut dirty_threads = BTreeSet::from([thread_id]);
+    if !was_in_spam_ids.is_empty()
+        && !matches!(
+            op,
+            OutboxOp::TrashThreads { .. }
+                | OutboxOp::DeleteThreadsForever { .. }
+                | OutboxOp::EmptyCollection { .. }
+        )
+    {
+        let mut threads_to_refresh = BTreeSet::new();
+        for msg_id in was_in_spam_ids {
+            let msg_id_str = msg_id.to_string();
+            let is_filed: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM message_collections mc
+                     JOIN messages m ON m.id = mc.message_id
+                     WHERE mc.message_id = ?1 AND m.orphaned_at_ms IS NULL
+                 )",
+                [&msg_id_str],
+                |r| r.get(0),
+            )?;
+            if !is_filed || message_is_in_spam_tx(tx, &msg_id_str)? {
+                continue;
+            }
+            let Some(current_tid) = thread_of_message_tx(tx, &msg_id_str)? else {
+                continue;
+            };
+            let resolved = reconcile_unspammed_message_tx(tx, account_id, msg_id, current_tid)?;
+            for merged_tid in &resolved.merged_thread_ids {
+                threads_to_refresh.remove(merged_tid);
+                dirty_threads.insert(*merged_tid);
+            }
+            if resolved.thread_id != current_tid
+                && !resolved.merged_thread_ids.contains(&current_tid)
+            {
+                threads_to_refresh.insert(current_tid);
+                dirty_threads.insert(current_tid);
+            }
+            threads_to_refresh.insert(resolved.thread_id);
+            dirty_threads.insert(resolved.thread_id);
+        }
+        for tid in threads_to_refresh {
+            refresh_thread_tx(tx, tid)?;
+        }
+    } else if matches!(op, OutboxOp::SetThreadsSpam { is_spam: true, .. })
+        && is_spam_isolated_thread_tx(tx, thread_id)?
+    {
+        delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
+    }
+
     Ok((
         MutationOutcome {
             mutation_id,
@@ -849,7 +916,7 @@ pub(crate) fn enqueue_thread_op_tx(
         },
         vec![DirtyEvent::ThreadsChanged {
             account_id,
-            thread_ids: vec![thread_id],
+            thread_ids: dirty_threads.into_iter().collect(),
         }],
     ))
 }

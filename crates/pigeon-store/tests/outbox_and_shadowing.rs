@@ -8,13 +8,14 @@ use pigeon_core::model::{
     Message, MessageId, OutboxOp, OutboxStatus, ProviderCapabilities, ProviderKind,
     RecurrenceScope, RsvpStatus, SyncCursor, SystemRole, ThreadId,
 };
+use pigeon_store::CopyFlags;
 use pigeon_store::keychain::MemoryCredentialVault;
 use pigeon_store::mail_queries::{FolderScope, ThreadListQuery};
 use pigeon_store::outbox::{CalendarRsvpRequest, DraftSaveRequest, SendHoldRequest};
 use pigeon_store::search::parse_search_query;
 use pigeon_store::writer::{
-    CalendarSyncBatch, IngestCalendarEvent, IngestMessage, MailSyncBatch, MessageCollectionDelta,
-    PimStore, StoreConfig,
+    CalendarSyncBatch, IngestCalendarEvent, IngestMessage, LocatedCopy, MailSyncBatch,
+    MessageCollectionDelta, PimStore, StoreConfig,
 };
 use tempfile::tempdir;
 
@@ -4976,4 +4977,394 @@ fn draft_optimistic_send_and_attachment_metadata_normalize_nfd_hangul_to_nfc() {
     );
     assert!(!has_nfd_jamo(&sent_summary.subject));
     assert!(!has_nfd_jamo(&sent_summary.snippet));
+}
+
+#[test]
+fn local_not_spam_and_imap_junk_to_inbox_rejoin_parent_thread_immediately() {
+    let (_dir, store) = make_store();
+    let gmail_account = AccountId::new_v7();
+    let imap_account = AccountId::new_v7();
+
+    store
+        .upsert_account(&Account {
+            id: gmail_account,
+            provider: ProviderKind::GoogleApi,
+            primary_email: "alice@example.test".to_string(),
+            display_name: "Alice".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::google_api_default(),
+            cal_capabilities: CalendarCapabilities::google_api_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        })
+        .expect("upsert gmail account");
+    store
+        .upsert_account(&Account {
+            id: imap_account,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "alice-imap@example.test".to_string(),
+            display_name: "Alice IMAP".to_string(),
+            accent_color_hex: 0x10b981,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        })
+        .expect("upsert imap account");
+
+    let gm_inbox = CollectionId::new_v7();
+    let gm_all = CollectionId::new_v7();
+    let gm_spam = CollectionId::new_v7();
+    let imap_inbox = CollectionId::new_v7();
+    let imap_junk = CollectionId::new_v7();
+    for (id, aid, remote_id, name, kind, role) in [
+        (
+            gm_inbox,
+            gmail_account,
+            "INBOX",
+            "Inbox",
+            CollectionKind::GmailLabel,
+            Some(SystemRole::Inbox),
+        ),
+        (
+            gm_all,
+            gmail_account,
+            "ALL_MAIL",
+            "All Mail",
+            CollectionKind::GmailLabel,
+            Some(SystemRole::AllMail),
+        ),
+        (
+            gm_spam,
+            gmail_account,
+            "SPAM",
+            "Spam",
+            CollectionKind::GmailLabel,
+            Some(SystemRole::Spam),
+        ),
+        (
+            imap_inbox,
+            imap_account,
+            "INBOX",
+            "Inbox",
+            CollectionKind::ImapFolder,
+            Some(SystemRole::Inbox),
+        ),
+        (
+            imap_junk,
+            imap_account,
+            "Junk",
+            "Junk",
+            CollectionKind::ImapFolder,
+            Some(SystemRole::Spam),
+        ),
+    ] {
+        store
+            .upsert_collection(&Collection {
+                id,
+                account_id: aid,
+                remote_id: remote_id.to_string(),
+                display_name: name.to_string(),
+                kind,
+                system_role: role,
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: (kind == CollectionKind::ImapFolder).then_some(1),
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert collection");
+    }
+
+    let base_ms = 1_766_000_000_000i64;
+
+    // 1. Gmail local "Not Spam": reply rejoins parent immediately before server delta arrives,
+    //    and outbox mutation stays scoped to the unspammed reply only.
+    let mut gm_parent = make_ingest_message(
+        gmail_account,
+        ThreadId::new_v7(),
+        "gm-ns-parent",
+        "Contract Review",
+        "Original contract",
+        base_ms,
+        vec![gm_inbox, gm_all],
+    );
+    gm_parent.remote_thread_id = Some("gt-ns-1".to_string());
+    gm_parent.message.rfc_message_id = Some("<ns-parent@example.test>".to_string());
+
+    let mut gm_reply = make_ingest_message(
+        gmail_account,
+        ThreadId::new_v7(),
+        "gm-ns-reply",
+        "Re: Contract Review",
+        "False-positive spam reply",
+        base_ms + 5_000,
+        vec![gm_spam],
+    );
+    gm_reply.remote_thread_id = Some("gt-ns-1".to_string());
+    gm_reply.message.rfc_message_id = Some("<ns-reply@example.test>".to_string());
+    gm_reply.message.in_reply_to = Some("<ns-parent@example.test>".to_string());
+    gm_reply.message.references = vec!["<ns-parent@example.test>".to_string()];
+
+    store
+        .apply_mail_sync_batch(
+            gmail_account,
+            MailSyncBatch {
+                upserted_messages: vec![gm_parent, gm_reply],
+                ..Default::default()
+            },
+        )
+        .expect("seed gmail parent and spam reply");
+
+    let gm_spam_before = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Spam),
+            Some(gmail_account),
+            20,
+            None,
+        )
+        .expect("list gmail spam");
+    assert_eq!(gm_spam_before.items.len(), 1);
+    let gm_spam_tid = gm_spam_before.items[0].id;
+
+    let outcome = store
+        .set_thread_spam(gmail_account, gm_spam_tid, false)
+        .expect("local Not Spam");
+
+    let gm_inbox_after = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(gmail_account),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("list gmail inbox");
+    assert_eq!(
+        gm_inbox_after.items.len(),
+        1,
+        "local Not Spam must immediately rejoin the reply into its parent thread"
+    );
+    assert_eq!(gm_inbox_after.items[0].message_count, 2);
+    assert_eq!(
+        gm_inbox_after.items[0].remote_thread_id.as_deref(),
+        Some("gt-ns-1")
+    );
+    assert!(
+        store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Spam),
+                Some(gmail_account),
+                20,
+                None,
+            )
+            .expect("spam empty")
+            .items
+            .is_empty()
+    );
+    let targets = store
+        .mutation_target_messages(outcome.mutation_id)
+        .expect("mutation targets");
+    let target_rids: Vec<&str> = targets.iter().map(|t| t.remote_id.as_str()).collect();
+    assert_eq!(
+        target_rids,
+        vec!["gm-ns-reply"],
+        "Not Spam outbox op must remain scoped to the spam reply only"
+    );
+
+    // Server echo arrives via collection_updates after local optimistic move: thread stays unified.
+    store
+        .apply_mail_sync_batch(
+            gmail_account,
+            MailSyncBatch {
+                collection_updates: vec![MessageCollectionDelta {
+                    remote_id: "gm-ns-reply".to_string(),
+                    add_collection_ids: vec![gm_inbox, gm_all],
+                    remove_collection_ids: vec![gm_spam],
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("apply server echo");
+    let gm_inbox_echo = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(gmail_account),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox after echo");
+    assert_eq!(gm_inbox_echo.items.len(), 1);
+    assert_eq!(gm_inbox_echo.items[0].message_count, 2);
+
+    // 2. IMAP remote Junk -> INBOX split across two sync batches (INBOX located first, then
+    //    Junk vanished — matching IMAP sync_rank order) rejoins immediately without restart.
+    let mut imap_parent = make_ingest_message(
+        imap_account,
+        ThreadId::new_v7(),
+        "imap-ns-parent",
+        "Vendor Quote",
+        "Initial quote",
+        base_ms,
+        vec![],
+    );
+    imap_parent.remote_thread_id = None;
+    imap_parent.collection_ids = vec![(imap_inbox, Some(10))];
+    imap_parent.message.rfc_message_id = Some("<imap-ns-parent@example.test>".to_string());
+
+    let mut imap_reply = make_ingest_message(
+        imap_account,
+        ThreadId::new_v7(),
+        "imap-ns-reply",
+        "Re: Vendor Quote",
+        "Reply stuck in Junk",
+        base_ms + 5_000,
+        vec![],
+    );
+    imap_reply.remote_thread_id = None;
+    imap_reply.collection_ids = vec![(imap_junk, Some(20))];
+    imap_reply.message.rfc_message_id = Some("<imap-ns-reply@example.test>".to_string());
+    imap_reply.message.in_reply_to = Some("<imap-ns-parent@example.test>".to_string());
+    imap_reply.message.references = vec!["<imap-ns-parent@example.test>".to_string()];
+    let imap_reply_mid = imap_reply.message.id;
+
+    store
+        .apply_mail_sync_batch(
+            imap_account,
+            MailSyncBatch {
+                upserted_messages: vec![imap_parent, imap_reply],
+                ..Default::default()
+            },
+        )
+        .expect("seed imap parent and junk reply");
+
+    // Batch A: INBOX sync locates the moved copy before Junk sync learns the old UID vanished.
+    store
+        .apply_mail_sync_batch(
+            imap_account,
+            MailSyncBatch {
+                located_copies: vec![LocatedCopy {
+                    message_id: imap_reply_mid,
+                    collection_id: imap_inbox,
+                    uid: 11,
+                    flags: CopyFlags {
+                        is_unread: false,
+                        is_starred: false,
+                    },
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("locate copy in INBOX");
+
+    // Batch B: Junk sync reports UID 20 vanished -> message leaves Spam and rejoins parent.
+    store
+        .apply_mail_sync_batch(
+            imap_account,
+            MailSyncBatch {
+                vanished_copies: vec![(imap_junk, 20)],
+                ..Default::default()
+            },
+        )
+        .expect("vanish old Junk copy");
+
+    let imap_inbox_after = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(imap_account),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("list imap inbox");
+    assert_eq!(
+        imap_inbox_after.items.len(),
+        1,
+        "IMAP Junk -> INBOX must immediately rejoin reply into parent thread"
+    );
+    assert_eq!(imap_inbox_after.items[0].message_count, 2);
+
+    // 3. IMAP remote Junk -> INBOX in reverse order (Junk vanished first -> soft-orphaned, then
+    //    INBOX located on a later sync) also rejoins immediately.
+    let mut imap_parent_b = make_ingest_message(
+        imap_account,
+        ThreadId::new_v7(),
+        "imap-ns-parent-b",
+        "Shipping Update",
+        "Package sent",
+        base_ms + 20_000,
+        vec![],
+    );
+    imap_parent_b.remote_thread_id = None;
+    imap_parent_b.collection_ids = vec![(imap_inbox, Some(30))];
+    imap_parent_b.message.rfc_message_id = Some("<imap-ns-parent-b@example.test>".to_string());
+
+    let mut imap_reply_b = make_ingest_message(
+        imap_account,
+        ThreadId::new_v7(),
+        "imap-ns-reply-b",
+        "Re: Shipping Update",
+        "Delivered note",
+        base_ms + 25_000,
+        vec![],
+    );
+    imap_reply_b.remote_thread_id = None;
+    imap_reply_b.collection_ids = vec![(imap_junk, Some(40))];
+    imap_reply_b.message.rfc_message_id = Some("<imap-ns-reply-b@example.test>".to_string());
+    imap_reply_b.message.in_reply_to = Some("<imap-ns-parent-b@example.test>".to_string());
+    imap_reply_b.message.references = vec!["<imap-ns-parent-b@example.test>".to_string()];
+    let imap_reply_b_mid = imap_reply_b.message.id;
+
+    store
+        .apply_mail_sync_batch(
+            imap_account,
+            MailSyncBatch {
+                upserted_messages: vec![imap_parent_b, imap_reply_b],
+                ..Default::default()
+            },
+        )
+        .expect("seed second imap pair");
+
+    store
+        .apply_mail_sync_batch(
+            imap_account,
+            MailSyncBatch {
+                vanished_copies: vec![(imap_junk, 40)],
+                ..Default::default()
+            },
+        )
+        .expect("vanish Junk copy first");
+    store
+        .apply_mail_sync_batch(
+            imap_account,
+            MailSyncBatch {
+                located_copies: vec![LocatedCopy {
+                    message_id: imap_reply_b_mid,
+                    collection_id: imap_inbox,
+                    uid: 31,
+                    flags: CopyFlags {
+                        is_unread: false,
+                        is_starred: false,
+                    },
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("locate in INBOX second");
+
+    let imap_inbox_final = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(imap_account),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("list imap inbox final");
+    assert_eq!(imap_inbox_final.items.len(), 2);
+    assert!(
+        imap_inbox_final.items.iter().all(|t| t.message_count == 2),
+        "both IMAP Junk -> INBOX orders must rejoin their parent threads"
+    );
 }

@@ -148,6 +148,15 @@ pub(crate) fn unbind_copy_tx(
     let Some(message_id) = remove_copy_tx(tx, collection_id, uid)? else {
         return Ok(None);
     };
+    tx.execute(
+        "DELETE FROM message_collections
+         WHERE message_id = ?1 AND collection_id = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM message_copies
+               WHERE message_id = ?1 AND collection_id = ?2
+           )",
+        [&message_id, collection_id],
+    )?;
     if !has_copies_tx(tx, &message_id)? {
         orphan_message_tx(tx, &message_id, now)?;
     }

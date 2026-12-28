@@ -1512,3 +1512,108 @@ async fn imap_separate_syncs_with_reused_message_id_ingest_distinct_threads_whil
         client.quit().await;
     }
 }
+
+#[tokio::test]
+async fn imap_local_not_spam_and_remote_junk_to_inbox_rejoin_conversation_live() {
+    // 1. Pigeon local "Not Spam" rejoins parent immediately and drains cleanly over IMAP.
+    {
+        let server = MailServer::start().await;
+        server.deliver("INBOX", mail("ns-root-1", "Quarterly Budget"));
+        server.deliver(
+            "Junk",
+            Mail {
+                id: "ns-reply-1",
+                subject: "Re: Quarterly Budget",
+                body: "False-positive spam reply",
+                in_reply_to: Some("ns-root-1"),
+                ..Mail::default()
+            }
+            .build(),
+        );
+        let client = Client::connect(&server);
+        client.sync_ok().await;
+
+        let inbox_before = client.inbox();
+        assert_eq!(inbox_before.len(), 1);
+        assert_eq!(inbox_before[0].message_count, 1);
+        let parent_tid = inbox_before[0].id;
+
+        let spam_before = client.in_folder(FolderScope::Role(SystemRole::Spam));
+        assert_eq!(spam_before.len(), 1);
+        let spam_tid = spam_before[0].id;
+        assert_ne!(spam_tid, parent_tid);
+
+        client
+            .store
+            .set_thread_spam(client.account_id, spam_tid, false)
+            .expect("local Not Spam");
+
+        let inbox_immediate = client.inbox();
+        assert_eq!(
+            inbox_immediate.len(),
+            1,
+            "local Not Spam must immediately rejoin the reply into its parent thread"
+        );
+        assert_eq!(inbox_immediate[0].message_count, 2);
+        assert!(
+            client
+                .in_folder(FolderScope::Role(SystemRole::Spam))
+                .is_empty()
+        );
+
+        client.flush().await;
+        client.sync_ok().await;
+
+        let inbox_after = client.inbox();
+        assert_eq!(inbox_after.len(), 1);
+        assert_eq!(inbox_after[0].message_count, 2);
+        assert_eq!(server.live_count("Junk"), 0);
+        assert_eq!(server.live_count("INBOX"), 2);
+
+        client.quit().await;
+    }
+
+    // 2. Remote IMAP move Junk -> INBOX rejoins parent on live sync without restart.
+    {
+        let server = MailServer::start().await;
+        server.deliver("INBOX", mail("ns-root-2", "Hiring Loop"));
+        let junk_uid = server.deliver(
+            "Junk",
+            Mail {
+                id: "ns-reply-2",
+                subject: "Re: Hiring Loop",
+                body: "Moved out of Junk remotely",
+                in_reply_to: Some("ns-root-2"),
+                ..Mail::default()
+            }
+            .build(),
+        );
+        let client = Client::connect(&server);
+        client.sync_ok().await;
+
+        assert_eq!(client.inbox().len(), 1);
+        assert_eq!(client.inbox()[0].message_count, 1);
+        assert_eq!(
+            client.in_folder(FolderScope::Role(SystemRole::Spam)).len(),
+            1
+        );
+
+        server.move_mail("Junk", junk_uid, "INBOX");
+        client.sync_ok().await;
+
+        let inbox_after = client.inbox();
+        assert_eq!(
+            inbox_after.len(),
+            1,
+            "remote IMAP Junk -> INBOX must rejoin reply into parent thread on live sync"
+        );
+        assert_eq!(inbox_after[0].message_count, 2);
+        assert!(
+            client
+                .in_folder(FolderScope::Role(SystemRole::Spam))
+                .is_empty()
+        );
+
+        client.quit().await;
+    }
+}

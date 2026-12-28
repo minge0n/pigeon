@@ -426,6 +426,29 @@ async fn forwarding_brings_the_attachments_along(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn hangul_copied_in_finder_is_composed_in_every_field(cx: &mut TestAppContext) {
+    let mut app = open_demo(cx);
+    let paste = |app: &mut Harness, text: &str| {
+        let decomposed = text.nfd().collect();
+        app.cx
+            .write_to_clipboard(ClipboardItem::new_string(decomposed));
+        app.front().simulate_keystrokes("cmd-v");
+    };
+    app.front().simulate_keystrokes("cmd-n");
+    paste(&mut app, "김민지 <minji@example.com>,");
+    app.front().simulate_keystrokes("tab");
+    paste(&mut app, "사업계획서");
+    app.front().simulate_keystrokes("tab");
+    paste(&mut app, "회의록을 보냅니다");
+    app.composer().read_with(app.cx, |composer, cx| {
+        assert_eq!(composer.recipients(cx)[0].name.as_deref(), Some("김민지"));
+    });
+    assert_eq!(app.body(), "회의록을 보냅니다");
+    app.front().simulate_keystrokes("escape");
+    assert_eq!(app.drafts_titled("사업계획서"), 1);
+}
+
+#[gpui::test]
 async fn a_forwarded_name_is_composed_and_cannot_disguise_its_extension(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     let (thread, message_id) = app.workspace.read_with(app.cx, |ws, _| {

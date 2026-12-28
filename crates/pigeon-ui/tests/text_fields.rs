@@ -190,6 +190,36 @@ async fn clipboard_keys_flatten_line_breaks_and_never_leak_a_password(cx: &mut T
 }
 
 #[gpui::test]
+async fn hangul_copied_in_finder_pastes_as_whole_syllables(cx: &mut TestAppContext) {
+    const FROM_FINDER: &str = "2026\u{1102}\u{1167}\u{11ab}_\u{1109}\u{1161}\u{110b}\u{1165}\u{11b8}\u{1100}\u{1168}\u{1112}\u{116c}\u{11a8}\u{1109}\u{1165}.pdf";
+    let mut app = open_fields(cx);
+    app.cx
+        .write_to_clipboard(ClipboardItem::new_string(format!("{FROM_FINDER}\r\n")));
+
+    app.focus_line("[]");
+    app.cx.simulate_keystrokes("left cmd-v");
+    assert_eq!(app.line_text(), "[2026년_사업계획서.pdf]");
+    let caret = "[2026년_사업계획서.pdf".encode_utf16().count();
+    let selected = app
+        .line
+        .read_with(app.cx, |input, _| input.selected_range_utf16());
+    assert_eq!(selected, caret..caret);
+    app.cx
+        .simulate_keystrokes("backspace backspace backspace backspace backspace");
+    app.cx.simulate_input("안");
+    assert_eq!(app.line_text(), "[2026년_사업계획안]");
+
+    app.focus_editor("[]");
+    app.cx.simulate_keystrokes("right cmd-v");
+    assert_eq!(app.editor_text(), "[2026년_사업계획서.pdf\n]");
+    assert_eq!(app.editor_caret(), "[2026년_사업계획서.pdf\n".len());
+    app.cx
+        .simulate_keystrokes("backspace backspace backspace backspace backspace backspace");
+    app.cx.simulate_input("안");
+    assert_eq!(app.editor_text(), "[2026년_사업계획안]");
+}
+
+#[gpui::test]
 async fn undo_and_redo_work_from_the_keyboard_and_the_edit_menu(cx: &mut TestAppContext) {
     let mut app = open_fields(cx);
     app.focus_editor("");

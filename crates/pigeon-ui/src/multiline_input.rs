@@ -12,6 +12,7 @@ use noon::{NoonAppExt, TypeScale};
 use pigeon_core::text_buffer::{
     TextEdit, TextMotion, utf8_to_utf16_offset, utf16_len, utf16_range_to_utf8,
 };
+use unicode_normalization::UnicodeNormalization;
 
 use crate::actions::{
     CTX_IME_COMPOSING, CTX_MULTILINE_INPUT, CTX_TEXT_INPUT, InputBackTab, InputCancel,
@@ -504,7 +505,10 @@ impl TextField for MultilineTextInput {
     }
 
     fn normalize_pasted(&self, text: &str) -> String {
-        text.replace("\r\n", "\n").replace('\r', "\n")
+        text.nfc()
+            .collect::<String>()
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
     }
 
     fn motion_target(&self, motion: TextMotion, extend: bool) -> usize {

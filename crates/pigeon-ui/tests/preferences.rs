@@ -7,8 +7,8 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc, Weekday};
 use gpui::{
-    KeyUpEvent, Keystroke, SystemNotificationResponse, TestAppContext, VisualTestContext,
-    WindowHandle, px, size,
+    ClipboardItem, KeyUpEvent, Keystroke, SystemNotificationResponse, TestAppContext,
+    VisualTestContext, WindowHandle, px, size,
 };
 use noon::ThemePreference;
 use pigeon_core::markdown_mime::ComposeMode;
@@ -24,6 +24,7 @@ use pigeon_ui::{
 use pigeon_updater::UpdateChannel;
 use support::{DesktopRecorder, Letter, Mailbox, ics_time};
 use tempfile::TempDir;
+use unicode_normalization::UnicodeNormalization;
 
 fn register(cx: &mut TestAppContext, data_dir: &Path) {
     cx.update(|cx| {
@@ -312,6 +313,24 @@ async fn switching_the_format_of_a_signature_keeps_what_it_says(cx: &mut TestApp
     assert_eq!(saved(), (true, custom.to_string()), "the tags come back");
     let sent = backend.signature_templates()[0].sanitized_html_body();
     assert!(!sent.contains("script"), "{sent}");
+}
+
+#[gpui::test]
+async fn hangul_copied_in_finder_is_composed_in_a_signature(cx: &mut TestAppContext) {
+    let dir = TempDir::new().expect("tempdir");
+    register(cx, dir.path());
+    let backend = Arc::new(InMemoryDemoBackend::seeded());
+    cx.update(|cx| show_settings(backend.clone(), SettingsTab::Signatures, cx));
+    let settings = settings_window(cx);
+    let mut cx = VisualTestContext::from_window(settings.into(), cx);
+    click(&mut cx, "signature-add");
+    cx.write_to_clipboard(ClipboardItem::new_string("김민지 드림".nfd().collect()));
+    cx.simulate_keystrokes("cmd-a cmd-v tab cmd-v");
+    let template = backend.signature_templates().remove(0);
+    assert_eq!(
+        (template.name.as_str(), template.body.as_str()),
+        ("김민지 드림", "김민지 드림")
+    );
 }
 
 #[gpui::test]

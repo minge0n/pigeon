@@ -3,12 +3,15 @@ mod support;
 use std::sync::Arc;
 
 use chrono::{Datelike, Duration, Weekday};
-use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+use gpui::{
+    ClipboardItem, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px,
+};
 use pigeon_core::model::RsvpStatus;
 use pigeon_ui::calendar::CalendarViewMode;
 use pigeon_ui::{
     EventEditorWindow, InMemoryDemoBackend, LaunchOptions, PigeonWorkspace, WorkspaceMode,
 };
+use unicode_normalization::UnicodeNormalization;
 
 fn open_calendar(cx: &mut TestAppContext) -> (Entity<PigeonWorkspace>, &mut VisualTestContext) {
     cx.update(|cx| pigeon_ui::register_ui(cx).expect("register Pigeon UI"));
@@ -106,6 +109,27 @@ async fn dragging_a_day_column_creates_an_event_from_the_keyboard(cx: &mut TestA
         CalendarViewMode::Month,
         "focus returns to the calendar"
     );
+}
+
+#[gpui::test]
+async fn hangul_copied_in_finder_is_composed_in_an_event(cx: &mut TestAppContext) {
+    let (workspace, cx) = open_calendar(cx);
+    let copy = |cx: &mut VisualTestContext, text: &str| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.nfd().collect()));
+    };
+    cx.simulate_keystrokes("cmd-shift-n");
+    let (_, mut editor) = support::only_window::<EventEditorWindow>(cx);
+    copy(&mut editor, "사업계획 회의");
+    editor.simulate_keystrokes("cmd-v shift-tab");
+    copy(&mut editor, "분기 보고서.pdf 검토");
+    editor.simulate_keystrokes("cmd-v cmd-enter");
+    assert!(support::windows_of::<EventEditorWindow>(cx).is_empty());
+    workspace.read_with(cx, |ws, _| {
+        let events = ws.calendar().events();
+        let created = events.iter().find(|event| event.summary == "사업계획 회의");
+        let created = created.expect("event shows up in the grid");
+        assert_eq!(created.description, "분기 보고서.pdf 검토");
+    });
 }
 
 #[gpui::test]

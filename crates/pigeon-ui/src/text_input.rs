@@ -9,6 +9,7 @@ use gpui::{
 };
 use noon::{ControlHeight, FontWeight, NoonAppExt, Radius, TypeScale};
 use pigeon_core::text_buffer::{TextMotion, utf8_to_utf16_offset, utf16_len, utf16_range_to_utf8};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::actions::{
     CTX_IME_COMPOSING, CTX_TEXT_INPUT, InputBackTab, InputCancel, InputSubmit, InputTab,
@@ -271,6 +272,8 @@ impl TextField for TextInput {
 
     fn normalize_pasted(&self, text: &str) -> String {
         text.trim_end_matches(['\r', '\n'])
+            .nfc()
+            .collect::<String>()
             .replace("\r\n", "\n")
             .replace(['\r', '\n'], " ")
     }

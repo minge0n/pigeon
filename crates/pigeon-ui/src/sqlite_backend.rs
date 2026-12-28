@@ -1045,25 +1045,30 @@ impl SqliteMailUiBackend {
             fetch_google_userinfo_from(&self.google.userinfo_endpoint, &tokens.access_token).await;
         let (signed_in_as, display_name) = match userinfo {
             Ok(info) => (Some(info.email), info.display_name),
-            Err(err) if email_hint.is_empty() => return Err(google_sign_in_error(&err)),
+            // The tokens of someone else must never replace the sign-in of a saved account.
+            Err(err) if account_id.is_some() || email_hint.is_empty() => {
+                return Err(google_sign_in_error(&err));
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Google did not say which account signed in");
                 (None, None)
             }
         };
-        let is_other_account = account_id.is_some()
-            && !email_hint.is_empty()
-            && signed_in_as
-                .as_ref()
-                .is_some_and(|email| !same_google_account(email, &email_hint));
-        let other_account_error = || {
-            BackendError::Failed(format!(
-                "You signed in to Google as {}. Choose {email_hint} in the browser.",
-                signed_in_as.as_deref().unwrap_or("another account")
-            ))
-        };
-        if is_other_account && (scopes.includes_mail() || account_id.is_some()) {
-            return Err(other_account_error());
+        if let (Some(account_id), Some(signed_in_as)) = (account_id, &signed_in_as)
+            && !same_google_account(signed_in_as, &email_hint)
+        {
+            let account = self.store.get_account(account_id).map_err(map_store_err)?;
+            let is_switch = scopes.includes_mail()
+                && account.is_some_and(|account| account.provider != ProviderKind::GoogleApi);
+            return Err(BackendError::Failed(if is_switch {
+                format!(
+                    "Signed in as {signed_in_as}. Sign in with {email_hint} to switch this account."
+                )
+            } else {
+                format!(
+                    "You signed in to Google as {signed_in_as}. Choose {email_hint} in the browser."
+                )
+            }));
         }
         let email = match (account_id, &signed_in_as) {
             (None, Some(email)) => email.clone(),
@@ -1086,11 +1091,7 @@ impl SqliteMailUiBackend {
         .await
         .map_err(|err| {
             tracing::warn!(error = %err, "Google accepted the sign-in, but a service did not");
-            if is_other_account {
-                other_account_error()
-            } else {
-                google_connection_error(&err)
-            }
+            google_connection_error(&err)
         })?;
 
         let mut display_name = display_name;
@@ -1124,7 +1125,12 @@ impl SqliteMailUiBackend {
             mail_xoauth2: services.mail,
         };
         if let Some(account_id) = account_id {
-            self.attach_google_oauth_services(account_id, credentials.clone(), services)?;
+            self.attach_google_sign_in(
+                account_id,
+                credentials.clone(),
+                services,
+                display_name.as_deref(),
+            )?;
         }
         Ok(GoogleCalendarOAuthOutcome {
             caldav_url: if services.calendar {
@@ -1139,6 +1145,110 @@ impl SqliteMailUiBackend {
             calendar_count: report.calendar_count.unwrap_or(0),
             credentials,
         })
+    }
+
+    /// Gives an account its new Google tokens. When they are for the mail of an account that had an
+    /// app password, the account moves to the Google APIs with all of its mail, and takes
+    /// `google_name` if it had no name of its own.
+    fn attach_google_sign_in(
+        &self,
+        account_id: AccountId,
+        mut credentials: CalDavOAuthCredentials,
+        services: GoogleSignInServices,
+        google_name: Option<&str>,
+    ) -> Result<(), BackendError> {
+        if services.is_empty() {
+            return Err(BackendError::Failed(
+                "Choose at least Mail or Calendar to connect.".to_string(),
+            ));
+        }
+        let mut account = self
+            .store
+            .get_account(account_id)
+            .map_err(map_store_err)?
+            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
+        let vault = self.store.vault();
+        let existing_oauth = vault.get_caldav_oauth(account_id).map_err(map_store_err)?;
+        let mut servers = self
+            .saved_servers(account_id)?
+            .unwrap_or_else(gmail_servers);
+        let leaves_app_password = services.mail && account.provider != ProviderKind::GoogleApi;
+        let has_google_calendar =
+            services.calendar || (existing_oauth.is_some() && servers.caldav_url.is_some());
+        if leaves_app_password || (services.mail && servers.imap_host.is_empty()) {
+            servers = gmail_servers();
+        }
+        if has_google_calendar {
+            servers.caldav_url = Some(google_caldav_v2_principal_url(&account.primary_email));
+        }
+
+        let keep_mail_xoauth2 = existing_oauth
+            .as_ref()
+            .is_some_and(|existing| existing.mail_xoauth2);
+        credentials.mail_xoauth2 = services.mail || keep_mail_xoauth2;
+
+        if services.mail && !account.settings.mail_enabled {
+            account.settings.mail_enabled = true;
+            self.store
+                .set_account_settings(account_id, &account.settings)
+                .map_err(map_store_err)?;
+        }
+
+        // The next launch finishes a move that stops after this, because the tokens are for mail.
+        vault
+            .set_caldav_oauth(account_id, &credentials)
+            .map_err(map_store_err)?;
+        set_vault_json(vault.as_ref(), &endpoints_key(account_id), &servers)
+            .map_err(map_store_err)?;
+
+        if leaves_app_password {
+            self.store
+                .migrate_account_to_google_api(account_id)
+                .map_err(map_store_err)?;
+            account.provider = ProviderKind::GoogleApi;
+            account.mail_capabilities = ProviderCapabilities::google_api_default();
+            account.cal_capabilities = CalendarCapabilities::google_api_default();
+            account.mail_sync_cursor = SyncCursor::None;
+
+            let google_name = google_name.map(composed_name);
+            if let Some(name) = google_name.filter(|name| !name.is_empty())
+                && is_unnamed(&account)
+            {
+                self.store
+                    .set_account_display_name(account_id, &name)
+                    .map_err(map_store_err)?;
+                account.display_name = name;
+            }
+            for key in [
+                imap_password_key(account_id),
+                smtp_password_key(account_id),
+                caldav_password_key(account_id),
+            ] {
+                if let Err(err) = vault.delete_secret(&key) {
+                    tracing::warn!(%account_id, error = %err, "could not delete an app password");
+                }
+            }
+        }
+        self.set_sync_state(account_id, SyncState::Idle);
+        match self.coordinator_handles(Some(account_id)).pop() {
+            Some(handle) => {
+                let mut connection =
+                    self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
+                connection.forgets_sync_cursor = leaves_app_password;
+                self.tokio_handle.spawn(async move {
+                    if let Err(err) = handle.reconfigure(connection).await {
+                        tracing::error!(error = %err, "could not reconfigure account with Google OAuth");
+                    }
+                });
+            }
+            // An account whose saved sign-in was unusable at launch never started.
+            None => {
+                self.run_registration_hook(&account, &password_free_request(&account, servers))?
+            }
+        }
+        self.store
+            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
+        Ok(())
     }
 
     async fn finish_microsoft_sign_in(
@@ -3661,84 +3771,10 @@ impl MailUiBackend for SqliteMailUiBackend {
     fn attach_google_oauth_services(
         &self,
         account_id: AccountId,
-        mut credentials: CalDavOAuthCredentials,
+        credentials: CalDavOAuthCredentials,
         services: GoogleSignInServices,
     ) -> Result<(), BackendError> {
-        if services.is_empty() {
-            return Err(BackendError::Failed(
-                "Choose at least Mail or Calendar to connect.".to_string(),
-            ));
-        }
-        let mut account = self
-            .store
-            .get_account(account_id)
-            .map_err(map_store_err)?
-            .ok_or_else(|| BackendError::NotFound("This account was removed.".to_string()))?;
-        let vault = self.store.vault();
-        let existing_oauth = vault.get_caldav_oauth(account_id).map_err(map_store_err)?;
-        let mut servers = self
-            .saved_servers(account_id)?
-            .unwrap_or_else(gmail_servers);
-        if services.mail && servers.imap_host.is_empty() {
-            let defaults = gmail_servers();
-            servers.imap_host = defaults.imap_host;
-            servers.imap_port = defaults.imap_port;
-            servers.smtp_host = defaults.smtp_host;
-            servers.smtp_port = defaults.smtp_port;
-        }
-        if services.calendar {
-            servers.caldav_url = Some(google_caldav_v2_principal_url(&account.primary_email));
-        }
-
-        let keep_mail_xoauth2 = existing_oauth
-            .as_ref()
-            .is_some_and(|existing| existing.mail_xoauth2);
-        credentials.mail_xoauth2 = services.mail || keep_mail_xoauth2;
-
-        if services.mail && !account.settings.mail_enabled {
-            account.settings.mail_enabled = true;
-            self.store
-                .set_account_settings(account_id, &account.settings)
-                .map_err(map_store_err)?;
-        }
-
-        let upgraded_mail_to_google_api =
-            services.mail && account.provider != ProviderKind::GoogleApi;
-        if upgraded_mail_to_google_api {
-            self.store
-                .migrate_account_to_google_api(account_id)
-                .map_err(map_store_err)?;
-            account.provider = ProviderKind::GoogleApi;
-            account.mail_capabilities = ProviderCapabilities::google_api_default();
-            account.cal_capabilities = CalendarCapabilities::google_api_default();
-            account.mail_sync_cursor = SyncCursor::None;
-        }
-
-        vault
-            .set_caldav_oauth(account_id, &credentials)
-            .map_err(map_store_err)?;
-        set_vault_json(vault.as_ref(), &endpoints_key(account_id), &servers)
-            .map_err(map_store_err)?;
-        self.set_sync_state(account_id, SyncState::Idle);
-        match self.coordinator_handles(Some(account_id)).pop() {
-            Some(handle) => {
-                let mut connection =
-                    self.coordinator_connection(account_id, self.saved_connection(&account)?)?;
-                connection.forgets_sync_cursor = upgraded_mail_to_google_api;
-                self.tokio_handle.spawn(async move {
-                    if let Err(err) = handle.reconfigure(connection).await {
-                        tracing::error!(error = %err, "could not reconfigure account with Google OAuth");
-                    }
-                });
-            }
-            // An account whose saved sign-in was unusable at launch never started.
-            None => {
-                self.run_registration_hook(&account, &password_free_request(&account, servers))?
-            }
-        }
-        self.store
-            .publish_dirty(DirtyEvent::CollectionsChanged { account_id });
-        Ok(())
+        self.attach_google_sign_in(account_id, credentials, services, None)
     }
 
     fn disconnect_google_calendar_oauth(&self, account_id: AccountId) -> Result<(), BackendError> {
@@ -4622,6 +4658,14 @@ fn gmail_servers() -> AccountServers {
 /// Names are compared and searched composed. macOS hands over decomposed Hangul in places.
 fn composed_name(raw: &str) -> String {
     raw.trim().nfc().collect()
+}
+
+/// Whether the account is only called by its address. "Min" for min@gmail.com is a name.
+fn is_unnamed(account: &Account) -> bool {
+    let name = account.display_name.trim();
+    let email = account.primary_email.trim();
+    let mailbox = email.split('@').next().unwrap_or_default();
+    name.is_empty() || name.eq_ignore_ascii_case(email) || name == mailbox
 }
 
 fn password_free_request(account: &Account, servers: AccountServers) -> ImapCalDavAccountRequest {

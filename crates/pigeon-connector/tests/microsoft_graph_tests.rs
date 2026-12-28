@@ -6046,3 +6046,395 @@ async fn mail_coordinator_graph_404_move_confirms_existence_and_unrelated_sent_d
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;
 }
+
+#[tokio::test]
+async fn mail_coordinator_graph_refused_not_spam_before_archive_or_trash_keeps_spam_in_junk_only() {
+    use pigeon_store::FolderScope;
+    use wiremock::matchers::path_regex;
+
+    const ME: &str = "alex@contoso.example";
+    const PEER: &str = "peer@fabrikam.example";
+
+    #[derive(Clone)]
+    struct MockMsg {
+        id: String,
+        conv_id: String,
+        folder: String,
+        received: String,
+    }
+    #[derive(Default)]
+    struct GraphState {
+        messages: Vec<MockMsg>,
+        synced: HashMap<String, Vec<String>>,
+        forbid_move_ids: std::collections::HashSet<String>,
+    }
+
+    fn message_json(m: &MockMsg) -> serde_json::Value {
+        json!({
+            "id": m.id,
+            "conversationId": m.conv_id,
+            "parentFolderId": m.folder,
+            "internetMessageId": format!("<{}@contoso.example>", m.id),
+            "subject": format!("Subj {}", m.conv_id),
+            "from": {"emailAddress": {"address": PEER}},
+            "toRecipients": [{"emailAddress": {"address": ME}}],
+            "isRead": true,
+            "isDraft": false,
+            "flag": {"flagStatus": "notFlagged"},
+            "receivedDateTime": m.received,
+            "bodyPreview": m.conv_id,
+            "body": {"contentType": "text", "content": m.conv_id},
+            "attachments": []
+        })
+    }
+
+    struct StatefulDelta {
+        folder: String,
+        base: String,
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulDelta {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let mut guard = self.state.lock().expect("lock");
+            let current: Vec<MockMsg> = guard
+                .messages
+                .iter()
+                .filter(|m| m.folder == self.folder)
+                .cloned()
+                .collect();
+            let ids: Vec<String> = current.iter().map(|m| m.id.clone()).collect();
+            let prev = guard
+                .synced
+                .insert(self.folder.clone(), ids.clone())
+                .unwrap_or_default();
+            let mut value: Vec<serde_json::Value> = current
+                .iter()
+                .filter(|m| !prev.contains(&m.id))
+                .map(message_json)
+                .collect();
+            for old in prev {
+                if !ids.contains(&old) {
+                    value.push(json!({"id": old, "@removed": {"reason": "deleted"}}));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": value,
+                "@odata.deltaLink": format!("{}/me/mailFolders/{}/messages/delta?deltatoken=next", self.base, self.folder)
+            }))
+        }
+    }
+
+    struct FullMsg(Arc<Mutex<GraphState>>);
+    impl Respond for FullMsg {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default();
+            match self
+                .0
+                .lock()
+                .expect("lock")
+                .messages
+                .iter()
+                .find(|m| m.id == id)
+            {
+                Some(m) => ResponseTemplate::new(200).set_body_json(message_json(m)),
+                None => ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                })),
+            }
+        }
+    }
+
+    struct StatefulMove(Arc<Mutex<GraphState>>);
+    impl Respond for StatefulMove {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .and_then(|rest| rest.strip_suffix("/move"))
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("move body");
+            let dest = body["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = self.0.lock().expect("lock");
+            if guard.forbid_move_ids.contains(&id) {
+                return ResponseTemplate::new(403).set_body_json(json!({
+                    "error": {"code": "ErrorAccessDenied", "message": "Access is denied."}
+                }));
+            }
+            let Some(msg) = guard.messages.iter_mut().find(|m| m.id == id) else {
+                return ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                }));
+            };
+            msg.folder = dest;
+            ResponseTemplate::new(201).set_body_json(json!({"id": id}))
+        }
+    }
+
+    let folders = [
+        ("fld-inbox", "Inbox", Some("inbox")),
+        ("fld-archive", "Archive", Some("archive")),
+        ("fld-sent", "Sent Items", Some("sentitems")),
+        ("fld-drafts", "Drafts", Some("drafts")),
+        ("fld-trash", "Deleted Items", Some("deleteditems")),
+        ("fld-junk", "Junk Email", Some("junkemail")),
+    ];
+
+    for (use_trash, expected_parent_folder, expected_parent_scope) in [
+        (false, "fld-archive", FolderScope::Role(SystemRole::Archive)),
+        (true, "fld-trash", FolderScope::Trash),
+    ] {
+        let server = MockServer::start().await;
+        let base = format!("{}/v1.0", server.uri());
+        let state = Arc::new(Mutex::new(GraphState {
+            messages: vec![
+                MockMsg {
+                    id: "m-inbox".to_string(),
+                    conv_id: "c-refused-not-spam".to_string(),
+                    folder: "fld-inbox".to_string(),
+                    received: "2026-12-24T10:00:00Z".to_string(),
+                },
+                MockMsg {
+                    id: "m-spam".to_string(),
+                    conv_id: "c-refused-not-spam".to_string(),
+                    folder: "fld-junk".to_string(),
+                    received: "2026-12-24T10:05:00Z".to_string(),
+                },
+            ],
+            forbid_move_ids: std::collections::HashSet::from(["m-spam".to_string()]),
+            ..GraphState::default()
+        }));
+
+        let folder_values: Vec<serde_json::Value> = folders
+            .iter()
+            .map(|(id, name, well_known)| {
+                let mut obj = json!({"id": id, "displayName": name, "childFolderCount": 0});
+                if let Some(wk) = well_known {
+                    obj["wellKnownName"] = json!(wk);
+                }
+                obj
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/mailFolders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": folder_values})))
+            .mount(&server)
+            .await;
+        for (folder, _, _) in folders {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v1.0/me/mailFolders/{folder}/messages/delta"
+                )))
+                .respond_with(StatefulDelta {
+                    folder: folder.to_string(),
+                    base: base.clone(),
+                    state: Arc::clone(&state),
+                })
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+$"))
+            .respond_with(FullMsg(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+/move$"))
+            .respond_with(StatefulMove(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        let (_dir, store) = open_test_store();
+        let account = microsoft_account(ME, "Work", Some("Alex Park"));
+        store.upsert_account(&account).expect("upsert account");
+
+        let driver = MicrosoftGraphMailDriver::new(
+            MicrosoftGraphMailConfig::new(
+                &account.primary_email,
+                Arc::new(StaticTokenProvider("tok".to_string())),
+            )
+            .with_base_url(&base),
+        )
+        .expect("driver");
+        let (dirty_tx, dirty_rx) = async_channel::bounded(256);
+        let (handle, join) = AccountCoordinator::spawn(
+            account.id,
+            Box::new(driver),
+            Arc::new(PimStoreMailAdapter::new(store.clone())),
+            dirty_tx,
+            CoordinatorConfig {
+                base_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(40),
+                ..CoordinatorConfig::default()
+            },
+        );
+        handle.sync_now().await.expect("initial sync");
+        wait_for_idle(&dirty_rx).await;
+
+        let inbox_before = store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Inbox),
+                Some(account.id),
+                20,
+                None,
+            )
+            .expect("inbox before")
+            .items;
+        let junk_before = store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Spam),
+                Some(account.id),
+                20,
+                None,
+            )
+            .expect("junk before")
+            .items;
+        assert_eq!(inbox_before.len(), 1);
+        assert_eq!(junk_before.len(), 1);
+        assert_ne!(inbox_before[0].id, junk_before[0].id);
+
+        store
+            .set_thread_spam(account.id, junk_before[0].id, false)
+            .expect("queue not spam");
+        let merged = store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Inbox),
+                Some(account.id),
+                20,
+                None,
+            )
+            .expect("merged inbox")
+            .items;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].message_count, 2);
+
+        if use_trash {
+            store
+                .move_to_trash(account.id, merged[0].id)
+                .expect("queue trash");
+        } else {
+            store
+                .mark_done_archive(account.id, merged[0].id)
+                .expect("queue archive");
+        }
+
+        let _ = handle.flush_all_holds_and_drain().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !store
+            .list_pending_mail_outbox(account.id)
+            .expect("pending")
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "outbox did not drain for use_trash={use_trash}"
+            );
+            let _ = handle.flush_all_holds_and_drain().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        while dirty_rx.try_recv().is_ok() {}
+        handle.sync_now().await.expect("delta sync after drain");
+        wait_for_idle(&dirty_rx).await;
+
+        let server_folders: HashMap<String, String> = state
+            .lock()
+            .expect("lock")
+            .messages
+            .iter()
+            .map(|m| (m.id.clone(), m.folder.clone()))
+            .collect();
+        assert_eq!(
+            server_folders.get("m-inbox").map(String::as_str),
+            Some(expected_parent_folder)
+        );
+        assert_eq!(
+            server_folders.get("m-spam").map(String::as_str),
+            Some("fld-junk")
+        );
+
+        let local_folders: Vec<(String, Vec<String>, bool)> = store
+            .read_pool()
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT m.remote_id,
+                            COALESCE((
+                                SELECT group_concat(col.remote_id, '+')
+                                FROM (
+                                    SELECT col.remote_id
+                                    FROM message_collections mc
+                                    JOIN collections col ON col.id = mc.collection_id
+                                    WHERE mc.message_id = m.id
+                                    ORDER BY col.remote_id ASC
+                                ) col
+                            ), 'NONE'),
+                            m.orphaned_at_ms IS NOT NULL
+                     FROM messages m
+                     WHERE m.account_id = ?1
+                     ORDER BY m.remote_id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([account.id.to_string()], |r| {
+                        let folders_str: String = r.get(1)?;
+                        let list = folders_str.split('+').map(str::to_string).collect();
+                        Ok((r.get(0)?, list, r.get(2)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("local folders");
+        assert_eq!(
+            local_folders,
+            vec![
+                (
+                    "m-inbox".to_string(),
+                    vec![expected_parent_folder.to_string()],
+                    false
+                ),
+                ("m-spam".to_string(), vec!["fld-junk".to_string()], false),
+            ],
+            "spam reply must stay only in fld-junk (use_trash={use_trash})"
+        );
+
+        let inbox_after = store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Inbox),
+                Some(account.id),
+                20,
+                None,
+            )
+            .expect("inbox after")
+            .items;
+        let junk_after = store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Spam),
+                Some(account.id),
+                20,
+                None,
+            )
+            .expect("junk after")
+            .items;
+        let target_after = store
+            .list_folder_threads(expected_parent_scope, Some(account.id), 20, None)
+            .expect("target after")
+            .items;
+
+        assert!(inbox_after.is_empty());
+        assert_eq!(junk_after.len(), 1);
+        assert_eq!(junk_after[0].message_count, 1);
+        assert_eq!(target_after.len(), 1);
+        assert_eq!(target_after[0].message_count, 1);
+        assert_ne!(junk_after[0].id, target_after[0].id);
+
+        handle.shutdown().await.expect("shutdown");
+        let _ = join.await;
+    }
+}

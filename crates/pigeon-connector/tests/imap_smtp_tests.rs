@@ -1030,3 +1030,174 @@ async fn imap_sent_and_custom_folder_done_snooze_undo_and_reply_during_pending_t
     assert_eq!(client.inbox().len(), 1);
     assert_eq!(client.inbox()[0].id, reply_tid);
 }
+
+#[tokio::test]
+async fn imap_chained_ops_with_auto_created_folders_and_refused_move() {
+    use pigeon_connector::coordinator::CoordinatorConfig;
+    use support::imap_server::ServerOptions;
+    use support::{mail, open_store};
+
+    async fn connect(server: &MailServer) -> (tempfile::TempDir, Client) {
+        let (dir, store, account_id) = open_store();
+        let client = Client::resume(
+            store,
+            account_id,
+            imap_config(server),
+            CoordinatorConfig {
+                focused_poll_interval: Duration::from_millis(60),
+                ..quiet_config()
+            },
+        );
+        client.sync_ok().await;
+        (dir, client)
+    }
+
+    // 1. No Archive folder yet: offline Done -> Trash auto-creates Archive then moves to Trash.
+    {
+        let server = MailServer::start_empty(ServerOptions::default()).await;
+        server.add_folder("Trash", Some("\\Trash"));
+        server.deliver("INBOX", mail("a1", "No Archive Done Trash"));
+        let (_dir, client) = connect(&server).await;
+        let tid = client.thread("No Archive Done Trash").id;
+        server.stop();
+        client
+            .store
+            .mark_done_archive(client.account_id, tid)
+            .expect("done");
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("trash");
+        server.restart().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Archive"), 0);
+        assert_eq!(server.live_count("INBOX"), 0);
+        assert_eq!(server.live_count("Trash"), 1);
+    }
+
+    // 2. No Archive folder yet: offline Done -> Move to Projects moves message to Projects.
+    {
+        let server = MailServer::start_empty(ServerOptions::default()).await;
+        server.add_folder("Projects", None);
+        server.deliver("INBOX", mail("a3", "No Archive Done Move"));
+        let (_dir, client) = connect(&server).await;
+        let tid = client.thread("No Archive Done Move").id;
+        let proj = client.folder("Projects").id;
+        server.stop();
+        client
+            .store
+            .mark_done_archive(client.account_id, tid)
+            .expect("done");
+        client
+            .store
+            .move_thread(client.account_id, tid, proj, None)
+            .expect("move");
+        server.restart().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Archive"), 0);
+        assert_eq!(server.live_count("INBOX"), 0);
+        assert_eq!(server.live_count("Projects"), 1);
+    }
+
+    // 3. No Trash folder yet: Trash -> Untrash auto-creates Trash then restores message to INBOX
+    //    while leaving a Sent reply in Sent.
+    {
+        let server = MailServer::start_empty(ServerOptions::default()).await;
+        server.add_folder("Archive", Some("\\Archive"));
+        server.add_folder("Sent", Some("\\Sent"));
+        server.deliver("INBOX", mail("a2", "No Trash Untrash"));
+        server.deliver_with_flags(
+            "Sent",
+            Mail {
+                id: "a2-sent",
+                subject: "Re: No Trash Untrash",
+                in_reply_to: Some("a2"),
+                from: ME,
+                ..Mail::default()
+            }
+            .build(),
+            &["\\Seen"],
+        );
+        let (_dir, client) = connect(&server).await;
+        let tid = client.inbox()[0].id;
+        server.stop();
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("trash");
+        client
+            .store
+            .untrash_thread(client.account_id, tid, true)
+            .expect("untrash");
+        server.restart().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Trash"), 0);
+        assert_eq!(server.live_count("INBOX"), 1);
+        assert_eq!(server.live_count("Sent"), 1);
+    }
+
+    // 4. Permanently refused Move followed by Trash still trashes the live INBOX copy.
+    {
+        let server = MailServer::start().await;
+        server.add_folder("Projects", None);
+        server.deliver("INBOX", mail("b1", "Refused Move Then Trash"));
+        let (_dir, client) = connect(&server).await;
+        let tid = client.thread("Refused Move Then Trash").id;
+        let proj = client.folder("Projects").id;
+        server.refuse("UID MOVE", 5);
+        client
+            .store
+            .move_thread(client.account_id, tid, proj, None)
+            .expect("move");
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("trash");
+        client.handle.flush_outbox().await.expect("flush");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if client
+                .store
+                .list_pending_mail_outbox(client.account_id)
+                .expect("pending")
+                .is_empty()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "outbox did not drain after refused Move"
+            );
+            let _ = client.handle.flush_outbox().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        client.sync_ok().await;
+        assert_eq!(server.live_count("INBOX"), 0);
+        assert_eq!(server.live_count("Projects"), 0);
+        assert_eq!(server.live_count("Trash"), 1);
+    }
+
+    // 5. Remote device moves INBOX -> Archive while Trash is pending: once sync learns the new
+    //    Archive copy, Trash moves the live Archive copy to Trash.
+    {
+        let server = MailServer::start().await;
+        let uid = server.deliver("INBOX", mail("c1", "Remote Move Under Trash"));
+        let (_dir, client) = connect(&server).await;
+        let tid = client.thread("Remote Move Under Trash").id;
+        server.refuse("UID MOVE", 1);
+        client
+            .store
+            .move_to_trash(client.account_id, tid)
+            .expect("trash");
+        server.move_mail("INBOX", uid, "Archive");
+        client.sync_ok().await;
+        client.outbox_empties().await;
+        client.sync_ok().await;
+        assert_eq!(server.live_count("Archive"), 0);
+        assert_eq!(server.live_count("INBOX"), 0);
+        assert_eq!(server.live_count("Trash"), 1);
+    }
+}

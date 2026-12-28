@@ -2617,8 +2617,10 @@ fn archive_undo_preserves_soft_orphans_and_snooze_wake_respects_folders() {
         );
     }
 
-    // 3. Message soft-orphaned *after* Archive is queued (via realistic single-folder Inbox removal)
-    //    stays orphaned on Undo and never resurrects from optimistic Archive overlay.
+    // 3. Single-folder Inbox @removed while Archive is pending never orphans mid-2 or strips it
+    //    from pending Undo, whereas confirmed 404 via receipt.deleted_remote_ids soft-orphans mid-2
+    //    and strips it from queued Undo snapshots; offline Archive cancel + Inbox @removed also
+    //    soft-orphans via the empty-collection rule.
     {
         let (_dir, store) = make_store();
         let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
@@ -2651,7 +2653,10 @@ fn archive_undo_preserves_soft_orphans_and_snooze_wake_respects_folders() {
                 },
             )
             .expect("ingest");
-        store.mark_done_archive(account_id, tid).expect("archive");
+        let arch_out = store.mark_done_archive(account_id, tid).expect("archive");
+        store
+            .mark_mail_mutation_in_flight(arch_out.mutation_id)
+            .expect("mark archive in-flight");
         store
             .apply_mail_sync_batch(
                 account_id,
@@ -2664,12 +2669,49 @@ fn archive_undo_preserves_soft_orphans_and_snooze_wake_respects_folders() {
                     ..Default::default()
                 },
             )
-            .expect("soft orphan mid-flight from inbox-only delta");
-        store.reopen_to_inbox(account_id, tid).expect("undo");
+            .expect("inbox-only @removed delta while archive pending");
         assert_eq!(
             store
                 .get_thread_detail(tid)
                 .expect("detail")
+                .expect("exists")
+                .messages
+                .len(),
+            2,
+            "single-folder Inbox @removed while Archive is pending must not orphan mid-2"
+        );
+        let undo_out = store
+            .reopen_to_inbox(account_id, tid)
+            .expect("queue undo behind in-flight archive");
+        assert_eq!(
+            store
+                .message_remote_ids_for_mutation(undo_out.mutation_id)
+                .expect("undo targets before 404")
+                .len(),
+            2
+        );
+        store
+            .complete_mail_mutation_with_receipt(
+                arch_out.mutation_id,
+                pigeon_core::model::MutationReceipt {
+                    deleted_remote_ids: vec!["mid-2".to_string()],
+                    ..Default::default()
+                },
+            )
+            .expect("complete archive with 404 deleted_remote_ids");
+        assert_eq!(
+            store
+                .message_remote_ids_for_mutation(undo_out.mutation_id)
+                .expect("undo targets after 404 strips mid-2"),
+            vec!["mid-1".to_string()]
+        );
+        store
+            .complete_mail_mutation(undo_out.mutation_id)
+            .expect("complete undo");
+        assert_eq!(
+            store
+                .get_thread_detail(tid)
+                .expect("detail after undo")
                 .expect("exists")
                 .messages
                 .len(),
@@ -2679,6 +2721,66 @@ fn archive_undo_preserves_soft_orphans_and_snooze_wake_respects_folders() {
             store
                 .purge_expired_soft_orphans(Utc::now() + Duration::days(30))
                 .expect("purge"),
+            1
+        );
+
+        // Offline cancel before Archive drains: Inbox @removed leaves 0 collections and soft-orphans.
+        let tid_cancel = ThreadId::new_v7();
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![
+                        make_ingest_message(
+                            account_id,
+                            tid_cancel,
+                            "can-1",
+                            "Offline Cancel Delete",
+                            "Keep",
+                            base_ms + 10,
+                            vec![inbox_id],
+                        ),
+                        make_ingest_message(
+                            account_id,
+                            tid_cancel,
+                            "can-2",
+                            "Offline Cancel Delete",
+                            "Deleted elsewhere",
+                            base_ms + 11,
+                            vec![inbox_id],
+                        ),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest cancel case");
+        store
+            .mark_done_archive(account_id, tid_cancel)
+            .expect("queue archive");
+        let undo_cancel = store
+            .reopen_to_inbox(account_id, tid_cancel)
+            .expect("cancel archive offline");
+        assert!(undo_cancel.cancelled_opposite);
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    collection_updates: vec![MessageCollectionDelta {
+                        remote_id: "can-2".to_string(),
+                        add_collection_ids: vec![],
+                        remove_collection_ids: vec![inbox_id],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("inbox @removed after archive cancelled");
+        assert_eq!(
+            store
+                .get_thread_detail(tid_cancel)
+                .expect("detail cancel")
+                .expect("exists")
+                .messages
+                .len(),
             1
         );
     }
@@ -3163,5 +3265,137 @@ fn imap_copies_for_mutation_excludes_new_replies_and_coalesced_archive_captures_
             pending[0].op,
             OutboxOp::SetThreadsDone { is_done: false, .. }
         ));
+    }
+
+    // 4. IMAP copies_for_mutation evaluates non-Delete scope against live copies for snapshot
+    //    MessageIds (handling auto-created Archive and Trash folders), while Delete stays fail-closed.
+    {
+        let (_dir, store) = make_store();
+        let account_id = AccountId::new_v7();
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::ImapSmtpCalDav,
+                primary_email: "me@example.com".to_string(),
+                display_name: "Me".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: Default::default(),
+                mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+                cal_capabilities: CalendarCapabilities::caldav_default(),
+                settings: AccountSettings::default(),
+                created_at: Utc::now(),
+            })
+            .expect("upsert account");
+        let inbox_id = CollectionId::new_v7();
+        store
+            .upsert_collection(&Collection {
+                id: inbox_id,
+                account_id,
+                remote_id: "INBOX".to_string(),
+                display_name: "Inbox".to_string(),
+                kind: CollectionKind::ImapFolder,
+                system_role: Some(SystemRole::Inbox),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert inbox");
+
+        let mut m1 = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "imap-auto-1",
+            "Auto Folder Chain",
+            "Original",
+            base_ms + 50,
+            vec![],
+        );
+        m1.collection_ids = vec![(inbox_id, Some(20))];
+        m1.remote_thread_id = None;
+        let orig_rfc = m1.message.rfc_message_id.clone().expect("rfc id");
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![m1],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest m1");
+        let tid = store
+            .list_folder_threads(FolderScope::Collection(inbox_id), None, 20, None)
+            .expect("list")
+            .items[0]
+            .id;
+
+        // No Archive or Trash folder exists yet: queue Done then Trash.
+        let done_out = store.mark_done_archive(account_id, tid).expect("done");
+        let trash_out = store.move_to_trash(account_id, tid).expect("trash");
+
+        // Done completes by auto-creating Archive and moving UID 20 -> Archive UID 1.
+        store
+            .complete_mail_mutation_with_receipt(
+                done_out.mutation_id,
+                pigeon_core::model::MutationReceipt {
+                    created_collections: vec![pigeon_core::model::RemoteCollection {
+                        remote_id: "Archive".to_string(),
+                        display_name: "Archive".to_string(),
+                        kind: CollectionKind::ImapFolder,
+                        system_role: Some(SystemRole::Archive),
+                        path: Default::default(),
+                    }],
+                    moves: vec![pigeon_core::model::FolderMove {
+                        source_remote_id: "INBOX".to_string(),
+                        target_remote_id: "Archive".to_string(),
+                        target_uid_validity: None,
+                        uids: vec![pigeon_core::model::MovedUid {
+                            source: 20,
+                            target: Some(1),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("complete done with auto-created Archive");
+
+        // A brand-new reply arrives in INBOX before Trash runs.
+        let mut reply = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "imap-auto-2",
+            "Re: Auto Folder Chain",
+            "New reply",
+            base_ms + 51,
+            vec![],
+        );
+        reply.collection_ids = vec![(inbox_id, Some(21))];
+        reply.remote_thread_id = None;
+        reply.message.in_reply_to = Some(orig_rfc.clone());
+        reply.message.references = vec![orig_rfc];
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![reply],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest reply");
+
+        let trash_copies = store
+            .copies_for_mutation(trash_out.mutation_id)
+            .expect("copies for trash");
+        assert_eq!(trash_copies.len(), 1);
+        assert_eq!(trash_copies[0].collection_remote_id, "Archive");
+        let trash_uids: Vec<u32> = trash_copies[0].copies.iter().map(|c| c.uid).collect();
+        assert_eq!(
+            trash_uids,
+            vec![1],
+            "Trash after auto-created Archive must target m1 in Archive and exclude new reply UID 21"
+        );
     }
 }

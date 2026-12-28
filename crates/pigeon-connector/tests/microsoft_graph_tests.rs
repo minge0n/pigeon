@@ -4889,3 +4889,689 @@ async fn mail_coordinator_reopen_snooze_preserves_sent_custom_and_orphans_remote
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;
 }
+
+#[tokio::test]
+async fn mail_coordinator_bulk_done_push_undo_restored_draft_and_404_delete() {
+    use pigeon_connector::driver::{
+        AccountSyncDriver, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
+        RemoteAttachmentPayload, RemoteAttachmentRef, RemoteSearchQuery, SyncContext,
+    };
+    use pigeon_core::model::{
+        AccountIdentity, BackfillOutcome, BackfillRequest, HydratedPayload, HydrationMode,
+        RemoteCollection, RemoteMessageRef,
+    };
+    use std::collections::HashSet;
+    use wiremock::matchers::path_regex;
+
+    const ME: &str = "alex@contoso.example";
+    const PEER: &str = "peer@fabrikam.example";
+
+    #[derive(Clone)]
+    struct MockMsg {
+        id: String,
+        conv_id: String,
+        folder: String,
+        is_draft: bool,
+        is_read: bool,
+        received: String,
+    }
+    #[derive(Default)]
+    struct GraphState {
+        messages: Vec<MockMsg>,
+        synced: HashMap<String, Vec<String>>,
+        fail_ids: HashSet<String>,
+        throttle_429: bool,
+        lost_reply_ids: HashSet<String>,
+    }
+
+    fn message_json(m: &MockMsg) -> serde_json::Value {
+        json!({
+            "id": m.id,
+            "conversationId": m.conv_id,
+            "parentFolderId": m.folder,
+            "internetMessageId": format!("<{}@contoso.example>", m.id),
+            "subject": format!("Subj {}", m.conv_id),
+            "from": {"emailAddress": {"address": if m.is_draft { ME } else { PEER }}},
+            "toRecipients": [{"emailAddress": {"address": ME}}],
+            "isRead": m.is_read,
+            "isDraft": m.is_draft,
+            "flag": {"flagStatus": "notFlagged"},
+            "receivedDateTime": m.received,
+            "bodyPreview": m.conv_id,
+            "body": {"contentType": "text", "content": m.conv_id},
+            "attachments": []
+        })
+    }
+
+    struct StatefulDelta {
+        folder: String,
+        base: String,
+        state: Arc<Mutex<GraphState>>,
+    }
+    impl Respond for StatefulDelta {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let mut guard = self.state.lock().expect("lock");
+            let current: Vec<MockMsg> = guard
+                .messages
+                .iter()
+                .filter(|m| m.folder == self.folder)
+                .cloned()
+                .collect();
+            let ids: Vec<String> = current.iter().map(|m| m.id.clone()).collect();
+            let prev = guard
+                .synced
+                .insert(self.folder.clone(), ids.clone())
+                .unwrap_or_default();
+            let mut value: Vec<serde_json::Value> = current
+                .iter()
+                .filter(|m| !prev.contains(&m.id))
+                .map(message_json)
+                .collect();
+            for old in prev {
+                if !ids.contains(&old) {
+                    value.push(json!({"id": old, "@removed": {"reason": "deleted"}}));
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "value": value,
+                "@odata.deltaLink": format!("{}/me/mailFolders/{}/messages/delta?deltatoken=next", self.base, self.folder)
+            }))
+        }
+    }
+
+    struct FullMsg(Arc<Mutex<GraphState>>);
+    impl Respond for FullMsg {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default();
+            match self
+                .0
+                .lock()
+                .expect("lock")
+                .messages
+                .iter()
+                .find(|m| m.id == id)
+            {
+                Some(m) => ResponseTemplate::new(200).set_body_json(message_json(m)),
+                None => ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                })),
+            }
+        }
+    }
+
+    struct StatefulMove(Arc<Mutex<GraphState>>);
+    impl Respond for StatefulMove {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .and_then(|rest| rest.strip_suffix("/move"))
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("move body");
+            let dest = body["destinationId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut guard = self.0.lock().expect("lock");
+            if guard.fail_ids.contains(&id) || guard.fail_ids.contains("*") {
+                if guard.throttle_429 {
+                    return ResponseTemplate::new(429).insert_header("Retry-After", "1");
+                }
+                return ResponseTemplate::new(503);
+            }
+            let lost = guard.lost_reply_ids.contains(&id);
+            let Some(msg) = guard.messages.iter_mut().find(|m| m.id == id) else {
+                return ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                }));
+            };
+            msg.folder = dest;
+            if lost {
+                return ResponseTemplate::new(503);
+            }
+            ResponseTemplate::new(201).set_body_json(json!({"id": id}))
+        }
+    }
+
+    struct StatefulPatch(Arc<Mutex<GraphState>>);
+    impl Respond for StatefulPatch {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/v1.0/me/messages/")
+                .unwrap_or_default()
+                .to_string();
+            let body: serde_json::Value = serde_json::from_slice(&req.body).expect("patch body");
+            let mut guard = self.0.lock().expect("lock");
+            let Some(msg) = guard.messages.iter_mut().find(|m| m.id == id) else {
+                return ResponseTemplate::new(404).set_body_json(json!({
+                    "error": {"code": "ErrorItemNotFound", "message": "Item does not exist"}
+                }));
+            };
+            if let Some(is_read) = body.get("isRead").and_then(|v| v.as_bool()) {
+                msg.is_read = is_read;
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"id": id}))
+        }
+    }
+
+    struct PushGraphDriver {
+        caps: ProviderCapabilities,
+        inner: MicrosoftGraphMailDriver,
+        wake_rx: async_channel::Receiver<()>,
+    }
+
+    #[async_trait]
+    impl AccountSyncDriver for PushGraphDriver {
+        fn capabilities(&self) -> &ProviderCapabilities {
+            &self.caps
+        }
+        async fn verify_identity(&mut self) -> Result<AccountIdentity, ConnectorError> {
+            self.inner.verify_identity().await
+        }
+        async fn list_collections(&mut self) -> Result<Vec<RemoteCollection>, ConnectorError> {
+            self.inner.list_collections().await
+        }
+        async fn pull_delta(
+            &mut self,
+            context: &mut SyncContext<'_>,
+            scope: PullScope,
+        ) -> Result<PullOutcome, ConnectorError> {
+            self.inner.pull_delta(context, scope).await
+        }
+        async fn backfill_window(
+            &mut self,
+            context: &mut SyncContext<'_>,
+            request: BackfillRequest,
+        ) -> Result<BackfillOutcome, ConnectorError> {
+            self.inner.backfill_window(context, request).await
+        }
+        async fn hydrate_message(
+            &mut self,
+            target: &RemoteMessageRef,
+            mode: HydrationMode,
+        ) -> Result<HydratedPayload, ConnectorError> {
+            self.inner.hydrate_message(target, mode).await
+        }
+        async fn fetch_attachment(
+            &mut self,
+            target: &RemoteMessageRef,
+            attachment: &RemoteAttachmentRef,
+        ) -> Result<RemoteAttachmentPayload, ConnectorError> {
+            self.inner.fetch_attachment(target, attachment).await
+        }
+        async fn search_remote_messages(
+            &mut self,
+            context: &mut SyncContext<'_>,
+            query: &RemoteSearchQuery,
+            limit: usize,
+        ) -> Result<Vec<String>, ConnectorError> {
+            self.inner
+                .search_remote_messages(context, query, limit)
+                .await
+        }
+        async fn apply_mutation(
+            &mut self,
+            mutation: &pigeon_connector::driver::RemoteMutation,
+        ) -> Result<pigeon_core::model::MutationReceipt, ConnectorError> {
+            self.inner.apply_mutation(mutation).await
+        }
+        async fn apply_mutation_for_store(
+            &mut self,
+            mutation_ids: &[pigeon_core::model::MutationId],
+            mutation: &pigeon_connector::driver::RemoteMutation,
+            store: &dyn MailStorePort,
+        ) -> Result<pigeon_core::model::MutationReceipt, ConnectorError> {
+            self.inner
+                .apply_mutation_for_store(mutation_ids, mutation, store)
+                .await
+        }
+        async fn wait_for_realtime_wake(
+            &mut self,
+            cancel: tokio_util::sync::CancellationToken,
+        ) -> Result<RealtimeWakeReason, ConnectorError> {
+            tokio::select! {
+                _ = cancel.cancelled() => Ok(RealtimeWakeReason::Cancelled),
+                res = self.wake_rx.recv() => {
+                    if res.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(RealtimeWakeReason::RemoteChangeDetected)
+                }
+            }
+        }
+        fn is_opportunistic_push(&self) -> bool {
+            true
+        }
+    }
+
+    async fn mount_graph_server(
+        msgs: Vec<MockMsg>,
+    ) -> (
+        MockServer,
+        String,
+        Arc<Mutex<GraphState>>,
+        tempfile::TempDir,
+        PimStore,
+        Account,
+    ) {
+        let server = MockServer::start().await;
+        let base = format!("{}/v1.0", server.uri());
+        let state = Arc::new(Mutex::new(GraphState {
+            messages: msgs,
+            ..GraphState::default()
+        }));
+        let folders = [
+            ("fld-inbox", "Inbox", Some("inbox")),
+            ("fld-archive", "Archive", Some("archive")),
+            ("fld-sent", "Sent Items", Some("sentitems")),
+            ("fld-drafts", "Drafts", Some("drafts")),
+            ("fld-trash", "Deleted Items", Some("deleteditems")),
+            ("fld-junk", "Junk Email", Some("junkemail")),
+        ];
+        let folder_values: Vec<serde_json::Value> = folders
+            .iter()
+            .map(|(id, name, well_known)| {
+                let mut obj = json!({"id": id, "displayName": name, "childFolderCount": 0});
+                if let Some(wk) = well_known {
+                    obj["wellKnownName"] = json!(wk);
+                }
+                obj
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1.0/me/mailFolders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": folder_values})))
+            .mount(&server)
+            .await;
+        for (folder, _, _) in folders {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v1.0/me/mailFolders/{folder}/messages/delta"
+                )))
+                .respond_with(StatefulDelta {
+                    folder: folder.to_string(),
+                    base: base.clone(),
+                    state: Arc::clone(&state),
+                })
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+$"))
+            .respond_with(FullMsg(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+/move$"))
+            .respond_with(StatefulMove(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path_regex(r"^/v1\.0/me/messages/[a-z0-9-]+$"))
+            .respond_with(StatefulPatch(Arc::clone(&state)))
+            .mount(&server)
+            .await;
+
+        let (dir, store) = open_test_store();
+        let account = microsoft_account(ME, "Work", Some("Alex Park"));
+        store.upsert_account(&account).expect("upsert account");
+        (server, base, state, dir, store, account)
+    }
+
+    let tid_of = |store: &PimStore, conv: &str| -> pigeon_core::model::ThreadId {
+        let id: String = store
+            .read_pool()
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT id FROM threads WHERE remote_thread_id = ?1",
+                    [conv],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("tid");
+        serde_json::from_value(json!(id)).expect("parse tid")
+    };
+    let local_rows = |store: &PimStore, conv_prefix: &str| -> Vec<(String, String, bool)> {
+        store
+            .read_pool()
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT m.remote_id,
+                            COALESCE((
+                                SELECT group_concat(col.remote_id, '+')
+                                FROM message_collections mc
+                                JOIN collections col ON col.id = mc.collection_id
+                                WHERE mc.message_id = m.id
+                            ), 'NONE'),
+                            m.orphaned_at_ms IS NOT NULL
+                     FROM messages m
+                     JOIN threads t ON t.id = m.thread_id
+                     WHERE t.remote_thread_id LIKE ?1
+                     ORDER BY m.remote_id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([format!("{conv_prefix}%")], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("local rows")
+    };
+
+    // 1. [P1-1] Bulk 4-thread Done with 3rd move returning 503/429 + IDLE Inbox-only @removed push
+    //    (both before and after Undo) keeps all 4 threads visible and restores all 4 to Inbox.
+    for (throttle_429, push_after_undo) in [(true, false), (false, true)] {
+        let msgs: Vec<MockMsg> = (1..=4)
+            .map(|i| MockMsg {
+                id: format!("b{i}"),
+                conv_id: format!("c{i}"),
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                is_read: true,
+                received: format!("2026-12-24T09:0{i}:00Z"),
+            })
+            .collect();
+        let (_server, base, state, _dir, store, account) = mount_graph_server(msgs).await;
+        let inner = MicrosoftGraphMailDriver::new(
+            MicrosoftGraphMailConfig::new(
+                &account.primary_email,
+                Arc::new(StaticTokenProvider("tok".to_string())),
+            )
+            .with_base_url(&base),
+        )
+        .expect("driver");
+        let (wake_tx, wake_rx) = async_channel::unbounded();
+        let mut caps = ProviderCapabilities::microsoft_graph_default();
+        caps.supports_push_idle = true;
+        let (dirty_tx, dirty_rx) = async_channel::bounded(512);
+        let (handle, join) = AccountCoordinator::spawn(
+            account.id,
+            Box::new(PushGraphDriver {
+                caps,
+                inner,
+                wake_rx,
+            }),
+            Arc::new(PimStoreMailAdapter::new(store.clone())),
+            dirty_tx,
+            CoordinatorConfig {
+                base_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(40),
+                ..CoordinatorConfig::default()
+            },
+        );
+        handle.sync_now().await.expect("initial sync");
+        wait_for_idle(&dirty_rx).await;
+
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.fail_ids.insert("b3".to_string());
+            guard.throttle_429 = throttle_429;
+        }
+        let tids: Vec<_> = (1..=4).map(|i| tid_of(&store, &format!("c{i}"))).collect();
+        for &tid in &tids {
+            store.mark_done_archive(account.id, tid).expect("done");
+        }
+        handle.flush_outbox().await.expect("flush done");
+
+        let wait_paused_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !store
+            .list_pending_mail_outbox(account.id)
+            .expect("pending")
+            .iter()
+            .any(|m| m.status == pigeon_core::model::OutboxStatus::Paused)
+        {
+            assert!(
+                tokio::time::Instant::now() < wait_paused_deadline,
+                "bulk Done should pause when b3 fails"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        if !push_after_undo {
+            while dirty_rx.try_recv().is_ok() {}
+            wake_tx.send(()).await.expect("trigger inbox push");
+            wait_for_idle(&dirty_rx).await;
+        }
+        for &tid in &tids {
+            store.reopen_to_inbox(account.id, tid).expect("undo");
+        }
+        handle.flush_outbox().await.expect("flush undo");
+        if push_after_undo {
+            while dirty_rx.try_recv().is_ok() {}
+            wake_tx
+                .send(())
+                .await
+                .expect("trigger inbox push after undo");
+            wait_for_idle(&dirty_rx).await;
+        }
+
+        // Neither b1 nor b2 may be soft-orphaned by the Inbox-only @removed push delta.
+        for (id, _, orphaned) in local_rows(&store, "c") {
+            assert!(
+                !orphaned,
+                "message {id} must not be orphaned by Inbox-only @removed push (throttle_429={throttle_429}, push_after_undo={push_after_undo})"
+            );
+        }
+
+        {
+            let mut guard = state.lock().expect("lock");
+            guard.fail_ids.clear();
+            guard.throttle_429 = false;
+        }
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !store
+            .list_pending_mail_outbox(account.id)
+            .expect("pending")
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < drain_deadline,
+                "outbox did not drain"
+            );
+            let _ = handle.flush_all_holds_and_drain().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        while dirty_rx.try_recv().is_ok() {}
+        handle.sync_now().await.expect("final sync");
+        wait_for_idle(&dirty_rx).await;
+
+        let mut server_folders: Vec<(String, String)> = state
+            .lock()
+            .expect("lock")
+            .messages
+            .iter()
+            .map(|m| (m.id.clone(), m.folder.clone()))
+            .collect();
+        server_folders.sort();
+        assert_eq!(
+            server_folders,
+            vec![
+                ("b1".to_string(), "fld-inbox".to_string()),
+                ("b2".to_string(), "fld-inbox".to_string()),
+                ("b3".to_string(), "fld-inbox".to_string()),
+                ("b4".to_string(), "fld-inbox".to_string()),
+            ]
+        );
+        assert_eq!(
+            local_rows(&store, "c"),
+            vec![
+                ("b1".to_string(), "fld-inbox".to_string(), false),
+                ("b2".to_string(), "fld-inbox".to_string(), false),
+                ("b3".to_string(), "fld-inbox".to_string(), false),
+                ("b4".to_string(), "fld-inbox".to_string(), false),
+            ]
+        );
+
+        handle.shutdown().await.expect("shutdown");
+        let _ = join.await;
+    }
+
+    // 2. [P2-2] Restored draft (lost HTTP reply on move to Drafts, then Drafts upsert + Trash
+    //    @removed delta) stays visible in Drafts and never orphans.
+    // 3. Confirmed Graph 404 on move and on PATCH soft-orphans missing messages via
+    //    deleted_remote_ids without failing surviving messages in the same thread.
+    let (_server, base, state, _dir, store, account) = mount_graph_server(vec![
+        MockMsg {
+            id: "x1".to_string(),
+            conv_id: "c-draft".to_string(),
+            folder: "fld-trash".to_string(),
+            is_draft: true,
+            is_read: true,
+            received: "2026-12-24T10:00:00Z".to_string(),
+        },
+        MockMsg {
+            id: "d1".to_string(),
+            conv_id: "c-404-move".to_string(),
+            folder: "fld-inbox".to_string(),
+            is_draft: false,
+            is_read: true,
+            received: "2026-12-24T10:01:00Z".to_string(),
+        },
+        MockMsg {
+            id: "d2".to_string(),
+            conv_id: "c-404-move".to_string(),
+            folder: "fld-inbox".to_string(),
+            is_draft: false,
+            is_read: true,
+            received: "2026-12-24T10:02:00Z".to_string(),
+        },
+        MockMsg {
+            id: "p1".to_string(),
+            conv_id: "c-404-patch".to_string(),
+            folder: "fld-inbox".to_string(),
+            is_draft: false,
+            is_read: false,
+            received: "2026-12-24T10:03:00Z".to_string(),
+        },
+        MockMsg {
+            id: "p2".to_string(),
+            conv_id: "c-404-patch".to_string(),
+            folder: "fld-inbox".to_string(),
+            is_draft: false,
+            is_read: false,
+            received: "2026-12-24T10:04:00Z".to_string(),
+        },
+    ])
+    .await;
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("tok".to_string())),
+        )
+        .with_base_url(&base),
+    )
+    .expect("driver");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(512);
+    let (handle, join) = AccountCoordinator::spawn(
+        account.id,
+        Box::new(driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig {
+            base_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(40),
+            ..CoordinatorConfig::default()
+        },
+    );
+    handle.sync_now().await.expect("initial sync");
+    wait_for_idle(&dirty_rx).await;
+
+    // 2. Lost-reply Untrash of draft x1.
+    let draft_tid = tid_of(&store, "c-draft");
+    state
+        .lock()
+        .expect("lock")
+        .lost_reply_ids
+        .insert("x1".to_string());
+    store
+        .untrash_thread(account.id, draft_tid, true)
+        .expect("untrash draft");
+    let _ = handle.flush_all_holds_and_drain().await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    while dirty_rx.try_recv().is_ok() {}
+    handle.sync_now().await.expect("sync after lost reply");
+    wait_for_idle(&dirty_rx).await;
+    state.lock().expect("lock").lost_reply_ids.clear();
+    let _ = handle.flush_all_holds_and_drain().await;
+    while dirty_rx.try_recv().is_ok() {}
+    handle.sync_now().await.expect("final draft sync");
+    wait_for_idle(&dirty_rx).await;
+    assert_eq!(
+        local_rows(&store, "c-draft"),
+        vec![("x1".to_string(), "fld-drafts".to_string(), false)]
+    );
+
+    // 3a. 404 on move while Undo is queued behind paused Archive.
+    let move_tid = tid_of(&store, "c-404-move");
+    state.lock().expect("lock").fail_ids.insert("*".to_string());
+    store
+        .mark_done_archive(account.id, move_tid)
+        .expect("archive paused");
+    let _ = handle.flush_all_holds_and_drain().await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    store
+        .reopen_to_inbox(account.id, move_tid)
+        .expect("queue undo behind paused archive");
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.messages.retain(|m| m.id != "d1");
+        guard.fail_ids.clear();
+    }
+    for _ in 0..3 {
+        let _ = handle.flush_all_holds_and_drain().await;
+        while dirty_rx.try_recv().is_ok() {}
+        handle.sync_now().await.expect("sync 404 move");
+        wait_for_idle(&dirty_rx).await;
+    }
+    assert_eq!(
+        local_rows(&store, "c-404-move"),
+        vec![
+            ("d1".to_string(), "NONE".to_string(), true),
+            ("d2".to_string(), "fld-inbox".to_string(), false),
+        ]
+    );
+
+    // 3b. 404 on PATCH (SetReadState) soft-orphans p1 while marking p2 read.
+    let patch_tid = tid_of(&store, "c-404-patch");
+    state
+        .lock()
+        .expect("lock")
+        .messages
+        .retain(|m| m.id != "p1");
+    store
+        .set_unread(account.id, patch_tid, false)
+        .expect("mark read");
+    handle
+        .flush_all_holds_and_drain()
+        .await
+        .expect("drain mark read");
+    assert_eq!(
+        local_rows(&store, "c-404-patch"),
+        vec![
+            ("p1".to_string(), "NONE".to_string(), true),
+            ("p2".to_string(), "fld-inbox".to_string(), false),
+        ]
+    );
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .messages
+            .iter()
+            .find(|m| m.id == "p2")
+            .expect("p2 on server")
+            .is_read
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}

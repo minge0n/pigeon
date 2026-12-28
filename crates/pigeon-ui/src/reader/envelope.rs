@@ -96,7 +96,7 @@ fn fields<'a, const N: usize>(
 
 fn format_full_time(at: DateTime<Utc>, tz: Tz) -> String {
     at.with_timezone(&tz)
-        .format("%b %-d, %Y at %-I:%M %p")
+        .format("%b %-d, %Y at %H:%M")
         .to_string()
 }
 
@@ -316,4 +316,20 @@ fn render_field(label: &'static str, value: AnyElement, colors: NoonColors) -> A
         )
         .child(div().flex_1().min_w_0().child(value))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn the_full_date_uses_the_24_hour_clock() {
+        let afternoon = Utc.with_ymd_and_hms(2026, 12, 28, 14, 5, 0).unwrap();
+        assert_eq!(
+            format_full_time(afternoon, Tz::UTC),
+            "Dec 28, 2026 at 14:05"
+        );
+    }
 }

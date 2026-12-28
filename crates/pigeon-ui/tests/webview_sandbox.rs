@@ -887,7 +887,7 @@ mod macos_sandbox_tests {
                 to: (0..24).map(guest).collect(),
                 cc: vec![EmailAddress::new(Some("Carol"), "carol@example.com")],
                 bcc: vec![bare("hidden@example.com")],
-                date: "Dec 28, 2026 at 11:55 AM".to_string(),
+                date: "Dec 28, 2026 at 14:05".to_string(),
             },
             MessageEnvelope {
                 to: vec![bare("me@acme.dev")],
@@ -924,6 +924,8 @@ mod macos_sandbox_tests {
             ask(webview, CLICK);
             for copy in copied(webview) {
                 assert!(copy.contains("guest-23-with"), "{copy}");
+                assert!(!copy.contains("Guest 1 +22"), "{copy}");
+                assert!(!copy.contains("<details"), "{copy}");
             }
             let open = ask(webview, SHOWN);
             assert!(open[0].starts_with(&format!(
@@ -934,9 +936,13 @@ mod macos_sandbox_tests {
                 let whole = format!("Guest {index} <{}>", guest.email);
                 assert!(open[0].contains(&whole), "{whole} in {}", open[0]);
             }
-            assert!(open[0].ends_with(
-                "Cc Carol <carol@example.com> Bcc hidden@example.com Date Dec 28, 2026 at 11:55 AM"
-            ), "{}", open[0]);
+            assert!(
+                open[0].ends_with(
+                    "Cc Carol <carol@example.com> Bcc hidden@example.com Date Dec 28, 2026 at 14:05"
+                ),
+                "{}",
+                open[0]
+            );
             assert_eq!(open[1], second, "the next message stays closed");
             let fits = ask(
                 webview,
@@ -952,6 +958,45 @@ mod macos_sandbox_tests {
             ask(webview, CLICK);
             assert_eq!(ask(webview, SHOWN), closed);
         }
+    }
+
+    /// The heading of a message has one line, and the sender needs it more than anything else.
+    fn verify_a_long_sender_uses_the_free_room(webview: &mut SandboxedWebView) {
+        const WIDTHS: &str = r#"[...document.querySelectorAll(".gpui-heading")].map((heading) => {
+              const [sender, address, time] = heading.children;
+              const [start, middle, end] = [sender, address, time].map((it) => it.getBoundingClientRect());
+              const isWhole = (it) => it.scrollWidth <= it.clientWidth;
+              return [
+                isWhole(sender), isWhole(address), end.top < start.bottom,
+                Math.round(middle.left - start.right), Math.round(innerWidth - end.right),
+                start.width > innerWidth * 0.5, middle.width > 0,
+              ].join(" ");
+            }).join("\n")"#;
+        let mut page = conversation(ThemeMode::Light, &["<p>x</p>"; 4]);
+        let room: usize = ask(webview, "String(innerWidth)")[0].parse().expect("px");
+        let long = "n".repeat(room * 3 / 4 / 8);
+        let endless = "n".repeat(room);
+        for (message, sender) in page
+            .messages
+            .iter_mut()
+            .zip([&long, &endless, "Ann", &endless])
+        {
+            message.sender = sender.to_string();
+        }
+        for index in [2, 3] {
+            page.envelopes[index].from = vec![EmailAddress::new(Some("Ann"), "ann@example.com")];
+        }
+        page.envelopes[3].from[0].email = format!("{endless}@example.com");
+        load(webview, page);
+        assert_eq!(
+            ask(webview, WIDTHS),
+            [
+                "true true true 6 20 true false",
+                "false true true 6 20 true false",
+                "true true true 6 20 false true",
+                "false false true 6 20 true true",
+            ]
+        );
     }
 
     /// Two senders can give different pictures the same name, and only one of them may load
@@ -1586,6 +1631,57 @@ mod macos_sandbox_tests {
         }
     }
 
+    /// A selection can end where nothing is drawn, for example after Shift and an arrow key.
+    fn verify_a_partial_copy_has_no_folded_text(webview: &mut SandboxedWebView) {
+        let letter = r#"<p>Before</p><details><summary>Quote</summary>folded words<p>folded</p>
+            </details><details open><summary>Reply</summary><p>unfolded</p></details>"#;
+        let mut page = conversation(ThemeMode::Light, &[letter]);
+        page.envelopes[0] = MessageEnvelope {
+            to: vec![EmailAddress::new(Some("Bob"), "bob@example.com")],
+            bcc: vec![EmailAddress::new(Some("Dan"), "dan@example.com")],
+            ..MessageEnvelope::default()
+        };
+        load(webview, page);
+        let heading = |query: &str| format!("document.querySelector('{query}')");
+        let sender = heading(".gpui-sender");
+        let summary = heading(".gpui-recipients b");
+        let [to, bcc] =
+            [1, 2].map(|row| heading(&format!(".gpui-fields dd:nth-of-type({row}) bdi")));
+        for from in [&sender, &summary, &to] {
+            select(webview, from, &bcc);
+            let copied = selected(webview).unwrap_or(SelectedText {
+                text: String::new(),
+                html: String::new(),
+            });
+            for copy in [copied.text, copied.html] {
+                assert!(!copy.contains("example.com"), "from {from}: {copy}");
+            }
+        }
+
+        ask(
+            webview,
+            "document.querySelector('.gpui-envelope').open = true; 'open'",
+        );
+        for from in [&sender, &summary, &to] {
+            select(webview, from, &bcc);
+            let copied = selected(webview).expect("the open addresses");
+            for copy in [copied.text, copied.html] {
+                assert!(copy.contains("bob@example.com"), "from {from}: {copy}");
+                assert!(!copy.contains("To:"), "from {from}: {copy}");
+                assert!(!copy.contains("<details"), "from {from}: {copy}");
+            }
+        }
+
+        webview.select_all();
+        let all = selected(webview).expect("everything");
+        for copy in [all.text, all.html] {
+            for seen in ["Before", "Quote", "Reply", "unfolded"] {
+                assert!(copy.contains(seen), "{seen}: {copy}");
+            }
+            assert!(!copy.contains("folded words"), "{copy}");
+        }
+    }
+
     fn verify_text_of_a_conversation_can_be_copied(webview: &mut SandboxedWebView) {
         load(
             webview,
@@ -2042,6 +2138,8 @@ mod macos_sandbox_tests {
             verify_messages_of_a_conversation_keep_to_themselves(&mut webview);
             verify_a_conversation_changes_colors_in_place(&mut webview);
             verify_a_click_shows_and_hides_every_address(&mut webview);
+            verify_a_long_sender_uses_the_free_room(&mut webview);
+            verify_a_partial_copy_has_no_folded_text(&mut webview);
             verify_what_is_selected_can_be_copied(&mut webview);
             verify_text_of_a_conversation_can_be_copied(&mut webview);
             verify_a_native_copy_takes_the_same_text(&mut webview);

@@ -43,6 +43,20 @@
     });
   }
 
+  // A clone lacks the elements around the selection, and only they tell what is folded away.
+  function contentsOf(range) {
+    let contents = range.cloneContents();
+    const within = range.commonAncestorContainer;
+    let around = within.nodeType === Node.ELEMENT_NODE ? within : within.parentElement;
+    while (around?.closest("details")) {
+      const wrapper = around.cloneNode(false);
+      wrapper.append(contents);
+      contents = wrapper;
+      around = around.parentElement;
+    }
+    return contents;
+  }
+
   // Text is read the way it is laid out, so a copy of it has to be in the page for a moment.
   function textOf(range) {
     const within = range.commonAncestorContainer;
@@ -50,7 +64,7 @@
     const copy = document.createElement("gpui-copy");
     copy.style.cssText = `all:initial;display:block;position:absolute;left:-99999px;
       width:${innerWidth}px;white-space:${getComputedStyle(parent).whiteSpace}`;
-    copy.append(range.cloneContents());
+    copy.append(contentsOf(range));
     const tree = range.startContainer.getRootNode();
     (tree.querySelector("body") ?? document.body).append(copy);
     const text = copy.innerText;
@@ -60,10 +74,19 @@
 
   function markupOf(range) {
     const copy = document.createElement("div");
-    copy.append(range.cloneContents());
+    copy.append(contentsOf(range));
     // What is folded away was not on the screen, so whoever copies does not know that it is there.
-    const unseen = "style, img, template, details:not([open]) > :not(summary)";
+    for (const folded of copy.querySelectorAll("details:not([open])")) {
+      folded.replaceChildren(folded.querySelector(":scope > summary") ?? "");
+    }
+    const unseen = "style, img, template, .gpui-envelope[open] > summary";
     for (const element of copy.querySelectorAll(unseen)) element.remove();
+    // `open` is not kept, so the details would be folded away again where they are pasted.
+    for (const details of copy.querySelectorAll("details")) {
+      const block = document.createElement("div");
+      block.append(...details.childNodes);
+      details.replaceWith(block);
+    }
     for (const element of copy.querySelectorAll("*")) {
       for (const { name } of [...element.attributes]) {
         if (!KEPT.has(name)) element.removeAttribute(name);

@@ -40,9 +40,9 @@ const CONVERSATION_STYLES: &str = r#"
 body { padding: 0 0 20px; }
 .gpui-message + .gpui-message { border-top: 1px solid var(--gpui-border); }
 .gpui-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; padding: 16px 20px 0; line-height: 20px; }
-.gpui-sender { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
-.gpui-address { flex: 1; min-width: 0; margin-left: -6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--gpui-note); font-size: 12px; }
-.gpui-time { flex: none; color: var(--gpui-note); font-size: 12px; font-variant-numeric: tabular-nums; }
+.gpui-sender { flex: 2 1 0; min-width: 0; max-width: max-content; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.gpui-address { flex: 1 1 0; min-width: 0; max-width: max-content; margin-left: -6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--gpui-note); font-size: 12px; }
+.gpui-time { flex: none; margin-left: auto; color: var(--gpui-note); font-size: 12px; font-variant-numeric: tabular-nums; }
 .gpui-envelope { flex: 0 0 100%; min-width: 0; color: var(--gpui-note); font-size: 12px; line-height: 18px; }
 .gpui-envelope summary { display: flex; align-items: center; gap: 7px; width: fit-content; max-width: calc(100% + 6px); box-sizing: border-box; margin-left: -6px; padding: 2px 9px 2px 6px; border-radius: 4px; list-style: none; cursor: pointer; }
 .gpui-envelope summary::-webkit-details-marker { display: none; }

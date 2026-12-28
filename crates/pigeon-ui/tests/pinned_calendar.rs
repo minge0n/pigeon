@@ -45,7 +45,7 @@ fn a_new_event_starts_with_the_pinned_calendar_length_and_reminder(cx: &mut Test
     assert_eq!(pinned.default_event_mins, 45);
 
     let slot = calendar.grid_point(2, 14, 5);
-    calendar.click(slot);
+    calendar.double_click(slot);
     calendar.type_text("Pinned");
     calendar.keys("cmd-enter");
     assert_eq!(calendar.spans("Pinned"), [span("Wed 14:00", "Wed 14:45")]);

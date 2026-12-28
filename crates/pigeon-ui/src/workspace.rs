@@ -26,6 +26,7 @@ use crate::bridge::{
 use crate::calendar::CalendarState;
 use crate::calendar_change::ScopeQuestion;
 use crate::calendar_day_list::DayEvents;
+use crate::calendar_drag::PressSeries;
 use crate::calendar_menu::EventMenu;
 use crate::calendar_series::{CalendarUndoReceipt, calendar_error_message};
 use crate::composer::{ComposeRequest, ComposerEvent};
@@ -792,6 +793,7 @@ impl PigeonWorkspace {
 
     pub(crate) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.calendar.pending_preview = None;
+        self.calendar.press_series = PressSeries::ClosedSomething;
         self.overlay = None;
         self.focus_primary(window, cx);
         cx.notify();

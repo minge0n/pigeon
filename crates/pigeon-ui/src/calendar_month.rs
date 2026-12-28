@@ -17,7 +17,7 @@ use crate::workspace::PigeonWorkspace;
 const WEEKDAY_ROW_HEIGHT: f32 = 28.0;
 const DATE_ROW_HEIGHT: f32 = 28.0;
 const WEEKS: usize = 6;
-/// When an event starts that is made by a click on a day without a time of day.
+/// When an event starts that is made by a double-click on a day without a time of day.
 const NEW_EVENT_START_MINUTE: i64 = 9 * 60;
 
 impl PigeonWorkspace {
@@ -229,8 +229,8 @@ impl PigeonWorkspace {
                     this.press_day(date, press, cx)
                 }),
             )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if !this.calendar.press_became_drag {
+            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                if this.calendar.is_double_click_on_background(click) {
                     let end = NEW_EVENT_START_MINUTE + default_event_minutes(cx);
                     this.create_event_at(date, (NEW_EVENT_START_MINUTE, end), cx)
                 }

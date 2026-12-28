@@ -79,6 +79,7 @@ impl PigeonWorkspace {
             .bg(self.day_surface(date, cx))
             .cursor_pointer()
             .hover(|style| style.bg(colors.surface_2))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.show_calendar_range(CalendarViewMode::Day, date, cx)
             }))
@@ -145,8 +146,8 @@ impl PigeonWorkspace {
                             this.press_day(date, press, cx)
                         }),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if !this.calendar.press_became_drag {
+                    .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                        if this.calendar.is_double_click_on_background(click) {
                             this.create_all_day_event((date, date), cx)
                         }
                     }))
@@ -469,6 +470,7 @@ impl PigeonWorkspace {
         let Some(CalendarDrag::Create {
             date: pressed_date,
             slot,
+            is_drawing: true,
             ..
         }) = &self.calendar.drag
         else {

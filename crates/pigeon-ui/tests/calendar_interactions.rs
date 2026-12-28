@@ -45,11 +45,11 @@ async fn dragging_an_empty_slot_prefills_the_editor(cx: &mut TestAppContext) {
     );
 
     let click = calendar.grid_point(3, 11, 20);
-    calendar.click(click);
-    calendar.type_text("One click");
+    calendar.double_click(click);
+    calendar.type_text("Double-click");
     calendar.keys("enter");
     assert_eq!(
-        calendar.spans("One click"),
+        calendar.spans("Double-click"),
         [span("Thu 11:00", "Thu 12:00")]
     );
 }
@@ -235,7 +235,7 @@ async fn the_editor_rejects_what_cannot_be_saved(cx: &mut TestAppContext) {
     let mut calendar = Calendar::open(cx);
     let uploads = calendar.uploads();
     let slot = calendar.grid_point(1, 11, 5);
-    calendar.click(slot);
+    calendar.double_click(slot);
 
     calendar.keys("enter");
     assert!(calendar.is_editing());
@@ -512,7 +512,7 @@ async fn an_event_dropped_on_a_month_day_keeps_its_time(cx: &mut TestAppContext)
 async fn all_day_events_cover_whole_days_and_move_between_them(cx: &mut TestAppContext) {
     let mut calendar = Calendar::open(cx);
     let slot = calendar.grid_point(1, 11, 5);
-    calendar.click(slot);
+    calendar.double_click(slot);
     calendar.type_text("Offsite");
     calendar.click_on("event-all-day-switch");
     calendar.keys("tab tab");

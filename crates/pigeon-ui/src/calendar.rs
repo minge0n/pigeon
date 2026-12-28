@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, ModifiersChangedEvent, Pixels, Point,
-    ScrollHandle, SharedString, Task, Window, div, point, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Task, Window, div, point,
+    prelude::*, px,
 };
 use noon::{
     Button, ButtonSize, Dot, FontWeight, Icon, IconName, MotionDuration, MotionExt, NoonAppExt,
@@ -17,7 +18,7 @@ use pigeon_core::model::{Calendar, CalendarId, EventId, WorkSchedule};
 
 use crate::actions::*;
 use crate::bridge::{CalendarEventCardVm, MailUiBackend};
-use crate::calendar_drag::{CalendarDrag, EventPreview};
+use crate::calendar_drag::{CalendarDrag, EventPreview, PressSeries};
 use crate::calendar_editor::{EventEditorTarget, new_event_calendar};
 use crate::calendar_layout::{
     DAY_MINUTES, dates_bounds_utc, day_minute, event_dates, fills_whole_days, instant_at,
@@ -25,7 +26,7 @@ use crate::calendar_layout::{
 };
 use crate::calendar_week::DAY_HEADER_HEIGHT;
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
-use crate::event_editor_window::{next_slot, open_event_editor};
+use crate::event_editor_window::{close_event_editors, next_slot, open_event_editor};
 use crate::event_viewer::open_event_viewer;
 use crate::preferences::{Preferences, WeekStart};
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
@@ -98,6 +99,7 @@ pub struct CalendarState {
     pub(crate) pending_preview: Option<EventPreview>,
     /// Set once a press moved or was cancelled, so its release does not also count as a click.
     pub(crate) press_became_drag: bool,
+    pub(crate) press_series: PressSeries,
     pub(crate) pointer: Point<Pixels>,
     pub(crate) day_area: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) autoscroll: Option<Task<()>>,
@@ -142,6 +144,7 @@ impl CalendarState {
             selected: None,
             pending_preview: None,
             press_became_drag: false,
+            press_series: PressSeries::Elsewhere,
             pointer: Point::default(),
             day_area: Rc::new(Cell::new(Bounds::default())),
             autoscroll: None,
@@ -351,6 +354,7 @@ impl PigeonWorkspace {
             self.close_overlay(window, cx);
             self.view_event(event.clone(), cx);
         } else {
+            close_event_editors(cx);
             self.show_event_popover(event.clone(), click.position(), window, cx);
         }
     }
@@ -473,8 +477,8 @@ impl PigeonWorkspace {
             .flex()
             .flex_col()
             .bg(colors.bg)
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                this.calendar.press_became_drag = false;
+            .capture_any_mouse_down(cx.listener(|this, press: &MouseDownEvent, window, cx| {
+                this.calendar.begin_press(press.click_count);
                 this.calendar_focus.focus(window, cx);
                 cx.notify();
             }))
@@ -488,6 +492,12 @@ impl PigeonWorkspace {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, press: &MouseDownEvent, _, cx| {
+                            this.press_background(press, cx);
+                        }),
+                    )
                     .child(grid)
                     .rise_in(
                         SharedString::from(format!(

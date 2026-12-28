@@ -388,6 +388,15 @@ impl EventEditor {
         }
     }
 
+    /// A click next to the editor. Unlike Escape it closes an open list and the editor in one go,
+    /// and it does not take back a question that is already asked.
+    pub(crate) fn close_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popover(cx);
+        if !self.is_asking_to_discard() {
+            self.request_close(window, cx);
+        }
+    }
+
     fn keep_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(field) = self.asked_from.take() {
             field.focus(window, cx);

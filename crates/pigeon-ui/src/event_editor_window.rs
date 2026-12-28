@@ -29,10 +29,10 @@ use crate::event_viewer::open_event_viewer;
 use crate::lifecycle::follow_activation;
 use crate::preferences::Preferences;
 use crate::secondary_windows::{
-    SubjectWindow, WindowSubject, show_window, tell_main_window, with_window_actions,
+    SubjectWindow, WindowSubject, show_window, tell_main_window, windows_of, with_window_actions,
 };
 use crate::settings::SettingsTab;
-use crate::windows::{secondary_window_options, show_settings};
+use crate::windows::{bring_forward, secondary_window_options, show_settings};
 
 const WINDOW_SIZE: Size<Pixels> = size(px(540.0), px(620.0));
 const WINDOW_MIN_SIZE: Size<Pixels> = size(px(460.0), px(500.0));
@@ -131,6 +131,20 @@ pub(crate) fn open_event_editor(
     );
 }
 
+/// Closes the event editors that have nothing to lose. One with typed changes comes forward and
+/// asks about them. Returns whether any was open.
+pub(crate) fn close_event_editors(cx: &mut App) -> bool {
+    let editors: Vec<_> = windows_of::<EventEditorWindow>(cx).collect();
+    for editor in &editors {
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.close_from_outside(window, cx)
+            })
+            .ok();
+    }
+    !editors.is_empty()
+}
+
 /// What reminds of an event the user made no choice for.
 fn describe_default_reminder(
     backend: &dyn MailUiBackend,
@@ -199,6 +213,16 @@ impl EventEditorWindow {
         }
         self.editor
             .update(cx, |editor, cx| editor.request_close(window, cx));
+    }
+
+    fn close_from_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scope.is_none() {
+            self.editor
+                .update(cx, |editor, cx| editor.close_from_outside(window, cx));
+        }
+        if self.scope.is_some() || self.editor.read(cx).is_asking_to_discard() {
+            bring_forward(window, cx);
+        }
     }
 
     fn leave_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {

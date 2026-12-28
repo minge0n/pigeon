@@ -2,17 +2,18 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use gpui::{
-    Bounds, Context, CursorStyle, DispatchPhase, Entity, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, canvas, div, point,
-    prelude::*, px,
+    Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity, IntoElement, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, canvas, div,
+    point, prelude::*, px,
 };
 use pigeon_core::ical::Tz;
 
 use crate::bridge::CalendarEventCardVm;
-use crate::calendar::{CalendarViewMode, HOUR_HEIGHT, default_event_minutes};
+use crate::calendar::{CalendarState, CalendarViewMode, HOUR_HEIGHT, default_event_minutes};
 use crate::calendar_layout::{
     DAY_MINUTES, EventSpan, moved_span, resized_span, slot_selection, snap_step,
 };
+use crate::event_editor_window::close_event_editors;
 use crate::workspace::PigeonWorkspace;
 
 /// Below this distance a press is still a click.
@@ -20,6 +21,17 @@ const DRAG_THRESHOLD_PX: f32 = 4.0;
 const AUTOSCROLL_EDGE_PX: f32 = 36.0;
 const AUTOSCROLL_MAX_STEP_PX: f32 = 14.0;
 const AUTOSCROLL_FRAME: Duration = Duration::from_millis(8);
+
+/// What the first press of a click, double-click or triple-click did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PressSeries {
+    /// It hit an event or a control, or it became a drag.
+    Elsewhere,
+    /// It closed what was open.
+    ClosedSomething,
+    /// It hit an empty part of the calendar while nothing was open.
+    Background,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventDragKind {
@@ -53,6 +65,9 @@ pub(crate) enum CalendarDrag {
         date: NaiveDate,
         anchor_min: i64,
         slot: (i64, i64),
+        pressed_at: Point<Pixels>,
+        /// A single press draws a slot only once it moves.
+        is_drawing: bool,
     },
     /// Days for a new all-day event, picked in the month grid or in the all-day strip.
     Days {
@@ -66,7 +81,7 @@ pub(crate) enum CalendarDrag {
 impl CalendarDrag {
     fn is_dragging(&self) -> bool {
         match self {
-            Self::Create { .. } => true,
+            Self::Create { is_drawing, .. } => *is_drawing,
             Self::Days { has_moved, .. } => *has_moved,
             Self::Event(drag) => drag.has_moved,
         }
@@ -74,7 +89,7 @@ impl CalendarDrag {
 
     fn follows_time(&self) -> bool {
         match self {
-            Self::Create { .. } => true,
+            Self::Create { is_drawing, .. } => *is_drawing,
             Self::Days { .. } => false,
             Self::Event(drag) => drag.has_moved && drag.kind != EventDragKind::MoveDay,
         }
@@ -86,6 +101,22 @@ impl CalendarDrag {
             Self::Event(drag) if drag.kind == EventDragKind::ResizeEnd => CursorStyle::ResizeUpDown,
             Self::Event(_) => CursorStyle::ClosedHand,
         }
+    }
+}
+
+impl CalendarState {
+    pub(crate) fn begin_press(&mut self, click_count: usize) {
+        let continues_a_drag = std::mem::take(&mut self.press_became_drag);
+        if click_count == 1 || continues_a_drag {
+            self.press_series = PressSeries::Elsewhere;
+        }
+    }
+
+    /// Whether a click on a day that has no hours starts an event there.
+    pub(crate) fn is_double_click_on_background(&self, click: &ClickEvent) -> bool {
+        click.click_count() == 2
+            && self.press_series == PressSeries::Background
+            && !self.press_became_drag
     }
 }
 
@@ -136,13 +167,32 @@ impl PigeonWorkspace {
         dates.get(row * columns + column).copied()
     }
 
+    /// A press on an empty part of the calendar closes an open editor. Returns whether an event
+    /// may start here, which takes a double-click or a drag.
+    pub(crate) fn press_background(
+        &mut self,
+        press: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if press.click_count == 1 {
+            self.calendar.clear_selected();
+            if close_event_editors(cx) {
+                self.calendar.press_series = PressSeries::ClosedSomething;
+            } else if self.calendar.press_series == PressSeries::Elsewhere {
+                self.calendar.press_series = PressSeries::Background;
+            }
+        }
+        press.click_count <= 2 && self.calendar.press_series == PressSeries::Background
+    }
+
     pub(crate) fn press_empty_slot(
         &mut self,
         date: NaiveDate,
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.is_rest_of_double_click(event.click_count) {
+        cx.stop_propagation();
+        if !self.press_background(event, cx) {
             return;
         }
         let anchor_min = self.minute_at(event.position);
@@ -152,15 +202,10 @@ impl PigeonWorkspace {
             date,
             anchor_min,
             slot: slot_selection(anchor_min, anchor_min, step, default_event_minutes(cx)),
+            pressed_at: event.position,
+            is_drawing: event.click_count == 2,
         });
         cx.notify();
-    }
-
-    /// The first click of a double-click already started an event, so the second one does nothing.
-    fn is_rest_of_double_click(&mut self, click_count: usize) -> bool {
-        let is_rest = click_count > 1;
-        self.calendar.press_became_drag |= is_rest;
-        is_rest
     }
 
     /// A press on a day that has no hours. Moving on to another day starts an all-day event.
@@ -170,7 +215,8 @@ impl PigeonWorkspace {
         press: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.is_rest_of_double_click(press.click_count) {
+        cx.stop_propagation();
+        if !self.press_background(press, cx) {
             return;
         }
         self.calendar.pointer = press.position;
@@ -221,10 +267,16 @@ impl PigeonWorkspace {
         };
         let changed = match drag {
             CalendarDrag::Create {
-                anchor_min, slot, ..
+                anchor_min,
+                slot,
+                pressed_at,
+                is_drawing,
+                ..
             } => {
+                let starts_now = !*is_drawing && is_past_threshold(*pressed_at, position);
+                *is_drawing |= starts_now;
                 let next = slot_selection(*anchor_min, minute, step, click_minutes);
-                std::mem::replace(slot, next) != next
+                std::mem::replace(slot, next) != next || starts_now
             }
             CalendarDrag::Days {
                 anchor,
@@ -288,7 +340,16 @@ impl PigeonWorkspace {
         self.calendar.autoscroll = None;
         cx.notify();
         match drag {
-            CalendarDrag::Create { date, slot, .. } => self.create_event_at(date, slot, cx),
+            CalendarDrag::Create {
+                date,
+                slot,
+                is_drawing,
+                ..
+            } => {
+                if is_drawing {
+                    self.create_event_at(date, slot, cx);
+                }
+            }
             CalendarDrag::Days {
                 anchor,
                 to,

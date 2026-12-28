@@ -1758,3 +1758,75 @@ async fn imap_not_spam_undo_preserves_inbox_sibling_across_timestamp_orders_and_
         }
     }
 }
+
+#[tokio::test]
+async fn imap_refused_earlier_move_before_mark_as_spam_preserves_spam_target_and_sent_reply() {
+    use support::mail;
+
+    let server = MailServer::start().await;
+    server.add_folder("Projects", None);
+    server.deliver("INBOX", mail("spam-race-root", "Vendor Pitch"));
+    server.deliver_with_flags(
+        "Sent",
+        Mail {
+            id: "spam-race-reply",
+            subject: "Re: Vendor Pitch",
+            in_reply_to: Some("spam-race-root"),
+            from: ME,
+            ..Mail::default()
+        }
+        .build(),
+        &["\\Seen"],
+    );
+
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+
+    let tid = client.inbox()[0].id;
+    assert_eq!(client.detail(tid).messages.len(), 2);
+    let projects_col = client.folder("Projects").id;
+
+    server.refuse("UID MOVE", 5);
+    client
+        .store
+        .move_thread(client.account_id, tid, projects_col, None)
+        .expect("queue earlier move");
+    client
+        .store
+        .set_thread_spam(client.account_id, tid, true)
+        .expect("queue subsequent mark as spam");
+
+    client.handle.flush_outbox().await.expect("flush");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if client
+            .store
+            .list_pending_mail_outbox(client.account_id)
+            .expect("pending")
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "outbox did not drain after refused move before mark as spam"
+        );
+        let _ = client.handle.flush_outbox().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    client.sync_ok().await;
+
+    assert_eq!(server.live_count("INBOX"), 0);
+    assert_eq!(server.live_count("Projects"), 0);
+    assert_eq!(server.live_count("Junk"), 1);
+    assert_eq!(server.live_count("Sent"), 1);
+
+    assert!(client.inbox().is_empty());
+    let spam_after = client.in_folder(FolderScope::Role(SystemRole::Spam));
+    assert_eq!(spam_after.len(), 1);
+    let sent_after = client.in_folder(FolderScope::Role(SystemRole::Sent));
+    assert_eq!(sent_after.len(), 1);
+
+    client.quit().await;
+}

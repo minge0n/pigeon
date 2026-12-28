@@ -76,6 +76,8 @@ pub enum UpdateStatus {
         staged: StagedUpdate,
     },
     Installing(AvailableUpdate),
+    /// The new version is in place, but this process could not arrange to open it.
+    Installed(AvailableUpdate),
     Failed {
         message: SharedString,
         /// The update to try again. A failed check has none.
@@ -89,7 +91,8 @@ impl UpdateStatus {
             Self::Available(update)
             | Self::Downloading { update, .. }
             | Self::Ready { update, .. }
-            | Self::Installing(update) => Some(update),
+            | Self::Installing(update)
+            | Self::Installed(update) => Some(update),
             Self::Failed { update, .. } => update.as_ref(),
             Self::Idle
             | Self::Checking
@@ -103,8 +106,12 @@ impl UpdateStatus {
     fn allows_check(&self) -> bool {
         !matches!(
             self,
-            Self::Checking | Self::Downloading { .. } | Self::Ready { .. } | Self::Installing(_)
-        )
+            Self::Checking | Self::Downloading { .. } | Self::Ready { .. }
+        ) && !self.has_begun_install()
+    }
+
+    fn has_begun_install(&self) -> bool {
+        matches!(self, Self::Installing(_) | Self::Installed(_))
     }
 }
 
@@ -302,7 +309,7 @@ impl UpdaterController {
     /// A new channel makes what the old one offered worthless, except an install that has begun.
     fn on_preferences_change(&mut self, cx: &mut Context<Self>) {
         let chosen = self.chosen_channel(cx);
-        if self.channel == Some(chosen) || matches!(self.status, UpdateStatus::Installing(_)) {
+        if self.channel == Some(chosen) || self.status.has_begun_install() {
             return;
         }
         self.channel = Some(chosen);
@@ -569,26 +576,21 @@ impl UpdaterController {
         self.operation = Some(cx.spawn(async move |this, cx| {
             let installed = install.await;
             this.update(cx, |this, cx| match installed {
-                Ok(app) => this.restart_into(&app, &update, cx),
+                Ok(app) => this.restart_into(&app, update, cx),
                 Err(err) => this.fail_update(update, &err, cx),
             })
             .ok();
         }));
     }
 
-    fn restart_into(&mut self, app: &AppBundle, update: &AvailableUpdate, cx: &mut Context<Self>) {
+    fn restart_into(&mut self, app: &AppBundle, update: AvailableUpdate, cx: &mut Context<Self>) {
         let Err(err) = (self.relaunch)(app) else {
             cx.defer(request_quit);
             return;
         };
         tracing::error!(error = %err, "installed the update but could not relaunch");
-        let version = &update.version;
-        let message = format!("Pigeon {version} is installed. Quit Pigeon, then open it again.");
-        let status = UpdateStatus::Failed {
-            message: message.into(),
-            update: None,
-        };
-        self.set_status(status, cx);
+        self.is_banner_hidden = false;
+        self.set_status(UpdateStatus::Installed(update), cx);
     }
 
     /// Why this copy of Pigeon has no updater.
@@ -663,6 +665,10 @@ impl UpdaterController {
             UpdateStatus::Installing(update) => {
                 format!("Installing Pigeon {}…", update.version)
             }
+            UpdateStatus::Installed(update) => format!(
+                "Pigeon {} is installed. Quit and reopen Pigeon to use it.",
+                update.version
+            ),
         }
     }
 }
@@ -696,7 +702,7 @@ fn failure_message(err: &UpdateError) -> &'static str {
         | UpdateError::InvalidBundle(_)
         | UpdateError::CodeSignature(_)
         | UpdateError::UntrustedIdentity(_) => {
-            "The update failed its security checks and wasn't installed."
+            "The update failed its security checks. Try again later."
         }
         UpdateError::IncompatibleMailbox(_) => {
             "The update is older than your mailbox and can't open it."
@@ -706,7 +712,7 @@ fn failure_message(err: &UpdateError) -> &'static str {
             "The update stopped halfway. Download Pigeon again before you quit."
         }
         UpdateError::NotConfigured(_) | UpdateError::InvalidKey(_) | UpdateError::Io { .. } => {
-            "Pigeon couldn't install the update. Try again, or download the new version."
+            "Something on your Mac stopped the update. Try again, or download the new version."
         }
     }
 }
@@ -871,11 +877,16 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
         UpdateStatus::Downloading { progress, .. } => {
             format!("Updating… {}%", percent(*progress))
         }
+        UpdateStatus::Ready { .. } => "Update ready".to_string(),
         UpdateStatus::Installing(_) => "Installing…".to_string(),
+        UpdateStatus::Installed(_) => "Installed".to_string(),
         UpdateStatus::Failed { .. } => "Update failed".to_string(),
         _ if update.is_channel_switch => format!("Stable {}", update.version),
         _ => format!("Pigeon {}", update.version),
     };
+    let is_ready = matches!(state.status, UpdateStatus::Ready { .. });
+    // The button only opens the window. A click meant for "View" must not restart Pigeon.
+    let view_label = if is_ready { "Restart…" } else { "View" };
     let colors = cx.noon().colors;
     let banner = div()
         .debug_selector(|| "update-banner".to_string())
@@ -891,11 +902,14 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
         .border_color(colors.border)
         .bg(colors.surface)
         .text_color(colors.text_1)
-        .child(
-            Icon::new(IconName::Download)
-                .size(14.0)
-                .color(colors.text_2),
-        )
+        // The longer label of the button needs the room of the icon.
+        .when(!is_ready, |banner| {
+            banner.child(
+                Icon::new(IconName::Download)
+                    .size(14.0)
+                    .color(colors.text_2),
+            )
+        })
         .child(
             div()
                 .flex_1()
@@ -908,7 +922,7 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
             div()
                 .debug_selector(|| "update-banner-view".to_string())
                 .child(
-                    Button::ghost("update-banner-view", "View")
+                    Button::ghost("update-banner-view", view_label)
                         .size(ButtonSize::Xs)
                         .on_click(|_, _, cx| show_update_window(cx)),
                 ),

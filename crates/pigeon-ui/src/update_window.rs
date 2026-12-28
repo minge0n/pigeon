@@ -44,7 +44,7 @@ pub struct UpdateWindow {
     /// The version that `notes` are about.
     notes_version: Option<Version>,
     scroll: ScrollHandle,
-    _status: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 /// Opens the update window, or brings it forward.
@@ -89,9 +89,17 @@ struct Headline {
     is_problem: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepState {
+    Ready,
+    /// Something else has to finish first.
+    Waiting,
+    Running,
+}
+
 struct Step {
     label: SharedString,
-    is_running: bool,
+    state: StepState,
     act: Rc<dyn Fn(&mut App)>,
 }
 
@@ -109,6 +117,9 @@ impl UpdateWindow {
             this.refresh_notes(cx);
             cx.notify();
         });
+        // A button that goes away takes the focus with it, and no key would reach the window.
+        let focus_lost =
+            cx.on_focus_lost(window, |this, window, cx| this.root_focus.focus(window, cx));
         let mut this = Self {
             backend,
             controller,
@@ -116,7 +127,7 @@ impl UpdateWindow {
             notes: Vec::new(),
             notes_version: None,
             scroll: ScrollHandle::new(),
-            _status: status,
+            _subscriptions: [status, focus_lost],
         };
         this.refresh_notes(cx);
         this
@@ -200,10 +211,14 @@ impl UpdateWindow {
                 format!("Installing Pigeon {}…", update.version),
                 "Pigeon will close and open again.".to_string(),
             ),
+            (None, UpdateStatus::Installed(update)) => (
+                format!("Pigeon {} is installed", update.version),
+                "Quit and reopen Pigeon to use the new version.".to_string(),
+            ),
             (None, UpdateStatus::Failed { message, update }) => {
                 let title = match update {
-                    Some(update) => format!("Pigeon {} wasn't installed", update.version),
-                    None => "Pigeon ran into a problem".to_string(),
+                    Some(update) => format!("Couldn't install Pigeon {}", update.version),
+                    None => "Couldn't check for updates".to_string(),
                 };
                 return Headline {
                     title: title.into(),
@@ -227,7 +242,7 @@ impl UpdateWindow {
         let controller = self.controller.clone();
         Step {
             label: label.into(),
-            is_running: false,
+            state: StepState::Ready,
             act: Rc::new(move |cx| controller.update(cx, |controller, cx| act(controller, cx))),
         }
     }
@@ -241,7 +256,7 @@ impl UpdateWindow {
         if needs_manual_download {
             return Some(Step {
                 label: "Download".into(),
-                is_running: false,
+                state: StepState::Ready,
                 act: Rc::new(|cx| cx.open_url(RELEASES_PAGE_URL)),
             });
         }
@@ -250,15 +265,19 @@ impl UpdateWindow {
                 format!("Switch to Stable {}", update.version),
                 UpdaterController::switch_to_stable,
             )),
-            UpdateStatus::Available(_) => Some(self.step(
-                "Install and Relaunch",
-                UpdaterController::download_and_stage,
-            )),
+            UpdateStatus::Available(_) => {
+                Some(self.step("Install Update", UpdaterController::download_and_stage))
+            }
+            // Holds the place of the next button, so a late click on Cancel cannot relaunch.
+            UpdateStatus::Downloading { .. } => Some(Step {
+                state: StepState::Waiting,
+                ..self.step("Relaunch Now", |_, _| {})
+            }),
             UpdateStatus::Ready { .. } => {
                 Some(self.step("Relaunch Now", UpdaterController::apply_and_restart))
             }
             UpdateStatus::Installing(_) => Some(Step {
-                is_running: true,
+                state: StepState::Running,
                 ..self.step("Relaunch Now", |_, _| {})
             }),
             UpdateStatus::Failed {
@@ -274,7 +293,7 @@ impl UpdateWindow {
             | UpdateStatus::UpToDate
             | UpdateStatus::NeedsNewerMacOs { .. }
             | UpdateStatus::IncompatibleMailbox(_)
-            | UpdateStatus::Downloading { .. } => None,
+            | UpdateStatus::Installed(_) => None,
         }
     }
 
@@ -285,6 +304,7 @@ impl UpdateWindow {
             UpdateStatus::UpToDate
                 | UpdateStatus::NeedsNewerMacOs { .. }
                 | UpdateStatus::IncompatibleMailbox(_)
+                | UpdateStatus::Installed(_)
         )
     }
 
@@ -295,7 +315,7 @@ impl UpdateWindow {
             return;
         }
         match self.next_step(cx) {
-            Some(step) if !step.is_running => (step.act)(cx),
+            Some(step) if step.state == StepState::Ready => (step.act)(cx),
             None if self.has_final_answer(cx) => window.remove_window(),
             _ => {}
         }
@@ -455,21 +475,24 @@ impl UpdateWindow {
     fn render_footer(&self, cx: &mut Context<Self>) -> gpui::Div {
         let status = self.controller.read(cx).status();
         let is_downloading = matches!(status, UpdateStatus::Downloading { .. });
-        let close_label = if status.update().is_some() {
+        let has_final_answer = self.has_final_answer(cx);
+        let close_label = if status.update().is_some() && !has_final_answer {
             "Later"
         } else {
             "Close"
         };
         let next_step = self.next_step(cx);
+        // All of these share one id, so the focus stays here when Cancel turns into Later. It would
+        // fall back to the window otherwise, where Return relaunches.
+        const SECONDARY: &str = "update-window-secondary";
         let secondary = if is_downloading {
             let cancel = self.step("Cancel", UpdaterController::cancel_download);
-            Button::outline("update-window-cancel", cancel.label)
-                .on_click(move |_, _, cx| (cancel.act)(cx))
+            Button::outline(SECONDARY, cancel.label).on_click(move |_, _, cx| (cancel.act)(cx))
         } else {
-            let close = if self.has_final_answer(cx) {
-                Button::primary("update-window-close", close_label)
+            let close = if has_final_answer {
+                Button::primary(SECONDARY, close_label)
             } else {
-                Button::outline("update-window-close", close_label)
+                Button::outline(SECONDARY, close_label)
             };
             close.on_click(|_, window, _| window.remove_window())
         };
@@ -501,7 +524,8 @@ impl UpdateWindow {
                     .child(
                         Button::primary("update-window-next-step", step.label)
                             .size(ButtonSize::Sm)
-                            .loading(step.is_running)
+                            .loading(step.state == StepState::Running)
+                            .disabled(step.state == StepState::Waiting)
                             .tab_stop(true)
                             .on_click(move |_, _, cx| (step.act)(cx)),
                     )

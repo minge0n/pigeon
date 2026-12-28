@@ -12,11 +12,13 @@ use gpui::{
 };
 use pigeon_ui::actions::CheckForUpdates;
 use pigeon_ui::updater_ui::{
-    CHECK_INTERVAL, STARTUP_CHECK_DELAY, UpdateStatus, UpdaterController,
+    CHECK_INTERVAL, RelaunchHook, STARTUP_CHECK_DELAY, UpdateStatus, UpdaterController,
     render_software_update_section, render_update_banner,
 };
 use pigeon_ui::{InMemoryDemoBackend, Preferences, SettingsWindow, TokioRuntime, UpdateWindow};
-use pigeon_updater::{InstallBlocker, RELEASES_PAGE_URL, UpdateChannel, UpdateError, Updater};
+use pigeon_updater::{
+    AppBundle, InstallBlocker, RELEASES_PAGE_URL, UpdateChannel, UpdateError, Updater,
+};
 use support::{Fixture, release_archive};
 use tempfile::TempDir;
 use wiremock::ResponseTemplate;
@@ -56,20 +58,29 @@ fn launch<'a>(
 ) -> App<'a> {
     let relaunched = Arc::new(Mutex::new(Vec::new()));
     let record = relaunched.clone();
-    let controller = UpdaterController::new(
-        updater,
-        data_dir.path().to_path_buf(),
-        Arc::new(move |app| {
-            record.lock().expect("lock").push(app.path().to_path_buf());
-            Ok(())
-        }),
-    );
+    let relaunch = Arc::new(move |app: &AppBundle| {
+        record.lock().expect("lock").push(app.path().to_path_buf());
+        Ok(())
+    });
+    App {
+        relaunched,
+        ..launch_with(relaunch, updater, data_dir, cx)
+    }
+}
+
+fn launch_with<'a>(
+    relaunch: RelaunchHook,
+    updater: Result<Updater, UpdateError>,
+    data_dir: &TempDir,
+    cx: &'a mut TestAppContext,
+) -> App<'a> {
+    let controller = UpdaterController::new(updater, data_dir.path().to_path_buf(), relaunch);
     let controller =
         cx.update(|cx| controller.register(Arc::new(InMemoryDemoBackend::seeded()), cx));
     let (_, cx) = cx.add_window_view(|_, _| UpdateViews);
     App {
         controller,
-        relaunched,
+        relaunched: Arc::default(),
         cx,
     }
 }
@@ -142,6 +153,13 @@ impl App<'_> {
         self.cx.dispatch_action(CheckForUpdates);
         self.cx.run_until_parked();
     }
+}
+
+fn press_return(window: &mut VisualTestContext) {
+    let keystroke = Keystroke::parse("enter").expect("a key");
+    window.simulate_keystrokes("enter");
+    window.simulate_event(KeyUpEvent { keystroke });
+    window.run_until_parked();
 }
 
 fn is_available(status: &UpdateStatus) -> bool {
@@ -255,19 +273,22 @@ fn only_a_check_the_user_asked_for_reports_a_failure(cx: &mut TestAppContext) {
     assert!(!app.shows("update-banner"), "there is no update to act on");
 }
 
+/// Version 1.1.0 with long notes and an archive that arrives after `delay`.
+async fn publish_slowly(fixture: &Fixture, delay: Duration) {
+    let archive = release_archive("1.1.0");
+    let mut manifest = fixture.manifest("1.1.0", &archive);
+    manifest["notes"] = long_release_notes().into();
+    fixture.serve_manifest(&manifest).await;
+    let slow = ResponseTemplate::new(200)
+        .set_body_bytes(archive)
+        .set_delay(delay);
+    fixture.serve("/Pigeon.zip", slow).await;
+}
+
 #[gpui::test]
 fn cancelling_a_download_offers_the_update_again(cx: &mut TestAppContext) {
     let fixture = start_fixture(cx);
-    let archive = release_archive("1.1.0");
-    block_on(cx, async {
-        fixture
-            .serve_manifest(&fixture.manifest("1.1.0", &archive))
-            .await;
-        let slow = ResponseTemplate::new(200)
-            .set_body_bytes(archive)
-            .set_delay(Duration::from_secs(60));
-        fixture.serve("/Pigeon.zip", slow).await;
-    });
+    block_on(cx, publish_slowly(&fixture, Duration::from_secs(60)));
     let data_dir = TempDir::new().expect("data folder");
     let mut app = launch(Ok(fixture.updater()), &data_dir, cx);
     app.click("update-next-step");
@@ -666,12 +687,6 @@ fn the_keyboard_reads_the_notes_and_presses_the_right_button(cx: &mut TestAppCon
     let first = window.debug_bounds("release-note-0").expect("first note");
     assert!(first.top() >= pane.top());
 
-    let press_return = |window: &mut VisualTestContext| {
-        let keystroke = Keystroke::parse("enter").expect("a key");
-        window.simulate_keystrokes("enter");
-        window.simulate_event(KeyUpEvent { keystroke });
-        window.run_until_parked();
-    };
     window.simulate_keystrokes("tab");
     press_return(&mut window);
     assert!(app.update_windows().is_empty(), "Tab moved to Later");
@@ -682,6 +697,124 @@ fn the_keyboard_reads_the_notes_and_presses_the_right_button(cx: &mut TestAppCon
     app.wait_for("a verified download", |status| {
         matches!(status, UpdateStatus::Ready { .. })
     });
+}
+
+#[track_caller]
+fn assert_keys_scroll_the_notes(app: &mut App<'_>) {
+    let mut window = app.update_window();
+    let pane = window.debug_bounds("update-window-notes").expect("notes");
+    let mut bounds_after = |key, note| {
+        window.simulate_keystrokes(key);
+        window.debug_bounds(note).expect(note)
+    };
+    assert!(bounds_after("end", "release-note-49").bottom() <= pane.bottom());
+    assert!(bounds_after("home", "release-note-0").top() >= pane.top());
+}
+
+#[gpui::test]
+fn the_keyboard_keeps_working_after_a_button_goes_away(cx: &mut TestAppContext) {
+    let is_downloading = |status: &UpdateStatus| matches!(status, UpdateStatus::Downloading { .. });
+    let fixture = start_fixture(cx);
+    block_on(cx, publish_slowly(&fixture, Duration::from_secs(60)));
+    let data_dir = TempDir::new().expect("data folder");
+    let mut app = launch(Ok(fixture.updater()), &data_dir, cx);
+    app.check_from_menu();
+    app.wait_for("an update", is_available);
+
+    let click_install = |app: &mut App<'_>| app.click_in_update_window("update-window-next-step");
+    let tab_to_install = |app: &mut App<'_>| {
+        let mut window = app.update_window();
+        window.simulate_keystrokes("tab tab");
+        press_return(&mut window);
+    };
+    let installs: [&dyn Fn(&mut App<'_>); 2] = [&click_install, &tab_to_install];
+    for (install, close) in installs.into_iter().zip(["escape", "cmd-w"]) {
+        install(&mut app);
+        app.wait_for("a download", is_downloading);
+        assert_keys_scroll_the_notes(&mut app);
+        let mut window = app.update_window();
+        window.simulate_keystrokes("tab");
+        press_return(&mut window);
+        app.wait_for("Tab to reach Cancel", is_available);
+
+        app.click_in_update_window("update-window-next-step");
+        app.wait_for("a download", is_downloading);
+        app.click_in_update_window("update-window-secondary");
+        app.wait_for("the offer", is_available);
+        assert_keys_scroll_the_notes(&mut app);
+        let mut window = app.update_window();
+        window.simulate_keystrokes("tab");
+        press_return(&mut window);
+        app.wait_for("Tab to reach Install Update", is_downloading);
+
+        app.update_window().simulate_keystrokes(close);
+        assert!(app.update_windows().is_empty(), "{close}");
+        app.controller
+            .update(app.cx, UpdaterController::cancel_download);
+        app.click("update-next-step");
+    }
+}
+
+#[gpui::test]
+fn only_the_relaunch_button_relaunches(cx: &mut TestAppContext) {
+    let is_ready = |status: &UpdateStatus| matches!(status, UpdateStatus::Ready { .. });
+    let fixture = start_fixture(cx);
+    block_on(cx, publish_slowly(&fixture, Duration::from_millis(500)));
+    let data_dir = TempDir::new().expect("data folder");
+    let mut app = launch(Ok(fixture.updater()), &data_dir, cx);
+    app.check_from_menu();
+    app.wait_for("an update", is_available);
+    app.click_in_update_window("update-window-next-step");
+    let mut window = app.update_window();
+    window.simulate_keystrokes("tab");
+    let cancel = window.debug_bounds("update-window-secondary");
+    let cancel = cancel.expect("Cancel").center();
+    app.controller.read_with(app.cx, |controller, _| {
+        assert!(matches!(
+            controller.status(),
+            UpdateStatus::Downloading { .. }
+        ));
+    });
+    app.wait_for("a verified download", is_ready);
+
+    press_return(&mut app.update_window());
+    app.wait_for("no relaunch after a late Return", is_ready);
+    app.click("update-banner-view");
+    app.wait_for("no relaunch from the sidebar", is_ready);
+    app.update_window()
+        .simulate_click(cancel, Modifiers::none());
+    app.wait_for("no relaunch after a late click", is_ready);
+    assert_eq!(fixture.installed_version(), "1.0.0");
+}
+
+#[gpui::test]
+fn an_installed_update_that_cannot_relaunch_is_not_a_failure(cx: &mut TestAppContext) {
+    let is_installed = |status: &UpdateStatus| matches!(status, UpdateStatus::Installed(_));
+    let fixture = start_fixture(cx);
+    block_on(cx, fixture.publish("1.1.0", &release_archive("1.1.0")));
+    let data_dir = TempDir::new().expect("data folder");
+    let relaunch = Arc::new(|_: &AppBundle| Err(InstallBlocker::NotBundled.into()));
+    let mut app = launch_with(relaunch, Ok(fixture.updater()), &data_dir, cx);
+    app.check_from_menu();
+    app.wait_for("an update", is_available);
+    app.click_in_update_window("update-window-next-step");
+    app.wait_for("a verified download", |status| {
+        matches!(status, UpdateStatus::Ready { .. })
+    });
+    app.click_in_update_window("update-window-next-step");
+    app.wait_for("the install", is_installed);
+    assert_eq!(fixture.installed_version(), "1.1.0");
+
+    let mut window = app.update_window();
+    assert!(
+        window.debug_bounds("update-window-next-step").is_none(),
+        "there is nothing to try again"
+    );
+    app.check_from_menu();
+    choose(UpdateChannel::Alpha, app.cx);
+    app.wait_for("the same answer", is_installed);
+    app.update_window().simulate_keystrokes("enter");
+    assert!(app.update_windows().is_empty(), "Return presses Close");
 }
 
 #[gpui::test]

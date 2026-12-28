@@ -219,10 +219,28 @@ impl MicrosoftGraphMailDriver {
                 .into_iter()
                 .filter(|msg| !msg.is_draft && role_of(msg) == Some(Inbox))
                 .collect(),
-            GraphFallbackScope::Reopen => messages
-                .into_iter()
-                .filter(|msg| !msg.is_draft && role_of(msg) == Some(Archive))
-                .collect(),
+            GraphFallbackScope::Reopen => {
+                let archived: Vec<ConversationMessageInfo> = messages
+                    .iter()
+                    .filter(|msg| !msg.is_draft && role_of(msg) == Some(Archive))
+                    .cloned()
+                    .collect();
+                if !archived.is_empty() || messages.iter().any(|msg| role_of(msg) == Some(Inbox)) {
+                    return archived;
+                }
+                let custom_or_snoozed: Vec<ConversationMessageInfo> = messages
+                    .iter()
+                    .filter(|msg| !msg.is_draft && matches!(role_of(msg), None | Some(Snoozed)))
+                    .cloned()
+                    .collect();
+                if !custom_or_snoozed.is_empty() {
+                    return custom_or_snoozed;
+                }
+                messages
+                    .into_iter()
+                    .filter(|msg| !msg.is_draft && role_of(msg) == Some(Sent))
+                    .collect()
+            }
             GraphFallbackScope::Untrash => messages
                 .into_iter()
                 .filter(|msg| role_of(msg) == Some(Trash))

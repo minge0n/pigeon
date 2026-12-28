@@ -597,11 +597,29 @@ pub(crate) fn members_in_scope(
     Ok(filter_members_in_scope(members, scope))
 }
 
+pub(crate) fn members_in_scope_for_overlay(
+    conn: &Connection,
+    thread_id: ThreadId,
+    snapshot: Option<&ThreadUndoSnapshot>,
+    scope: MemberScope<'_>,
+) -> StoreResult<Vec<FolderMember>> {
+    if let Some(snap) = snapshot.filter(|snap| snap.thread_id == thread_id) {
+        return Ok(filter_members_in_scope(
+            snapshot_thread_members(conn, snap)?,
+            scope,
+        ));
+    }
+    if matches!(scope, MemberScope::Delete) {
+        return Ok(Vec::new());
+    }
+    members_in_scope(conn, thread_id, MemberSource::ShownFolders, scope)
+}
+
 fn filter_members_in_scope(
     mut members: Vec<FolderMember>,
     scope: MemberScope<'_>,
 ) -> Vec<FolderMember> {
-    use SystemRole::{AllMail, Archive, Drafts, Inbox, Sent, Spam, Trash};
+    use SystemRole::{AllMail, Archive, Drafts, Inbox, Sent, Snoozed, Spam, Trash};
 
     let with_role = |members: Vec<FolderMember>, roles: &[SystemRole]| {
         members
@@ -619,19 +637,34 @@ fn filter_members_in_scope(
                     .filter_map(|member| member.role.map(SystemRole::as_str))
                     .collect()
             };
-            members
+            let archived: Vec<FolderMember> = members
                 .iter()
                 .filter(|member| {
                     let roles = roles_of(&member.message_id);
                     match member.role {
                         Some(Archive) => !roles.contains(Inbox.as_str()),
-                        Some(AllMail) => [Inbox, Archive, Sent, Drafts]
+                        Some(AllMail) => [Inbox, Archive, Sent, Drafts, Trash, Spam]
                             .iter()
                             .all(|role| !roles.contains(role.as_str())),
                         _ => false,
                     }
                 })
                 .cloned()
+                .collect();
+            if !archived.is_empty() || members.iter().any(|member| member.role == Some(Inbox)) {
+                return archived;
+            }
+            let custom_or_snoozed: Vec<FolderMember> = members
+                .iter()
+                .filter(|member| !member.is_draft && matches!(member.role, None | Some(Snoozed)))
+                .cloned()
+                .collect();
+            if !custom_or_snoozed.is_empty() {
+                return custom_or_snoozed;
+            }
+            members
+                .into_iter()
+                .filter(|member| !member.is_draft && member.role == Some(Sent))
                 .collect()
         }
         MemberScope::Untrash => with_role(members, &[Trash]),

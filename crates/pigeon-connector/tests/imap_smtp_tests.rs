@@ -516,3 +516,97 @@ async fn a_draft_edited_on_another_device_shows_its_new_text() {
     assert_eq!(detail.messages.len(), 1);
     assert!(detail.messages[0].plain_search_text.contains("new text"));
 }
+
+#[tokio::test]
+async fn trashing_reply_draft_and_unsynced_local_draft_moves_copies_to_trash() {
+    let server = MailServer::start().await;
+    server.deliver(
+        "INBOX",
+        Mail {
+            id: "orig-1",
+            subject: "Quarterly Plan",
+            body: "Original message",
+            ..Mail::default()
+        }
+        .build(),
+    );
+    server.deliver_with_flags(
+        "Drafts",
+        Mail {
+            id: "reply-draft-1",
+            subject: "Re: Quarterly Plan",
+            body: "Reply draft body",
+            from: ME,
+            in_reply_to: Some("orig-1"),
+            ..Mail::default()
+        }
+        .build(),
+        &["\\Draft"],
+    );
+
+    let client = Client::connect(&server);
+    client.sync_ok().await;
+
+    let inbox_threads = client.inbox();
+    assert_eq!(inbox_threads.len(), 1);
+    let reply_thread_id = inbox_threads[0].id;
+    assert_eq!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .len(),
+        1
+    );
+
+    client
+        .store
+        .move_to_trash(client.account_id, reply_thread_id)
+        .expect("trash thread with reply draft");
+    assert!(client.inbox().is_empty());
+    assert!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .is_empty()
+    );
+    assert_eq!(client.in_folder(FolderScope::Trash).len(), 1);
+
+    client.flush().await;
+    client.sync_ok().await;
+    assert_eq!(server.live_count("INBOX"), 0);
+    assert_eq!(server.live_count("Drafts"), 0);
+    assert_eq!(server.live_count("Trash"), 2);
+    assert!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .is_empty()
+    );
+    assert_eq!(client.in_folder(FolderScope::Trash).len(), 1);
+
+    let saved = client
+        .store
+        .save_draft(draft_request(&client, "unsynced local draft"))
+        .expect("save local draft");
+    client
+        .store
+        .move_to_trash(client.account_id, saved.thread_id)
+        .expect("trash unsynced local draft immediately");
+    assert!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .is_empty()
+    );
+    assert_eq!(client.in_folder(FolderScope::Trash).len(), 2);
+
+    client.flush().await;
+    client.sync_ok().await;
+    assert_eq!(server.live_count("Drafts"), 0);
+    assert_eq!(server.live_count("Trash"), 3);
+    assert!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .is_empty()
+    );
+    assert_eq!(client.in_folder(FolderScope::Trash).len(), 2);
+    let counts = client.store.count_mailbox_folders().expect("counts");
+    assert_eq!(counts.drafts, 0);
+    assert_eq!(counts.trash, 2);
+}

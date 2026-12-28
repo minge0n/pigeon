@@ -1158,7 +1158,11 @@ impl GmailApiDriver {
                     .cloned()
                     .collect();
                 if delta.added.contains("TRASH") || delta.added.contains("SPAM") {
+                    add_cols.retain(|c| c != "DRAFT");
                     remove_cols.push(GMAIL_ALL_MAIL_REMOTE_ID.to_string());
+                    if !remove_cols.iter().any(|c| c == "DRAFT") {
+                        remove_cols.push("DRAFT".to_string());
+                    }
                 } else if delta.removed.contains("TRASH") || delta.removed.contains("SPAM") {
                     add_cols.push(GMAIL_ALL_MAIL_REMOTE_ID.to_string());
                 }
@@ -2374,11 +2378,11 @@ fn map_message_labels_to_collections(
     label_ids: &[String],
     known_collection_ids: &HashSet<String>,
 ) -> Vec<String> {
+    let is_trash_or_spam = label_ids.iter().any(|l| l == "TRASH" || l == "SPAM");
     let mut collections = Vec::with_capacity(label_ids.len() + 1);
-    let mut is_trash_or_spam = false;
     for label in label_ids {
-        if label == "TRASH" || label == "SPAM" {
-            is_trash_or_spam = true;
+        if is_trash_or_spam && label == "DRAFT" {
+            continue;
         }
         if (known_collection_ids.contains(label.as_str()) || is_user_label_id(label))
             && !collections.contains(label)

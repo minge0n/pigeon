@@ -16,7 +16,7 @@ use crate::actions::{
     FormatCode, FormatItalic, FormatNumberedList, FormatQuote, FormatStrikethrough, InsertLink,
     SelectNextItem, SelectPrevItem, SendMessage, TogglePreview,
 };
-use crate::attachment_files::{filename_label, human_size};
+use crate::attachment_files::human_size;
 use crate::chrome::{TRAFFIC_LIGHT_SAFE_ZONE, toolbar, toolbar_group};
 use crate::composer::{
     Composer, ComposerPane, DraftStatus, MIN_BODY_HEIGHT, invalid_recipient_message,
@@ -521,7 +521,7 @@ impl Composer {
             .enumerate()
             .map(|(index, file)| {
                 let size = human_size(file.bytes.len() as u64);
-                Chip::new(format!("{} · {size}", filename_label(&file.filename))).on_remove(
+                Chip::file(("composer-attachment", index), file.filename.clone(), size).on_remove(
                     ("composer-attachment-remove", index),
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.remove_attachment(index, cx);

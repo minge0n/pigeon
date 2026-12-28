@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::ClipboardItem;
 use pigeon_core::mime::OutgoingAttachment;
+use unicode_normalization::UnicodeNormalization;
 
 /// What Gmail, iCloud, and most other servers accept for one message.
 pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
@@ -29,9 +30,9 @@ pub fn human_size(bytes: u64) -> String {
 
 /// Shortens the middle, so the end of the name and the extension stay readable.
 pub fn filename_label(filename: &str) -> String {
-    let chars: Vec<char> = filename.chars().collect();
+    let chars: Vec<char> = filename.nfc().collect();
     if chars.len() <= FILENAME_LABEL_MAX_CHARS {
-        return filename.to_string();
+        return chars.into_iter().collect();
     }
     let tail = FILENAME_LABEL_MAX_CHARS / 3;
     let head = FILENAME_LABEL_MAX_CHARS - tail - 1;
@@ -164,7 +165,7 @@ pub fn read_attachments(paths: Vec<PathBuf>, mut budget: u64) -> AttachmentBatch
     for path in paths {
         let filename = path.file_name().map_or_else(
             || "attachment".to_string(),
-            |name| name.to_string_lossy().into_owned(),
+            |name| name.to_string_lossy().nfc().collect(),
         );
         let label = filename_label(&filename);
         match std::fs::metadata(&path) {
@@ -259,6 +260,12 @@ mod tests {
         let label = filename_label("2026-12-24 quarterly architecture review final v3.pdf");
         assert!(label.chars().count() <= FILENAME_LABEL_MAX_CHARS);
         assert!(label.starts_with("2026-12-24") && label.ends_with("v3.pdf"));
+
+        let from_finder: String = "2026년_하반기_정산보고서_최종본_1.pdf".nfd().collect();
+        assert_eq!(
+            filename_label(&from_finder),
+            "2026년_하반기_정산보고서_최종본_1.pdf"
+        );
     }
 
     #[test]

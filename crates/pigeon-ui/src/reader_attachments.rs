@@ -5,8 +5,8 @@ use gpui::{
     prelude::*, px, relative,
 };
 use noon::{
-    Icon, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner, ToastTone,
-    TypeScale, tabular_nums,
+    FileName, Icon, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner,
+    ToastTone, TypeScale, tabular_nums,
 };
 use pigeon_core::model::{AttachmentId, AttachmentMeta};
 
@@ -177,6 +177,7 @@ impl PigeonWorkspace {
             human_size(attachment.byte_size)
         };
         let label = format!("{}, {}", attachment.filename, availability.label());
+        let tooltip = format!("{}\n{}", attachment.filename, availability.hint());
         div()
             .id(SharedString::from(format!("attachment-{attachment_id}")))
             .debug_selector(|| "attachment-chip".to_string())
@@ -196,7 +197,7 @@ impl PigeonWorkspace {
             .line_height(relative(1.2))
             .tooltip(move |_, cx| {
                 let keys = (availability == Availability::OnThisMac).then(|| "space".into());
-                noon::tooltip_view(availability.hint(), keys, cx)
+                noon::tooltip_view(tooltip.clone(), keys, cx)
             })
             .when(!is_downloading, |el| {
                 el.cursor_pointer()
@@ -219,11 +220,9 @@ impl PigeonWorkspace {
             .child(
                 div()
                     .min_w_0()
-                    .max_w(px(260.0))
-                    .truncate()
                     .text_size(px(TypeScale::SM))
                     .text_color(colors.text_1)
-                    .child(attachment.filename.clone()),
+                    .child(FileName::new(attachment.filename.clone())),
             )
             .child(
                 div()

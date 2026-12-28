@@ -37,6 +37,13 @@ pub struct JwzResolution {
     pub is_new_thread: bool,
 }
 
+fn is_bare_addr_spec(token: &str) -> bool {
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+}
+
 pub fn normalize_message_id_tokens(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -48,7 +55,11 @@ pub fn normalize_message_id_tokens(raw: &str) -> Vec<String> {
             let Some(close) = after_open.find('>') else {
                 break;
             };
-            let candidate = &after_open[..close];
+            let raw_candidate = &after_open[..close];
+            let candidate = match raw_candidate.rfind('<') {
+                Some(nested) => &raw_candidate[nested + 1..],
+                None => raw_candidate,
+            };
             if let Some(norm) = normalize_message_id(candidate)
                 && seen.insert(norm.clone())
             {
@@ -56,12 +67,27 @@ pub fn normalize_message_id_tokens(raw: &str) -> Vec<String> {
             }
             cursor = &after_open[close + 1..];
         }
-        if !out.is_empty() {
-            return out;
-        }
+        return out;
     }
 
-    for token in raw.split_whitespace() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+
+    if !trimmed.chars().any(char::is_whitespace) {
+        if let Some(norm) = normalize_message_id(trimmed) {
+            out.push(norm);
+        }
+        return out;
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if !tokens.iter().all(|tok| is_bare_addr_spec(tok)) {
+        return out;
+    }
+
+    for token in tokens {
         if let Some(norm) = normalize_message_id(token)
             && seen.insert(norm.clone())
         {

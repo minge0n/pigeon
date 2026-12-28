@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Duration, Utc};
 use pigeon_core::jwz::{
     JWZ_SUBJECT_FALLBACK_MIN_CHARS, JWZ_SUBJECT_FALLBACK_WINDOW_DAYS, JwzMessageInput,
-    SubjectThreadCandidate, deterministic_thread_id, extract_normalized_references,
-    is_subject_fallback_eligible, resolve_jwz_thread,
+    SubjectThreadCandidate, deterministic_thread_id, extract_ancestor_references,
+    extract_normalized_references, is_subject_fallback_eligible, normalize_message_id_tokens,
+    resolve_jwz_thread,
 };
 use pigeon_core::model::{AccountId, EmailAddress, ThreadId};
 use proptest::prelude::*;
@@ -339,6 +340,69 @@ fn subject_fallback_respects_14_day_window_participant_overlap_and_header_preced
     let res_header = resolve_jwz_thread(&with_header, &BTreeMap::new(), &[candidate], || tid2);
     assert_eq!(res_header.canonical_thread_id, tid2);
     assert!(res_header.is_new_thread);
+}
+
+#[test]
+fn free_text_rfc822_in_reply_to_prose_produces_zero_tokens_and_never_merges_unrelated_threads() {
+    assert!(
+        normalize_message_id_tokens(r#"<your message of "Mon, 1 Jan 2026">"#).is_empty(),
+        "bracketed RFC 822 prose with whitespace/quotes must yield zero tokens"
+    );
+    assert!(
+        normalize_message_id_tokens("Your message of Mon, 1 Jan 2026").is_empty(),
+        "unbracketed RFC 822 prose must yield zero tokens"
+    );
+    assert!(
+        normalize_message_id_tokens("Your message from bob@example.com of Mon, 1 Jan 2026")
+            .is_empty(),
+        "prose mentioning an address must not extract that address as a message-ID"
+    );
+    assert_eq!(
+        normalize_message_id_tokens("Your message of Mon, 1 Jan 2026 <real-id@example.com>"),
+        vec!["<real-id@example.com>"]
+    );
+    assert_eq!(
+        normalize_message_id_tokens("bare-1@example.com bare-2@example.com"),
+        vec!["<bare-1@example.com>", "<bare-2@example.com>"]
+    );
+    assert!(
+        extract_ancestor_references(Some(r#"<your message of "Mon, 1 Jan 2026">"#), &[]).is_empty()
+    );
+
+    let account_id = AccountId::from_uuid(uuid::Uuid::from_u128(0x822));
+    let kernel = SimMessage {
+        input: JwzMessageInput {
+            rfc_message_id: Some("<kernel-1@example.com>".to_string()),
+            in_reply_to: Some(r#"<your message of "Mon, 1 Jan 2026">"#.to_string()),
+            references: vec![],
+            subject: "Kernel build".to_string(),
+            from: vec![addr("alice@example.com")],
+            to: vec![addr("bob@example.com")],
+            cc: vec![],
+            sent_at: ts(0),
+        },
+        folder: "INBOX",
+    };
+    let lunch = SimMessage {
+        input: JwzMessageInput {
+            rfc_message_id: Some("<lunch-1@example.com>".to_string()),
+            in_reply_to: Some("Your message of Mon, 1 Jan 2026".to_string()),
+            references: vec![],
+            subject: "Lunch friday".to_string(),
+            from: vec![addr("carol@example.com")],
+            to: vec![addr("bob@example.com")],
+            cc: vec![],
+            sent_at: ts(60),
+        },
+        folder: "INBOX",
+    };
+
+    let (threads, _, _) = simulate_cross_folder_ingestion(account_id, &[kernel, lunch]);
+    assert_eq!(
+        threads.len(),
+        2,
+        "unrelated threads with RFC 822 prose In-Reply-To headers must stay separate"
+    );
 }
 
 proptest! {

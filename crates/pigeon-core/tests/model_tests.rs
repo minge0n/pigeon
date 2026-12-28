@@ -232,6 +232,12 @@ fn subject_and_message_id_normalization() {
         Some("<raw-id@example.com>".to_string())
     );
     assert_eq!(normalize_message_id("   "), None);
+    assert_eq!(
+        normalize_message_id(r#"<your message of "Mon, 1 Jan 2026">"#),
+        None
+    );
+    assert_eq!(normalize_message_id("<unclosed"), None);
+    assert_eq!(normalize_message_id(r#"quoted"id@example.com"#), None);
 }
 
 #[test]

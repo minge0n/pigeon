@@ -1691,13 +1691,18 @@ pub fn normalize_subject(subject: &str) -> String {
 }
 
 pub fn normalize_message_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches(|ch| ch == '<' || ch == '>').trim();
-    if trimmed.is_empty()
-        || trimmed
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.is_empty()
+        || inner
             .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '<' | '>'))
     {
         return None;
     }
-    Some(format!("<{}>", trimmed.to_ascii_lowercase()))
+    Some(format!("<{}>", inner.to_ascii_lowercase()))
 }

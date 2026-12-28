@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use pigeon_core::mime::parse_mime_message;
 use pigeon_core::model::{
     CollectionKind, DeferredAttachmentMeta, EmailAddress, FolderPath, HydratedPayload,
-    RemoteCollection, SystemRole,
+    RemoteCollection, SystemRole, normalize_filename_nfc,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -303,10 +303,8 @@ impl GraphMessageItem {
                 let filename = att
                     .name
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("attachment")
-                    .to_string();
+                    .map(normalize_filename_nfc)
+                    .unwrap_or_else(|| "attachment".to_string());
                 let is_calendar = mime_type.eq_ignore_ascii_case("text/calendar")
                     || mime_type.eq_ignore_ascii_case("application/ics")
                     || filename.to_ascii_lowercase().ends_with(".ics");
@@ -1015,5 +1013,59 @@ fn display_name_to_role(name: &str) -> Option<SystemRole> {
         "junk email" | "junk" | "spam" => Some(SystemRole::Spam),
         "archive" => Some(SystemRole::Archive),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use unicode_normalization::UnicodeNormalization as _;
+
+    use super::*;
+
+    #[test]
+    fn graph_body_only_payload_normalizes_attachment_filenames() {
+        let nfd_hangul: String = "회의록_2026.pdf".nfd().collect();
+        assert_ne!(nfd_hangul, "회의록_2026.pdf");
+
+        let item: GraphMessageItem = serde_json::from_value(serde_json::json!({
+            "id": "msg-1",
+            "conversationId": "conv-1",
+            "parentFolderId": "inbox-1",
+            "attachments": [
+                {
+                    "id": "att-1",
+                    "name": nfd_hangul,
+                    "contentType": "application/pdf",
+                    "size": 128
+                },
+                {
+                    "id": "att-2",
+                    "name": "dir/invoice\r\n\u{202E}fdp.exe",
+                    "contentType": "application/octet-stream",
+                    "size": 64
+                },
+                {
+                    "id": "att-3",
+                    "name": "invite.ics\n",
+                    "contentType": "application/octet-stream",
+                    "size": 32
+                },
+                {
+                    "id": "att-4",
+                    "name": "   \u{202E}   ",
+                    "contentType": "application/octet-stream",
+                    "size": 16
+                }
+            ]
+        }))
+        .expect("deserialize graph message");
+
+        let payload = item.to_body_only_payload("fallback-folder");
+        assert_eq!(payload.deferred_attachments.len(), 4);
+        assert_eq!(payload.deferred_attachments[0].filename, "회의록_2026.pdf");
+        assert_eq!(payload.deferred_attachments[1].filename, "invoicefdp.exe");
+        assert_eq!(payload.deferred_attachments[2].filename, "invite.ics");
+        assert!(payload.deferred_attachments[2].is_calendar_invite);
+        assert_eq!(payload.deferred_attachments[3].filename, "attachment");
     }
 }

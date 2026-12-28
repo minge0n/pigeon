@@ -202,6 +202,21 @@ fn nfc_filename_normalization_converts_macos_nfd_and_sanitizes_separators() {
 }
 
 #[test]
+fn nfc_filename_normalization_strips_bidi_spoofing_characters() {
+    assert_eq!(
+        normalize_filename_nfc("invoice\u{202E}fdp.exe"),
+        "invoicefdp.exe"
+    );
+    assert_eq!(
+        normalize_filename_nfc(
+            "\u{202A}\u{202B}\u{202C}\u{202D}\u{2066}\u{2067}\u{2068}\u{2069}\u{200E}\u{200F}\u{061C}report.pdf"
+        ),
+        "report.pdf"
+    );
+    assert_eq!(normalize_filename_nfc("\u{202E}\u{2066}"), "attachment");
+}
+
+#[test]
 fn subject_and_message_id_normalization() {
     assert_eq!(
         normalize_subject("Re: Fwd: [gpui-mail]   Q4 Renewal  "),

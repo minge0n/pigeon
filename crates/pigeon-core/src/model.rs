@@ -1642,7 +1642,18 @@ pub fn normalize_filename_nfc(raw: &str) -> String {
     let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     let cleaned: String = basename
         .nfc()
-        .filter(|ch| !ch.is_control() && *ch != '\0')
+        .filter(|ch| {
+            !ch.is_control()
+                && *ch != '\0'
+                && !matches!(
+                    *ch,
+                    '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{061C}'
+                )
+        })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
     if trimmed.is_empty() {

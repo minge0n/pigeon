@@ -4,6 +4,10 @@ set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
+# Apple's /usr/bin/git xcrun shim injects these variables, invalidating Cargo
+# build-script caches for C crates between shell runs and git hooks.
+unset SDKROOT CPATH LIBRARY_PATH
+
 PIGEON_QA_BACKGROUND=1 "$REPO_ROOT/scripts/check.sh"
 
 if command -v shellcheck >/dev/null 2>&1; then

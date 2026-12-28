@@ -2552,6 +2552,19 @@ pub(crate) fn rollback_mail_mutation_tx(
                 && let Some(split_spam_tid) =
                     isolate_spam_messages_tx(tx, account_id, snap.thread_id)?
             {
+                let split_ids: HashSet<String> = tx
+                    .prepare("SELECT id FROM messages WHERE thread_id = ?1")?
+                    .query_map([split_spam_tid.to_string()], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let mut split_snap = snap.clone();
+                split_snap
+                    .message_flags
+                    .retain(|f| split_ids.contains(&f.message_id.to_string()));
+                split_snap
+                    .folders
+                    .retain(|(m, _)| split_ids.contains(&m.to_string()));
+                restore_unlinked_folders_tx(tx, &split_snap, restore_orphans)?;
+                refresh_thread_tx(tx, split_spam_tid)?;
                 dirty_threads.insert(split_spam_tid);
             }
             if !was_in_spam_before.is_empty() {
@@ -2710,12 +2723,23 @@ pub(crate) fn strip_message_from_pending_snapshots_tx(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingOverlayFilter {
+    AnyFolderOp,
+    AddsSpamOnly,
+}
+
 pub(crate) fn is_message_overlaid_by_pending_folder_op_tx(
     tx: &Transaction<'_>,
     thread_id: ThreadId,
     message_id: &str,
 ) -> StoreResult<bool> {
-    is_message_overlaid_by_pending_op_tx(tx, thread_id, message_id, false)
+    is_message_overlaid_by_pending_op_tx(
+        tx,
+        thread_id,
+        message_id,
+        PendingOverlayFilter::AnyFolderOp,
+    )
 }
 
 pub(crate) fn is_message_overlaid_by_pending_spam_op_tx(
@@ -2723,14 +2747,19 @@ pub(crate) fn is_message_overlaid_by_pending_spam_op_tx(
     thread_id: ThreadId,
     message_id: &str,
 ) -> StoreResult<bool> {
-    is_message_overlaid_by_pending_op_tx(tx, thread_id, message_id, true)
+    is_message_overlaid_by_pending_op_tx(
+        tx,
+        thread_id,
+        message_id,
+        PendingOverlayFilter::AddsSpamOnly,
+    )
 }
 
 fn is_message_overlaid_by_pending_op_tx(
     tx: &Transaction<'_>,
     thread_id: ThreadId,
     message_id: &str,
-    only_spam_adding: bool,
+    filter: PendingOverlayFilter,
 ) -> StoreResult<bool> {
     let tid = thread_id.to_string();
     let ops: Vec<(String, String, String)> = tx
@@ -2746,19 +2775,24 @@ fn is_message_overlaid_by_pending_op_tx(
 
     for (account_id, op_json, snap_json) in ops {
         let op: OutboxOp = parse_json(&op_json)?;
-        if only_spam_adding {
-            if !op_adds_spam_tx(tx, &op)? {
-                continue;
+        match filter {
+            PendingOverlayFilter::AddsSpamOnly => {
+                if !op_adds_spam_tx(tx, &op)? {
+                    continue;
+                }
             }
-        } else if !matches!(
-            op,
-            OutboxOp::SetThreadsDone { .. }
-                | OutboxOp::TrashThreads { .. }
-                | OutboxOp::UntrashThreads { .. }
-                | OutboxOp::SetThreadsSpam { .. }
-                | OutboxOp::MoveThreads { .. }
-        ) {
-            continue;
+            PendingOverlayFilter::AnyFolderOp => {
+                if !matches!(
+                    op,
+                    OutboxOp::SetThreadsDone { .. }
+                        | OutboxOp::TrashThreads { .. }
+                        | OutboxOp::UntrashThreads { .. }
+                        | OutboxOp::SetThreadsSpam { .. }
+                        | OutboxOp::MoveThreads { .. }
+                ) {
+                    continue;
+                }
+            }
         }
         let Some((_, scope)) = scope_of(&op) else {
             continue;

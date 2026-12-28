@@ -211,8 +211,8 @@ Pigeon checks [GitHub Releases](https://github.com/minge0n/pigeon/releases) 15 s
 
 | Channel | Trigger and version format | Feed and asset storage |
 |---|---|---|
-| Stable | `v*` git tag (for example `v0.2.0` for Stable version `0.2.0`) | `releases/latest/download/latest.json` |
-| Alpha | Every verified push to `main` (for example `0.2.1-alpha.150`) | Rolling `alpha` prerelease hosts `latest.json` pointing to permanent `alpha-<version>` prereleases that keep `.dmg` and `.zip` assets forever |
+| Stable | `v*` git tag (for example `v0.2.1` for Stable version `0.2.1`) | `releases/latest/download/latest.json` |
+| Alpha | Every verified push to `main` (for example `0.2.2-alpha.210`) | Rolling `alpha` prerelease hosts `latest.json` pointing to permanent `alpha-<version>` prereleases that keep `.dmg` and `.zip` assets forever |
 
 An update installs only after every check passes:
 

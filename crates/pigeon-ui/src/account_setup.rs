@@ -224,7 +224,7 @@ struct DomainSearch {
 /// a connected account. Shared by onboarding and Settings.
 pub struct AccountSetup {
     pub(crate) backend: Arc<dyn MailUiBackend>,
-    step: SetupStep,
+    pub(crate) step: SetupStep,
     pub(crate) editing: Option<Account>,
     chose_host: bool,
     highlighted: usize,
@@ -276,7 +276,7 @@ impl AccountSetup {
             None if account.provider == ProviderKind::GoogleApi => MailProvider::Gmail,
             None => MailProvider::detect(&email).unwrap_or(MailProvider::Manual),
         };
-        let google = GoogleSignIn::for_account(&account, backend.as_ref());
+        let google = GoogleSignIn::for_account(&account, saved.as_ref(), backend.as_ref());
         let servers =
             saved.unwrap_or_else(|| provider.servers(&email, AddressDomain::ProviderOwned));
         let has_no_password = google.goal == GoogleGoal::Reconnect;
@@ -394,6 +394,7 @@ impl AccountSetup {
                     GoogleService::Mail => "Connect Gmail".into(),
                     GoogleService::Calendar => "Connect Google Calendar".into(),
                 },
+                GoogleGoal::Switch => "Switch to Google OAuth".into(),
                 _ => "Edit Account".into(),
             });
         }
@@ -754,7 +755,7 @@ impl AccountSetup {
                 }
             }
             SetupStep::SignIn(_) if self.signs_in_with_browser() => match self.google.goal {
-                GoogleGoal::NewAccount | GoogleGoal::Connect(_) => {
+                GoogleGoal::NewAccount | GoogleGoal::Connect(_) | GoogleGoal::Switch => {
                     self.sign_in_with_google(window, cx)
                 }
                 GoogleGoal::Reconnect => self.save_names(window, cx),
@@ -1398,6 +1399,7 @@ impl AccountSetup {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .children(self.render_google_switch(cx))
             .when(self.asks_for_username(cx), |el| {
                 el.child(
                     Field::new()

@@ -1,9 +1,9 @@
 use gpui::{
-    AnyElement, ClickEvent, Context, Focusable, Role, Toggled, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Focusable, Role, Toggled, Window, div, prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, Checkbox, Field, FontWeight, HelpText, Icon, IconName, Label,
-    MotionDuration, MotionExt, NoonAppExt, Radius, SETTLE_RISE_PX, TypeScale, tooltip_view,
+    Alert, AlertTone, Button, ButtonSize, Checkbox, Field, FontWeight, HelpText, Icon, IconName,
+    Label, MotionDuration, MotionExt, NoonAppExt, Radius, SETTLE_RISE_PX, TypeScale, tooltip_view,
 };
 use pigeon_connector::google_cal_oauth::{GoogleOAuthClientConfig, GoogleOAuthScopes};
 use pigeon_core::model::{Account, GoogleSignInServices, ProviderKind};
@@ -13,13 +13,17 @@ use crate::account_setup::{
 };
 use crate::actions::ConfirmItem;
 use crate::bridge::{
-    AccountServiceStatus, BackendError, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
-    MailUiBackend, default_is_alpha_build,
+    AccountServers, AccountServiceStatus, BackendError, GoogleCalendarOAuthOutcome,
+    GoogleCalendarOAuthRequest, MailUiBackend, default_is_alpha_build,
 };
-use crate::mail_provider::MailProvider;
+use crate::mail_provider::{GoogleHosting, MailProvider, is_google_host};
 
 const SERVICE_TILE_HEIGHT: f32 = 44.0;
+pub(crate) const SWITCH_LABEL: &str = "Switch to Google OAuth…";
 const APP_PASSWORD_HELP: &str = "App passwords connect mail only.";
+
+const SWITCH_HELP: &str = "Connects Gmail and Google Calendar. Your mail and drafts stay, and \
+                           Pigeon deletes the saved app password.";
 
 /// Whether an account has no password, so only Google can let it in again.
 pub(crate) fn signs_in_only_with_google(
@@ -29,6 +33,31 @@ pub(crate) fn signs_in_only_with_google(
     provider == ProviderKind::GoogleApi
         || status.mail_uses_google_oauth
         || (!status.mail_enabled && status.calendar_uses_google_oauth)
+}
+
+/// Whether this build can open Google: with its own client, with the one that an account saved, or
+/// with one that a tester brings.
+fn can_open_google(backend: &dyn MailUiBackend, connected: GoogleSignInServices) -> bool {
+    backend.has_default_google_calendar_oauth_client()
+        || !connected.is_empty()
+        || default_is_alpha_build()
+}
+
+/// Whether Google can take over an account that signs in with a password.
+pub(crate) fn google_switch(
+    account: &Account,
+    servers: Option<&AccountServers>,
+    status: AccountServiceStatus,
+    backend: &dyn MailUiBackend,
+) -> GoogleHosting {
+    let has_password = account.provider == ProviderKind::ImapSmtpCalDav
+        && !signs_in_only_with_google(account.provider, status);
+    match servers {
+        Some(servers) if has_password && can_open_google(backend, status.google_services()) => {
+            GoogleHosting::of(&account.primary_email, servers)
+        }
+        _ => GoogleHosting::RuledOut,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +147,8 @@ pub(crate) enum GoogleGoal {
     Reconnect,
     /// One more service of a connected account.
     Connect(GoogleService),
+    /// An account that signs in with an app password until now.
+    Switch,
 }
 
 pub(crate) struct GoogleSignIn {
@@ -127,6 +158,8 @@ pub(crate) struct GoogleSignIn {
     pub(crate) scopes: GoogleOAuthScopes,
     /// The services that sign in with Google already.
     pub(crate) connected: GoogleSignInServices,
+    /// Whether the password form offers to sign in with Google instead.
+    pub(crate) hosting: GoogleHosting,
     pub(crate) shows_client: bool,
 }
 
@@ -140,11 +173,16 @@ impl GoogleSignIn {
                 mail: false,
                 calendar: false,
             },
+            hosting: GoogleHosting::RuledOut,
             shows_client: false,
         }
     }
 
-    pub(crate) fn for_account(account: &Account, backend: &dyn MailUiBackend) -> Self {
+    pub(crate) fn for_account(
+        account: &Account,
+        servers: Option<&AccountServers>,
+        backend: &dyn MailUiBackend,
+    ) -> Self {
         let status = backend.account_services(account.id);
         let connected = status.google_services();
         let (method, goal, scopes) = if signs_in_only_with_google(account.provider, status) {
@@ -168,6 +206,7 @@ impl GoogleSignIn {
             goal,
             scopes,
             connected,
+            hosting: google_switch(account, servers, status, backend),
             shows_client: false,
         }
     }
@@ -207,6 +246,15 @@ impl AccountSetup {
     ) {
         self.google.goal = GoogleGoal::Connect(service);
         self.google.scopes = service.scopes_with(self.google.connected);
+        self.choose_google_method(GoogleMethod::Browser, window, cx);
+    }
+
+    /// Shows Google sign-in for an account that has an app password. It asks for both services,
+    /// because the new sign-in replaces the one a connected calendar may have.
+    pub(crate) fn ask_to_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step = SetupStep::SignIn(MailProvider::Gmail);
+        self.google.goal = GoogleGoal::Switch;
+        self.google.scopes = GoogleOAuthScopes::MailAndCalendar;
         self.choose_google_method(GoogleMethod::Browser, window, cx);
     }
 
@@ -258,7 +306,7 @@ impl AccountSetup {
         }
         if client_id.is_none() && self.needs_own_client() {
             let message = match self.google.goal {
-                GoogleGoal::Connect(_) => "Enter a client ID",
+                GoogleGoal::Connect(_) | GoogleGoal::Switch => "Enter a client ID",
                 _ if !self.google.scopes.includes_mail() => "Enter a client ID",
                 _ => "Enter a client ID, or use an app password",
             };
@@ -342,6 +390,46 @@ impl AccountSetup {
         })
     }
 
+    /// The way from an app password to Google, on the form of an account that can take it.
+    pub(crate) fn render_google_switch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let description = match self.google.hosting {
+            GoogleHosting::Known if self.google.connected.calendar => {
+                "This account uses an app password for mail."
+            }
+            GoogleHosting::Known => {
+                "This account uses an app password. Google OAuth also connects Google Calendar."
+            }
+            GoogleHosting::Possible => {
+                "If Google hosts this address, you can use Google OAuth instead of a password."
+            }
+            GoogleHosting::RuledOut => return None,
+        };
+        let switch = Button::outline("switch-to-google", SWITCH_LABEL)
+            .size(ButtonSize::Xs)
+            .leading_icon(IconName::Google)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.ask_to_switch(window, cx);
+                this.sign_in_with_google(window, cx);
+            }));
+        let switch = div()
+            .debug_selector(|| "switch-to-google".to_string())
+            .child(switch);
+        Some(
+            Alert::new(AlertTone::Neutral)
+                .description(description)
+                .action(switch)
+                .into_any_element(),
+        )
+    }
+
+    /// The calendars that Google Calendar takes the place of. An account has one calendar server.
+    fn replaced_calendar_host(&self, cx: &App) -> Option<String> {
+        let address = self.input(AccountField::CalDavUrl).read(cx).text();
+        let address = url::Url::parse(address.trim()).ok()?;
+        let host = address.host_str()?.to_string();
+        (!self.google.connected.calendar && !is_google_host(&host)).then_some(host)
+    }
+
     fn render_service_tile(&self, service: GoogleService, cx: &Context<Self>) -> AnyElement {
         let tokens = cx.noon();
         let colors = tokens.colors;
@@ -420,7 +508,7 @@ impl AccountSetup {
             |id: &'static str, label: &'static str| {
                 let button = match self.google.goal {
                     GoogleGoal::Reconnect => Button::outline(id, label),
-                    GoogleGoal::NewAccount | GoogleGoal::Connect(_) => {
+                    GoogleGoal::NewAccount | GoogleGoal::Connect(_) | GoogleGoal::Switch => {
                         Button::primary(id, label).kbd("↵")
                     }
                 };
@@ -480,6 +568,17 @@ impl AccountSetup {
                 };
                 choices.child(choice(id, sign_in(id, label)))
             }
+            GoogleGoal::Switch => choices
+                .child(choice(
+                    "switch-to-google",
+                    sign_in("switch-to-google", "Switch to Google OAuth"),
+                ))
+                .child(HelpText::new(SWITCH_HELP))
+                .children(self.replaced_calendar_host(cx).map(|host| {
+                    HelpText::new(format!(
+                        "Google Calendar replaces the calendars from {host}."
+                    ))
+                })),
         }
         .into_any_element()
     }

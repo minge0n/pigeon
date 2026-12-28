@@ -6,8 +6,10 @@ use pigeon_core::model::{Account, AccountId, GoogleSignInServices, ProviderKind}
 use crate::account_card::ConnectedService;
 use crate::account_setup::{AccountSetup, AccountSetupEvent, SetupStep};
 use crate::bridge::{AccountServers, AccountServiceStatus, BackendError};
-use crate::google_sign_in::{GoogleMethod, GoogleService, signs_in_only_with_google};
-use crate::mail_provider::MailProvider;
+use crate::google_sign_in::{
+    GoogleMethod, GoogleService, google_switch, signs_in_only_with_google,
+};
+use crate::mail_provider::{GoogleHosting, MailProvider};
 use crate::microsoft_sign_in::{MicrosoftService, microsoft_services};
 use crate::preferences::Preferences;
 use crate::settings::{SETTINGS_GUTTER, SettingsWindow};
@@ -27,6 +29,8 @@ pub(crate) struct AccountSignIn {
     pub(crate) servers: Option<AccountServers>,
     pub(crate) services: AccountServiceStatus,
     pub(crate) is_google: bool,
+    /// What Pigeon knows when it offers Google instead of an app password.
+    pub(crate) google_switch: GoogleHosting,
     pub(crate) provider: ProviderKind,
     /// What Microsoft connects, for a Microsoft account.
     pub(crate) microsoft: Option<GoogleSignInServices>,
@@ -94,6 +98,21 @@ impl SettingsWindow {
             return;
         }
         self.start_editing_account(account_id, window, cx);
+        self.sign_in_with_google(window, cx);
+    }
+
+    /// Opens Google in the browser to replace the app password of an account.
+    pub(crate) fn switch_to_google(
+        &mut self,
+        account_id: AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_editing_account(account_id, window, cx);
+        if let Some(form) = &self.form {
+            form.setup
+                .update(cx, |setup, cx| setup.ask_to_switch(window, cx));
+        }
         self.sign_in_with_google(window, cx);
     }
 
@@ -335,6 +354,12 @@ impl SettingsWindow {
                     // A Microsoft account may have a Gmail address.
                     is_google: microsoft.is_none()
                         && is_google_account(account, servers.as_ref(), services),
+                    google_switch: google_switch(
+                        account,
+                        servers.as_ref(),
+                        services,
+                        self.backend.as_ref(),
+                    ),
                     provider: account.provider,
                     microsoft,
                     servers,

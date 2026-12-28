@@ -14,13 +14,14 @@ use crate::account_settings::{AccountQuestion, AccountSignIn};
 use crate::actions::{CTX_POPOVER, ConfirmItem, Dismiss, SelectNextItem, SelectPrevItem};
 use crate::bridge::{AccountServiceStatus, AccountSyncDetails};
 use crate::chrome::{folder_label, sync_progress_label};
-use crate::google_sign_in::{GoogleService, signs_in_only_with_google};
+use crate::google_sign_in::{GoogleService, SWITCH_LABEL, signs_in_only_with_google};
+use crate::mail_provider::GoogleHosting;
 use crate::microsoft_sign_in::MicrosoftService;
 use crate::settings::SettingsWindow;
 use crate::sync_problem::{is_calendar_sign_in, plain_problem};
 
 const MENU_SCRIM_LAYER: usize = 65;
-const MENU_WIDTH: f32 = 208.0;
+const MENU_WIDTH: f32 = 224.0;
 const ACCOUNT_MENU_BUTTON_SIZE: f32 = 28.0;
 const KEEP_ONE_SERVICE: &str = "Keep at least one";
 const APP_PASSWORD_MAIL: &str = "To disconnect this, remove the account";
@@ -225,6 +226,7 @@ pub(crate) fn needs_google(
 enum AccountCommand {
     Sync,
     Edit,
+    SwitchToGoogle,
     Reconnect,
     UseAppPassword,
     Remove,
@@ -235,6 +237,7 @@ impl AccountCommand {
         match self {
             Self::Sync => "Sync Now",
             Self::Edit => "Edit Account…",
+            Self::SwitchToGoogle => SWITCH_LABEL,
             Self::Reconnect => "Reconnect…",
             Self::UseAppPassword => "Use App Password…",
             Self::Remove => "Remove Account…",
@@ -245,6 +248,7 @@ impl AccountCommand {
         match self {
             Self::Sync => IconName::RefreshCw,
             Self::Edit => IconName::SquarePen,
+            Self::SwitchToGoogle => IconName::Google,
             Self::Reconnect => IconName::Plug,
             Self::UseAppPassword => IconName::Key,
             Self::Remove => IconName::Trash,
@@ -266,6 +270,9 @@ impl SettingsWindow {
         if let Some(sign_in) = self.sign_ins.get(&account_id) {
             let services = sign_in.services;
             let is_microsoft = sign_in.microsoft.is_some();
+            if sign_in.google_switch == GoogleHosting::Known {
+                commands.push(Some(AccountCommand::SwitchToGoogle));
+            }
             let is_google_api = sign_in.provider == ProviderKind::GoogleApi;
             if is_microsoft || is_google_api || services.uses_google_oauth() {
                 commands.push(Some(AccountCommand::Reconnect));
@@ -289,6 +296,7 @@ impl SettingsWindow {
         match command {
             AccountCommand::Sync => self.sync(Some(account_id), window, cx),
             AccountCommand::Edit => self.start_editing_account(account_id, window, cx),
+            AccountCommand::SwitchToGoogle => self.switch_to_google(account_id, window, cx),
             AccountCommand::Reconnect => self.reconnect(account_id, window, cx),
             AccountCommand::UseAppPassword => self.switch_to_app_password(account_id, window, cx),
             AccountCommand::Remove => {
@@ -806,6 +814,7 @@ mod tests {
                 ..AccountServiceStatus::default()
             },
             is_google: false,
+            google_switch: GoogleHosting::RuledOut,
             provider: ProviderKind::ImapSmtpCalDav,
             microsoft: None,
         }

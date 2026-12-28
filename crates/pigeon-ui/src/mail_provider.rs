@@ -121,6 +121,55 @@ static DOMAIN_MATCHERS: LazyLock<Vec<(MailProvider, Regex)>> = LazyLock::new(|| 
         .collect()
 });
 
+/// Google's own domains, which its mail and calendar servers are named after.
+const GOOGLE_DOMAINS: [&str; 4] = [
+    "gmail.com",
+    "googlemail.com",
+    "google.com",
+    "googleusercontent.com",
+];
+
+/// Whether Google hosts the mail of an account, as far as its address and servers tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoogleHosting {
+    Known,
+    /// Servers the person typed in, for a domain that could be anywhere.
+    Possible,
+    RuledOut,
+}
+
+impl GoogleHosting {
+    pub fn of(email: &str, servers: &AccountServers) -> Self {
+        let caldav = servers.caldav_url.as_deref();
+        let caldav = caldav.and_then(|address| url::Url::parse(address).ok());
+        let caldav_host = caldav.as_ref().and_then(url::Url::host_str);
+        let is_google = [servers.imap_host.as_str(), servers.smtp_host.as_str()]
+            .into_iter()
+            .chain(caldav_host)
+            .any(is_google_host);
+        let known_provider = MailProvider::detect(email);
+        if is_google || known_provider == Some(MailProvider::Gmail) {
+            return Self::Known;
+        }
+        let is_elsewhere = known_provider.is_some()
+            || needs_oauth(email)
+            || MailProvider::for_imap_host(&servers.imap_host) != MailProvider::Manual;
+        if is_elsewhere {
+            Self::RuledOut
+        } else {
+            Self::Possible
+        }
+    }
+}
+
+pub(crate) fn is_google_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    GOOGLE_DOMAINS.into_iter().any(|domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
 /// Whether the address is a personal Microsoft account, which no password can sign in to over IMAP.
 /// Work and school accounts on a domain of their own are not.
 pub fn needs_oauth(email: &str) -> bool {
@@ -408,6 +457,62 @@ mod tests {
             MailProvider::Outlook,
             "a connected Microsoft 365 account keeps its preset"
         );
+    }
+
+    #[test]
+    fn google_hosts_its_own_domains_and_no_lookalike() {
+        let servers = |imap: &str, smtp: &str, caldav: Option<&str>| AccountServers {
+            imap_host: imap.to_string(),
+            smtp_host: smtp.to_string(),
+            caldav_url: caldav.map(str::to_string),
+            ..AccountServers::default()
+        };
+        let google_calendar = "https://apidata.googleusercontent.com/caldav/v2/me/user";
+        for (email, servers, expected) in [
+            (
+                "min@googlemail.com",
+                servers("imap.proxy.example", "smtp.proxy.example", None),
+                GoogleHosting::Known,
+            ),
+            (
+                "min@corp.io",
+                servers("IMAP.GoogleMail.com", "smtp.corp.io", None),
+                GoogleHosting::Known,
+            ),
+            (
+                "min@corp.io",
+                servers("imap.corp.io", "smtp-relay.gmail.com", None),
+                GoogleHosting::Known,
+            ),
+            (
+                "min@corp.io",
+                servers("imap.corp.io", "smtp.corp.io", Some(google_calendar)),
+                GoogleHosting::Known,
+            ),
+            (
+                "min@corp.io",
+                servers("imap.notgmail.com", "gmail.com.example.org", None),
+                GoogleHosting::Possible,
+            ),
+            (
+                "min@yahoo.com",
+                servers("imap.proxy.example", "smtp.proxy.example", None),
+                GoogleHosting::RuledOut,
+            ),
+            (
+                "min@corp.io",
+                servers("imap.fastmail.com", "smtp.fastmail.com", None),
+                GoogleHosting::RuledOut,
+            ),
+            (
+                "min@outlook.com",
+                servers("imap.proxy.example", "smtp.proxy.example", None),
+                GoogleHosting::RuledOut,
+            ),
+        ] {
+            let found = GoogleHosting::of(email, &servers);
+            assert_eq!(found, expected, "{email} on {servers:?}");
+        }
     }
 
     #[test]

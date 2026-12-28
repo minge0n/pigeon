@@ -59,3 +59,7 @@ harness = false
 [[test]]
 name = "painted_colors"
 harness = false
+
+[[test]]
+name = "attachment_names"
+harness = false

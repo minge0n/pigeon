@@ -14,10 +14,10 @@ use pigeon_core::email_ast::{EmailBodyInput, build_email_ast};
 use pigeon_core::ical::{Tz, expand_events_in_window, parse_icalendar};
 use pigeon_core::mime::{OutgoingMessageDraft, build_rfc5322_message};
 use pigeon_core::model::{
-    Account, AccountId, AccountSettings, BodyCacheState, Calendar, CalendarCapabilities,
-    CalendarEvent, CalendarId, Collection, CollectionId, CollectionKind, EmailAddress, EventId,
-    FolderPath, Message, MessageId, ProviderCapabilities, ProviderKind, SyncCursor, SystemRole,
-    ThreadId,
+    Account, AccountId, AccountSettings, AttachmentId, AttachmentMeta, BodyCacheState, Calendar,
+    CalendarCapabilities, CalendarEvent, CalendarId, Collection, CollectionId, CollectionKind,
+    EmailAddress, EventId, FolderPath, Message, MessageId, ProviderCapabilities, ProviderKind,
+    SyncCursor, SystemRole, ThreadId,
 };
 use pigeon_store::{
     CalendarSyncBatch, IngestCalendarEvent, IngestMessage, MailSyncBatch, MemoryCredentialVault,
@@ -173,6 +173,37 @@ impl Mailbox {
                 .map(|letter| self.ingested(folder, letter))
                 .collect(),
         )
+    }
+
+    /// Adds files to the first message of a conversation. Their bytes stay on the server.
+    pub fn attach(&self, thread_id: ThreadId, filenames: &[&str]) {
+        let stored = self.store.get_thread_detail(thread_id).expect("read");
+        let message = stored.expect("a thread").messages.remove(0);
+        let attachments = filenames
+            .iter()
+            .enumerate()
+            .map(|(index, filename)| AttachmentMeta {
+                id: AttachmentId::new_v7(),
+                message_id: message.id,
+                thread_id,
+                remote_part_id: (index + 2).to_string(),
+                filename: filename.to_string(),
+                mime_type: "application/pdf".to_string(),
+                byte_size: 2048,
+                content_id: None,
+                is_inline: false,
+                is_calendar_invite: false,
+                sha256_hex: None,
+                local_cache_relpath: None,
+            });
+        let attachments = attachments.collect();
+        self.store_messages(vec![IngestMessage {
+            message,
+            remote_thread_id: None,
+            collection_ids: vec![(self.inbox, None)],
+            attachments,
+            invite_links: Vec::new(),
+        }]);
     }
 
     fn store_messages(&self, messages: Vec<IngestMessage>) -> Vec<ThreadId> {

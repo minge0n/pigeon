@@ -1,0 +1,5 @@
+• Keeps email conversations together even when a reply changes the subject line, across Gmail, Microsoft 365, Outlook.com, and IMAP accounts.
+• Loads the full message history of active Gmail inbox and draft conversations right away during sync, without waiting for older mail to finish downloading in the background.
+• Prevents long conversations from splitting when older messages are opened and downloaded on demand, while keeping already-downloaded message bodies intact.
+• Automatically rejoins any previously split conversations on launch, while keeping Spam messages isolated from your inbox threads.
+• Ensures archive, reopen, move, spam, and trash actions in Gmail update every message in a unified conversation, including conversations whose subject changed mid-thread.

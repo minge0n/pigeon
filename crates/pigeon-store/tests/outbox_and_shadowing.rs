@@ -5724,3 +5724,201 @@ fn remote_sync_moving_one_message_into_spam_splits_it_into_an_isolated_spam_thre
     assert_eq!(spam_after.items[0].subject, "Re: Design Spec");
     assert_ne!(inbox_after.items[0].id, spam_after.items[0].id);
 }
+
+#[test]
+fn full_resync_reupsert_of_stored_message_into_spam_isolates_unless_overlaid() {
+    let base_ms = 1_766_300_000_000i64;
+
+    let seed_google_thread = |parent_role: SystemRole| {
+        let (dir, store) = make_store();
+        let account_id = AccountId::new_v7();
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::GoogleApi,
+                primary_email: "alice@example.test".to_string(),
+                display_name: "Alice".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: SyncCursor::None,
+                mail_capabilities: ProviderCapabilities::google_api_default(),
+                cal_capabilities: CalendarCapabilities::google_api_default(),
+                settings: AccountSettings::default(),
+                created_at: Utc::now(),
+            })
+            .expect("upsert account");
+
+        let inbox_id = CollectionId::new_v7();
+        let sent_id = CollectionId::new_v7();
+        let spam_id = CollectionId::new_v7();
+        for (id, remote_id, name, role) in [
+            (inbox_id, "INBOX", "Inbox", SystemRole::Inbox),
+            (sent_id, "SENT", "Sent", SystemRole::Sent),
+            (spam_id, "SPAM", "Spam", SystemRole::Spam),
+        ] {
+            store
+                .upsert_collection(&Collection {
+                    id,
+                    account_id,
+                    remote_id: remote_id.to_string(),
+                    display_name: name.to_string(),
+                    kind: CollectionKind::GmailLabel,
+                    system_role: Some(role),
+                    unread_threads: 0,
+                    total_threads: 0,
+                    imap_uid_validity: None,
+                    imap_uid_next: None,
+                    imap_highest_modseq: None,
+                    imap_min_synced_uid: None,
+                    path: Default::default(),
+                })
+                .expect("upsert collection");
+        }
+
+        let parent_col = if parent_role == SystemRole::Sent {
+            sent_id
+        } else {
+            inbox_id
+        };
+        let mut parent = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "gm-resync-parent",
+            "Quarterly Review",
+            "Parent body",
+            base_ms,
+            vec![parent_col],
+        );
+        parent.remote_thread_id = Some("gt-resync".to_string());
+        parent.message.rfc_message_id = Some("<resync-root@example.test>".to_string());
+
+        let mut reply = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "gm-resync-reply",
+            "Re: Quarterly Review",
+            "Reply moved to spam before full resync",
+            base_ms + 5_000,
+            vec![inbox_id],
+        );
+        reply.remote_thread_id = Some("gt-resync".to_string());
+        reply.message.rfc_message_id = Some("<resync-reply@example.test>".to_string());
+        reply.message.in_reply_to = Some("<resync-root@example.test>".to_string());
+
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![parent, reply],
+                    ..Default::default()
+                },
+            )
+            .expect("seed two stored BodyCached messages");
+
+        (dir, store, account_id, inbox_id, spam_id)
+    };
+
+    {
+        let (_dir, store, account_id, _inbox_id, spam_id) = seed_google_thread(SystemRole::Inbox);
+
+        let mut resynced_reply = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "gm-resync-reply",
+            "Re: Quarterly Review",
+            "Reply moved to spam before full resync",
+            base_ms + 5_000,
+            vec![spam_id],
+        );
+        resynced_reply.remote_thread_id = Some("gt-resync".to_string());
+        resynced_reply.message.rfc_message_id = Some("<resync-reply@example.test>".to_string());
+        resynced_reply.message.in_reply_to = Some("<resync-root@example.test>".to_string());
+        resynced_reply.message.body_cache_state = BodyCacheState::MetadataHydrated;
+
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![resynced_reply],
+                    ..Default::default()
+                },
+            )
+            .expect("full resync re-upsert into spam");
+
+        let inbox_after = store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 20,
+                cursor: None,
+            })
+            .expect("inbox after full resync");
+        let spam_after = store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Spam),
+                Some(account_id),
+                20,
+                None,
+            )
+            .expect("spam after full resync");
+
+        assert_eq!(inbox_after.items.len(), 1);
+        assert_eq!(inbox_after.items[0].message_count, 1);
+        assert_eq!(inbox_after.items[0].subject, "Quarterly Review");
+        assert_eq!(spam_after.items.len(), 1);
+        assert_eq!(spam_after.items[0].message_count, 1);
+        assert_eq!(spam_after.items[0].subject, "Re: Quarterly Review");
+        assert_ne!(inbox_after.items[0].id, spam_after.items[0].id);
+    }
+
+    {
+        let (_dir, store, account_id, _inbox_id, spam_id) = seed_google_thread(SystemRole::Sent);
+        let inbox_before = store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 20,
+                cursor: None,
+            })
+            .expect("inbox before pending op");
+        assert_eq!(inbox_before.items.len(), 1);
+        let thread_id = inbox_before.items[0].id;
+
+        store
+            .set_thread_spam(account_id, thread_id, true)
+            .expect("queue pending mark as spam");
+
+        let mut resynced_reply = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "gm-resync-reply",
+            "Re: Quarterly Review",
+            "Reply moved to spam before full resync",
+            base_ms + 5_000,
+            vec![spam_id],
+        );
+        resynced_reply.remote_thread_id = Some("gt-resync".to_string());
+        resynced_reply.message.rfc_message_id = Some("<resync-reply@example.test>".to_string());
+        resynced_reply.message.in_reply_to = Some("<resync-root@example.test>".to_string());
+        resynced_reply.message.body_cache_state = BodyCacheState::MetadataHydrated;
+
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![resynced_reply],
+                    ..Default::default()
+                },
+            )
+            .expect("full resync while pending folder op overlays message");
+
+        let detail = store
+            .get_thread_detail(thread_id)
+            .expect("thread detail")
+            .expect("thread stays intact");
+        assert_eq!(
+            detail.messages.len(),
+            2,
+            "pending folder op must prevent splitting an overlaid message out of its thread"
+        );
+    }
+}

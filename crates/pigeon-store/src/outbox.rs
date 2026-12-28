@@ -2541,7 +2541,16 @@ pub(crate) fn rollback_mail_mutation_tx(
             refresh_thread_tx(tx, snap.thread_id)?;
 
             let mut dirty_threads = BTreeSet::from([snap.thread_id]);
-            if let Some(split_spam_tid) = isolate_spam_messages_tx(tx, account_id, snap.thread_id)?
+            let mut snapshot_restores_spam = false;
+            for (_, collection_id) in &snap.folders {
+                if collection_is_spam_tx(tx, &collection_id.to_string())? {
+                    snapshot_restores_spam = true;
+                    break;
+                }
+            }
+            if snapshot_restores_spam
+                && let Some(split_spam_tid) =
+                    isolate_spam_messages_tx(tx, account_id, snap.thread_id)?
             {
                 dirty_threads.insert(split_spam_tid);
             }

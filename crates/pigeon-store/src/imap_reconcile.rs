@@ -18,7 +18,10 @@ use crate::folder_copies::{
     CopyFlags, add_membership_tx, bind_copy_tx, orphan_message_tx, refresh_thread_tx,
     remove_copy_tx, thread_of_message_tx, unbind_copy_tx,
 };
-use crate::outbox::{UndoSnapshot, strip_message_from_pending_snapshots_tx};
+use crate::outbox::{
+    UndoSnapshot, is_message_overlaid_by_pending_folder_op_tx,
+    strip_message_from_pending_snapshots_tx,
+};
 use crate::writer::{IngestMessage, recompute_thread_aggregates_tx};
 
 pub const SOFT_ORPHAN_RETENTION_DAYS: i64 = 7;
@@ -253,26 +256,28 @@ pub(crate) fn isolate_spam_messages_tx(
         return Ok(None);
     }
 
-    let has_non_spam: bool = tx.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM messages m
-             WHERE m.thread_id = ?1
-               AND m.orphaned_at_ms IS NULL
-               AND NOT EXISTS(
-                   SELECT 1 FROM message_collections mc
-                   JOIN collections c ON c.id = mc.collection_id
-                   WHERE mc.message_id = m.id AND c.system_role = 'spam'
-               )
-         )",
+    let mut eligible_spam_ids = Vec::with_capacity(spam_ids.len());
+    for mid in spam_ids {
+        if !is_message_overlaid_by_pending_folder_op_tx(tx, thread_id, &mid.to_string())? {
+            eligible_spam_ids.push(mid);
+        }
+    }
+    if eligible_spam_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let live_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE thread_id = ?1 AND orphaned_at_ms IS NULL",
         [&tid_str],
         |r| r.get(0),
     )?;
-    if !has_non_spam {
+    if usize::try_from(live_count).unwrap_or(0) <= eligible_spam_ids.len() {
         delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
         return Ok(None);
     }
 
-    let new_spam_tid = split_messages_to_new_thread_tx(tx, account_id, thread_id, &spam_ids)?;
+    let new_spam_tid =
+        split_messages_to_new_thread_tx(tx, account_id, thread_id, &eligible_spam_ids)?;
     refresh_thread_tx(tx, thread_id)?;
     refresh_thread_tx(tx, new_spam_tid)?;
     Ok(Some(new_spam_tid))

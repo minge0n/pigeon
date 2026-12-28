@@ -1611,6 +1611,7 @@ impl PimStore {
                     for merged_tid in &resolved.merged_thread_ids {
                         touched_threads.remove(merged_tid);
                         muted_threads_to_suppress.remove(merged_tid);
+                        spam_isolation_candidates.remove(merged_tid);
                     }
                     let canonical_thread_id = resolved.thread_id;
                     let message_key = known.message_id.to_string();
@@ -1692,6 +1693,9 @@ impl PimStore {
                                 }
                             }
                         }
+                    }
+                    if has_spam_collection_tx(tx, &item.collection_ids)? {
+                        spam_isolation_candidates.insert(canonical_thread_id);
                     }
                     touched_threads.insert(canonical_thread_id);
                     continue;

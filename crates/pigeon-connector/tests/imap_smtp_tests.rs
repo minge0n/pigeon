@@ -795,3 +795,85 @@ async fn untrashing_sent_message_and_followup_draft_restores_sent_and_drafts() {
         vec![tid]
     );
 }
+
+#[tokio::test]
+async fn offline_archive_undo_and_trash_undo_drain_sequentially_with_updated_uids() {
+    use pigeon_connector::coordinator::CoordinatorConfig;
+    use pigeon_core::model::{DirtyEvent, SyncState};
+    use support::open_store;
+
+    let server = MailServer::start().await;
+    server.deliver("INBOX", mail("offline-arch-1", "Offline Archive Undo"));
+    server.deliver("INBOX", mail("offline-trash-1", "Offline Trash Undo"));
+
+    let (_dir, store, account_id) = open_store();
+    let client = Client::resume(
+        store,
+        account_id,
+        imap_config(&server),
+        CoordinatorConfig {
+            focused_poll_interval: Duration::from_millis(60),
+            ..quiet_config()
+        },
+    );
+    client.sync_ok().await;
+
+    let arch_tid = client.thread("Offline Archive Undo").id;
+    let trash_tid = client.thread("Offline Trash Undo").id;
+
+    // 1. Offline Archive -> enters backoff -> Undo (Reopen) queued -> server returns -> ends in INBOX.
+    server.stop();
+    client
+        .store
+        .mark_done_archive(account_id, arch_tid)
+        .expect("archive offline");
+    client
+        .handle
+        .flush_outbox()
+        .await
+        .expect("flush offline archive");
+    client
+        .wait_for_event("offline archive backoff", |e| {
+            matches!(
+                e,
+                DirtyEvent::SyncStatusChanged {
+                    state: SyncState::Backoff { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+    client
+        .store
+        .reopen_to_inbox(account_id, arch_tid)
+        .expect("undo archive offline");
+
+    // 2. Offline Trash -> Undo (Untrash) queued back-to-back before flush -> drains sequentially -> ends in INBOX.
+    client
+        .store
+        .move_to_trash(account_id, trash_tid)
+        .expect("trash offline");
+    client
+        .store
+        .untrash_thread(account_id, trash_tid, true)
+        .expect("untrash offline");
+
+    server.restart().await;
+    client.outbox_empties().await;
+    client.sync_ok().await;
+
+    assert_eq!(server.live_count("INBOX"), 2);
+    assert_eq!(server.live_count("Archive"), 0);
+    assert_eq!(server.live_count("Trash"), 0);
+
+    for tid in [arch_tid, trash_tid] {
+        let summary = client
+            .store
+            .get_thread_summary(tid)
+            .expect("summary")
+            .expect("exists");
+        assert!(summary.in_inbox);
+        assert!(!summary.is_done_archived);
+        assert!(!summary.in_trash_only);
+    }
+}

@@ -1836,3 +1836,212 @@ fn split_conversation_mutations_scope_to_pre_mutation_folders_and_untrash_preser
             .is_empty()
     );
 }
+
+#[test]
+fn delete_forever_after_thread_merge_never_targets_merged_inbox_message() {
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let trash_id = CollectionId::new_v7();
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                collections: vec![Collection {
+                    id: trash_id,
+                    account_id,
+                    remote_id: "Trash".to_string(),
+                    display_name: "Trash".to_string(),
+                    kind: CollectionKind::ImapFolder,
+                    system_role: Some(SystemRole::Trash),
+                    unread_threads: 0,
+                    total_threads: 0,
+                    imap_uid_validity: None,
+                    imap_uid_next: None,
+                    imap_highest_modseq: None,
+                    imap_min_synced_uid: None,
+                    path: Default::default(),
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("seed trash");
+
+    let now_ms = Utc::now().timestamp_millis();
+    let thread_a = ThreadId::new_v7();
+    let thread_b = ThreadId::new_v7();
+
+    let mut trashed_msg = make_ingest_message(
+        account_id,
+        thread_a,
+        "msg-trash-a",
+        "Trashed Topic Alpha",
+        "Trashed body",
+        now_ms,
+        vec![trash_id],
+    );
+    trashed_msg.message.rfc_message_id = Some("<trash-a@example.com>".to_string());
+    trashed_msg.remote_thread_id = None;
+    trashed_msg.collection_ids = vec![(trash_id, Some(10))];
+
+    let mut inbox_msg = make_ingest_message(
+        account_id,
+        thread_b,
+        "msg-inbox-b",
+        "Active Topic Beta",
+        "Active inbox body",
+        now_ms + 1_000,
+        vec![inbox_id],
+    );
+    inbox_msg.message.rfc_message_id = Some("<inbox-b@example.com>".to_string());
+    inbox_msg.remote_thread_id = None;
+    inbox_msg.collection_ids = vec![(inbox_id, Some(20))];
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![trashed_msg, inbox_msg],
+                ..Default::default()
+            },
+        )
+        .expect("ingest disjoint threads");
+
+    let thread_a_id = store
+        .list_folder_threads(FolderScope::Collection(trash_id), None, 20, None)
+        .expect("trash list")
+        .items[0]
+        .id;
+    let thread_b_id = store
+        .list_folder_threads(FolderScope::Collection(inbox_id), None, 20, None)
+        .expect("inbox list")
+        .items[0]
+        .id;
+    assert_ne!(thread_a_id, thread_b_id);
+
+    let delete_out = store
+        .delete_thread_forever(account_id, thread_a_id)
+        .expect("queue delete forever on thread A");
+
+    // Merge thread A into thread B before the outbox flushes.
+    store
+        .merge_threads(account_id, thread_b_id, vec![thread_a_id])
+        .expect("merge thread A into thread B");
+
+    // IMAP server copies for the mutation must still target ONLY Trash uid 10, never INBOX uid 20.
+    let copies = store
+        .copies_for_mutation(delete_out.mutation_id)
+        .expect("copies for delete after merge");
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].collection_remote_id, "Trash");
+    assert_eq!(
+        copies[0].copies.iter().map(|c| c.uid).collect::<Vec<_>>(),
+        vec![10]
+    );
+
+    // If the trashed copy vanishes before flush, DeleteThreadsForever must fail closed (never target INBOX).
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                vanished_copies: vec![(trash_id, 10)],
+                ..Default::default()
+            },
+        )
+        .expect("vanish trashed copy");
+    assert!(
+        store
+            .copies_for_mutation(delete_out.mutation_id)
+            .expect("copies after trash vanish")
+            .is_empty(),
+        "vanished trashed message must not cause DeleteForever to fall back to merged INBOX copy"
+    );
+
+    // Same invariant for server-assigned remote IDs (Graph/Gmail) via JWZ bridge merge:
+    let graph_trash_tid = ThreadId::new_v7();
+    let graph_inbox_tid = ThreadId::new_v7();
+    let mut g_trash = make_ingest_message(
+        account_id,
+        graph_trash_tid,
+        "graph-trash-1",
+        "Bridge Alpha",
+        "Trashed copy",
+        now_ms + 2_000,
+        vec![trash_id],
+    );
+    g_trash.message.rfc_message_id = Some("<bridge-a@example.com>".to_string());
+    g_trash.remote_thread_id = None;
+    let mut g_inbox = make_ingest_message(
+        account_id,
+        graph_inbox_tid,
+        "graph-inbox-1",
+        "Bridge Beta",
+        "Live inbox copy",
+        now_ms + 3_000,
+        vec![inbox_id],
+    );
+    g_inbox.message.rfc_message_id = Some("<bridge-b@example.com>".to_string());
+    g_inbox.remote_thread_id = None;
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![g_trash, g_inbox],
+                ..Default::default()
+            },
+        )
+        .expect("ingest graph bridge threads");
+
+    let g_trash_actual_tid = store
+        .list_folder_threads(FolderScope::Collection(trash_id), None, 20, None)
+        .expect("graph trash thread")
+        .items
+        .into_iter()
+        .find(|t| t.subject == "Bridge Alpha")
+        .expect("found bridge trash thread")
+        .id;
+
+    let g_delete_out = store
+        .delete_thread_forever(account_id, g_trash_actual_tid)
+        .expect("queue delete forever on graph trash thread");
+
+    let mut bridge = make_ingest_message(
+        account_id,
+        ThreadId::new_v7(),
+        "graph-bridge-1",
+        "Re: Bridge Thread",
+        "Bridging reply in inbox",
+        now_ms + 4_000,
+        vec![inbox_id],
+    );
+    bridge.message.rfc_message_id = Some("<bridge-c@example.com>".to_string());
+    bridge.message.in_reply_to = Some("<bridge-b@example.com>".to_string());
+    bridge.message.references = vec![
+        "<bridge-a@example.com>".to_string(),
+        "<bridge-b@example.com>".to_string(),
+    ];
+    bridge.remote_thread_id = None;
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![bridge],
+                deleted_remote_ids: vec!["graph-trash-1".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("bridge merge and delete trashed message");
+
+    assert!(
+        store
+            .mutation_target_messages(g_delete_out.mutation_id)
+            .expect("target messages after bridge merge")
+            .is_empty(),
+        "DeleteThreadsForever after merge must never target merged inbox messages"
+    );
+    assert!(
+        store
+            .message_remote_ids_for_mutation(g_delete_out.mutation_id)
+            .expect("remote ids after bridge merge")
+            .is_empty()
+    );
+}

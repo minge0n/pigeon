@@ -994,9 +994,10 @@ impl PimStore {
     }
 
     /// The server copies a queued outbox mutation applies to, grouped by folder.
-    /// Non-delete mutations restrict candidates to messages known in the pre-mutation thread
-    /// snapshot and evaluate scope against live server copies; permanent deletions fail closed
-    /// against the exact snapshot folder membership.
+    /// Non-delete mutations select target messages from the pre-mutation thread snapshot scope
+    /// before filtering live server copies (never falling back onto live Sent copies unless the
+    /// snapshot itself selected Sent); permanent deletions fail closed against the exact snapshot
+    /// folder membership.
     pub fn copies_for_mutation(&self, mutation_id: MutationId) -> StoreResult<Vec<FolderCopies>> {
         self.read_pool().with_conn(|conn| {
             let row: Option<(String, String)> = conn
@@ -1053,23 +1054,57 @@ impl PimStore {
                 } else {
                     let live_members = thread_members(conn, thread_id, MemberSource::ServerCopies)?;
                     if let Some(snap) = matching_snapshot {
-                        let known_ids: BTreeSet<String> = snap
-                            .folders
-                            .iter()
-                            .map(|(mid, _)| mid.to_string())
-                            .chain(
-                                snap.message_flags
-                                    .iter()
-                                    .map(|flag| flag.message_id.to_string()),
+                        let filed_in_snap: BTreeSet<MessageId> =
+                            snap.folders.iter().map(|(mid, _)| *mid).collect();
+                        let mut unfiled_in_snap: BTreeSet<String> = BTreeSet::new();
+                        let mut has_unfiled_non_draft = false;
+                        let mut draft_stmt =
+                            conn.prepare("SELECT is_draft FROM messages WHERE id = ?1")?;
+                        for flag in &snap.message_flags {
+                            if !filed_in_snap.contains(&flag.message_id) {
+                                let mid = flag.message_id.to_string();
+                                let is_draft = draft_stmt
+                                    .query_row([&mid], |r| r.get::<_, bool>(0))
+                                    .optional()?
+                                    .unwrap_or(false);
+                                if !is_draft {
+                                    has_unfiled_non_draft = true;
+                                }
+                                unfiled_in_snap.insert(mid);
+                            }
+                        }
+
+                        let mut snap_chosen =
+                            filter_members_in_scope(snapshot_thread_members(conn, snap)?, scope);
+                        if has_unfiled_non_draft
+                            && matches!(
+                                scope,
+                                MemberScope::Trash | MemberScope::Move { from: &[], .. }
                             )
+                        {
+                            snap_chosen.retain(|member| member.role != Some(SystemRole::Sent));
+                        }
+                        let snapshot_selected_sent = snap_chosen
+                            .iter()
+                            .any(|member| member.role == Some(SystemRole::Sent));
+                        let mut target_ids: BTreeSet<String> = snap_chosen
+                            .iter()
+                            .map(|member| member.message_id.clone())
                             .collect();
+                        target_ids.extend(unfiled_in_snap);
+
                         let candidates: Vec<FolderMember> = live_members
                             .iter()
-                            .filter(|member| known_ids.contains(&member.message_id))
+                            .filter(|member| {
+                                target_ids.contains(&member.message_id)
+                                    && (snapshot_selected_sent
+                                        || member.role != Some(SystemRole::Sent))
+                            })
                             .cloned()
                             .collect();
                         let chosen = filter_members_in_scope(candidates, scope);
                         if chosen.is_empty()
+                            && snap_chosen.is_empty()
                             && matches!(scope, MemberScope::Untrash | MemberScope::NotSpam)
                         {
                             filter_members_in_scope(live_members, scope)

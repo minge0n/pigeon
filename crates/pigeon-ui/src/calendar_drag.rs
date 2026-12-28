@@ -238,9 +238,7 @@ impl PigeonWorkspace {
                 None => false,
             },
             CalendarDrag::Event(drag) => {
-                let distance = position - drag.pressed_at;
-                let starts_now =
-                    !drag.has_moved && distance.magnitude() >= DRAG_THRESHOLD_PX.into();
+                let starts_now = !drag.has_moved && is_past_threshold(drag.pressed_at, position);
                 drag.has_moved |= starts_now;
                 match pointer_date {
                     Some(date) if drag.has_moved => {
@@ -402,6 +400,10 @@ impl PigeonWorkspace {
         .absolute()
         .inset_0()
     }
+}
+
+pub(crate) fn is_past_threshold(pressed_at: Point<Pixels>, position: Point<Pixels>) -> bool {
+    (position - pressed_at).magnitude() >= DRAG_THRESHOLD_PX.into()
 }
 
 fn listen_for_drag(workspace: Entity<PigeonWorkspace>, window: &mut Window) {

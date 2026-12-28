@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use gpui::{
-    AnyElement, ClickEvent, Context, MouseDownEvent, Pixels, Point, Role, SharedString, Window,
-    anchored, deferred, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Pixels, Point, Role, SharedString, Window, anchored, deferred,
+    div, prelude::*, px,
 };
 use noon::{
     Button, ButtonSize, FontWeight, MotionDuration, MotionExt, NoonAppExt, PopoverSurface,
@@ -78,7 +78,12 @@ impl PigeonWorkspace {
         }
     }
 
-    pub(crate) fn render_day_events(&self, list: &DayEvents, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_day_events(
+        &self,
+        list: &DayEvents,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let colors = cx.noon().colors;
         let tz = self.calendar.tz;
         let date = list.date;
@@ -117,10 +122,6 @@ impl PigeonWorkspace {
                     .into_any_element()
             })
             .collect();
-        let close = cx.listener(|this, _: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            this.close_overlay(window, cx);
-        });
         let header = div()
             .flex()
             .items_center()
@@ -166,17 +167,7 @@ impl PigeonWorkspace {
                     .on_action(cx.listener(|this, _: &ConfirmItem, window, cx| {
                         this.open_highlighted_day_event(window, cx)
                     }))
-                    .child(
-                        deferred(
-                            div()
-                                .id("day-list-scrim")
-                                .absolute()
-                                .inset_0()
-                                .occlude()
-                                .on_any_mouse_down(close),
-                        )
-                        .with_priority(60),
-                    )
+                    .child(self.render_popover_scrim(window, cx))
                     .child(
                         deferred(
                             anchored()

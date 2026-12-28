@@ -272,21 +272,14 @@ impl PigeonWorkspace {
         self.request_calendar_change(change, window, cx);
     }
 
-    pub(crate) fn render_event_menu(&self, menu: &EventMenu, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_event_menu(
+        &self,
+        menu: &EventMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let entries = self.event_menu_entries(menu, cx);
-        let close = cx.listener(|this, _: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            this.close_overlay(window, cx);
-        });
-        let scrim = deferred(
-            div()
-                .id("event-menu-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_any_mouse_down(close),
-        )
-        .with_priority(60);
+        let scrim = self.render_popover_scrim(window, cx);
         let menu = deferred(
             anchored()
                 .position(menu.position)

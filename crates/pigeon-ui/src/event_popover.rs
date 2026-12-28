@@ -1,6 +1,6 @@
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, MouseDownEvent, Pixels, Point, Subscription, Window,
-    anchored, deferred, div, prelude::*, px,
+    anchored, deferred, div, point, prelude::*, px,
 };
 use noon::{
     Button, ButtonSize, IconButton, IconName, MotionDuration, MotionExt, PopoverSurface, ToastTone,
@@ -8,10 +8,11 @@ use noon::{
 
 use crate::actions::{CTX_POPOVER, ConfirmItem};
 use crate::bridge::CalendarEventCardVm;
+use crate::calendar_drag::is_past_threshold;
 use crate::event_details::{EventDetails, EventDetailsEvent};
 use crate::event_scope::CalendarChange;
 use crate::invite_card::rsvp_confirmation;
-use crate::workspace::{Overlay, PigeonWorkspace};
+use crate::workspace::{Overlay, PigeonWorkspace, WorkspaceMode};
 
 const POPOVER_WIDTH: f32 = 360.0;
 const POPOVER_PADDING: f32 = 16.0;
@@ -91,21 +92,48 @@ impl PigeonWorkspace {
         }
     }
 
+    /// The layer behind a popover about events, as large as the window. A press on it closes the
+    /// popover. In the calendar the press then goes on to what is below, so one click leads to
+    /// another event.
+    pub(crate) fn render_popover_scrim(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let viewport = window.viewport_size();
+        let scrim = div()
+            .w(viewport.width)
+            .h(viewport.height)
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+        let scrim =
+            match self.mode {
+                WorkspaceMode::Calendar => scrim.capture_any_mouse_down(cx.listener(
+                    |this, _: &MouseDownEvent, window, cx| this.close_overlay(window, cx),
+                )),
+                WorkspaceMode::Mail => {
+                    let close = cx.listener(|this, press: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        // The second press of a double-click on an event in My Day lands
+                        // here, because the popover opened in between.
+                        if press.click_count >= 2 && this.event_popover().is_some() {
+                            this.view_popover_event(window, cx);
+                        } else {
+                            this.close_overlay(window, cx);
+                        }
+                    });
+                    scrim.occlude().on_any_mouse_down(close)
+                }
+            };
+        deferred(anchored().position(point(px(0.0), px(0.0))).child(scrim)).with_priority(60)
+    }
+
     pub(crate) fn render_event_popover(
         &self,
         popover: &EventPopover,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_writable = popover.details.read(cx).event().is_writable;
-        // The second press of a double-click lands here, because the popover opened in between.
-        let close = cx.listener(|this, press: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            if press.click_count >= 2 {
-                this.view_popover_event(window, cx);
-            } else {
-                this.close_overlay(window, cx);
-            }
-        });
         let delete = IconButton::new("event-popover-delete", IconName::Trash)
             .size(28.0)
             .icon_size(15.0)
@@ -169,6 +197,15 @@ impl PigeonWorkspace {
             )
             .child(footer);
 
+        // The popover opens under the pointer, so the second press of a double-click can land on it.
+        let opened_at = popover.position;
+        let finish_double_click = cx.listener(move |this, press: &MouseDownEvent, window, cx| {
+            if press.click_count == 2 && !is_past_threshold(opened_at, press.position) {
+                cx.stop_propagation();
+                this.view_popover_event(window, cx);
+            }
+        });
+
         div()
             .track_focus(&self.overlay_focus)
             .child(
@@ -178,17 +215,7 @@ impl PigeonWorkspace {
                     .on_action(cx.listener(|this, _: &ConfirmItem, window, cx| {
                         this.edit_popover_event(window, cx)
                     }))
-                    .child(
-                        deferred(
-                            div()
-                                .id("event-popover-scrim")
-                                .absolute()
-                                .inset_0()
-                                .occlude()
-                                .on_any_mouse_down(close),
-                        )
-                        .with_priority(60),
-                    )
+                    .child(self.render_popover_scrim(window, cx))
                     .child(
                         deferred(
                             anchored()
@@ -198,6 +225,7 @@ impl PigeonWorkspace {
                                     div()
                                         .debug_selector(|| "event-popover".to_string())
                                         .occlude()
+                                        .capture_any_mouse_down(finish_double_click)
                                         .child(
                                             PopoverSurface::new()
                                                 .width(POPOVER_WIDTH)

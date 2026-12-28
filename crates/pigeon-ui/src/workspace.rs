@@ -1411,9 +1411,9 @@ impl PigeonWorkspace {
             Some(Overlay::RecurrenceScope(question)) => {
                 Some(self.render_modal("recurrence-scope-overlay", question.picker.clone(), cx))
             }
-            Some(Overlay::Event(popover)) => Some(self.render_event_popover(popover, cx)),
-            Some(Overlay::EventMenu(menu)) => Some(self.render_event_menu(menu, cx)),
-            Some(Overlay::DayEvents(list)) => Some(self.render_day_events(list, cx)),
+            Some(Overlay::Event(popover)) => Some(self.render_event_popover(popover, window, cx)),
+            Some(Overlay::EventMenu(menu)) => Some(self.render_event_menu(menu, window, cx)),
+            Some(Overlay::DayEvents(list)) => Some(self.render_day_events(list, window, cx)),
             Some(Overlay::Snooze(_)) => Some(self.render_snooze_picker(window, cx)),
             Some(Overlay::SnoozeSchedule(schedule)) => {
                 Some(self.render_modal("snooze-schedule-overlay", schedule.clone(), cx))

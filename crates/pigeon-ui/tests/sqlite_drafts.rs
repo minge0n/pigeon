@@ -27,6 +27,8 @@ struct Mailbox {
     account_id: AccountId,
     inbox: CollectionId,
     archive: CollectionId,
+    drafts: CollectionId,
+    trash: CollectionId,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -72,7 +74,8 @@ fn open_mailbox() -> Mailbox {
     };
     let inbox = collection("INBOX", SystemRole::Inbox);
     let archive = collection("Archive", SystemRole::Archive);
-    collection("Drafts", SystemRole::Drafts);
+    let drafts = collection("Drafts", SystemRole::Drafts);
+    let trash = collection("Trash", SystemRole::Trash);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -86,6 +89,8 @@ fn open_mailbox() -> Mailbox {
         account_id,
         inbox,
         archive,
+        drafts,
+        trash,
         _runtime: runtime,
     }
 }
@@ -163,6 +168,28 @@ impl Mailbox {
         }
     }
 
+    fn threads_in(&self, folder: CollectionId) -> Vec<ThreadId> {
+        let query = ThreadListQuery {
+            scope: MailboxScope::AccountCollection(self.account_id, folder),
+            ..ThreadListQuery::default()
+        };
+        let threads = self.backend.list_threads(&query);
+        threads.iter().map(|thread| thread.id).collect()
+    }
+
+    /// Lets the server accept every change that waits in the outbox.
+    fn send_changes(&self) {
+        while let Some(change) = self
+            .store
+            .claim_next_mail_mutation(self.account_id, Utc::now())
+            .expect("claim a change")
+        {
+            self.store
+                .complete_mail_mutation(change.id)
+                .expect("complete a change");
+        }
+    }
+
     fn unread(&self, inbox_filter: InboxFilterMode) -> usize {
         let query = ThreadListQuery {
             scope: MailboxScope::UnifiedInbox,
@@ -236,6 +263,30 @@ fn autosaving_keeps_one_current_copy_that_reopens_complete() {
         .expect("exportable source");
     let parsed = parse_mime_message(&raw).expect("valid RFC 5322");
     assert_eq!(parsed.subject, "Quarterly report");
+}
+
+#[test]
+fn undo_puts_a_trashed_draft_back_in_drafts_after_the_server_moved_it() {
+    let mailbox = open_mailbox();
+    let saved = mailbox
+        .backend
+        .save_draft(mailbox.draft("Plan", "Hello"))
+        .expect("save");
+    mailbox.send_changes();
+    assert_eq!(mailbox.threads_in(mailbox.drafts), [saved.thread_id]);
+
+    let receipt = mailbox
+        .backend
+        .trash_thread(saved.thread_id)
+        .expect("trash");
+    mailbox.send_changes();
+    assert_eq!(mailbox.threads_in(mailbox.trash), [saved.thread_id]);
+    assert!(mailbox.threads_in(mailbox.drafts).is_empty());
+
+    mailbox.backend.undo_mutation(&receipt).expect("undo");
+    assert_eq!(mailbox.threads_in(mailbox.drafts), [saved.thread_id]);
+    assert!(mailbox.threads_in(mailbox.trash).is_empty());
+    assert!(mailbox.threads_in(mailbox.archive).is_empty());
 }
 
 #[test]

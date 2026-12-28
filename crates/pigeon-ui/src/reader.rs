@@ -882,6 +882,7 @@ impl PigeonWorkspace {
     ) -> Option<AnyElement> {
         message.message.is_draft.then(|| {
             div()
+                .debug_selector(|| "reader-edit-draft".to_string())
                 .flex()
                 .child(
                     Button::outline("reader-edit-draft", "Edit Draft")

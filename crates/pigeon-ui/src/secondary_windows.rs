@@ -39,7 +39,7 @@ pub(crate) trait SubjectWindow: Render + 'static {
     fn subject(&self, cx: &App) -> Option<WindowSubject>;
 }
 
-fn windows_of<T: 'static>(cx: &App) -> impl Iterator<Item = WindowHandle<T>> {
+pub(crate) fn windows_of<T: 'static>(cx: &App) -> impl Iterator<Item = WindowHandle<T>> {
     cx.windows()
         .into_iter()
         .filter_map(|window| window.downcast::<T>())

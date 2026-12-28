@@ -4,6 +4,8 @@ use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{InboxFilterMode, SystemRole, ThreadId, ThreadSummary};
 
 use crate::bridge::{BackendError, UndoReceipt};
+use crate::composer::UnsavedEdits;
+use crate::composer_window::HeldDrafts;
 use crate::preferences::{AfterFiling, Preferences};
 use crate::thread_list::MailFolder;
 use crate::thread_list_exit::ExitSide;
@@ -114,6 +116,8 @@ impl PigeonWorkspace {
         }
         let turns_on = triage.turns_on(&targets);
         let backend = self.backend.clone();
+        let drafts =
+            (triage == Triage::Trash).then(|| HeldDrafts::of(&targets, UnsavedEdits::Save, cx));
         let results: Vec<_> = targets
             .iter()
             .map(|thread| match triage {
@@ -134,6 +138,9 @@ impl PigeonWorkspace {
             .filter(|(_, result)| result.is_ok())
             .map(|(thread, _)| thread.clone())
             .collect();
+        if let Some(drafts) = drafts {
+            drafts.close_those_of(&changed, cx);
+        }
         let shows_only_done = self.mail.folder == MailFolder::Archive
             || self.mail.folder == MailFolder::Inbox
                 && self.mail.inbox_filter == InboxFilterMode::DoneOnly;

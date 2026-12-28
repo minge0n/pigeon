@@ -1,8 +1,10 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
-use pigeon_core::model::{AccountId, MessageId};
+use pigeon_core::model::{AccountId, MessageId, ThreadId};
 
-use crate::bridge::{BackendError, ComposerDraftPayload, MailUiBackend, SendQueuedReceipt};
+use crate::bridge::{
+    BackendError, ComposerDraftPayload, DraftSavedReceipt, MailUiBackend, SendQueuedReceipt,
+};
 
 /// The stored copy of the message being written. Saves run in the background, so every change to
 /// that copy goes through one lock: a save that is still running can never bring back a draft
@@ -15,6 +17,8 @@ pub(crate) struct DraftSlot {
 struct SlotState {
     message_id: MessageId,
     saved_in: Option<AccountId>,
+    /// The conversation that the stored copy is in.
+    thread_id: Option<ThreadId>,
     is_retired: bool,
 }
 
@@ -25,6 +29,7 @@ impl DraftSlot {
             state: Mutex::new(SlotState {
                 message_id: draft.draft_message_id.unwrap_or_else(MessageId::new_v7),
                 saved_in: draft.draft_message_id.map(|_| draft.account_id),
+                thread_id: draft.thread_id,
                 is_retired: false,
             }),
         }
@@ -40,11 +45,16 @@ impl DraftSlot {
         state.saved_in.map(|_| state.message_id)
     }
 
+    pub(crate) fn saved_thread_id(&self) -> Option<ThreadId> {
+        let state = self.lock();
+        state.saved_in.and(state.thread_id)
+    }
+
     fn write(
         &self,
         state: &mut SlotState,
         draft: ComposerDraftPayload,
-        save: impl FnOnce(ComposerDraftPayload) -> Result<(), BackendError>,
+        save: impl FnOnce(ComposerDraftPayload) -> Result<DraftSavedReceipt, BackendError>,
     ) -> Result<(), BackendError> {
         if let Some(previous) = state.saved_in
             && previous != draft.account_id
@@ -54,11 +64,12 @@ impl DraftSlot {
             state.saved_in = None;
         }
         let account_id = draft.account_id;
-        save(ComposerDraftPayload {
+        let saved = save(ComposerDraftPayload {
             draft_message_id: Some(state.message_id),
             ..draft
         })?;
         state.saved_in = Some(account_id);
+        state.thread_id = Some(saved.thread_id);
         Ok(())
     }
 
@@ -68,20 +79,23 @@ impl DraftSlot {
             return Ok(());
         }
         self.write(&mut state, draft, |draft| {
-            self.backend.autosave_draft(draft).map(|_| ())
+            self.backend.autosave_draft(draft)
         })
     }
 
     pub(crate) fn save(&self, draft: ComposerDraftPayload) -> Result<(), BackendError> {
         let mut state = self.lock();
-        self.write(&mut state, draft, |draft| {
-            self.backend.save_draft(draft).map(|_| ())
-        })
+        self.write(&mut state, draft, |draft| self.backend.save_draft(draft))
     }
 
     /// Ends autosaving, for a message whose last save already happened.
     pub(crate) fn retire(&self) {
         self.lock().is_retired = true;
+    }
+
+    /// Takes back [`Self::retire`].
+    pub(crate) fn resume(&self) {
+        self.lock().is_retired = false;
     }
 
     /// Deletes the stored copy, if any, and ends autosaving.

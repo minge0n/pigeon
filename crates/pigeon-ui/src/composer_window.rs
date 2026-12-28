@@ -1,22 +1,22 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Entity, Focusable, Pixels, Render, Size, Subscription, Window, div, prelude::*,
-    px, size,
+    App, Context, Entity, Focusable, Pixels, Render, Size, Subscription, Window, WindowHandle, div,
+    prelude::*, px, size,
 };
 use noon::{NoonAppExt, TypeScale};
-use pigeon_core::model::MessageId;
+use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
 
 use crate::actions::{
     CTX_COMPOSER_WINDOW, CloseWindow, ComposeNew, CreateEvent, Dismiss, OpenSettings,
 };
 use crate::bridge::MailUiBackend;
-use crate::composer::{ComposeRequest, Composer, ComposerEvent, ComposerStart};
+use crate::composer::{ComposeRequest, Composer, ComposerEvent, ComposerStart, UnsavedEdits};
 use crate::event_editor_window::{new_event_target, open_event_editor};
 use crate::lifecycle::follow_activation;
 use crate::secondary_windows::{
     SubjectWindow, WindowSubject, WindowTitle, note_draft_in_window, show_window, tell_main_window,
-    with_window_actions,
+    windows_of, with_window_actions,
 };
 use crate::settings::SettingsTab;
 use crate::windows::{secondary_window_options, show_settings};
@@ -129,6 +129,42 @@ impl ComposerWindow {
             cx,
         );
         window.remove_window();
+    }
+}
+
+/// The composers of drafts that are about to be trashed or deleted. A save after that would put the
+/// draft back, so they stop saving first and close once the draft is gone.
+#[must_use]
+pub(crate) struct HeldDrafts(Vec<(ThreadId, WindowHandle<ComposerWindow>)>);
+
+impl HeldDrafts {
+    pub(crate) fn of(threads: &[ThreadSummary], edits: UnsavedEdits, cx: &mut App) -> Self {
+        let windows: Vec<_> = windows_of::<ComposerWindow>(cx).collect();
+        let held = windows.into_iter().filter_map(|handle| {
+            let held = handle.update(cx, |this, window, cx| {
+                this.composer.update(cx, |composer, cx| {
+                    composer.hold_draft_of(threads, edits, window, cx)
+                })
+            });
+            Some((held.ok()??, handle))
+        });
+        Self(held.collect())
+    }
+
+    pub(crate) fn close_those_of(self, gone: &[ThreadSummary], cx: &mut App) {
+        for (thread_id, handle) in self.0 {
+            let is_gone = gone.iter().any(|thread| thread.id == thread_id);
+            let updated = handle.update(cx, |this, window, cx| {
+                if is_gone {
+                    window.remove_window();
+                } else {
+                    this.composer.update(cx, Composer::release_draft);
+                }
+            });
+            if let Err(err) = updated {
+                tracing::warn!(error = %err, "a composer closed before its draft was gone");
+            }
+        }
     }
 }
 

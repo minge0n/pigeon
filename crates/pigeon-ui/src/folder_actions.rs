@@ -11,6 +11,8 @@ use pigeon_core::model::{
 
 use crate::actions::{CTX_POPOVER, ConfirmItem};
 use crate::bridge::{BackendError, UndoReceipt};
+use crate::composer::UnsavedEdits;
+use crate::composer_window::HeldDrafts;
 use crate::folder_picker::{FolderPicker, FolderPickerEvent, takes_mail};
 use crate::folder_tree::folder_name;
 use crate::thread_list::MailFolder;
@@ -214,23 +216,26 @@ impl PigeonWorkspace {
         thread: &ThreadSummary,
         destination: Destination,
     ) -> Result<UndoReceipt, BackendError> {
-        let (role, folder) = match destination {
-            Destination::Role(role) => {
-                let folder = self.collection_with_role(thread.account_id, role);
-                (Some(role), folder.map(|folder| folder.id))
-            }
-            Destination::Folder(_, id) => {
-                let role = self.collection(id).and_then(|folder| folder.system_role);
-                (role, Some(id))
-            }
+        let folder = match destination {
+            Destination::Role(role) => self
+                .collection_with_role(thread.account_id, role)
+                .map(|folder| folder.id),
+            Destination::Folder(_, id) => Some(id),
         };
-        match (role, folder) {
+        match (self.destination_role(destination), folder) {
             (Some(SystemRole::Spam), _) => self.backend.set_thread_spam(thread.id, true),
             (Some(SystemRole::Trash), _) => self.backend.trash_thread(thread.id),
             (_, Some(folder)) => self.backend.move_thread(thread.id, folder),
             (role, None) => self
                 .backend
                 .set_thread_done(thread.id, role == Some(SystemRole::Archive)),
+        }
+    }
+
+    fn destination_role(&self, destination: Destination) -> Option<SystemRole> {
+        match destination {
+            Destination::Role(role) => Some(role),
+            Destination::Folder(_, id) => self.collection(id)?.system_role,
         }
     }
 
@@ -256,11 +261,16 @@ impl PigeonWorkspace {
         if targets.is_empty() {
             return;
         }
+        let drafts = (self.destination_role(destination) == Some(SystemRole::Trash))
+            .then(|| HeldDrafts::of(&targets, UnsavedEdits::Save, cx));
         let results: Vec<_> = targets
             .iter()
             .map(|thread| self.file_thread(thread, destination))
             .collect();
         let moved = succeeded(&targets, &results);
+        if let Some(drafts) = drafts {
+            drafts.close_those_of(&moved, cx);
+        }
         self.advance_past(&moved, window, cx);
         let label = format!(
             "{} moved to {}",
@@ -477,11 +487,13 @@ impl PigeonWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let drafts = HeldDrafts::of(targets, UnsavedEdits::Drop, cx);
         let results: Vec<_> = targets
             .iter()
             .map(|thread| self.backend.delete_thread_forever(thread.id))
             .collect();
         let deleted = succeeded(targets, &results);
+        drafts.close_those_of(&deleted, cx);
         self.advance_past(&deleted, window, cx);
         self.forget_undo_of(&deleted);
         if !deleted.is_empty() {

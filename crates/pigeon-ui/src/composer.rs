@@ -15,6 +15,7 @@ use pigeon_core::markdown_mime::{ComposeMode, compile_markdown_to_mime};
 use pigeon_core::mime::OutgoingAttachment;
 use pigeon_core::model::{
     Account, AccountId, AttachmentMeta, EmailAddress, MessageId, SignatureTemplate, ThreadId,
+    ThreadSummary,
 };
 use pigeon_core::text_buffer::TextEdit;
 
@@ -120,6 +121,13 @@ pub enum ComposerPane {
     #[default]
     Write,
     Preview,
+}
+
+/// What happens to the edits of a draft that is about to leave its folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnsavedEdits {
+    Save,
+    Drop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -812,14 +820,61 @@ impl Composer {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(Arc<DraftSlot>, ComposerDraftPayload)> {
-        let draft = self.current_draft(cx);
-        let is_worth_saving = !self.is_blank(&draft) || self.slot.saved_message_id().is_some();
-        if self.is_sending || !is_worth_saving {
+        if self.is_sending {
             return None;
         }
+        let draft = self.draft_worth_saving(cx)?;
         self.draft_status = DraftStatus::Saving;
         cx.notify();
         Some((self.slot.clone(), draft))
+    }
+
+    fn draft_worth_saving(&self, cx: &App) -> Option<ComposerDraftPayload> {
+        let draft = self.current_draft(cx);
+        let is_worth_saving = !self.is_blank(&draft) || self.slot.saved_message_id().is_some();
+        is_worth_saving.then_some(draft)
+    }
+
+    /// The conversation that holds the draft, or that an unsaved answer will join.
+    fn draft_thread_id(&self) -> Option<ThreadId> {
+        self.slot.saved_thread_id().or_else(|| self.thread_id())
+    }
+
+    /// Ends saving when the draft belongs to one of `threads`, and returns which one. A message on
+    /// its way to the server is left alone.
+    pub(crate) fn hold_draft_of(
+        &mut self,
+        threads: &[ThreadSummary],
+        edits: UnsavedEdits,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ThreadId> {
+        let thread_id = self
+            .draft_thread_id()
+            .filter(|id| !self.is_sending && threads.iter().any(|thread| thread.id == *id))?;
+        self.commit_preedits(window, cx);
+        self.autosave = None;
+        if edits == UnsavedEdits::Save
+            && self.has_unsaved_edits
+            && let Some(draft) = self.draft_worth_saving(cx)
+        {
+            match self.slot.autosave(draft) {
+                Ok(()) => self.has_unsaved_edits = false,
+                Err(err) => {
+                    tracing::warn!(error = %err, "the last edits of a draft were not saved")
+                }
+            }
+        }
+        self.slot.retire();
+        Some(thread_id)
+    }
+
+    /// Goes on saving after [`Self::hold_draft_of`], because the draft stayed where it was.
+    pub(crate) fn release_draft(&mut self, cx: &mut Context<Self>) {
+        self.slot.resume();
+        if self.has_unsaved_edits {
+            self.schedule_autosave(cx);
+        }
     }
 
     /// Saves unsent edits. Returns whether a draft is left behind.

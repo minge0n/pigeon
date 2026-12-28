@@ -13,11 +13,12 @@ use pigeon_core::model::{
     AccountSettings, DirtyEvent, EmailAddress, SystemRole, ThreadId, ThreadSummary,
 };
 use pigeon_ui::webview::{MailtoTarget, WebViewBridgeEvent, WindowWebViewRegistry};
+use pigeon_ui::{ComposerWindow, composer::AUTOSAVE_DELAY};
 use pigeon_ui::{
     InMemoryDemoBackend, LaunchOptions, MailFolder, MailUiBackend, MailboxScope, PigeonWorkspace,
     THREAD_ROW_HEIGHT_COMPACT_PX, ThreadListQuery,
 };
-use support::{Letter, Mailbox, add_account, add_folder, open_workspace};
+use support::{Letter, Mailbox, add_account, add_folder, front, open_workspace, windows_of};
 
 const TOOLBAR_HEIGHT: f32 = 44.0;
 
@@ -595,6 +596,70 @@ async fn deleting_for_good_asks_first_and_cannot_be_undone(cx: &mut TestAppConte
 
     app.cx.simulate_keystrokes("cmd-z");
     assert!(app.toasts().contains(&"Nothing to undo".to_string()));
+}
+
+/// Writes a new message, closes it, and opens it again from Drafts with edits that are not saved.
+fn write_and_reopen_a_draft(app: &mut Harness<'_>) -> ThreadId {
+    app.cx.simulate_keystrokes("c");
+    let mut message = front(app.cx);
+    message.simulate_input("minji@example.com,");
+    message.simulate_keystrokes("tab");
+    message.simulate_input("Unfinished");
+    message.simulate_keystrokes("escape");
+    app.click("folder-Drafts");
+    let draft = app.threads()[0].clone();
+    assert_eq!(draft.subject, "Unfinished");
+    app.cx.simulate_keystrokes("enter");
+    front(app.cx).simulate_input(" business");
+    draft.id
+}
+
+#[gpui::test]
+async fn an_open_draft_that_is_trashed_closes_and_stays_in_the_trash(cx: &mut TestAppContext) {
+    let mut app = open_demo(cx);
+    app.cx.simulate_keystrokes("c");
+    front(app.cx).simulate_input("minji@example.com,");
+    let draft = write_and_reopen_a_draft(&mut app);
+    assert_eq!(windows_of::<ComposerWindow>(app.cx).len(), 2);
+
+    app.cx.simulate_keystrokes("#");
+    assert_eq!(
+        windows_of::<ComposerWindow>(app.cx).len(),
+        1,
+        "the other message stays open"
+    );
+    app.cx.executor().advance_clock(AUTOSAVE_DELAY * 2);
+    app.cx.run_until_parked();
+    assert!(!app.ids_in(MailboxScope::UnifiedDrafts).contains(&draft));
+    assert!(app.ids_in(MailboxScope::UnifiedTrash).contains(&draft));
+
+    app.cx.simulate_keystrokes("cmd-z");
+    assert!(app.ids_in(MailboxScope::UnifiedDrafts).contains(&draft));
+    let restored = app.backend.load_thread_detail(draft).expect("the draft");
+    let text = &restored.messages[0].message.plain_search_text;
+    assert!(text.contains("business"), "the last edits are kept: {text}");
+}
+
+#[gpui::test]
+async fn an_open_draft_that_is_deleted_forever_does_not_come_back(cx: &mut TestAppContext) {
+    let mut app = open_demo(cx);
+    let draft = write_and_reopen_a_draft(&mut app);
+    app.cx.simulate_keystrokes("#");
+    app.click("folder-Trash");
+    let button = app
+        .cx
+        .debug_bounds("reader-edit-draft")
+        .expect("Edit Draft");
+    let button = button.origin + point(px(12.0), px(8.0));
+    app.cx.simulate_click(button, Modifiers::none());
+    front(app.cx).simulate_input(" again");
+    assert_eq!(windows_of::<ComposerWindow>(app.cx).len(), 1);
+
+    app.cx.simulate_keystrokes("# enter");
+    assert!(windows_of::<ComposerWindow>(app.cx).is_empty());
+    app.cx.executor().advance_clock(AUTOSAVE_DELAY * 2);
+    app.cx.run_until_parked();
+    assert!(app.backend.load_thread_detail(draft).is_none());
 }
 
 #[gpui::test]

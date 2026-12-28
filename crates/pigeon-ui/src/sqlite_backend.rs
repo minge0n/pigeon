@@ -1671,6 +1671,28 @@ impl SqliteMailUiBackend {
             .ok_or_else(|| BackendError::NotFound("This account has no inbox".to_string()))
     }
 
+    /// The Drafts folder of a thread that has nothing but drafts and is filed nowhere else.
+    fn drafts_home_of(&self, thread: &ThreadSummary) -> Result<Option<CollectionId>, BackendError> {
+        let is_filed = self
+            .store
+            .home_collection(thread.id)
+            .map_err(map_store_err)?
+            .is_some();
+        if is_filed {
+            return Ok(None);
+        }
+        let stored = self
+            .store
+            .get_thread_detail(thread.id)
+            .map_err(map_store_err)?;
+        let has_only_drafts =
+            stored.is_some_and(|stored| stored.messages.iter().all(|message| message.is_draft));
+        Ok(has_only_drafts
+            .then(|| self.collection_with_role(thread.account_id, SystemRole::Drafts))
+            .flatten()
+            .map(|folder| folder.id))
+    }
+
     /// Undoes a change that has not been sent. Returns `false` when it takes another change.
     fn take_back(&self, receipt: &UndoReceipt) -> Result<bool, BackendError> {
         self.store
@@ -2667,6 +2689,17 @@ impl MailUiBackend for SqliteMailUiBackend {
     fn trash_thread(&self, thread_id: ThreadId) -> Result<UndoReceipt, BackendError> {
         let previous_summary = self.load_thread_or_not_found(thread_id)?;
         let account_id = previous_summary.account_id;
+        let action = match self.drafts_home_of(&previous_summary)? {
+            Some(drafts) => UndoAction::Refile {
+                from: drafts,
+                to: self
+                    .collection_with_role(account_id, SystemRole::Trash)
+                    .map(|folder| folder.id),
+            },
+            None => UndoAction::Trash {
+                restore_to_inbox: previous_summary.in_inbox,
+            },
+        };
         let outcome = self
             .store
             .move_to_trash(account_id, thread_id)
@@ -2676,9 +2709,7 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(UndoReceipt {
             mutation_id: outcome.mutation_id,
             label: SharedString::from("Moved to Trash"),
-            action: UndoAction::Trash {
-                restore_to_inbox: previous_summary.in_inbox,
-            },
+            action,
             op: OutboxOp::TrashThreads {
                 thread_ids: vec![thread_id],
             },

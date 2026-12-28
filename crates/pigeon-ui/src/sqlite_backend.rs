@@ -1259,35 +1259,36 @@ impl SqliteMailUiBackend {
         client: MicrosoftOAuthClientConfig,
         tokens: MicrosoftOAuthTokens,
     ) -> Result<MicrosoftOAuthOutcome, BackendError> {
+        let saved_email = match account_id {
+            Some(account_id) => {
+                let account = self.store.get_account(account_id).map_err(map_store_err)?;
+                let account = account
+                    .ok_or_else(|| BackendError::NotFound("This account was removed.".into()))?;
+                Some(account.primary_email)
+            }
+            None => None,
+        };
         let graph_base_url = client.graph_base_url.clone();
         let userinfo = fetch_microsoft_userinfo_from(&graph_base_url, &tokens.access_token).await;
         let (signed_in_as, display_name) = match userinfo {
             Ok(info) => (Some(info.email), info.display_name),
-            Err(err) if email_hint.is_empty() => return Err(microsoft_sign_in_error(&err)),
+            // The tokens of someone else must never replace the sign-in of a saved account.
+            Err(err) if saved_email.is_some() || email_hint.is_empty() => {
+                return Err(microsoft_sign_in_error(&err));
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "Microsoft Graph /me did not return account identity");
                 (None, None)
             }
         };
-
-        let is_other_account = account_id.is_some()
-            && !email_hint.is_empty()
-            && signed_in_as
-                .as_ref()
-                .is_some_and(|email| !email.trim().eq_ignore_ascii_case(email_hint.trim()));
-        if is_other_account {
+        if let (Some(saved_email), Some(signed_in_as)) = (&saved_email, &signed_in_as)
+            && !signed_in_as.trim().eq_ignore_ascii_case(saved_email.trim())
+        {
             return Err(BackendError::Failed(format!(
-                "You signed in to Microsoft as {}. Choose {email_hint} in the browser.",
-                signed_in_as.as_deref().unwrap_or("another account")
+                "You signed in to Microsoft as {signed_in_as}. Choose {saved_email} in the browser."
             )));
         }
-
-        let email = match (account_id, &signed_in_as) {
-            (None, Some(email)) => email.clone(),
-            (Some(_), _) if !email_hint.is_empty() => email_hint.clone(),
-            (_, Some(email)) => email.clone(),
-            (_, None) => email_hint.clone(),
-        };
+        let email = saved_email.or(signed_in_as).unwrap_or(email_hint);
 
         let services = scopes.services();
         let token_source = MicrosoftOAuthTokenSource::from_tokens(client.clone(), &tokens)

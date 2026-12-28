@@ -45,6 +45,7 @@ struct Session {
     challenge: String,
     scope: String,
     sign_ins: usize,
+    hides_identity: bool,
 }
 
 type Shared = Arc<Mutex<Session>>;
@@ -85,6 +86,7 @@ fn graph_reply(session: &Session, request: &Request) -> ResponseTemplate {
         return ResponseTemplate::new(401);
     }
     let (scope, body) = match request.url.path() {
+        "/v1.0/me" if session.hides_identity => return ResponseTemplate::new(503),
         "/v1.0/me" => (
             "User.Read",
             json!({ "displayName": "Min Kim", "userPrincipalName": session.email }),
@@ -647,6 +649,34 @@ fn an_expired_sign_in_is_renewed_for_the_same_account_only(cx: &mut TestAppConte
     let states = app.backend.sync_states();
     assert_eq!(states.get(&account.id), Some(&SyncState::Idle));
     assert!(!shows(settings, "account-problem-0", cx));
+}
+
+#[gpui::test]
+fn a_renewed_sign_in_is_refused_when_microsoft_does_not_say_whose_it_is(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let account = app.add_microsoft_account("min@outlook.com");
+    app.microsoft
+        .session
+        .lock()
+        .expect("session")
+        .hides_identity = true;
+    app.backend.require_sign_in(
+        account.id,
+        "Microsoft OAuth token rejected (invalid_grant: expired)",
+    );
+    app.launch(cx);
+    let settings = open_account_settings(&app, cx);
+    click(settings, "account-sign-in-0", cx);
+    let page = app.browser(None, cx);
+    app.approve(&page, "someone.else@outlook.com");
+    let problem = eventually(cx, "an answer", |cx| {
+        let is_replaced = app.refresh_token(&account) != "expired";
+        is_replaced
+            .then(|| "the sign-in was replaced".to_string())
+            .or_else(|| setup_problem(settings, cx))
+    });
+    assert!(problem.contains("Microsoft"), "{problem}");
+    assert_eq!(app.refresh_token(&account), "expired");
 }
 
 #[gpui::test]

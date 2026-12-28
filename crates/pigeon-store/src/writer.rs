@@ -1544,6 +1544,7 @@ impl PimStore {
                             account_id,
                             item.message.rfc_message_id.as_deref(),
                             &item.message.header_fingerprint,
+                            Some(&item.message.subject),
                         )? {
                             Some(known)
                                 if !stored_remote_is_server_assigned_tx(tx, known.message_id)? =>
@@ -1558,6 +1559,7 @@ impl PimStore {
                             account_id,
                             item.message.rfc_message_id.as_deref(),
                             &item.message.header_fingerprint,
+                            Some(&item.message.subject),
                         )?
                     }
                 } else if item.remote_thread_id.is_some() {
@@ -1570,6 +1572,7 @@ impl PimStore {
                         account_id,
                         item.message.rfc_message_id.as_deref(),
                         &item.message.header_fingerprint,
+                        Some(&item.message.subject),
                     )? {
                         Some(known)
                             if !has_conflicting_uid_in_same_folder_tx(

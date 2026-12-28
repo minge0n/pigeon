@@ -1426,6 +1426,7 @@ pub(crate) fn find_message_by_identity(
     account_id: AccountId,
     rfc_message_id: Option<&str>,
     header_fingerprint: &str,
+    subject: Option<&str>,
 ) -> StoreResult<Option<IdentifiedMessage>> {
     let account = account_id.to_string();
 
@@ -1451,10 +1452,14 @@ pub(crate) fn find_message_by_identity(
     let Some(message_id) = rfc_message_id.and_then(normalize_message_id) else {
         return Ok(None);
     };
+    let incoming_norm_subject = subject.map(normalize_subject);
     let mut stmt = conn.prepare(
-        "SELECT id, thread_id, body_cache_state, header_fingerprint, remote_id FROM messages
-         WHERE account_id = ?1 AND rfc_message_id = ?2
-         ORDER BY body_cache_state DESC, id",
+        "SELECT m.id, m.thread_id, m.body_cache_state, m.header_fingerprint, m.remote_id,
+                m.subject, m.orphaned_at_ms IS NOT NULL,
+                EXISTS(SELECT 1 FROM message_copies mc WHERE mc.message_id = m.id)
+         FROM messages m
+         WHERE m.account_id = ?1 AND m.rfc_message_id = ?2
+         ORDER BY m.body_cache_state DESC, m.id",
     )?;
     let mut rows = stmt.query([account.as_str(), message_id.as_str()])?;
     while let Some(r) = rows.next()? {
@@ -1463,8 +1468,18 @@ pub(crate) fn find_message_by_identity(
         let cache_state: i64 = r.get(2)?;
         let stored_fp: String = r.get(3)?;
         let stored_remote_id: String = r.get(4)?;
+        let stored_subject: String = r.get(5)?;
+        let is_orphaned: bool = r.get(6)?;
+        let has_copies: bool = r.get(7)?;
+        let migrated_subject_match = !is_orphaned
+            && !has_copies
+            && !crate::folder_copies::is_server_assigned(&stored_remote_id)
+            && incoming_norm_subject
+                .as_deref()
+                .is_some_and(|norm| norm == normalize_subject(&stored_subject));
         if header_fingerprint.is_empty()
             || is_placeholder_fingerprint(&stored_fp, &stored_remote_id)
+            || migrated_subject_match
         {
             return Ok(Some(IdentifiedMessage {
                 message_id: parse_id(stored_id)?,

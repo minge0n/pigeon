@@ -23,6 +23,7 @@ pub(crate) enum WindowSubject {
     Event(EventId, DateTime<Utc>),
     EventEditor(EventId, DateTime<Utc>),
     Draft(MessageId),
+    Update,
 }
 
 /// The subjects whose windows are on their way, because GPUI opens a window only a moment after it

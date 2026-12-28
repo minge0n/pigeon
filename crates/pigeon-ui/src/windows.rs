@@ -133,7 +133,7 @@ pub(crate) fn bring_forward(window: &Window, cx: &App) {
     }
 }
 
-fn window_options(
+pub(crate) fn window_options(
     title: impl Into<SharedString>,
     window_size: Size<Pixels>,
     is_resizable: bool,

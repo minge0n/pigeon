@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use pigeon_core::model::{AccountId, InboxFilterMode, ThreadId, ThreadSummary};
 use pigeon_ui::actions::CheckForUpdates;
 use pigeon_ui::composer::{Composer, blocks_to_plain_text};
 use pigeon_ui::updater_ui::{UpdateStatus, UpdaterController};
 use pigeon_ui::{
-    InMemoryDemoBackend, LaunchOptions, MailUiBackend, PigeonWorkspace, Preferences, SettingsTab,
-    SettingsWindow, ThreadListQuery, TokioRuntime, WorkspaceMode,
+    InMemoryDemoBackend, LaunchOptions, MailUiBackend, PigeonWorkspace, Preferences,
+    ThreadListQuery, TokioRuntime, UpdateWindow, WorkspaceMode,
 };
 use support::{Fixture, release_archive};
 use tempfile::TempDir;
@@ -122,16 +122,10 @@ impl App<'_> {
     }
 }
 
-fn settings_window(cx: &mut VisualTestContext) -> WindowHandle<SettingsWindow> {
-    cx.update(|_, cx| {
-        let mut windows = cx.windows().into_iter();
-        windows.find_map(|window| window.downcast::<SettingsWindow>())
-    })
-    .expect("Settings is open")
-}
-
 #[gpui::test]
-fn checking_from_the_palette_shows_the_update_in_settings_and_the_sidebar(cx: &mut TestAppContext) {
+fn checking_from_the_palette_shows_the_update_in_its_window_and_the_sidebar(
+    cx: &mut TestAppContext,
+) {
     cx.executor().allow_parking();
     register(cx);
     let runtime = cx.update(|cx| cx.global::<TokioRuntime>().handle());
@@ -164,16 +158,9 @@ fn checking_from_the_palette_shows_the_update_in_settings_and_the_sidebar(cx: &m
     assert!(banner.bottom() <= footer.top() && banner.left() >= footer.left());
     assert!(banner.right() <= footer.right());
 
-    let settings = settings_window(app.cx);
-    let tab = settings.read_with(app.cx, |settings, _| settings.tab());
-    assert_eq!(tab.ok(), Some(SettingsTab::General));
-    let mut settings = VisualTestContext::from_window(settings.into(), app.cx);
-    let window_height = settings.update(|window, _| window.viewport_size().height);
-    let result = settings.debug_bounds("update-next-step").expect("button");
-    assert!(
-        result.bottom() <= window_height,
-        "the result needs no scrolling"
-    );
+    let windows = app.cx.update(|_, cx| cx.windows()).into_iter();
+    let update_windows = windows.filter_map(|window| window.downcast::<UpdateWindow>());
+    assert_eq!(update_windows.count(), 1);
 }
 
 #[gpui::test]

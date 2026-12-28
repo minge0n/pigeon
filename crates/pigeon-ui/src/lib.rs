@@ -71,6 +71,7 @@ mod reader_original;
 mod reader_selection;
 mod reader_table;
 pub mod recipient_field;
+mod release_notes;
 pub mod reminders;
 mod remote_sources;
 mod rsvp;
@@ -94,6 +95,7 @@ pub mod thread_list_selection;
 mod thread_list_triage;
 mod thread_pages;
 pub mod thread_viewer;
+pub mod update_window;
 pub mod updater_ui;
 pub mod webview;
 pub mod windows;
@@ -152,6 +154,7 @@ pub use thread_list::{
     ThreadRowVm,
 };
 pub use thread_viewer::ThreadViewerWindow;
+pub use update_window::UpdateWindow;
 pub use windows::{
     BackgroundQa, SavedWindowBounds, ScreenshotQa, activate_app, open_launch_window,
     open_main_window, show_account_editor, show_add_account, show_main_window, show_settings,

@@ -8,6 +8,7 @@ pub const CTX_COMMAND_PALETTE: &str = "CommandPalette";
 pub const CTX_ACCOUNT_SETUP: &str = "AccountSetup";
 pub const CTX_SETTINGS: &str = "SettingsRoot";
 pub const CTX_ALERT: &str = "AlertRoot";
+pub const CTX_UPDATE: &str = "UpdateWindow";
 pub const CTX_COMPOSER: &str = "Composer";
 pub const CTX_COMPOSER_WINDOW: &str = "ComposerWindow";
 pub const CTX_EDITOR_WINDOW: &str = "EventEditorWindow";
@@ -29,12 +30,13 @@ pub const SINGLE_KEY_CONTEXT: &str =
     "PigeonRoot && !TextInput && !CommandPalette && !Composer && !Popover";
 
 const ANY_WINDOW_CONTEXT: &str = "PigeonRoot || OnboardingRoot || SettingsRoot || AlertRoot || \
-                                  ComposerWindow || EventEditorWindow || EventViewer";
+                                  ComposerWindow || EventEditorWindow || EventViewer || \
+                                  UpdateWindow";
 /// The main window, and the windows for one message, event or conversation.
 const MAILBOX_WINDOW_CONTEXT: &str =
     "PigeonRoot || ComposerWindow || EventEditorWindow || EventViewer";
-const SETTINGS_KEY_CONTEXT: &str =
-    "PigeonRoot || ComposerWindow || EventEditorWindow || EventViewer || SettingsRoot";
+const SETTINGS_KEY_CONTEXT: &str = "PigeonRoot || ComposerWindow || EventEditorWindow || \
+                                    EventViewer || SettingsRoot || UpdateWindow";
 const WORKSPACE_OR_SETTINGS_CONTEXT: &str = "PigeonRoot || SettingsRoot";
 const PROVIDER_LIST_CONTEXT: &str = "AccountSetup && !TextInput";
 const EVENT_EDITOR_CONTROL_CONTEXT: &str = "EventEditor && !TextInput";
@@ -298,6 +300,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", ConfirmItem, Some(CTX_POPOVER)),
         KeyBinding::new("enter", ConfirmItem, Some(CTX_ALERT)),
         KeyBinding::new("enter", ConfirmItem, Some(CTX_VIEWER)),
+        KeyBinding::new("enter", ConfirmItem, Some(CTX_UPDATE)),
+        KeyBinding::new("tab", NextControl, Some(CTX_UPDATE)),
+        KeyBinding::new("shift-tab", PrevControl, Some(CTX_UPDATE)),
         KeyBinding::new("cmd-backspace", MoveToTrash, Some(CTX_VIEWER)),
         KeyBinding::new("left", SnoozePrevDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("right", SnoozeNextDay, Some(CTX_SNOOZE_SCHEDULE)),

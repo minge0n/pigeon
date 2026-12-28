@@ -1,6 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
@@ -8,11 +8,10 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, Global, SharedString, Subscription, Task, Window,
 };
 use gpui::{div, prelude::*, px};
-use noon::utils::disclosure::DisclosureState;
 use noon::{
     Badge, BadgeTone, Button, ButtonSize, FontWeight, Icon, IconButton, IconName, MotionDuration,
-    MotionExt, NoonAppExt, ProgressBar, ProgressSize, Radius, Segment, SegmentedControl,
-    SegmentedSize, SettingRow, Switch, TypeScale,
+    MotionExt, NoonAppExt, Radius, Segment, SegmentedControl, SegmentedSize, SettingRow, Switch,
+    TypeScale,
 };
 use pigeon_core::app_identity::TRUSTED_BUNDLE_IDS;
 use pigeon_store::schema::{DATABASE_FILE_NAME, SCHEMA_VERSION, schema_version_on_disk};
@@ -21,7 +20,6 @@ use pigeon_updater::{
     MacOsVersion, RELEASES_PAGE_URL, StagedUpdate, UpdateChannel, UpdateCheck, UpdateError,
     Updater, UpdaterConfig, relaunch_installed_app, resolve_current_version,
 };
-use regex::Regex;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +28,7 @@ use crate::bridge::{BridgeError, MailUiBackend, TokioBridge};
 use crate::env_file::PigeonEnv;
 use crate::lifecycle::request_quit;
 use crate::preferences::{PreferenceStore, Preferences};
-use crate::settings::SettingsTab;
-use crate::windows::show_settings;
+use crate::update_window::{offer_update, show_update_window};
 
 pub const UPDATE_FEED_URL_KEY: &str = "PIGEON_UPDATE_FEED_URL";
 pub const ALPHA_UPDATE_FEED_URL_KEY: &str = "PIGEON_ALPHA_UPDATE_FEED_URL";
@@ -87,7 +84,7 @@ pub enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    fn update(&self) -> Option<&AvailableUpdate> {
+    pub(crate) fn update(&self) -> Option<&AvailableUpdate> {
         match self {
             Self::Available(update)
             | Self::Downloading { update, .. }
@@ -117,7 +114,10 @@ enum CheckOrigin {
     Schedule,
 }
 
-struct ActiveUpdater(Entity<UpdaterController>);
+struct ActiveUpdater {
+    controller: Entity<UpdaterController>,
+    backend: Arc<dyn MailUiBackend>,
+}
 
 impl Global for ActiveUpdater {}
 
@@ -130,7 +130,8 @@ pub struct UpdaterController {
     status: UpdateStatus,
     /// The channel that `status` is about. `None` before the first check.
     channel: Option<UpdateChannel>,
-    release_notes: DisclosureState,
+    /// The latest version that a check found. Only a new one opens the update window by itself.
+    found_version: Option<Version>,
     is_banner_hidden: bool,
     /// Set when the user already agreed to restart.
     installs_when_ready: bool,
@@ -216,7 +217,7 @@ impl UpdaterController {
             settings_file,
             status: UpdateStatus::Idle,
             channel: None,
-            release_notes: DisclosureState::default(),
+            found_version: None,
             is_banner_hidden: false,
             installs_when_ready: false,
             operation: None,
@@ -245,19 +246,27 @@ impl UpdaterController {
             }
             controller
         });
-        cx.set_global(ActiveUpdater(controller.clone()));
+        cx.set_global(ActiveUpdater {
+            controller: controller.clone(),
+            backend,
+        });
 
         let handler = controller.clone();
         cx.on_action(move |_: &CheckForUpdates, cx| {
-            show_settings(backend.clone(), SettingsTab::General, cx);
-            handler.update(cx, |controller, cx| controller.check_now(cx));
+            show_update_window(cx);
+            handler.update(cx, Self::check_now);
         });
         controller
     }
 
     pub fn global(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<ActiveUpdater>()
-            .map(|active| active.0.clone())
+            .map(|active| active.controller.clone())
+    }
+
+    pub(crate) fn backend(cx: &App) -> Option<Arc<dyn MailUiBackend>> {
+        cx.try_global::<ActiveUpdater>()
+            .map(|active| active.backend.clone())
     }
 
     fn check_regularly(cx: &mut Context<Self>) -> Task<()> {
@@ -308,11 +317,16 @@ impl UpdaterController {
 
     /// The version of the running app. A copy without an updater names the version it was compiled
     /// as.
-    fn current_version(&self) -> String {
+    pub(crate) fn current_version(&self) -> String {
         match &self.updater {
             Ok(updater) => updater.current_version().to_string(),
             Err(_) => env!("CARGO_PKG_VERSION").to_string(),
         }
+    }
+
+    /// Whether Pigeon restarts by itself as soon as the download is verified.
+    pub(crate) fn installs_when_ready(&self) -> bool {
+        self.installs_when_ready
     }
 
     pub fn is_prerelease(&self) -> bool {
@@ -410,6 +424,11 @@ impl UpdaterController {
                     .is_some_and(|known| known.version == update.version);
                 if !is_known {
                     self.is_banner_hidden = false;
+                }
+                let is_new = self.found_version.as_ref() != Some(&update.version);
+                self.found_version = Some(update.version.clone());
+                if is_new && origin == CheckOrigin::Schedule {
+                    cx.defer(offer_update);
                 }
                 UpdateStatus::Available(update)
             }
@@ -572,7 +591,12 @@ impl UpdaterController {
         self.set_status(status, cx);
     }
 
-    fn install_blocker(&self) -> Option<InstallBlocker> {
+    /// Why this copy of Pigeon has no updater.
+    pub(crate) fn setup_error(&self) -> Option<&UpdateError> {
+        self.updater.as_ref().err()
+    }
+
+    pub(crate) fn install_blocker(&self) -> Option<InstallBlocker> {
         match &self.updater {
             Ok(updater) => updater.install_blocker(),
             Err(UpdateError::Blocked(blocker)) => Some(*blocker),
@@ -634,7 +658,7 @@ impl UpdaterController {
                 format!("Downloading Pigeon {}…", update.version)
             }
             UpdateStatus::Ready { update, .. } => {
-                format!("Pigeon {} is ready. Restart to finish.", update.version)
+                format!("Pigeon {} is ready to install.", update.version)
             }
             UpdateStatus::Installing(update) => {
                 format!("Installing Pigeon {}…", update.version)
@@ -697,11 +721,11 @@ fn last_checked_label(last_checked_at: Option<DateTime<Utc>>) -> String {
     }
 }
 
-fn percent(progress: DownloadProgress) -> u32 {
+pub(crate) fn percent(progress: DownloadProgress) -> u32 {
     (progress.fraction() * 100.0) as u32
 }
 
-fn megabytes(bytes: u64) -> String {
+pub(crate) fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
 
@@ -713,82 +737,6 @@ fn on_controller(
 ) -> ClickHandler {
     let controller = controller.clone();
     Box::new(move |_, _, cx| controller.update(cx, |controller, cx| act(controller, cx)))
-}
-
-fn open_releases_page() -> ClickHandler {
-    Box::new(|_, _, cx| cx.open_url(RELEASES_PAGE_URL))
-}
-
-struct NextStep {
-    label: SharedString,
-    short_label: &'static str,
-    is_enabled: bool,
-    on_click: ClickHandler,
-}
-
-/// The one thing the user can do next, for the card and the banner alike.
-fn next_step(controller: &Entity<UpdaterController>, cx: &App) -> NextStep {
-    let step = |label: &'static str, short_label, on_click| NextStep {
-        label: label.into(),
-        short_label,
-        is_enabled: true,
-        on_click,
-    };
-    let state = controller.read(cx);
-    let needs_manual_download = state.updater.is_err()
-        || (matches!(state.status, UpdateStatus::Available(_))
-            && state.install_blocker().is_some());
-    if needs_manual_download {
-        return step("Download", "Download", open_releases_page());
-    }
-    match &state.status {
-        UpdateStatus::Available(update) if update.is_channel_switch => NextStep {
-            label: format!("Switch to Stable {}", update.version).into(),
-            ..step(
-                "",
-                "Switch",
-                on_controller(controller, UpdaterController::switch_to_stable),
-            )
-        },
-        UpdateStatus::Available(_) => step(
-            "Install Update",
-            "Install",
-            on_controller(controller, UpdaterController::download_and_stage),
-        ),
-        UpdateStatus::Failed {
-            update: Some(_), ..
-        } => step(
-            "Try Again",
-            "Retry",
-            on_controller(controller, UpdaterController::download_and_stage),
-        ),
-        UpdateStatus::Downloading { .. } => step(
-            "Cancel",
-            "Cancel",
-            on_controller(controller, UpdaterController::cancel_download),
-        ),
-        UpdateStatus::Ready { .. } | UpdateStatus::Installing(_) => NextStep {
-            is_enabled: matches!(state.status, UpdateStatus::Ready { .. }),
-            ..step(
-                "Restart to Update",
-                "Restart",
-                on_controller(controller, UpdaterController::apply_and_restart),
-            )
-        },
-        UpdateStatus::Idle
-        | UpdateStatus::Checking
-        | UpdateStatus::UpToDate
-        | UpdateStatus::NeedsNewerMacOs { .. }
-        | UpdateStatus::IncompatibleMailbox(_)
-        | UpdateStatus::Failed { update: None, .. } => NextStep {
-            is_enabled: !matches!(state.status, UpdateStatus::Checking),
-            ..step(
-                "Check for Updates",
-                "Check",
-                on_controller(controller, UpdaterController::check_now),
-            )
-        },
-    }
 }
 
 /// The "Software Update" section of Settings → General. `None` in demo mode.
@@ -812,25 +760,23 @@ pub fn render_software_update_section(cx: &App) -> Option<AnyElement> {
 pub fn render_settings_update_card(controller: &Entity<UpdaterController>, cx: &App) -> AnyElement {
     let colors = cx.noon().colors;
     let state = controller.read(cx);
-    let NextStep {
-        label,
-        is_enabled,
-        on_click,
-        ..
-    } = next_step(controller, cx);
-    let is_primary = matches!(
-        state.status,
-        UpdateStatus::Available(_) | UpdateStatus::Ready { .. } | UpdateStatus::Installing(_)
-    );
-    let button = if is_primary {
-        Button::primary("update-next-step", label)
+    let button = if state.updater.is_err() {
+        Button::outline("update-next-step", "Download")
+            .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL))
+    } else if state.status.update().is_some() {
+        Button::primary("update-next-step", "View Update…")
+            .on_click(|_, _, cx| show_update_window(cx))
     } else {
-        Button::outline("update-next-step", label)
+        Button::outline("update-next-step", "Check for Updates")
+            .loading(matches!(state.status, UpdateStatus::Checking))
+            .on_click({
+                let controller = controller.clone();
+                move |_, _, cx| {
+                    show_update_window(cx);
+                    controller.update(cx, UpdaterController::check_now)
+                }
+            })
     };
-    let is_busy = matches!(
-        state.status,
-        UpdateStatus::Checking | UpdateStatus::Installing(_)
-    );
 
     div()
         .debug_selector(|| "software-update-card".to_string())
@@ -851,13 +797,7 @@ pub fn render_settings_update_card(controller: &Entity<UpdaterController>, cx: &
                 .control(
                     div()
                         .debug_selector(|| "update-next-step".to_string())
-                        .child(
-                            button
-                                .size(ButtonSize::Xs)
-                                .loading(is_busy)
-                                .disabled(!is_enabled)
-                                .on_click(on_click),
-                        ),
+                        .child(button.size(ButtonSize::Xs).tab_stop(true)),
                 ),
         )
         .children(match &state.status {
@@ -868,35 +808,8 @@ pub fn render_settings_update_card(controller: &Entity<UpdaterController>, cx: &
                     .text_color(colors.danger.text)
                     .child(message.clone()),
             ),
-            UpdateStatus::Downloading { progress, .. } => Some(
-                div()
-                    .pb(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(ProgressBar::new(progress.fraction()).size(ProgressSize::Sm))
-                    .child(
-                        div()
-                            .text_size(px(TypeScale::XS))
-                            .text_color(colors.text_3)
-                            .child(format!(
-                                "{}% · {} of {}",
-                                percent(*progress),
-                                megabytes(progress.downloaded_bytes),
-                                megabytes(progress.total_bytes)
-                            )),
-                    ),
-            ),
             _ => None,
         })
-        .children(
-            state
-                .status
-                .update()
-                .map(|update| (update, plain_release_notes(&update.notes)))
-                .filter(|(_, notes)| !notes.is_empty())
-                .map(|(update, notes)| render_release_notes(controller, update, notes, cx)),
-        )
         .when(state.updater.is_ok(), |card| {
             let is_automatic = state.settings.auto_check_updates;
             card.child(render_channel_row(state, cx)).child(
@@ -946,132 +859,6 @@ fn render_channel_row(state: &UpdaterController, cx: &App) -> SettingRow {
         )
 }
 
-/// What GitHub shows of the notes of a release and the app leaves out, in this order.
-const NOTES_MARKUP: [(&str, &str); 8] = [
-    (r"(?s)<!--.*?(?:-->|\z)", ""),
-    // The links to commits behind each change, such as "([`1a2b3c4`](https://…))".
-    (r"[ \t]*\((?:\[[^\]\n]*\]\([^)\s]*\)[, ]*)+\)", ""),
-    (r"(?m)^\d+ commits? (?:since|in) .*$", ""),
-    (r"(?m)^Built from commit .*$", ""),
-    (r"(?m)^\**Full Changelog.*$", ""),
-    (r"\[([^\]\n]*)\]\([^)\s]*\)", "$1"),
-    (r"<?https?://[^\s>]+>?", ""),
-    // The part of the code that a change is about, such as "**imap**:".
-    (
-        r"(?m)^([-*+•]\s+)\*\*[a-z0-9][a-z0-9._/-]*(?:\*\*:|:\*\*)\s*",
-        "$1",
-    ),
-];
-/// Sections about work on Pigeon that changes nothing for the people who use it.
-const INTERNAL_NOTES: [&str; 3] = ["Refactoring", "Documentation", "Tests, Build & CI"];
-
-/// The notes of a release as plain lines. Older releases carry the Markdown of their GitHub page.
-fn plain_release_notes(notes: &str) -> String {
-    static MARKUP: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
-        let rules = NOTES_MARKUP.into_iter();
-        rules
-            .filter_map(|(pattern, kept)| Some((Regex::new(pattern).ok()?, kept)))
-            .collect()
-    });
-    let text = MARKUP
-        .iter()
-        .fold(notes.replace("\r\n", "\n"), |text, (markup, kept)| {
-            markup.replace_all(&text, *kept).into_owned()
-        });
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut is_internal = false;
-    for line in text.lines() {
-        let line = line.trim().replace("**", "").replace('`', "");
-        let line = line.replace("&lt;", "<");
-        if let Some(heading) = line.strip_prefix('#') {
-            let heading = heading.trim_start_matches('#').trim();
-            is_internal = INTERNAL_NOTES.contains(&heading);
-            if !is_internal && !lines.is_empty() {
-                lines.push(String::new());
-            }
-            if !is_internal {
-                lines.push(heading.to_string());
-            }
-            continue;
-        }
-        let item = ["- ", "* ", "+ ", "• "]
-            .into_iter()
-            .find_map(|mark| line.strip_prefix(mark));
-        let words = item.unwrap_or(&line).trim();
-        if is_internal || words.is_empty() {
-            continue;
-        }
-        let bullet = if item.is_some() { "• " } else { "" };
-        lines.push(format!("{bullet}{}", capitalized(words)));
-    }
-    lines.join("\n")
-}
-
-fn capitalized(text: &str) -> String {
-    let mut letters = text.chars();
-    letters.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(letters).collect()
-    })
-}
-
-fn render_release_notes(
-    controller: &Entity<UpdaterController>,
-    update: &AvailableUpdate,
-    notes: String,
-    cx: &App,
-) -> gpui::Div {
-    let colors = cx.noon().colors;
-    let is_open = controller.read(cx).release_notes.is_open();
-    div()
-        .py(px(10.0))
-        .border_t_1()
-        .border_color(colors.border)
-        .child(
-            div()
-                .id("update-release-notes")
-                .debug_selector(|| "update-release-notes".to_string())
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .text_size(px(TypeScale::SM))
-                .text_color(colors.text_2)
-                .hover(|style| style.text_color(colors.text_1))
-                .on_click(on_controller(controller, |controller, cx| {
-                    controller.release_notes.toggle();
-                    cx.notify();
-                }))
-                .child(div().size(px(14.0)).spring_to(
-                    "update-release-notes-chevron",
-                    if is_open { 90.0 } else { 0.0 },
-                    move |el, degrees| {
-                        el.child(
-                            Icon::new(IconName::ChevronRight)
-                                .size(14.0)
-                                .color(colors.text_3)
-                                .rotate(degrees),
-                        )
-                    },
-                ))
-                .child(format!("What's new in {}", update.version)),
-        )
-        .when(is_open, |el| {
-            el.child(
-                div()
-                    .id("update-release-notes-body")
-                    .debug_selector(|| "update-release-notes-body".to_string())
-                    .mt(px(8.0))
-                    .pl(px(20.0))
-                    .max_h(px(180.0))
-                    .overflow_y_scroll()
-                    .text_size(px(TypeScale::SM))
-                    .text_color(colors.text_2)
-                    .child(notes),
-            )
-        })
-}
-
 /// A one-line notice that fits the workspace sidebar. `None` while there is no update to act on.
 pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
     let controller = UpdaterController::global(cx)?;
@@ -1089,7 +876,6 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
         _ if update.is_channel_switch => format!("Stable {}", update.version),
         _ => format!("Pigeon {}", update.version),
     };
-    let next_step = next_step(&controller, cx);
     let colors = cx.noon().colors;
     let banner = div()
         .debug_selector(|| "update-banner".to_string())
@@ -1120,12 +906,11 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
         )
         .child(
             div()
-                .debug_selector(|| "update-banner-next-step".to_string())
+                .debug_selector(|| "update-banner-view".to_string())
                 .child(
-                    Button::ghost("update-banner-next-step", next_step.short_label)
+                    Button::ghost("update-banner-view", "View")
                         .size(ButtonSize::Xs)
-                        .disabled(!next_step.is_enabled)
-                        .on_click(next_step.on_click),
+                        .on_click(|_, _, cx| show_update_window(cx)),
                 ),
         )
         .child(
@@ -1141,53 +926,4 @@ pub fn render_update_banner(cx: &App) -> Option<AnyElement> {
         )
         .fade_in("update-banner", MotionDuration::SETTLE);
     Some(banner.into_any_element())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notes_of_an_older_release_lose_their_markdown() {
-        let markdown = "\
-14 commits since `v0.0.1` (`v0.0.1` -> `0.0.2`, [compare](https://github.com/o/r/compare/a...b)).
-
-### Features
-
-- **sidebar**: place New Mail above the switcher ([`632a474`](https://github.com/o/r/commit/632a474a))
-- **Quick Look**: open `.heic` files ([`1`](https://github.com/o/r/1), [`2`](https://github.com/o/r/2))
-
-### Bug Fixes
-
-- **imap/idle:** keep a \\* flag, see [the guide](https://example.com/guide)
-* a change without a scope
-
-### Tests, Build & CI
-
-- **spec**: record evidence ([`79f28bc`](https://github.com/o/r/commit/79f28bc8))
-
-**Full Changelog**: https://github.com/o/r/compare/a...b
-
-<!-- pigeon-release-version: 0.0.2 -->
-<!-- pigeon-release-sha: 0f29b7118730a73635f9e2f6df381f992ff91029 -->
-";
-        assert_eq!(
-            plain_release_notes(markdown),
-            "\
-Features
-• Place New Mail above the switcher
-• Quick Look: open .heic files
-
-Bug Fixes
-• Keep a \\* flag, see the guide
-• A change without a scope"
-        );
-    }
-
-    #[test]
-    fn plain_notes_stay_as_they_are() {
-        let plain = "• Search finds mail in every folder\n• Fix a crash when a draft is sent";
-        assert_eq!(plain_release_notes(plain), plain);
-        assert_eq!(plain_release_notes("<!-- pigeon-release-sha: 1 -->\n"), "");
-    }
 }

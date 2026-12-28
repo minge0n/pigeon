@@ -6,15 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Entity, IntoElement, Modifiers, ParentElement, Render, Styled, TestAppContext,
-    VisualTestContext, Window, div, point, px,
+    Bounds, Context, Entity, IntoElement, KeyUpEvent, Keystroke, Modifiers, ParentElement, Pixels,
+    Render, ScrollDelta, ScrollEvent, Styled, TestAppContext, VisualTestContext, Window,
+    WindowHandle, div, point, px, size,
 };
 use pigeon_ui::actions::CheckForUpdates;
 use pigeon_ui::updater_ui::{
     CHECK_INTERVAL, STARTUP_CHECK_DELAY, UpdateStatus, UpdaterController,
     render_software_update_section, render_update_banner,
 };
-use pigeon_ui::{InMemoryDemoBackend, Preferences, SettingsTab, SettingsWindow, TokioRuntime};
+use pigeon_ui::{InMemoryDemoBackend, Preferences, SettingsWindow, TokioRuntime, UpdateWindow};
 use pigeon_updater::{InstallBlocker, RELEASES_PAGE_URL, UpdateChannel, UpdateError, Updater};
 use support::{Fixture, release_archive};
 use tempfile::TempDir;
@@ -105,6 +106,28 @@ impl App<'_> {
         self.cx.run_until_parked();
     }
 
+    fn update_windows(&mut self) -> Vec<WindowHandle<UpdateWindow>> {
+        self.cx.run_until_parked();
+        let windows = self.cx.update(|_, cx| cx.windows()).into_iter();
+        windows.filter_map(|window| window.downcast()).collect()
+    }
+
+    /// The one update window.
+    #[track_caller]
+    fn update_window(&mut self) -> VisualTestContext {
+        let windows = self.update_windows();
+        assert_eq!(windows.len(), 1, "exactly one update window is open");
+        VisualTestContext::from_window(windows[0].into(), self.cx)
+    }
+
+    #[track_caller]
+    fn click_in_update_window(&mut self, selector: &'static str) {
+        let mut window = self.update_window();
+        let bounds = window.debug_bounds(selector).expect(selector);
+        window.simulate_click(bounds.center(), Modifiers::none());
+        window.run_until_parked();
+    }
+
     fn shows(&mut self, selector: &'static str) -> bool {
         self.cx.run_until_parked();
         self.cx.debug_bounds(selector).is_some()
@@ -150,18 +173,14 @@ fn an_update_goes_from_the_startup_check_to_a_restart(cx: &mut TestAppContext) {
     app.wait_for("an update", is_available);
     assert!(app.shows("update-banner"));
 
-    assert!(!app.shows("update-release-notes-body"));
-    app.click("update-release-notes");
-    assert!(app.shows("update-release-notes-body"));
-
-    app.click("update-next-step");
+    app.click_in_update_window("update-window-next-step");
     app.wait_for("a verified download", |status| {
         matches!(status, UpdateStatus::Ready { .. })
     });
     assert_eq!(fixture.installed_version(), "1.0.0");
     assert!(app.relaunched.lock().expect("lock").is_empty());
 
-    app.click("update-banner-next-step");
+    app.click_in_update_window("update-window-next-step");
     app.wait_for("the install", |status| {
         matches!(status, UpdateStatus::Installing(_))
     });
@@ -254,11 +273,11 @@ fn cancelling_a_download_offers_the_update_again(cx: &mut TestAppContext) {
     app.click("update-next-step");
     app.wait_for("an update", is_available);
 
-    app.click("update-next-step");
+    app.click_in_update_window("update-window-next-step");
     app.wait_for("a download", |status| {
         matches!(status, UpdateStatus::Downloading { .. })
     });
-    app.click("update-next-step");
+    app.click_in_update_window("update-window-secondary");
     app.wait_for("the offer", is_available);
 
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -290,7 +309,7 @@ fn a_rejected_download_changes_nothing_and_can_be_tried_again(cx: &mut TestAppCo
     app.click("update-banner-hide");
     assert!(!app.shows("update-banner"));
 
-    app.click("update-next-step");
+    app.click_in_update_window("update-window-next-step");
     app.wait_for("the rejection", |status| {
         matches!(
             status,
@@ -307,7 +326,7 @@ fn a_rejected_download_changes_nothing_and_can_be_tried_again(cx: &mut TestAppCo
         fixture.server.reset().await;
         fixture.serve_archive(&archive).await;
     });
-    app.click("update-next-step");
+    app.click_in_update_window("update-window-next-step");
     app.wait_for("a verified download", |status| {
         matches!(status, UpdateStatus::Ready { .. })
     });
@@ -331,7 +350,7 @@ fn an_archive_that_was_replaced_since_the_check_leads_to_a_new_check(cx: &mut Te
             .await;
     });
 
-    app.click("update-next-step");
+    app.click_in_update_window("update-window-next-step");
     app.wait_for(
         "the replacement",
         |status| matches!(status, UpdateStatus::Available(update) if update.version.minor == 2),
@@ -457,6 +476,7 @@ fn one_click_moves_an_alpha_build_to_stable(cx: &mut TestAppContext) {
     app.wait_for("Stable", offers("1.0.0"));
 
     app.click("update-next-step");
+    app.click_in_update_window("update-window-next-step");
     app.wait_for("the install", |status| {
         matches!(status, UpdateStatus::Installing(_))
     });
@@ -498,22 +518,192 @@ fn a_stable_release_that_cannot_open_the_mailbox_is_not_offered(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn the_menu_command_opens_settings_and_checks(cx: &mut TestAppContext) {
+fn an_update_window_opens_by_itself_once_per_version_and_again_on_demand(cx: &mut TestAppContext) {
     let fixture = start_fixture(cx);
-    block_on(cx, fixture.publish("1.1.0", &release_archive("1.1.0")));
+    let first = fixture.manifest("1.1.0", b"first");
+    block_on(cx, fixture.serve_manifest(&first));
+    let data_dir = TempDir::new().expect("data folder");
+    let mut app = launch(Ok(fixture.updater()), &data_dir, cx);
+    app.advance_clock(STARTUP_CHECK_DELAY);
+    app.wait_for("an update", is_available);
+    app.click_in_update_window("update-window-secondary");
+    assert!(app.update_windows().is_empty());
+    app.advance_clock(CHECK_INTERVAL);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while feed_requests(app.cx, &fixture) < 2 {
+        assert!(Instant::now() < deadline, "the regular check never ran");
+        app.cx.run_until_parked();
+    }
+    for _ in 0..30 {
+        assert!(app.update_windows().is_empty(), "Later means later");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    for opener in ["update-next-step", "update-banner-view"] {
+        app.click(opener);
+        app.click(opener);
+        let mut window = app.update_window();
+        window.simulate_keystrokes("escape");
+        assert!(app.update_windows().is_empty(), "{opener}");
+    }
+    app.check_from_menu();
+    app.wait_for("the same update", is_available);
+    app.update_window().simulate_keystrokes("cmd-w");
+    assert!(app.update_windows().is_empty());
+
+    block_on(app.cx, async {
+        fixture.server.reset().await;
+        let second = fixture.manifest("1.2.0", b"second");
+        fixture.serve_manifest(&second).await;
+    });
+    app.advance_clock(CHECK_INTERVAL);
+    app.wait_for("the next version", offers("1.2.0"));
+    app.update_window();
+}
+
+const NOTE_COUNT: usize = 50;
+const LONG_NOTE: usize = 3;
+
+fn long_release_notes() -> String {
+    let note = |index: usize| match index {
+        LONG_NOTE => format!(
+            "• {}",
+            "This change needs many words to explain itself. ".repeat(8)
+        ),
+        _ => format!("• Change number {index} makes mail better"),
+    };
+    (0..NOTE_COUNT).map(note).collect::<Vec<_>>().join("\n")
+}
+
+#[gpui::test]
+fn long_release_notes_wrap_and_scroll_between_a_fixed_header_and_footer(cx: &mut TestAppContext) {
+    let fixture = start_fixture(cx);
+    let archive = release_archive("1.1.0");
+    let mut manifest = fixture.manifest("1.1.0", &archive);
+    manifest["notes"] = long_release_notes().into();
+    block_on(cx, async {
+        fixture.serve_manifest(&manifest).await;
+        fixture.serve_archive(&archive).await;
+    });
     let data_dir = TempDir::new().expect("data folder");
     let mut app = launch(Ok(fixture.updater()), &data_dir, cx);
     app.check_from_menu();
     app.wait_for("an update", is_available);
 
-    let tab = app.cx.update(|_, cx| {
-        let settings = cx
-            .windows()
-            .into_iter()
-            .find_map(|window| window.downcast::<SettingsWindow>())?;
-        settings.read_with(cx, |settings, _| settings.tab()).ok()
+    let mut window = app.update_window();
+    let smallest = size(px(460.0), px(360.0));
+    window.simulate_resize(smallest);
+    window.run_until_parked();
+    let mut bounds = |selector| {
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        window.debug_bounds(selector).expect(selector)
+    };
+    let pane = bounds("update-window-notes");
+    let assert_frame_is_visible = |bounds: &mut dyn FnMut(&'static str) -> Bounds<Pixels>| {
+        let header = bounds("update-window-header");
+        assert!(header.top() >= px(0.0) && header.bottom() <= pane.top());
+        for button in ["update-window-secondary", "update-window-next-step"] {
+            let button = bounds(button);
+            assert!(button.top() >= pane.bottom() && button.bottom() <= smallest.height);
+            assert!(button.left() >= px(0.0) && button.right() <= smallest.width);
+        }
+    };
+    assert_frame_is_visible(&mut bounds);
+    assert!(pane.size.height > px(80.0), "the notes keep room to read");
+
+    let short = bounds("release-note-0");
+    let long = bounds("release-note-3");
+    assert!(long.size.height >= short.size.height * 3.0, "{long:?}");
+    assert!(long.left() >= pane.left() && long.right() <= pane.right());
+    assert!(bounds("release-note-49").top() > pane.bottom());
+
+    let mut window = app.update_window();
+    window.simulate_event(ScrollEvent {
+        position: pane.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))),
+        ..ScrollEvent::default()
     });
-    assert_eq!(tab, Some(SettingsTab::General));
+    window.run_until_parked();
+    let last = window.debug_bounds("release-note-49").expect("last note");
+    assert!(last.top() >= pane.top() && last.bottom() <= pane.bottom());
+
+    app.click_in_update_window("update-window-next-step");
+    app.wait_for("a verified download", |status| {
+        matches!(status, UpdateStatus::Ready { .. })
+    });
+    let mut window = app.update_window();
+    let mut bounds = |selector| window.debug_bounds(selector).expect(selector);
+    assert_eq!(
+        bounds("release-note-49"),
+        last,
+        "the notes stay where they are"
+    );
+    assert_frame_is_visible(&mut bounds);
+}
+
+#[gpui::test]
+fn the_keyboard_reads_the_notes_and_presses_the_right_button(cx: &mut TestAppContext) {
+    let fixture = start_fixture(cx);
+    let archive = release_archive("1.1.0");
+    let mut manifest = fixture.manifest("1.1.0", &archive);
+    manifest["notes"] = long_release_notes().into();
+    block_on(cx, async {
+        fixture.serve_manifest(&manifest).await;
+        fixture.serve_archive(&archive).await;
+    });
+    let data_dir = TempDir::new().expect("data folder");
+    let mut app = launch(Ok(fixture.updater()), &data_dir, cx);
+    app.check_from_menu();
+    app.wait_for("an update", is_available);
+
+    let mut window = app.update_window();
+    let pane = window.debug_bounds("update-window-notes").expect("notes");
+    window.simulate_keystrokes("end");
+    let last = window.debug_bounds("release-note-49").expect("last note");
+    assert!(last.bottom() <= pane.bottom());
+    window.simulate_keystrokes("home");
+    let first = window.debug_bounds("release-note-0").expect("first note");
+    assert!(first.top() >= pane.top());
+
+    let press_return = |window: &mut VisualTestContext| {
+        let keystroke = Keystroke::parse("enter").expect("a key");
+        window.simulate_keystrokes("enter");
+        window.simulate_event(KeyUpEvent { keystroke });
+        window.run_until_parked();
+    };
+    window.simulate_keystrokes("tab");
+    press_return(&mut window);
+    assert!(app.update_windows().is_empty(), "Tab moved to Later");
+    app.wait_for("the untouched offer", is_available);
+
+    app.click("update-next-step");
+    press_return(&mut app.update_window());
+    app.wait_for("a verified download", |status| {
+        matches!(status, UpdateStatus::Ready { .. })
+    });
+}
+
+#[gpui::test]
+fn a_manual_check_says_that_pigeon_is_up_to_date(cx: &mut TestAppContext) {
+    let fixture = start_fixture(cx);
+    let same = fixture.manifest("1.0.0", b"same version");
+    block_on(cx, fixture.serve_manifest(&same));
+    let data_dir = TempDir::new().expect("data folder");
+    let mut app = launch(Ok(fixture.updater()), &data_dir, cx);
+    app.check_from_menu();
+    let mut window = app.update_window();
+    assert!(window.debug_bounds("update-window-next-step").is_none());
+    app.wait_for("the answer", |status| {
+        matches!(status, UpdateStatus::UpToDate)
+    });
+    let opened_settings = app.cx.update(|_, cx| {
+        let mut windows = cx.windows().into_iter();
+        windows.any(|window| window.downcast::<SettingsWindow>().is_some())
+    });
+    assert!(!opened_settings, "the answer is in the update window");
+    app.click_in_update_window("update-window-secondary");
+    assert!(app.update_windows().is_empty());
 }
 
 #[gpui::test]
@@ -525,7 +715,7 @@ fn a_copy_that_cannot_replace_itself_offers_the_download_page(cx: &mut TestAppCo
     assert!(!app.shows("update-auto-check"));
     assert!(!app.shows("update-channel"));
     app.check_from_menu();
-    app.click("update-next-step");
+    app.click_in_update_window("update-window-next-step");
     assert_eq!(app.cx.opened_url().as_deref(), Some(RELEASES_PAGE_URL));
 }
 

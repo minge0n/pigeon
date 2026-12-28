@@ -1,0 +1,78 @@
+schema = 1
+id = "TSK-045"
+type = "task"
+title = "Fix Draft Move-to-Trash Across pigeon-store and pigeon-connector"
+description = "Close all five backend root causes preventing standalone and reply drafts from moving cleanly out of Drafts into Trash across SQLite queries/counts, thread aggregate computation, MemberScope::Trash and Graph mutation remote-ID selection, unfiled local draft refiling, and Gmail [\"DRAFT\", \"TRASH\"] sync."
+status = "active"
+created_at = 2026-12-28T12:45:00+09:00
+updated_at = 2026-12-28T12:45:00+09:00
+
+[metadata]
+acceptance = [
+  "Standalone draft move_to_trash removes the thread from UnifiedDrafts, per-account Drafts, in:drafts search, and Drafts badge count (1 -> 0) and places it in Trash with in_trash_only = 1 and Trash count (0 -> 1).",
+  "Trashing a thread containing an Inbox message and a reply draft moves both messages to Trash and removes the thread from Inbox and Drafts across SQLite, IMAP copy selection, Microsoft Graph message_remote_ids_for_mutation, and Gmail.",
+  "Saving an unsynced local draft (including when Drafts does not exist yet), immediately calling move_to_trash, flushing UpsertDraft then TrashThreads, and syncing Gmail [\"DRAFT\", \"TRASH\"] keeps the draft in Trash and out of Drafts.",
+  "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store -p pigeon-connector -p pigeon-updater --locked and PIGEON_QA_BACKGROUND=1 ./scripts/check.sh --pre-commit pass.",
+]
+instructions = [
+  "Update pigeon-store::mail_queries (Drafts/Collection folder_condition and count_mailbox_folders), writer (recompute_thread_aggregates_tx), folder_copies (MemberScope::Trash and message_remote_ids_for_mutation), and outbox (show_thread_refiled_tx for unfiled drafts and undo folder restoration).",
+  "Update pigeon-connector::google_api::gmail (map_message_labels_to_collections and incremental history label delta) so TRASH/SPAM excludes DRAFT.",
+  "Clarify Round-1 Verifier [P2-4] in README.md and REQ-162.toml regarding native reader per-address menus vs full-page HTML conversation headers.",
+  "Add regression tests in crates/pigeon-store/tests/ and crates/pigeon-connector/tests/ and record redacted verification evidence in .spec-graph/evidence/TSK-045.md.",
+]
+must_not = [
+  "Never edit crates/pigeon-ui/ or crates/noon/ in this backend task.",
+  "Never steal macOS focus during tests or verification runs.",
+]
+order = 12.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store -p pigeon-connector -p pigeon-updater --locked", evidence = "", expected = "All store, connector, and updater tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh --pre-commit", evidence = "", expected = "Pre-commit checks pass."},
+]
+references = [
+  "crates/pigeon-store/src/mail_queries.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-store/tests/outbox_and_shadowing.rs",
+  "crates/pigeon-connector/tests/google_api_tests.rs",
+  "crates/pigeon-connector/tests/imap_smtp_tests.rs",
+  "README.md",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-163"
+type = "covers"
+
+[[relations]]
+to = "ACT-163"
+type = "covers"
+
+[[relations]]
+to = "API-163"
+type = "covers"
+
+[[relations]]
+to = "TST-163"
+type = "covers"
+
+[[relations]]
+to = "REQ-163"
+type = "delivers"
+
+[[relations]]
+to = "ACT-163"
+type = "delivers"
+
+[[relations]]
+to = "API-163"
+type = "delivers"
+
+[[relations]]
+to = "TST-163"
+type = "delivers"

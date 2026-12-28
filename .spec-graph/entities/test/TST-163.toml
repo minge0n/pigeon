@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-163"
+type = "test"
+title = "Draft Move-to-Trash Store and Connector Regression Suite"
+description = "cargo test -p pigeon-store -p pigeon-connector: verifies standalone draft trashing (UnifiedDrafts, per-account Drafts, in:drafts search, Drafts/Trash badge counts, in_trash_only), reply-draft thread trashing across SQLite, IMAP copies, and Microsoft Graph message_remote_ids_for_mutation, unfiled local draft trashing with UpsertDraft followed by TrashThreads outbox flush, and Gmail [\"DRAFT\", \"TRASH\"] full/history sync."
+status = "active"
+created_at = 2026-12-28T12:45:00+09:00
+updated_at = 2026-12-28T12:45:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store -p pigeon-connector -p pigeon-updater --locked"
+paths = [
+  "crates/pigeon-store/tests/outbox_and_shadowing.rs",
+  "crates/pigeon-connector/tests/google_api_tests.rs",
+  "crates/pigeon-connector/tests/imap_smtp_tests.rs",
+]
+
+[[relations]]
+to = "ACT-163"
+type = "verifies"
+
+[[relations]]
+to = "API-163"
+type = "verifies"

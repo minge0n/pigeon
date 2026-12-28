@@ -1,0 +1,30 @@
+schema = 1
+id = "API-163"
+type = "interface"
+title = "pigeon-store & pigeon-connector: Draft Trash Queries, Aggregates, Copy Scope, and Gmail Sync"
+description = "pigeon-store::{mail_queries, writer, folder_copies, outbox} exclude trashed/spammed drafts from Drafts folder listings, per-account collections, in:drafts search, and Drafts counts; count trashed/spammed drafts in thread aggregates (in_trash_only); include Drafts members in MemberScope::Trash and server-assigned drafts in message_remote_ids_for_mutation for TrashThreads/DeleteThreadsForever; and file unfiled local drafts into Trash/Spam during show_thread_refiled_tx. pigeon-connector::google_api::gmail excludes DRAFT when TRASH or SPAM is present in labelIds or added in history sync."
+status = "active"
+created_at = 2026-12-28T12:45:00+09:00
+updated_at = 2026-12-28T12:45:00+09:00
+
+[metadata]
+crate = "pigeon-store"
+paths = [
+  "crates/pigeon-store/src/mail_queries.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+]
+
+[[relations]]
+to = "API-003"
+type = "depends_on"
+
+[[relations]]
+to = "API-010"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-163"
+type = "implements"

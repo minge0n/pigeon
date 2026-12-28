@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-163"
+type = "criterion"
+title = "Draft Trash Store Queries, Aggregates, Reply-Draft Scope, Outbox Flush, and Gmail Sync"
+description = "Trashing a standalone draft removes the thread from UnifiedDrafts, per-account Drafts, in:drafts search, and Drafts badge count while setting in_trash_only = 1 and incrementing Trash count. Trashing a thread with an Inbox message and reply draft moves both messages to Trash in SQLite, IMAP copy selection, Microsoft Graph mutation remote IDs, and Gmail. Saving a local draft (including before Drafts exists) and immediately trashing it flushes UpsertDraft then TrashThreads in order and keeps the draft in Trash and out of Drafts across subsequent Gmail [\"DRAFT\", \"TRASH\"] syncs."
+status = "active"
+created_at = 2026-12-28T12:45:00+09:00
+updated_at = 2026-12-28T12:45:00+09:00

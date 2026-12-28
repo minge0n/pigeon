@@ -16,12 +16,12 @@ use pigeon_core::model::{
     Account, AccountId, AccountSettings, BodyCacheState, Calendar, CalendarCapabilities,
     CalendarId, Collection, DirtyEvent, EmailAddress, InboxFilterMode, ItipMethod,
     ProviderCapabilities, ProviderKind, RecurrenceScope, RsvpStatus, SyncCursor, SyncState,
-    ThreadSummary,
+    ThreadId, ThreadSummary,
 };
 use pigeon_store::{CalendarSyncBatch, MemoryCredentialVault, PimStore, StoreConfig};
 use pigeon_ui::{
     CalendarEventUpsertRequest, CalendarRsvpAction, InviteRsvpAction, MailUiBackend, MailboxScope,
-    SqliteMailUiBackend, ThreadListQuery,
+    SqliteMailUiBackend, ThreadListQuery, UndoReceipt,
 };
 use support::imap_server::MailServer;
 use support::{ME, Mail, auth, eventually, imap_config, mail, quiet_config};
@@ -999,4 +999,130 @@ async fn an_invitation_is_answered_in_the_reader_of_a_mail_only_account() {
     assert!(card().is_cancelled);
     let refused = respond().expect_err("there is nothing left to accept");
     assert!(refused.message().contains("cancelled"), "{refused}");
+}
+
+fn mark_not_spam(app: &App, thread_id: ThreadId) -> UndoReceipt {
+    app.backend
+        .set_thread_spam(thread_id, false)
+        .expect("not spam")
+}
+
+fn move_to_inbox(app: &App, thread_id: ThreadId) -> UndoReceipt {
+    app.backend
+        .move_thread(thread_id, app.folder("INBOX").id)
+        .expect("move")
+}
+
+/// Files a spam message whose conversation is also in the inbox as "Not Spam", then undoes it.
+async fn undoing_not_spam_restores_both_folders(
+    not_spam: fn(&App, ThreadId) -> UndoReceipt,
+    spam_is_older: bool,
+    is_sent: bool,
+) {
+    let server = MailServer::start().await;
+    let (root_folder, reply_folder) = if spam_is_older {
+        ("Junk", "INBOX")
+    } else {
+        ("INBOX", "Junk")
+    };
+    let root = Mail {
+        id: "root",
+        subject: "Plan",
+        ..Mail::default()
+    };
+    let reply = Mail {
+        id: "reply",
+        subject: "Re: Plan",
+        in_reply_to: Some("root"),
+        sent_at: root.sent_at + ChronoDuration::minutes(1),
+        ..Mail::default()
+    };
+    server.deliver(root_folder, root.build());
+    server.deliver(reply_folder, reply.build());
+    let app = App::start(imap_config(&server), quiet_config());
+    app.sync().await;
+    let spam = MailboxScope::AccountCollection(app.account_id, app.folder("Junk").id);
+    let listed = |scope| -> Vec<(String, u32)> {
+        app.list(scope, "")
+            .into_iter()
+            .map(|thread| (thread.subject, thread.message_count))
+            .collect()
+    };
+    let (inbox_subject, spam_subject) = if spam_is_older {
+        ("Re: Plan", "Plan")
+    } else {
+        ("Plan", "Re: Plan")
+    };
+    let before = [inbox_subject, spam_subject].map(|subject| vec![(subject.to_string(), 1)]);
+    assert_eq!([listed(INBOX), listed(spam)], before);
+
+    if !is_sent {
+        server.stop();
+    }
+    let receipt = not_spam(&app, app.list(spam, "")[0].id);
+    let [inbox, junk] = [listed(INBOX), listed(spam)];
+    assert_eq!((inbox.len(), inbox[0].1), (1, 2), "one conversation");
+    assert!(junk.is_empty());
+    if is_sent {
+        app.outbox_empties().await;
+        assert_eq!((server.count("INBOX"), server.count("Junk")), (2, 0));
+    } else {
+        eventually("the outbox to report the outage", || {
+            app.backend.outbox_pause(app.account_id)
+        })
+        .await;
+    }
+
+    let events = app.backend.subscribe_dirty();
+    app.backend.undo_mutation(&receipt).expect("undo");
+    assert_eq!([listed(INBOX), listed(spam)], before, "right after undo");
+    let mut refreshed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let DirtyEvent::ThreadsChanged { thread_ids, .. } = event {
+            refreshed.extend(thread_ids);
+        }
+    }
+    for scope in [INBOX, spam] {
+        let thread = &app.list(scope, "")[0];
+        assert!(
+            refreshed.contains(&thread.id),
+            "'{}' is stale",
+            thread.subject
+        );
+    }
+
+    if !is_sent {
+        server.restart().await;
+    }
+    app.outbox_empties().await;
+    app.sync().await;
+    assert_eq!((server.count("INBOX"), server.count("Junk")), (1, 1));
+    assert_eq!([listed(INBOX), listed(spam)], before, "after a sync");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undoing_a_sent_not_spam_leaves_a_newer_inbox_reply() {
+    undoing_not_spam_restores_both_folders(mark_not_spam, true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undoing_a_sent_not_spam_leaves_an_older_inbox_parent() {
+    undoing_not_spam_restores_both_folders(mark_not_spam, false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undoing_a_waiting_not_spam_leaves_a_newer_inbox_reply() {
+    undoing_not_spam_restores_both_folders(mark_not_spam, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undoing_a_waiting_not_spam_leaves_an_older_inbox_parent() {
+    undoing_not_spam_restores_both_folders(mark_not_spam, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undoing_a_sent_move_out_of_spam_leaves_the_inbox_message() {
+    for spam_is_older in [true, false] {
+        undoing_not_spam_restores_both_folders(move_to_inbox, spam_is_older, true).await;
+    }
 }

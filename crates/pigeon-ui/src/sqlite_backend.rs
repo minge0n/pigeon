@@ -2826,6 +2826,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             action: UndoAction::Refile {
                 from,
                 to: Some(collection_id),
+                message_ids: outcome.affected_message_ids,
             },
             op: OutboxOp::MoveThreads {
                 thread_ids: vec![thread_id],
@@ -2865,7 +2866,11 @@ impl MailUiBackend for SqliteMailUiBackend {
             } else {
                 "Moved to Inbox"
             }),
-            action: UndoAction::Refile { from, to },
+            action: UndoAction::Refile {
+                from,
+                to,
+                message_ids: outcome.affected_message_ids,
+            },
             op: OutboxOp::SetThreadsSpam {
                 thread_ids: vec![thread_id],
                 is_spam,
@@ -2960,10 +2965,14 @@ impl MailUiBackend for SqliteMailUiBackend {
                     self.flush_outbox(Some(account_id));
                 }
             }
-            UndoAction::Refile { from, to } => {
+            UndoAction::Refile {
+                from,
+                to,
+                ref message_ids,
+            } => {
                 if !self.take_back(receipt)? {
                     self.store
-                        .move_thread(account_id, thread_id, from, to)
+                        .move_messages(account_id, message_ids.clone(), from, to)
                         .map_err(map_store_err)?;
                     self.flush_outbox(Some(account_id));
                 }

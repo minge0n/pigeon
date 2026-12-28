@@ -391,7 +391,7 @@ pub struct InviteRsvpAction {
     pub response: RsvpStatus,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoAction {
     SetDone {
         is_done: bool,
@@ -415,9 +415,11 @@ pub enum UndoAction {
     },
     Untrash,
     /// A move to another folder, Spam included. `to` is unknown when the folder was just made.
+    /// `message_ids` are those that moved, because the move can merge their thread into another.
     Refile {
         from: CollectionId,
         to: Option<CollectionId>,
+        message_ids: Vec<MessageId>,
     },
 }
 
@@ -1802,6 +1804,7 @@ impl DemoState {
             found.next().and_then(|record| self.home_of(record))
         };
         let record = self.thread_mut(thread_id)?;
+        let message_ids = record.messages.iter().map(|m| m.message.id).collect();
         record.in_spam = role == Some(SystemRole::Spam);
         record.summary.in_inbox = role == Some(SystemRole::Inbox);
         record.summary.is_done_archived = role == Some(SystemRole::Archive);
@@ -1820,6 +1823,7 @@ impl DemoState {
             action: UndoAction::Refile {
                 from: from.unwrap_or(folder.id),
                 to: Some(folder.id),
+                message_ids,
             },
             op: OutboxOp::MoveThreads {
                 thread_ids: vec![thread_id],

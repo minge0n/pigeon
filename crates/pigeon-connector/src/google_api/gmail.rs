@@ -2370,7 +2370,9 @@ impl GmailApiDriver {
                         .into_iter()
                         .filter(|t| !t.is_draft)
                         .collect();
-                    if remove.iter().any(|label| label == "INBOX") {
+                    if remove.iter().any(|label| label == "INBOX")
+                        && !add.iter().any(|label| label == "SPAM")
+                    {
                         self.expand_unstored_thread_targets(
                             mutation_ids,
                             remote_thread_ids,

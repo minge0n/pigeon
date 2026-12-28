@@ -6747,3 +6747,280 @@ async fn gmail_trash_threads_preserves_unstored_sent_only_siblings_unless_trashi
     handle.shutdown().await.expect("shutdown");
     join.await.expect("join");
 }
+
+#[tokio::test]
+async fn gmail_not_spam_undo_only_mutates_spam_message_and_isolates_threads() {
+    use pigeon_core::model::{Collection, CollectionId, ThreadId};
+    use wiremock::Respond;
+
+    struct BatchModifyRecorder {
+        calls: Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
+    }
+    impl Respond for BatchModifyRecorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+            if let Ok(mut guard) = self.calls.try_lock() {
+                guard.push((req.method.to_string(), req.url.path().to_string(), body));
+            }
+            ResponseTemplate::new(204)
+        }
+    }
+
+    for spam_is_older in [false, true] {
+        for wait_for_send in [false, true] {
+            let server = MockServer::start().await;
+            let token: Arc<dyn BearerTokenProvider> =
+                Arc::new(StaticToken("ya29.not-spam-undo".to_string()));
+            let recorded = Arc::new(Mutex::new(Vec::<(String, String, serde_json::Value)>::new()));
+
+            Mock::given(method("POST"))
+                .and(path("/gmail/v1/users/me/messages/batchModify"))
+                .respond_with(BatchModifyRecorder {
+                    calls: recorded.clone(),
+                })
+                .mount(&server)
+                .await;
+
+            // Unstored Inbox sibling in the same Gmail thread proves MoveThreads(+SPAM, -INBOX)
+            // never expands unstored Inbox siblings into SPAM.
+            Mock::given(method("GET"))
+                .and(path("/gmail/v1/users/me/threads/gt-undo"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "gt-undo",
+                    "messages": [
+                        { "id": "gm-parent", "threadId": "gt-undo", "labelIds": ["INBOX"], "internalDate": "1766000000000" },
+                        { "id": "gm-spam", "threadId": "gt-undo", "labelIds": ["INBOX"], "internalDate": "1766000005000" },
+                        { "id": "gm-unstored-inbox", "threadId": "gt-undo", "labelIds": ["INBOX"], "internalDate": "1765999000000" }
+                    ]
+                })))
+                .mount(&server)
+                .await;
+
+            let (store, _dir) = open_test_store();
+            let account = seed_google_api_account(&store, "alice@example.test");
+            let inbox_id = CollectionId::new_v7();
+            let spam_id = CollectionId::new_v7();
+            for (id, remote_id, name, role) in [
+                (inbox_id, "INBOX", "Inbox", SystemRole::Inbox),
+                (spam_id, "SPAM", "Spam", SystemRole::Spam),
+            ] {
+                store
+                    .upsert_collection(&Collection {
+                        id,
+                        account_id: account.id,
+                        remote_id: remote_id.to_string(),
+                        display_name: name.to_string(),
+                        kind: CollectionKind::GmailLabel,
+                        system_role: Some(role),
+                        unread_threads: 0,
+                        total_threads: 0,
+                        imap_uid_validity: None,
+                        imap_uid_next: None,
+                        imap_highest_modseq: None,
+                        imap_min_synced_uid: None,
+                        path: Default::default(),
+                    })
+                    .expect("upsert collection");
+            }
+
+            let base_ms = 1_766_000_000_000i64;
+            let (parent_ms, spam_ms, inbox_subj, spam_subj) = if spam_is_older {
+                (base_ms + 5_000, base_ms, "Re: Plan", "Plan")
+            } else {
+                (base_ms, base_ms + 5_000, "Plan", "Re: Plan")
+            };
+
+            let make_msg = |remote: &str,
+                            subject: &str,
+                            sent_ms: i64,
+                            rfc_id: &str,
+                            in_reply_to: Option<&str>,
+                            col_id: CollectionId| {
+                let ts = chrono::DateTime::from_timestamp_millis(sent_ms).expect("ts");
+                pigeon_store::IngestMessage {
+                    message: pigeon_core::model::Message {
+                        id: pigeon_core::model::MessageId::new_v7(),
+                        thread_id: ThreadId::new_v7(),
+                        account_id: account.id,
+                        remote_id: remote.to_string(),
+                        rfc_message_id: Some(rfc_id.to_string()),
+                        header_fingerprint: format!("fp-{remote}"),
+                        orphaned_at: None,
+                        in_reply_to: in_reply_to.map(str::to_string),
+                        references: in_reply_to.map(|r| vec![r.to_string()]).unwrap_or_default(),
+                        from: vec![EmailAddress::new(None::<String>, "bob@example.test")],
+                        to: vec![EmailAddress::new(None::<String>, "alice@example.test")],
+                        cc: Vec::new(),
+                        bcc: Vec::new(),
+                        reply_to: Vec::new(),
+                        subject: subject.to_string(),
+                        novel_snippet: subject.to_string(),
+                        plain_search_text: subject.to_string(),
+                        sent_at: ts,
+                        received_at: ts,
+                        is_unread: false,
+                        is_starred: false,
+                        is_draft: false,
+                        is_optimistic_send: false,
+                        body_cache_state: pigeon_core::model::BodyCacheState::BodyCached,
+                        sanitized_html_relpath: None,
+                        quoted_html_relpath: None,
+                        raw_eml_relpath: None,
+                    },
+                    remote_thread_id: Some("gt-undo".to_string()),
+                    collection_ids: vec![(col_id, None)],
+                    attachments: Vec::new(),
+                    invite_links: Vec::new(),
+                }
+            };
+
+            let (parent_msg, spam_msg) = if spam_is_older {
+                (
+                    make_msg(
+                        "gm-parent",
+                        inbox_subj,
+                        parent_ms,
+                        "<reply@example.test>",
+                        Some("<root@example.test>"),
+                        inbox_id,
+                    ),
+                    make_msg(
+                        "gm-spam",
+                        spam_subj,
+                        spam_ms,
+                        "<root@example.test>",
+                        None,
+                        spam_id,
+                    ),
+                )
+            } else {
+                (
+                    make_msg(
+                        "gm-parent",
+                        inbox_subj,
+                        parent_ms,
+                        "<root@example.test>",
+                        None,
+                        inbox_id,
+                    ),
+                    make_msg(
+                        "gm-spam",
+                        spam_subj,
+                        spam_ms,
+                        "<reply@example.test>",
+                        Some("<root@example.test>"),
+                        spam_id,
+                    ),
+                )
+            };
+
+            store
+                .apply_mail_sync_batch(
+                    account.id,
+                    pigeon_store::MailSyncBatch {
+                        upserted_messages: vec![parent_msg, spam_msg],
+                        ..Default::default()
+                    },
+                )
+                .expect("seed gmail pair");
+
+            let spam_tid = store
+                .list_folder_threads(
+                    FolderScope::Role(SystemRole::Spam),
+                    Some(account.id),
+                    20,
+                    None,
+                )
+                .expect("spam before")
+                .items[0]
+                .id;
+
+            let outcome = store
+                .set_thread_spam(account.id, spam_tid, false)
+                .expect("not spam");
+            assert_eq!(outcome.affected_message_ids.len(), 1);
+
+            if !wait_for_send {
+                assert!(
+                    store
+                        .cancel_waiting_mutation(outcome.mutation_id)
+                        .expect("cancel offline not-spam")
+                );
+            } else {
+                let (dirty_tx, _dirty_rx) = async_channel::bounded(64);
+                let driver = GmailApiDriver::new(
+                    token,
+                    GmailApiConfig::default()
+                        .with_base_url(server.uri())
+                        .with_http_config(fast_http_config()),
+                )
+                .expect("driver");
+                let (handle, join) = AccountCoordinator::spawn_connection(
+                    account.id,
+                    CoordinatorConnection {
+                        driver: Some(Box::new(driver)),
+                        calendar: None,
+                        forgets_sync_cursor: false,
+                    },
+                    Arc::new(PimStoreMailAdapter::new(store.clone())),
+                    dirty_tx,
+                    fast_coordinator_config(),
+                );
+
+                handle.flush_outbox().await.expect("flush not-spam");
+                wait_for_empty_mail_outbox(&store, account.id).await;
+                recorded.lock().await.clear();
+
+                store
+                    .move_messages(
+                        account.id,
+                        outcome.affected_message_ids,
+                        spam_id,
+                        Some(inbox_id),
+                    )
+                    .expect("post-send undo move_messages");
+                handle.flush_outbox().await.expect("flush undo");
+                wait_for_empty_mail_outbox(&store, account.id).await;
+
+                let undo_calls: Vec<_> = recorded.lock().await.drain(..).collect();
+                assert_eq!(
+                    undo_calls.len(),
+                    1,
+                    "expected 1 batchModify: {undo_calls:?}"
+                );
+                assert_eq!(undo_calls[0].2["ids"], json!(["gm-spam"]));
+                assert_eq!(undo_calls[0].2["addLabelIds"], json!(["SPAM"]));
+                assert_eq!(undo_calls[0].2["removeLabelIds"], json!(["INBOX"]));
+
+                handle.shutdown().await.expect("shutdown");
+                join.await.expect("join");
+            }
+
+            let inbox_after = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(account.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 20,
+                    cursor: None,
+                })
+                .expect("inbox after undo");
+            let spam_after = store
+                .list_folder_threads(
+                    FolderScope::Role(SystemRole::Spam),
+                    Some(account.id),
+                    20,
+                    None,
+                )
+                .expect("spam after undo");
+
+            assert_eq!(inbox_after.items.len(), 1);
+            assert_eq!(inbox_after.items[0].message_count, 1);
+            assert_eq!(inbox_after.items[0].subject, inbox_subj);
+            assert_eq!(spam_after.items.len(), 1);
+            assert_eq!(spam_after.items[0].message_count, 1);
+            assert_eq!(spam_after.items[0].subject, spam_subj);
+            assert_ne!(inbox_after.items[0].id, spam_after.items[0].id);
+        }
+    }
+}

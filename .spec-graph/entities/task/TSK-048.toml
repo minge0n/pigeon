@@ -5,14 +5,14 @@ title = "Unify Conversation Threading, Whole-Thread Gmail Fetch, Startup Self-He
 description = "Eliminate split and mid-sync broken conversations across Gmail, Microsoft Graph, and IMAP-to-OAuth migrations for Pigeon 0.2.1 while keeping SQLite SCHEMA_VERSION = 5 unchanged."
 status = "active"
 created_at = 2026-12-28T19:55:00+09:00
-updated_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T20:40:00+09:00
 
 [metadata]
 acceptance = [
   "Gmail initial sync and history delta expand missing siblings of active Inbox/Draft threads via threads.get(format=metadata) without downgrading BodyCached rows.",
-  "Re-upserting and hydrating stored messages preserves message and thread identity and unifies threads via normalized RFC headers and remote_thread_id with strict spam isolation.",
-  "PimStore::open automatically self-heals pre-existing split non-spam threads and backfills missing thread_references atomically and idempotently with zero schema change.",
-  "Gmail Done, Reopen, Move, Trash, Untrash, and Spam/Unspam mutations operate per scoped message ID across all coalesced mutation_ids and unified multi-threadId conversations.",
+  "Re-upserting and hydrating stored messages preserves message and thread identity and unifies threads via normalized RFC headers and remote_thread_id while ignoring reused static Message-IDs, rejecting RFC 822 free-text prose tokens, and isolating any SystemRole::Spam message regardless of extra user labels.",
+  "PimStore::open automatically self-heals pre-existing split non-spam threads and backfills missing thread_references atomically and idempotently with zero schema change, while preserving active Scheduled/Waking snoozes over Completed/Cancelled rows on merge.",
+  "Gmail Done, Reopen, Move, Trash, Untrash, Spam/Unspam, and DeleteForever mutations operate per scoped message ID across coalesced mutation_ids, unified multi-threadId conversations, partially backfilled threads, and r-... Gmail draft IDs.",
 ]
 instructions = [
   "Keep SQLite SCHEMA_VERSION = 5 unchanged and never modify crates/pigeon-ui/ or crates/noon/.",
@@ -25,12 +25,16 @@ must_not = [
 ]
 order = 15.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --locked", evidence = "", expected = "Store threading, hydration stability, and startup self-healing suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test jwz_tests --test model_tests --locked", evidence = "", expected = "RFC 822 prose rejection and JWZ tokenization suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --locked", evidence = "", expected = "Store threading, static ID guard, spam+label isolation, snooze merge, hydration stability, and startup self-healing suites pass."},
   {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --locked", evidence = "", expected = "Gmail whole-thread fetch, subject-rename threading, and scoped per-message mutation suites pass."},
   {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked workspace check, clippy, tests, shellcheck, actionlint, and spec-graph checks pass."},
   {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = "", expected = "Public repository hygiene and release signer checks pass."},
 ]
 references = [
+  "crates/pigeon-core/src/jwz.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
   "crates/pigeon-store/src/imap_reconcile.rs",
   "crates/pigeon-store/src/writer.rs",
   "crates/pigeon-connector/src/driver.rs",

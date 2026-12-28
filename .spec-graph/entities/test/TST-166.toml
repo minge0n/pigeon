@@ -2,14 +2,16 @@ schema = 1
 id = "TST-166"
 type = "test"
 title = "Unified Threading, Whole-Thread Gmail Fetch, Startup Self-Heal, and Scoped Gmail Mutation Suites"
-description = "Production-path tests covering subject-rename split prevention, 15-message middle-hydration stability without BodyCached downgrade, whole-thread Gmail threads.get active expansion on initial and history sync, multi-threadId coalesced Gmail folder mutations (Done, Reopen, Move, Spam, Unspam, Trash, Untrash with drafts), and startup self-healing with spam isolation and idempotent second open."
+description = "Production-path tests covering RFC 822 free-text In-Reply-To rejection, reused static Message-ID isolation, subject-rename split prevention, 15-message middle-hydration stability without BodyCached downgrade, active snooze precedence on thread merge, whole-thread Gmail threads.get active expansion on initial and history sync, multi-threadId and partially backfilled Gmail folder mutations (Done, Reopen, Move, Spam, Unspam, Trash, Untrash, DeleteForever with r-... draft IDs), and startup self-healing with full Spam+label isolation and idempotent second open."
 status = "active"
 created_at = 2026-12-28T19:55:00+09:00
-updated_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T20:40:00+09:00
 
 [metadata]
-command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --locked"
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test jwz_tests --test model_tests --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --locked"
 paths = [
+  "crates/pigeon-core/tests/jwz_tests.rs",
+  "crates/pigeon-core/tests/model_tests.rs",
   "crates/pigeon-store/tests/outbox_and_shadowing.rs",
   "crates/pigeon-connector/tests/google_api_tests.rs",
 ]

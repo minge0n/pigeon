@@ -5,11 +5,14 @@ title = "pigeon-store & pigeon-connector: Unified JWZ Threading, Startup Thread 
 description = "pigeon-store::{imap_reconcile, writer} unify RFC-header-first JWZ and remote_thread_id resolution across all providers with spam isolation, preserve existing message identity on re-upsert and hydration without BodyCached downgrade, and run an idempotent startup self-healing pass in PimStore::open with SCHEMA_VERSION = 5 unchanged. pigeon-connector::{driver, store_adapter, google_api::gmail} add Gmail threads.get(format=metadata) active-thread sibling expansion in initial and history syncs, batch known_remote_message_ids lookup on MailStorePort, and per-message scoped Gmail folder mutations across coalesced mutation_ids."
 status = "active"
 created_at = 2026-12-28T19:55:00+09:00
-updated_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T20:40:00+09:00
 
 [metadata]
 crate = "pigeon-store"
 paths = [
+  "crates/pigeon-core/src/jwz.rs",
+  "crates/pigeon-core/src/model.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
   "crates/pigeon-store/src/imap_reconcile.rs",
   "crates/pigeon-store/src/writer.rs",
   "crates/pigeon-connector/src/driver.rs",

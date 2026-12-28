@@ -1559,7 +1559,7 @@ impl PimStore {
                 }
 
                 if let Some(known) = &identified
-                    && !takes_new_content_tx(tx, known, &item.message)?
+                    && !takes_new_content_tx(tx, known, &item)?
                 {
                     let resolved = resolve_unified_thread_tx(
                         tx,
@@ -3270,28 +3270,33 @@ pub(crate) fn upsert_collection_tx(tx: &Transaction<'_>, col: &Collection) -> St
     Ok(())
 }
 
-/// Whether an incoming message says more than the stored one: its body, or a draft edited on
-/// another device. An edit made here that is still in the outbox wins over that.
+/// Whether an incoming message says more than the stored one: its body, refreshed attachments or
+/// invites on a full fetch, or a draft edited on another device. An edit made here that is still
+/// in the outbox wins over a remote draft.
 fn takes_new_content_tx(
     tx: &Transaction<'_>,
     known: &IdentifiedMessage,
-    incoming: &Message,
+    item: &IngestMessage,
 ) -> StoreResult<bool> {
+    let incoming = &item.message;
     if incoming.body_cache_state.as_i64() > known.body_cache_state.as_i64() {
         return Ok(true);
     }
-    if !incoming.is_draft || incoming.body_cache_state != BodyCacheState::BodyCached {
+    if incoming.body_cache_state != BodyCacheState::BodyCached {
         return Ok(false);
     }
-    Ok(tx.query_row(
-        "SELECT NOT EXISTS(
-            SELECT 1 FROM outbox_mutations
-            WHERE target_entity_kind = 'draft' AND target_entity_id = ?1
-              AND status != 'failed_permanent'
-         )",
-        [known.message_id.to_string()],
-        |r| r.get(0),
-    )?)
+    if incoming.is_draft {
+        return Ok(tx.query_row(
+            "SELECT NOT EXISTS(
+                SELECT 1 FROM outbox_mutations
+                WHERE target_entity_kind = 'draft' AND target_entity_id = ?1
+                  AND status != 'failed_permanent'
+             )",
+            [known.message_id.to_string()],
+            |r| r.get(0),
+        )?);
+    }
+    Ok(!item.attachments.is_empty() || !item.invite_links.is_empty())
 }
 
 fn message_at_copies_tx(

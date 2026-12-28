@@ -875,6 +875,8 @@ impl PimStore {
                         identity.rfc_message_id.as_deref(),
                         &identity.header_fingerprint,
                         None,
+                        None,
+                        None,
                     )?;
                     Ok(found.map(|found| found.message_id))
                 })

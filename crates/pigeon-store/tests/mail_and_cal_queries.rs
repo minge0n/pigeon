@@ -1463,3 +1463,106 @@ fn google_api_migration_reconciles_imap_messages_without_unique_id_collision() {
         .expect("thread still exists");
     assert_eq!(detail_after.messages.len(), 2);
 }
+
+#[test]
+fn migrated_imap_row_with_reused_message_id_and_same_subject_requires_sent_date_proximity() {
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, _archive_id) = seed_account(&store, "migrated@example.com");
+
+    let build = |remote: &str, fp: &str, body: &str, at: i64| {
+        let mut m = make_msg(
+            account_id,
+            ThreadId::new_v7(),
+            remote,
+            EmailAddress::new(None::<String>, "billing@crosscert.example"),
+            vec![EmailAddress::new(None::<String>, "migrated@example.com")],
+            "Tax invoice",
+            body,
+            at,
+            false,
+            false,
+            vec![inbox_id],
+        );
+        m.message.rfc_message_id = Some("<static@crosscert.example>".to_string());
+        m.message.header_fingerprint = fp.to_string();
+        m.message.body_cache_state = BodyCacheState::BodyCached;
+        m
+    };
+
+    let mut old_nov = build(
+        "unused",
+        "fp-imap-nov",
+        "November invoice",
+        1_700_000_000_000,
+    );
+    let old_nov_id = old_nov.message.id;
+    old_nov.collection_ids = vec![(inbox_id, Some(7))];
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![old_nov],
+                ..Default::default()
+            },
+        )
+        .expect("seed imap november invoice");
+    store
+        .migrate_account_to_google_api(account_id)
+        .expect("migrate account");
+
+    let mut dec = build(
+        "gm-dec",
+        "fp-gmail-dec",
+        "December invoice",
+        1_702_600_000_000,
+    );
+    dec.remote_thread_id = Some("gt-dec".to_string());
+    let mut nov = build(
+        "gm-nov",
+        "fp-gmail-nov",
+        "November invoice",
+        1_700_000_002_000,
+    );
+    nov.remote_thread_id = Some("gt-nov".to_string());
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![dec],
+                ..Default::default()
+            },
+        )
+        .expect("sync december invoice first");
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![nov],
+                ..Default::default()
+            },
+        )
+        .expect("sync november invoice second");
+
+    let rows: Vec<(String, String, String)> = store
+        .read_pool()
+        .with_conn(|c| {
+            Ok(c.prepare(
+                "SELECT id, remote_id, plain_search_text
+                 FROM messages
+                 WHERE orphaned_at_ms IS NULL
+                 ORDER BY remote_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?)
+        })
+        .expect("read synced rows");
+
+    assert_eq!(rows.len(), 2, "must keep both monthly invoices: {rows:?}");
+    assert_eq!(rows[0].1, "gm-dec");
+    assert_eq!(rows[0].2, "December invoice");
+    assert_ne!(rows[0].0, old_nov_id.to_string());
+    assert_eq!(rows[1].1, "gm-nov");
+    assert_eq!(rows[1].2, "November invoice");
+    assert_eq!(rows[1].0, old_nov_id.to_string());
+}

@@ -1545,6 +1545,8 @@ impl PimStore {
                             item.message.rfc_message_id.as_deref(),
                             &item.message.header_fingerprint,
                             Some(&item.message.subject),
+                            Some(dt_to_ms(item.message.sent_at)),
+                            Some(&item.message.plain_search_text),
                         )? {
                             Some(known)
                                 if !stored_remote_is_server_assigned_tx(tx, known.message_id)? =>
@@ -1560,6 +1562,8 @@ impl PimStore {
                             item.message.rfc_message_id.as_deref(),
                             &item.message.header_fingerprint,
                             Some(&item.message.subject),
+                            Some(dt_to_ms(item.message.sent_at)),
+                            Some(&item.message.plain_search_text),
                         )?
                     }
                 } else if item.remote_thread_id.is_some() {
@@ -1573,6 +1577,8 @@ impl PimStore {
                         item.message.rfc_message_id.as_deref(),
                         &item.message.header_fingerprint,
                         Some(&item.message.subject),
+                        Some(dt_to_ms(item.message.sent_at)),
+                        Some(&item.message.plain_search_text),
                     )? {
                         Some(known)
                             if !has_conflicting_uid_in_same_folder_tx(

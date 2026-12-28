@@ -22,6 +22,7 @@ use crate::outbox::UndoSnapshot;
 use crate::writer::{IngestMessage, recompute_thread_aggregates_tx};
 
 pub const SOFT_ORPHAN_RETENTION_DAYS: i64 = 7;
+const MIGRATED_SENT_AT_TOLERANCE_MS: u64 = 5 * 60 * 1_000;
 
 pub(crate) struct IdentifiedMessage {
     pub message_id: MessageId,
@@ -1427,6 +1428,8 @@ pub(crate) fn find_message_by_identity(
     rfc_message_id: Option<&str>,
     header_fingerprint: &str,
     subject: Option<&str>,
+    sent_at_ms: Option<i64>,
+    plain_search_text: Option<&str>,
 ) -> StoreResult<Option<IdentifiedMessage>> {
     let account = account_id.to_string();
 
@@ -1453,9 +1456,12 @@ pub(crate) fn find_message_by_identity(
         return Ok(None);
     };
     let incoming_norm_subject = subject.map(normalize_subject);
+    let incoming_plain_text = plain_search_text
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
     let mut stmt = conn.prepare(
         "SELECT m.id, m.thread_id, m.body_cache_state, m.header_fingerprint, m.remote_id,
-                m.subject, m.orphaned_at_ms IS NOT NULL,
+                m.subject, m.sent_at_ms, m.plain_search_text, m.orphaned_at_ms IS NOT NULL,
                 EXISTS(SELECT 1 FROM message_copies mc WHERE mc.message_id = m.id)
          FROM messages m
          WHERE m.account_id = ?1 AND m.rfc_message_id = ?2
@@ -1469,11 +1475,23 @@ pub(crate) fn find_message_by_identity(
         let stored_fp: String = r.get(3)?;
         let stored_remote_id: String = r.get(4)?;
         let stored_subject: String = r.get(5)?;
-        let is_orphaned: bool = r.get(6)?;
-        let has_copies: bool = r.get(7)?;
+        let stored_sent_at_ms: i64 = r.get(6)?;
+        let stored_plain_text: String = r.get(7)?;
+        let is_orphaned: bool = r.get(8)?;
+        let has_copies: bool = r.get(9)?;
+        let sent_at_matches = match sent_at_ms {
+            Some(incoming_ms) if incoming_ms != 0 && stored_sent_at_ms != 0 => {
+                incoming_ms.abs_diff(stored_sent_at_ms) <= MIGRATED_SENT_AT_TOLERANCE_MS
+            }
+            Some(_) => true,
+            None => false,
+        };
+        let body_matches =
+            incoming_plain_text.is_some_and(|incoming| incoming == stored_plain_text.trim());
         let migrated_subject_match = !is_orphaned
             && !has_copies
             && !crate::folder_copies::is_server_assigned(&stored_remote_id)
+            && (sent_at_matches || body_matches)
             && incoming_norm_subject
                 .as_deref()
                 .is_some_and(|norm| norm == normalize_subject(&stored_subject));

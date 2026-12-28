@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-166"
+type = "requirement"
+title = "Unified Conversation Threading, Whole-Thread Gmail Fetch, Startup Self-Heal, and Per-Message Gmail Mutations"
+description = "Eliminate split and mid-sync broken conversations across Gmail, Microsoft Graph, and IMAP-to-OAuth migrations without changing SQLite SCHEMA_VERSION = 5. Active Gmail Inbox and Draft conversations must expand missing sibling headers immediately via threads.get(format=metadata) without downgrading BodyCached messages; message ingestion and hydration must preserve existing message identity and unify threads across normalized RFC Message-ID/In-Reply-To/References headers and remote_thread_id with strict spam isolation; PimStore::open must automatically and idempotently self-heal pre-existing split threads on disk; and Gmail folder mutations must operate per scoped message ID across all coalesced mutations so unified multi-subthread conversations mutate completely."
+status = "active"
+created_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T19:55:00+09:00
+
+[metadata]
+source = "Pigeon 0.2.1 threading reliability wave (PHS-011, TSK-048)"
+
+[[relations]]
+to = "ACT-166"
+type = "has_criterion"

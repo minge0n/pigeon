@@ -1,0 +1,76 @@
+schema = 1
+id = "TSK-048"
+type = "task"
+title = "Unify Conversation Threading, Whole-Thread Gmail Fetch, Startup Self-Heal, and Scoped Gmail Mutations"
+description = "Eliminate split and mid-sync broken conversations across Gmail, Microsoft Graph, and IMAP-to-OAuth migrations for Pigeon 0.2.1 while keeping SQLite SCHEMA_VERSION = 5 unchanged."
+status = "active"
+created_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T19:55:00+09:00
+
+[metadata]
+acceptance = [
+  "Gmail initial sync and history delta expand missing siblings of active Inbox/Draft threads via threads.get(format=metadata) without downgrading BodyCached rows.",
+  "Re-upserting and hydrating stored messages preserves message and thread identity and unifies threads via normalized RFC headers and remote_thread_id with strict spam isolation.",
+  "PimStore::open automatically self-heals pre-existing split non-spam threads and backfills missing thread_references atomically and idempotently with zero schema change.",
+  "Gmail Done, Reopen, Move, Trash, Untrash, and Spam/Unspam mutations operate per scoped message ID across all coalesced mutation_ids and unified multi-threadId conversations.",
+]
+instructions = [
+  "Keep SQLite SCHEMA_VERSION = 5 unchanged and never modify crates/pigeon-ui/ or crates/noon/.",
+  "Prepare curated release highlights in docs/releases/0.2.1.txt.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-048.md and keep TSK-048 active with empty qa[].evidence until independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never change SQLite SCHEMA_VERSION or touch crates/pigeon-ui/ or crates/noon/.",
+  "Never modify the live user database or steal macOS focus during tests.",
+]
+order = 15.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --locked", evidence = "", expected = "Store threading, hydration stability, and startup self-healing suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --locked", evidence = "", expected = "Gmail whole-thread fetch, subject-rename threading, and scoped per-message mutation suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked workspace check, clippy, tests, shellcheck, actionlint, and spec-graph checks pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = "", expected = "Public repository hygiene and release signer checks pass."},
+]
+references = [
+  "crates/pigeon-store/src/imap_reconcile.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "docs/releases/0.2.1.txt",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-166"
+type = "covers"
+
+[[relations]]
+to = "ACT-166"
+type = "covers"
+
+[[relations]]
+to = "API-166"
+type = "covers"
+
+[[relations]]
+to = "TST-166"
+type = "covers"
+
+[[relations]]
+to = "REQ-166"
+type = "delivers"
+
+[[relations]]
+to = "ACT-166"
+type = "delivers"
+
+[[relations]]
+to = "API-166"
+type = "delivers"
+
+[[relations]]
+to = "TST-166"
+type = "delivers"

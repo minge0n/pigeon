@@ -1,0 +1,34 @@
+schema = 1
+id = "API-166"
+type = "interface"
+title = "pigeon-store & pigeon-connector: Unified JWZ Threading, Startup Thread Self-Heal, Gmail Whole-Thread Fetch, and Scoped Per-Message Gmail Mutations"
+description = "pigeon-store::{imap_reconcile, writer} unify RFC-header-first JWZ and remote_thread_id resolution across all providers with spam isolation, preserve existing message identity on re-upsert and hydration without BodyCached downgrade, and run an idempotent startup self-healing pass in PimStore::open with SCHEMA_VERSION = 5 unchanged. pigeon-connector::{driver, store_adapter, google_api::gmail} add Gmail threads.get(format=metadata) active-thread sibling expansion in initial and history syncs, batch known_remote_message_ids lookup on MailStorePort, and per-message scoped Gmail folder mutations across coalesced mutation_ids."
+status = "active"
+created_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T19:55:00+09:00
+
+[metadata]
+crate = "pigeon-store"
+paths = [
+  "crates/pigeon-store/src/imap_reconcile.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+]
+
+[[relations]]
+to = "API-003"
+type = "depends_on"
+
+[[relations]]
+to = "API-010"
+type = "depends_on"
+
+[[relations]]
+to = "API-163"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-166"
+type = "implements"

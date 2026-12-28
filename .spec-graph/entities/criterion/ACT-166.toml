@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-166"
+type = "criterion"
+title = "Zero Split Conversations Across Sync, Hydration, Restart Self-Heal, and Multi-Subthread Gmail Mutations"
+description = "(1) Initial and history Gmail syncs expand missing sibling messages of active Inbox/Draft threads via threads.get(format=metadata) without downgrading already-BodyCached messages; (2) re-upserting or hydrating any stored message preserves its existing message and thread identity and unifies threads via normalized RFC headers and remote_thread_id while strictly isolating spam-only messages from non-spam threads; (3) PimStore::open automatically merges pre-existing split non-spam threads and backfills missing thread_references atomically in under 50 ms on a clean 30k-message store, with a second open performing zero mutations; (4) Gmail Done, Reopen, Move, Trash, Untrash, and Spam/Unspam mutations target all pre-mutation MemberScope-scoped message IDs across coalesced mutations and multi-threadId conversations without touching DRAFT or SENT labels."
+status = "active"
+created_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T19:55:00+09:00

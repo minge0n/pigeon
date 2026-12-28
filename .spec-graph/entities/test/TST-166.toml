@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-166"
+type = "test"
+title = "Unified Threading, Whole-Thread Gmail Fetch, Startup Self-Heal, and Scoped Gmail Mutation Suites"
+description = "Production-path tests covering subject-rename split prevention, 15-message middle-hydration stability without BodyCached downgrade, whole-thread Gmail threads.get active expansion on initial and history sync, multi-threadId coalesced Gmail folder mutations (Done, Reopen, Move, Spam, Unspam, Trash, Untrash with drafts), and startup self-healing with spam isolation and idempotent second open."
+status = "active"
+created_at = 2026-12-28T19:55:00+09:00
+updated_at = 2026-12-28T19:55:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --locked"
+paths = [
+  "crates/pigeon-store/tests/outbox_and_shadowing.rs",
+  "crates/pigeon-connector/tests/google_api_tests.rs",
+]
+
+[[relations]]
+to = "ACT-166"
+type = "verifies"
+
+[[relations]]
+to = "API-166"
+type = "verifies"

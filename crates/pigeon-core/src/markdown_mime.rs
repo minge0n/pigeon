@@ -12,7 +12,9 @@ use crate::mime::{
     OutgoingAttachment, OutgoingInlineResource, OutgoingMessageDraft, build_rfc5322_message,
     generate_rfc_message_id,
 };
-use crate::model::{EmailAddress, normalize_filename_nfc, normalize_message_id};
+use crate::model::{
+    EmailAddress, normalize_filename_nfc, normalize_message_id, normalize_text_nfc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +98,8 @@ pub fn build_reply_headers(
 }
 
 pub fn build_reply_subject(mode: ComposeMode, original_subject: &str) -> String {
-    let trimmed = original_subject.trim();
+    let normalized = normalize_text_nfc(original_subject);
+    let trimmed = normalized.trim();
     match mode {
         ComposeMode::New => trimmed.to_string(),
         ComposeMode::Reply | ComposeMode::ReplyAll => {
@@ -255,12 +258,16 @@ pub fn compile_markdown_to_mime(
         message_id: Some(rfc_message_id.clone()),
         in_reply_to: in_reply_to.clone(),
         references: references.clone(),
-        from: req.from.clone(),
-        to: req.to.clone(),
-        cc: req.cc.clone(),
-        bcc: req.bcc.clone(),
-        reply_to: req.reply_to.clone(),
-        subject: req.subject.clone(),
+        from: req.from.with_nfc_name(),
+        to: req.to.iter().map(EmailAddress::with_nfc_name).collect(),
+        cc: req.cc.iter().map(EmailAddress::with_nfc_name).collect(),
+        bcc: req.bcc.iter().map(EmailAddress::with_nfc_name).collect(),
+        reply_to: req
+            .reply_to
+            .iter()
+            .map(EmailAddress::with_nfc_name)
+            .collect(),
+        subject: normalize_text_nfc(&req.subject),
         date: req.date,
         text_plain: text_plain.clone(),
         text_html: Some(text_html.clone()),
@@ -293,7 +300,7 @@ pub fn strip_quoted_plain_body(
         ..quoted.clone()
     };
     let quote = build_plain_body(mode, "", None, None, Some(&included));
-    let body = text_plain.replace("\r\n", "\n");
+    let body = normalize_text_nfc(text_plain).replace("\r\n", "\n");
     body.trim_end()
         .strip_suffix(quote.trim_end())
         .map(|body| body.trim_end().to_string())
@@ -361,7 +368,7 @@ fn build_plain_body(
         }
     }
 
-    out
+    normalize_text_nfc(&out)
 }
 
 fn build_html_body(
@@ -443,7 +450,7 @@ fn build_html_body(
     }
 
     out.push_str("</div>");
-    out
+    normalize_text_nfc(&out)
 }
 
 fn render_markdown_inline_html(markdown: &str, out: &mut String) {

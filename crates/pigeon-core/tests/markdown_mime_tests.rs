@@ -335,3 +335,84 @@ fn compiles_html_signature_as_multipart_alternative_with_stripped_plain_text_and
     assert!(!html.contains("<script"), "{html}");
     assert!(!html.contains("onclick"), "{html}");
 }
+
+fn contains_nfd_hangul_jamo(text: &str) -> bool {
+    text.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c))
+}
+
+#[test]
+fn compile_markdown_to_mime_normalizes_subject_names_body_signature_quote_and_attachments_to_nfc() {
+    let nfd = |s: &str| -> String { s.nfd().collect() };
+
+    assert_eq!(
+        build_reply_subject(ComposeMode::Reply, &nfd("답장: 2026년 사업계획서")),
+        "답장: 2026년 사업계획서"
+    );
+
+    let compiled = compile_markdown_to_mime(&MarkdownComposeRequest {
+        mode: ComposeMode::Reply,
+        message_id: Some("<md-nfc@acme.dev>".to_string()),
+        from: EmailAddress::new(Some(nfd("김민건")), "min@acme.dev"),
+        to: vec![EmailAddress::new(Some(nfd("이수진")), "sujin@acme.dev")],
+        cc: vec![EmailAddress::new(Some(nfd("박영희")), "younghee@acme.dev")],
+        bcc: vec![EmailAddress::new(Some(nfd("최지훈")), "jihoon@acme.dev")],
+        reply_to: vec![EmailAddress::new(Some(nfd("회신담당")), "reply@acme.dev")],
+        subject: nfd("2026년 사업계획서"),
+        date: Some(fixed_time()),
+        in_reply_to: Some("<parent@acme.dev>".to_string()),
+        references: vec!["<parent@acme.dev>".to_string()],
+        markdown_body: nfd("**2026년 사업계획서** 최종본을 전달드립니다."),
+        html_body: None,
+        signature_html: Some(nfd("<p>감사합니다.<br>김민건 드림</p>")),
+        quoted_context: Some(QuotedReplyContext {
+            sender: EmailAddress::new(Some(nfd("이수진")), "sujin@acme.dev"),
+            sent_at: Some(fixed_time()),
+            original_subject: nfd("2026년 사업계획서 초안"),
+            original_plain: nfd("초안 검토 부탁드립니다."),
+            original_html: None,
+            include_in_send: true,
+        }),
+        inline_resources: Vec::new(),
+        attachments: vec![OutgoingAttachment {
+            filename: nfd("2026년_사업계획서.pdf"),
+            mime_type: "application/pdf".to_string(),
+            bytes: b"%PDF-1.7".to_vec(),
+        }],
+    })
+    .expect("compile nfd markdown");
+
+    assert!(!contains_nfd_hangul_jamo(&compiled.text_plain));
+    assert!(!contains_nfd_hangul_jamo(&compiled.text_html));
+    assert!(compiled.text_plain.contains("2026년 사업계획서"));
+    assert!(compiled.text_plain.contains("김민건 드림"));
+    assert!(compiled.text_plain.contains("초안 검토 부탁드립니다."));
+    assert!(
+        compiled
+            .text_html
+            .contains("<strong>2026년 사업계획서</strong>")
+    );
+    assert!(compiled.text_html.contains("김민건 드림"));
+
+    let parsed = parse_mime_message(&compiled.raw_rfc5322).expect("parse compiled mime");
+    assert_eq!(parsed.subject, "2026년 사업계획서");
+    assert_eq!(parsed.from[0].name.as_deref(), Some("김민건"));
+    assert_eq!(parsed.to[0].name.as_deref(), Some("이수진"));
+    assert_eq!(parsed.cc[0].name.as_deref(), Some("박영희"));
+    assert_eq!(parsed.bcc[0].name.as_deref(), Some("최지훈"));
+    assert_eq!(parsed.reply_to[0].name.as_deref(), Some("회신담당"));
+    assert_eq!(parsed.attachments[0].filename, "2026년_사업계획서.pdf");
+
+    for text in [
+        parsed.subject.as_str(),
+        parsed.from[0].name.as_deref().unwrap(),
+        parsed.to[0].name.as_deref().unwrap(),
+        parsed.cc[0].name.as_deref().unwrap(),
+        parsed.bcc[0].name.as_deref().unwrap(),
+        parsed.reply_to[0].name.as_deref().unwrap(),
+        parsed.text_plain.as_deref().unwrap(),
+        parsed.text_html.as_deref().unwrap(),
+        parsed.attachments[0].filename.as_str(),
+    ] {
+        assert!(!contains_nfd_hangul_jamo(text), "found NFD jamo in: {text}");
+    }
+}

@@ -22,7 +22,7 @@ use crate::mime::{
 };
 use crate::model::{
     CalendarEvent, CalendarSeriesChange, CalendarSeriesMember, EmailAddress, EventAttendee,
-    EventId, EventStatus, ItipMethod, RecurrenceScope, RsvpStatus,
+    EventId, EventStatus, ItipMethod, RecurrenceScope, RsvpStatus, normalize_text_nfc,
 };
 use crate::recurrence::{merge_instants, times_differ};
 use crate::vtimezone::vtimezone_calendar;
@@ -821,7 +821,7 @@ fn add_address_property(
     mut params: Vec<ICalendarParameter>,
 ) {
     if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
-        params.insert(0, ICalendarParameter::cn(name.to_string()));
+        params.insert(0, ICalendarParameter::cn(normalize_text_nfc(name)));
     }
     comp.add_property_with_params(
         property,
@@ -908,7 +908,8 @@ pub fn build_itip_reply(req: &ItipReplyRequest<'_>) -> Result<BuiltItipReply, It
         .ok_or(ItipError::MissingOrganizer)?;
     let organizer = source_parsed
         .organizer
-        .clone()
+        .as_ref()
+        .map(EmailAddress::with_nfc_name)
         .ok_or(ItipError::MissingOrganizer)?;
 
     let (reply_attendee_entry, responding_attendee_uri) =
@@ -973,9 +974,10 @@ pub fn build_itip_reply(req: &ItipReplyRequest<'_>) -> Result<BuiltItipReply, It
         }
     }
 
+    let summary_nfc = normalize_text_nfc(&source_parsed.summary);
     reply_vevent.add_property(
         ICalendarProperty::Summary,
-        ICalendarValue::Text(source_parsed.summary.clone()),
+        ICalendarValue::Text(summary_nfc.clone()),
     );
     reply_vevent.entries.push(organizer_entry);
     reply_vevent.entries.push(reply_attendee_entry);
@@ -983,7 +985,7 @@ pub fn build_itip_reply(req: &ItipReplyRequest<'_>) -> Result<BuiltItipReply, It
     if let Some(comment) = req.comment.map(str::trim).filter(|s| !s.is_empty()) {
         reply_vevent.add_property(
             ICalendarProperty::Comment,
-            ICalendarValue::Text(comment.to_string()),
+            ICalendarValue::Text(normalize_text_nfc(comment)),
         );
     }
 
@@ -1002,7 +1004,7 @@ pub fn build_itip_reply(req: &ItipReplyRequest<'_>) -> Result<BuiltItipReply, It
         responding_attendee_uri,
         uid: source_parsed.uid.clone(),
         sequence: source_parsed.sequence,
-        summary: source_parsed.summary.clone(),
+        summary: summary_nfc,
     })
 }
 
@@ -1068,26 +1070,31 @@ impl ImipEmail {
         let rfc_message_id = self
             .message_id
             .unwrap_or_else(|| generate_rfc_message_id(domain));
+        let ics = normalize_text_nfc(&self.ics);
+        let subject = normalize_text_nfc(&self.subject);
+        let text_plain = normalize_text_nfc(&self.text_plain);
+        let from = self.from.with_nfc_name();
+        let to: Vec<EmailAddress> = self.to.iter().map(EmailAddress::with_nfc_name).collect();
         let draft = OutgoingMessageDraft {
             message_id: Some(rfc_message_id.clone()),
             in_reply_to: self.in_reply_to,
             references: self.references,
-            from: self.from,
-            to: self.to,
+            from,
+            to,
             cc: Vec::new(),
             bcc: Vec::new(),
             reply_to: Vec::new(),
-            subject: self.subject,
+            subject,
             date: Some(self.date),
-            text_plain: self.text_plain,
+            text_plain,
             text_html: None,
             inline_resources: Vec::new(),
             attachments: vec![OutgoingAttachment {
                 filename: "invite.ics".to_string(),
                 mime_type: "application/ics".to_string(),
-                bytes: self.ics.as_bytes().to_vec(),
+                bytes: ics.as_bytes().to_vec(),
             }],
-            calendar_part: Some((self.method, self.ics)),
+            calendar_part: Some((self.method, ics)),
         };
         let raw_rfc5322 = build_rfc5322_message(&draft)?;
         Ok(BuiltImipEmail {
@@ -1497,7 +1504,7 @@ fn patch_attendee_partstat(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        params.push(ICalendarParameter::cn(cn.to_string()));
+        params.push(ICalendarParameter::cn(normalize_text_nfc(cn)));
     }
     params.push(ICalendarParameter::partstat(
         ICalendarParameterValue::Partstat(target_partstat),
@@ -1540,7 +1547,7 @@ fn build_reply_attendee_entry(
                     .filter(|s| !s.is_empty())
             })
         {
-            params.push(ICalendarParameter::cn(cn.to_string()));
+            params.push(ICalendarParameter::cn(normalize_text_nfc(cn)));
         }
         params.push(ICalendarParameter::partstat(
             ICalendarParameterValue::Partstat(target_partstat),
@@ -1570,7 +1577,7 @@ fn build_reply_attendee_entry(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        params.push(ICalendarParameter::cn(cn.to_string()));
+        params.push(ICalendarParameter::cn(normalize_text_nfc(cn)));
     }
     params.push(ICalendarParameter::partstat(
         ICalendarParameterValue::Partstat(target_partstat),
@@ -1675,7 +1682,7 @@ fn apply_calendar_event_fields_to_vevent(
     {
         let mut params = Vec::new();
         if let Some(cn) = org.name.as_deref().filter(|s| !s.trim().is_empty()) {
-            params.push(ICalendarParameter::cn(cn.to_string()));
+            params.push(ICalendarParameter::cn(normalize_text_nfc(cn)));
         }
         comp.add_property_with_params(
             ICalendarProperty::Organizer,
@@ -1702,7 +1709,7 @@ fn apply_calendar_event_fields_to_vevent(
             } else {
                 let mut params = Vec::new();
                 if let Some(cn) = att.display_name.as_deref().filter(|s| !s.trim().is_empty()) {
-                    params.push(ICalendarParameter::cn(cn.to_string()));
+                    params.push(ICalendarParameter::cn(normalize_text_nfc(cn)));
                 }
                 params.push(ICalendarParameter::partstat(
                     ICalendarParameterValue::Partstat(rsvp_to_calcard_partstat(att.partstat)),
@@ -1914,10 +1921,15 @@ fn set_or_insert_text_property(
     prop: ICalendarProperty,
     value: &str,
 ) {
+    let normalized = if prop == ICalendarProperty::Uid {
+        value.to_string()
+    } else {
+        normalize_text_nfc(value)
+    };
     let entry = ICalendarEntry {
         name: prop,
         params: Vec::new(),
-        values: vec![ICalendarValue::Text(value.to_string())],
+        values: vec![ICalendarValue::Text(normalized)],
     };
     replace_or_push_entry(comp, entry);
 }

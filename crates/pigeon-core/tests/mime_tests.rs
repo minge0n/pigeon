@@ -231,3 +231,89 @@ fn a_forwarded_email_is_one_savable_attachment_apart_from_the_covering_note() {
     );
     assert_eq!(reopened.attachments[0].filename, "budget.pdf");
 }
+
+fn contains_nfd_hangul_jamo(text: &str) -> bool {
+    text.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c))
+}
+
+#[test]
+fn build_rfc5322_message_normalizes_all_outgoing_nfd_hangul_fields_to_nfc() {
+    let nfd = |s: &str| -> String { s.nfd().collect() };
+    let subject_nfc = "2026년 사업계획서 공유";
+    let from_name_nfc = "김민건";
+    let to_name_nfc = "이수진";
+    let cc_name_nfc = "박영희";
+    let bcc_name_nfc = "최지훈";
+    let reply_to_name_nfc = "회신담당자";
+    let plain_nfc = "첨부한 2026년 사업계획서 확인 부탁드립니다.";
+    let html_nfc = "<p>첨부한 <strong>2026년 사업계획서</strong> 확인 부탁드립니다.</p>";
+    let filename_nfc = "2026년_사업계획서.pdf";
+    let ics_nfc = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:nfc-1@acme.io\r\nSUMMARY:2026년 사업계획서 검토\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    let draft = OutgoingMessageDraft {
+        message_id: Some("<nfc-out@acme.io>".to_string()),
+        in_reply_to: None,
+        references: Vec::new(),
+        from: EmailAddress::new(Some(nfd(from_name_nfc)), "from@acme.io"),
+        to: vec![EmailAddress::new(Some(nfd(to_name_nfc)), "to@acme.io")],
+        cc: vec![EmailAddress::new(Some(nfd(cc_name_nfc)), "cc@acme.io")],
+        bcc: vec![EmailAddress::new(Some(nfd(bcc_name_nfc)), "bcc@acme.io")],
+        reply_to: vec![EmailAddress::new(
+            Some(nfd(reply_to_name_nfc)),
+            "reply@acme.io",
+        )],
+        subject: nfd(subject_nfc),
+        date: Some(Utc.with_ymd_and_hms(2026, 12, 28, 9, 0, 0).unwrap()),
+        text_plain: nfd(plain_nfc),
+        text_html: Some(nfd(html_nfc)),
+        inline_resources: Vec::new(),
+        attachments: vec![OutgoingAttachment {
+            filename: nfd(filename_nfc),
+            mime_type: "application/pdf".to_string(),
+            bytes: b"%PDF-1.7".to_vec(),
+        }],
+        calendar_part: Some((ItipMethod::Request, nfd(ics_nfc))),
+    };
+
+    let raw = build_rfc5322_message(&draft).expect("build rfc5322");
+    let parsed = parse_mime_message(&raw).expect("parse built rfc5322");
+
+    assert_eq!(parsed.subject, subject_nfc);
+    assert!(!contains_nfd_hangul_jamo(&parsed.subject));
+    assert_eq!(parsed.from[0].name.as_deref(), Some(from_name_nfc));
+    assert_eq!(parsed.to[0].name.as_deref(), Some(to_name_nfc));
+    assert_eq!(parsed.cc[0].name.as_deref(), Some(cc_name_nfc));
+    assert_eq!(parsed.bcc[0].name.as_deref(), Some(bcc_name_nfc));
+    assert_eq!(parsed.reply_to[0].name.as_deref(), Some(reply_to_name_nfc));
+
+    for name in [
+        parsed.from[0].name.as_deref().unwrap(),
+        parsed.to[0].name.as_deref().unwrap(),
+        parsed.cc[0].name.as_deref().unwrap(),
+        parsed.bcc[0].name.as_deref().unwrap(),
+        parsed.reply_to[0].name.as_deref().unwrap(),
+    ] {
+        assert!(!contains_nfd_hangul_jamo(name));
+    }
+
+    let plain = parsed.text_plain.as_deref().expect("plain part");
+    assert!(plain.contains(plain_nfc), "{plain}");
+    assert!(!contains_nfd_hangul_jamo(plain));
+
+    let html = parsed.text_html.as_deref().expect("html part");
+    assert!(html.contains("2026년 사업계획서"), "{html}");
+    assert!(!contains_nfd_hangul_jamo(html));
+
+    let att = parsed
+        .attachments
+        .iter()
+        .find(|a| a.mime_type == "application/pdf")
+        .expect("pdf attachment");
+    assert_eq!(att.filename, filename_nfc);
+    assert!(!contains_nfd_hangul_jamo(&att.filename));
+
+    assert_eq!(parsed.calendar_parts.len(), 1);
+    let ics = &parsed.calendar_parts[0].raw_ics;
+    assert!(ics.contains("SUMMARY:2026년 사업계획서 검토"), "{ics}");
+    assert!(!contains_nfd_hangul_jamo(ics));
+}

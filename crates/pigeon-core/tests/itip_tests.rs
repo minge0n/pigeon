@@ -12,6 +12,7 @@ use pigeon_core::model::{
     EventId, EventStatus, ItipMethod, RecurrenceScope, RsvpStatus,
 };
 use pigeon_core::recurrence::{EventDraft, EventSeries, NewEventIds};
+use unicode_normalization::UnicodeNormalization;
 
 fn sample_rich_invite_ics() -> &'static str {
     concat!(
@@ -874,4 +875,199 @@ fn only_the_organizer_writes_to_guests() {
     );
     let (_, alone) = Organized::create(&planning(&[], None));
     assert!(alone.is_empty());
+}
+
+fn contains_nfd_hangul_jamo(text: &str) -> bool {
+    text.chars().any(|c| ('\u{1100}'..='\u{11FF}').contains(&c))
+}
+
+#[test]
+fn outgoing_ics_itip_and_imip_normalize_nfd_hangul_to_nfc_before_line_folding() {
+    let nfd = |s: &str| -> String { s.nfd().collect() };
+    let long_summary_nfc =
+        "2026년 사업계획서 최종 검토 회의 - 전사 분기 목표 및 예산 배분 확정 논의";
+    let description_nfc = "2026년 사업계획서 주요 안건을 논의합니다.\n세부 자료를 지참해 주세요.";
+    let location_nfc = "서울 본사 9층 대회의실";
+    let organizer_name_nfc = "김민건";
+    let guest_name_nfc = "이수진";
+    let comment_nfc = "참석 가능합니다. 2026년 사업계획서 확인했습니다.";
+
+    let cal_id = CalendarId::new_v7();
+    let acc_id = AccountId::new_v7();
+    let start = Utc.with_ymd_and_hms(2026, 12, 29, 5, 0, 0).unwrap();
+    let end = start + Duration::hours(1);
+    let stamp = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 0).unwrap();
+
+    let event = CalendarEvent {
+        id: EventId::new_v7(),
+        calendar_id: cal_id,
+        account_id: acc_id,
+        remote_id_or_href: "/cal/nfc-test.ics".to_string(),
+        remote_etag: None,
+        ical_uid: "nfc-calendar-test@acme.io".to_string(),
+        recurrence_id_utc: None,
+        sequence: 1,
+        summary: nfd(long_summary_nfc),
+        description: nfd(description_nfc),
+        location: Some(nfd(location_nfc)),
+        conference_url: None,
+        start_utc: start,
+        end_utc: end,
+        timezone_iana: "Asia/Seoul".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: None,
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: Some(EmailAddress::new(
+            Some(nfd(organizer_name_nfc)),
+            "min@acme.io",
+        )),
+        organizer_dtstamp_utc: Some(stamp),
+        self_rsvp: Some(RsvpStatus::Accepted),
+        raw_ics_relpath: None,
+    };
+    let attendees = vec![EventAttendee {
+        event_id: event.id,
+        email: "sujin@acme.io".to_string(),
+        display_name: Some(nfd(guest_name_nfc)),
+        is_organizer: false,
+        is_self: false,
+        partstat: RsvpStatus::NeedsAction,
+        rsvp_requested: true,
+        attendee_dtstamp_utc: None,
+        comment: None,
+    }];
+
+    let upserted_ics =
+        upsert_event_into_ics(None, &event, &attendees, stamp).expect("upsert event to ics");
+    assert!(!contains_nfd_hangul_jamo(&upserted_ics), "{upserted_ics}");
+    let parsed_upserted = parse_icalendar(&upserted_ics).expect("reparse upserted ics");
+    let ev = &parsed_upserted.events[0];
+    assert_eq!(ev.summary, long_summary_nfc);
+    assert_eq!(ev.description, description_nfc);
+    assert_eq!(ev.location.as_deref(), Some(location_nfc));
+    assert_eq!(
+        ev.organizer.as_ref().and_then(|o| o.name.as_deref()),
+        Some(organizer_name_nfc)
+    );
+    assert_eq!(
+        ev.attendees[0].display_name.as_deref(),
+        Some(guest_name_nfc)
+    );
+
+    let change = CalendarSeriesChange {
+        prior: Vec::new(),
+        pending: vec![pigeon_core::model::CalendarSeriesMember {
+            event: event.clone(),
+            attendees: attendees.clone(),
+        }],
+    };
+    let saved_ics =
+        apply_series_change_to_ics(None, &change, stamp).expect("apply series change to ics");
+    assert!(!contains_nfd_hangul_jamo(&saved_ics), "{saved_ics}");
+
+    let organizer_identity =
+        AttendeeIdentitySet::new("min@acme.io").with_display_name(Some(nfd(organizer_name_nfc)));
+    let notices =
+        guest_notices(&change, Some(&saved_ics), &organizer_identity, stamp).expect("notices");
+    assert_eq!(notices.len(), 1);
+    assert!(!contains_nfd_hangul_jamo(&notices[0].ics));
+    assert_eq!(
+        notices[0].recipients[0].name.as_deref(),
+        Some(guest_name_nfc)
+    );
+
+    let notice_email = build_guest_notice_email(
+        &notices[0],
+        &EmailAddress::new(Some(nfd(organizer_name_nfc)), "min@acme.io"),
+        "<notice-nfc@acme.io>".to_string(),
+        stamp,
+    )
+    .expect("build guest notice email");
+    assert!(!contains_nfd_hangul_jamo(&notice_email.subject));
+    assert!(!contains_nfd_hangul_jamo(&notice_email.text_plain));
+    assert!(notice_email.subject.contains("2026년 사업계획서"));
+    assert!(notice_email.text_plain.contains(location_nfc));
+
+    let parsed_notice_mime =
+        parse_mime_message(&notice_email.raw_rfc5322).expect("parse notice mime");
+    assert!(!contains_nfd_hangul_jamo(&parsed_notice_mime.subject));
+    assert_eq!(
+        parsed_notice_mime.from[0].name.as_deref(),
+        Some(organizer_name_nfc)
+    );
+    assert_eq!(
+        parsed_notice_mime.to[0].name.as_deref(),
+        Some(guest_name_nfc)
+    );
+    assert!(!contains_nfd_hangul_jamo(
+        parsed_notice_mime.text_plain.as_deref().unwrap()
+    ));
+    assert!(!contains_nfd_hangul_jamo(
+        &parsed_notice_mime.calendar_parts[0].raw_ics
+    ));
+    let invite_attachment = parsed_notice_mime
+        .attachments
+        .iter()
+        .find(|a| a.filename == "invite.ics")
+        .expect("invite.ics attachment");
+    let attached_ics = std::str::from_utf8(&invite_attachment.bytes).expect("utf8 ics");
+    assert!(!contains_nfd_hangul_jamo(attached_ics));
+
+    let raw_nfd_invite = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:nfd-reply@acme.io\r\nSEQUENCE:1\r\nDTSTAMP:20261228T090000Z\r\nDTSTART:20261229T050000Z\r\nDTEND:20261229T060000Z\r\nSUMMARY:{}\r\nORGANIZER;CN=\"{}\":mailto:min@acme.io\r\nATTENDEE;CN=\"{}\";PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:sujin@acme.io\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        nfd(long_summary_nfc),
+        nfd(organizer_name_nfc),
+        nfd(guest_name_nfc),
+    );
+    let guest_identity =
+        AttendeeIdentitySet::new("sujin@acme.io").with_display_name(Some(nfd(guest_name_nfc)));
+    let reply = build_itip_reply(&ItipReplyRequest {
+        source_ics: &raw_nfd_invite,
+        identity: &guest_identity,
+        scope: RecurrenceScope::EntireSeries,
+        response: RsvpStatus::Accepted,
+        comment: Some(&nfd(comment_nfc)),
+        dtstamp_utc: stamp,
+        prodid: None,
+    })
+    .expect("build itip reply");
+
+    assert_eq!(reply.summary, long_summary_nfc);
+    assert_eq!(reply.organizer.name.as_deref(), Some(organizer_name_nfc));
+    assert!(!contains_nfd_hangul_jamo(&reply.ics), "{}", reply.ics);
+
+    let reply_email = build_imip_reply_email(&ImipReplyEmailRequest {
+        reply: &reply,
+        from: EmailAddress::new(Some(nfd(guest_name_nfc)), "sujin@acme.io"),
+        response: RsvpStatus::Accepted,
+        comment: Some(&nfd(comment_nfc)),
+        in_reply_to: None,
+        references: Vec::new(),
+        message_id: Some("<reply-nfc@acme.io>".to_string()),
+        date: stamp,
+    })
+    .expect("build imip reply email");
+
+    assert!(!contains_nfd_hangul_jamo(&reply_email.subject));
+    assert!(!contains_nfd_hangul_jamo(&reply_email.text_plain));
+    assert!(reply_email.subject.contains("2026년 사업계획서"));
+    assert!(reply_email.text_plain.contains(comment_nfc));
+
+    let parsed_reply_mime = parse_mime_message(&reply_email.raw_rfc5322).expect("parse reply mime");
+    assert!(!contains_nfd_hangul_jamo(&parsed_reply_mime.subject));
+    assert_eq!(
+        parsed_reply_mime.from[0].name.as_deref(),
+        Some(guest_name_nfc)
+    );
+    assert_eq!(
+        parsed_reply_mime.to[0].name.as_deref(),
+        Some(organizer_name_nfc)
+    );
+    assert!(!contains_nfd_hangul_jamo(
+        &parsed_reply_mime.calendar_parts[0].raw_ics
+    ));
 }

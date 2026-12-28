@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::error::PimCoreError;
 use crate::model::{
     EmailAddress, ItipMethod, normalize_filename_nfc, normalize_message_id, normalize_subject,
+    normalize_text_nfc,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,7 +411,7 @@ pub fn build_rfc5322_message(draft: &OutgoingMessageDraft) -> Result<Vec<u8>, Pi
 
     let mut builder = MessageBuilder::new()
         .from(to_builder_address(&draft.from))
-        .subject(draft.subject.as_str());
+        .subject(normalize_text_nfc(&draft.subject));
 
     if !draft.to.is_empty() {
         builder = builder.to(to_builder_address_list(&draft.to));
@@ -445,13 +446,13 @@ pub fn build_rfc5322_message(draft: &OutgoingMessageDraft) -> Result<Vec<u8>, Pi
 
     let mut alt_parts: Vec<MimePart<'_>> = vec![MimePart::new(
         BuilderContentType::new("text/plain").attribute("charset", "UTF-8"),
-        draft.text_plain.as_str(),
+        normalize_text_nfc(&draft.text_plain),
     )];
 
     if let Some(html) = &draft.text_html {
         alt_parts.push(MimePart::new(
             BuilderContentType::new("text/html").attribute("charset", "UTF-8"),
-            html.as_str(),
+            normalize_text_nfc(html),
         ));
     }
 
@@ -460,7 +461,7 @@ pub fn build_rfc5322_message(draft: &OutgoingMessageDraft) -> Result<Vec<u8>, Pi
             BuilderContentType::new("text/calendar")
                 .attribute("method", method.as_str())
                 .attribute("charset", "UTF-8"),
-            raw_ics.as_str(),
+            normalize_text_nfc(raw_ics),
         ));
     }
 
@@ -591,7 +592,10 @@ fn extract_ics_method(raw_ics: &str) -> Option<ItipMethod> {
 }
 
 fn to_builder_address<'a>(addr: &'a EmailAddress) -> BuilderAddress<'a> {
-    BuilderAddress::new_address(addr.name.as_deref(), addr.email.as_str())
+    BuilderAddress::new_address(
+        addr.name.as_deref().map(normalize_text_nfc),
+        addr.email.as_str(),
+    )
 }
 
 fn to_builder_address_list<'a>(addrs: &'a [EmailAddress]) -> BuilderAddress<'a> {

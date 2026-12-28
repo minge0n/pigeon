@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::model::{
     AccountId, CalendarEvent, CalendarId, CalendarOccurrence, EmailAddress, EventId, EventStatus,
-    InviteLink, ItipMethod, MessageId, RsvpStatus, ThreadId,
+    InviteLink, ItipMethod, MessageId, RsvpStatus, ThreadId, normalize_text_nfc,
 };
 
 pub use alarms::{AlarmTrigger, EventAlarms, read_event_alarms};
@@ -315,8 +315,33 @@ pub fn parse_icalendar(raw_ics: &str) -> Result<ParsedIcalDocument, IcalError> {
 }
 
 pub fn serialize_icalendar(ical: &ICalendar) -> String {
+    let mut normalized = ical.clone();
+    for comp in &mut normalized.components {
+        for entry in &mut comp.entries {
+            if matches!(
+                entry.name,
+                ICalendarProperty::Summary
+                    | ICalendarProperty::Description
+                    | ICalendarProperty::Location
+                    | ICalendarProperty::Comment
+            ) {
+                for value in &mut entry.values {
+                    if let ICalendarValue::Text(text) = value {
+                        *text = normalize_text_nfc(text);
+                    }
+                }
+            }
+            for param in &mut entry.params {
+                if param.name == ICalendarParameterName::Cn
+                    && let ICalendarParameterValue::Text(text) = &mut param.value
+                {
+                    *text = normalize_text_nfc(text);
+                }
+            }
+        }
+    }
     let mut out = String::new();
-    let _ = ical.write_to(&mut out);
+    let _ = normalized.write_to(&mut out);
     out
 }
 

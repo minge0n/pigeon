@@ -178,7 +178,8 @@ impl Planner<'_> {
         self.guests
             .entry(guest.email.trim().to_ascii_lowercase())
             .or_insert_with(|| GuestPlan {
-                address: EmailAddress::new(guest.display_name.as_deref(), &guest.email),
+                address: EmailAddress::new(guest.display_name.as_deref(), &guest.email)
+                    .with_nfc_name(),
                 is_new: false,
                 invitations: Vec::new(),
                 cancellations: Vec::new(),

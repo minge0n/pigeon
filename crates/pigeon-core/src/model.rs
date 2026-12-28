@@ -762,6 +762,13 @@ impl EmailAddress {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.email)
     }
+
+    pub fn with_nfc_name(&self) -> Self {
+        Self {
+            name: self.name.as_deref().map(normalize_text_nfc),
+            email: self.email.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1636,6 +1643,10 @@ pub enum CalendarDeltaItem {
 pub struct CalendarMutationReceipt {
     pub remote_id_or_href: String,
     pub new_etag: Option<String>,
+}
+
+pub fn normalize_text_nfc(raw: &str) -> String {
+    raw.nfc().collect()
 }
 
 pub fn normalize_filename_nfc(raw: &str) -> String {

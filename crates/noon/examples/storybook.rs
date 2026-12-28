@@ -397,6 +397,14 @@ impl StorybookView {
                     .child(Tag::project("Pigeon", ProjectHue::Blue))
                     .child(Pill::count(14))
                     .child(Chip::new("label:inbox").removable("sb-chip-rm"))
+                    .child(
+                        Chip::file(
+                            "sb-file",
+                            "2026년_하반기_정산보고서_최종본_검토완료_배포용_v3.pdf",
+                            "2.4 MB",
+                        )
+                        .removable("sb-file-rm"),
+                    )
                     .child(Dot::info())
                     .child(Dot::project(ProjectHue::Violet))
                     .child(

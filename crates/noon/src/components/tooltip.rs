@@ -79,7 +79,7 @@ impl RenderOnce for Tooltip {
             .text_size(px(TypeScale::XS))
             .font_weight(FontWeight::MEDIUM)
             .shadow(tokens.shadows.popover)
-            .child(self.label);
+            .child(div().min_w_0().child(self.label));
 
         if let Some(meta) = self.meta {
             let mut meta_el = div().opacity(0.6).child(meta);

@@ -19,6 +19,7 @@ use crate::bridge::{MailUiBackend, MessageDetail, ThreadDetail};
 use crate::chrome::{toolbar_button, toolbar_group};
 use crate::conversation_page::{ConversationMessage, SandboxedConversation, html_from_blocks};
 use crate::preferences::Preferences;
+use crate::reader::envelope::MessageEnvelope;
 use crate::reader::{
     HeaderState, READER_INSET_PX, READING_COLUMN_MAX_WIDTH_PX, format_message_time, has_html,
     has_html_message, sender_name,
@@ -269,7 +270,10 @@ impl PigeonWorkspace {
             }));
         }
         let (now, tz) = (Utc::now(), self.backend.display_timezone());
-        let messages = self.shown_messages(detail, cx).into_iter().map(|message| {
+        let shown = self.shown_messages(detail, cx);
+        let envelopes = shown.iter().map(|it| MessageEnvelope::of(&it.message, tz));
+        let envelopes = envelopes.collect();
+        let messages = shown.into_iter().map(|message| {
             let message_id = message.message.id;
             let document = self.reader.original.document(message_id)?;
             Some(ConversationMessage {
@@ -284,6 +288,7 @@ impl PigeonWorkspace {
         });
         Some(SandboxedPage::from(SandboxedConversation {
             messages: messages.collect::<Option<Vec<_>>>()?,
+            envelopes,
             strips_link_tracking,
             theme,
             chosen_page,

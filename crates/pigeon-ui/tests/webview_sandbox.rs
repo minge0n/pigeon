@@ -21,8 +21,9 @@ mod macos_sandbox_tests {
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop, NSString};
     use pigeon_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
     use pigeon_core::email_ast::OriginalHtml;
-    use pigeon_core::model::MessageId;
+    use pigeon_core::model::{EmailAddress, MessageId};
     use pigeon_ui::conversation_page::{ConversationMessage, SandboxedConversation};
+    use pigeon_ui::reader::envelope::MessageEnvelope;
     use pigeon_ui::theme::ThemeMode;
     use pigeon_ui::webview::WindowWebViewRegistry;
     use pigeon_ui::webview::{
@@ -695,6 +696,7 @@ mod macos_sandbox_tests {
             .collect();
         SandboxedConversation {
             messages,
+            envelopes: vec![MessageEnvelope::default(); letters.len()],
             strips_link_tracking: true,
             theme,
             chosen_page: None,
@@ -856,6 +858,100 @@ mod macos_sandbox_tests {
         assert_eq!(ask_letters(webview, COLORS), in_the_dark);
         assert_eq!(ask(webview, PLACES), places);
         assert_eq!(webview.scheme_stats().document_served, served);
+    }
+
+    /// The page may not run scripts, so the details have to open without one.
+    fn verify_a_click_shows_and_hides_every_address(webview: &mut SandboxedWebView) {
+        const SHOWN: &str = r#"[...document.querySelectorAll(".gpui-heading")]
+            .map((it) => it.innerText.replace(/\s+/g, " ").trim()).join("\n")"#;
+        const CLICK: &str =
+            r#"(document.querySelector(".gpui-envelope summary").click(), "clicked")"#;
+        const CONTRASTS: &str = r#"[...document.querySelectorAll(
+              ".gpui-sender, .gpui-address, .gpui-time, .gpui-envelope summary, .gpui-fields *")]
+            .map((it) => getComputedStyle(document.documentElement).backgroundColor + " | " +
+              getComputedStyle(it).color).join("\n")"#;
+        let guest = |index: usize| {
+            EmailAddress::new(
+                Some(format!("Guest {index}")),
+                format!("guest-{index}-with-a-long-address@department.example.com"),
+            )
+        };
+        let bare = |email: &str| EmailAddress::new(Some(email), email);
+        let envelopes = vec![
+            MessageEnvelope {
+                from: vec![EmailAddress::new(
+                    Some("<b>Mallory</b>"),
+                    "mallory@example.com",
+                )],
+                reply_to: vec![bare("desk@example.com")],
+                to: (0..24).map(guest).collect(),
+                cc: vec![EmailAddress::new(Some("Carol"), "carol@example.com")],
+                bcc: vec![bare("hidden@example.com")],
+                date: "Dec 28, 2026 at 11:55 AM".to_string(),
+            },
+            MessageEnvelope {
+                to: vec![bare("me@acme.dev")],
+                ..MessageEnvelope::default()
+            },
+        ];
+        let first = "Sender <0> <mallory@example.com> 0:00";
+        let summary = "To: Guest 0, Guest 1 +22 · Cc: Carol · Bcc: hidden@example.com";
+        let second = "Sender <1> 1:00 To: me@acme.dev";
+        for theme in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::TrueBlack] {
+            let page = SandboxedConversation {
+                envelopes: envelopes.clone(),
+                ..conversation(
+                    theme,
+                    &["<style>dl{display:none}</style><p>One</p>", "<p>Two</p>"],
+                )
+            };
+            load(webview, page);
+            let closed = [format!("{first} {summary}"), second.to_string()];
+            assert_eq!(ask(webview, SHOWN), closed);
+            let copied = |webview: &SandboxedWebView| {
+                webview.select_all();
+                let all = selected(webview).expect("everything");
+                [all.text, all.html]
+            };
+            for copy in copied(webview) {
+                assert!(copy.contains("Guest 1 +22"), "{copy}");
+                assert!(
+                    !copy.contains("guest-0-with"),
+                    "a copy has no hidden address: {copy}"
+                );
+            }
+
+            ask(webview, CLICK);
+            for copy in copied(webview) {
+                assert!(copy.contains("guest-23-with"), "{copy}");
+            }
+            let open = ask(webview, SHOWN);
+            assert!(open[0].starts_with(&format!(
+                "{first} From <b>Mallory</b> <mallory@example.com> Reply-To desk@example.com To "
+            )), "{}", open[0]);
+            for index in 0..24 {
+                let guest = guest(index);
+                let whole = format!("Guest {index} <{}>", guest.email);
+                assert!(open[0].contains(&whole), "{whole} in {}", open[0]);
+            }
+            assert!(open[0].ends_with(
+                "Cc Carol <carol@example.com> Bcc hidden@example.com Date Dec 28, 2026 at 11:55 AM"
+            ), "{}", open[0]);
+            assert_eq!(open[1], second, "the next message stays closed");
+            let fits = ask(
+                webview,
+                r#"[...document.querySelectorAll("html, .gpui-fields, dd")]
+                .map((it) => it.scrollWidth <= it.clientWidth).join("\n")"#,
+            );
+            assert!(fits.iter().all(|it| it == "true"), "{fits:?}");
+            for colors in ask(webview, CONTRASTS) {
+                let (background, ink) = colors.split_once(" | ").expect("two colors");
+                assert!(contrast(background, ink) >= 4.5, "{theme:?}: {colors}");
+            }
+
+            ask(webview, CLICK);
+            assert_eq!(ask(webview, SHOWN), closed);
+        }
     }
 
     /// Two senders can give different pictures the same name, and only one of them may load
@@ -1734,6 +1830,7 @@ mod macos_sandbox_tests {
         let conversation = app.copied(main);
         let (oldest, newest) = (conversation.find(OLDEST), conversation.find(NEWEST));
         assert!(oldest.is_some() && oldest < newest, "{conversation}");
+        assert_eq!(conversation.matches("To: ").count(), 2, "{conversation}");
     }
 
     pub fn run_all() {
@@ -1944,6 +2041,7 @@ mod macos_sandbox_tests {
             verify_colors_that_change_during_a_load(&mut webview);
             verify_messages_of_a_conversation_keep_to_themselves(&mut webview);
             verify_a_conversation_changes_colors_in_place(&mut webview);
+            verify_a_click_shows_and_hides_every_address(&mut webview);
             verify_what_is_selected_can_be_copied(&mut webview);
             verify_text_of_a_conversation_can_be_copied(&mut webview);
             verify_a_native_copy_takes_the_same_text(&mut webview);

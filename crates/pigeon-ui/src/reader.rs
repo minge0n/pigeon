@@ -1,3 +1,5 @@
+pub mod envelope;
+
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Utc};
@@ -29,6 +31,7 @@ use crate::secondary_windows::is_being_written;
 use crate::webview::WebViewClearElement;
 use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::MenuPlacement;
+use envelope::{MessageEnvelope, distinct_name};
 
 pub(crate) const READING_COLUMN_MAX_WIDTH_PX: f32 = 760.0;
 pub(crate) const READER_INSET_PX: f32 = 20.0;
@@ -39,14 +42,14 @@ const TOOLBAR_INSET_PX: f32 = 8.0;
 const ACTION_GAP_PX: f32 = 2.0;
 const CONVERSATION_BAR_HEIGHT_PX: f32 = 40.0;
 const PARTICIPANT_PREVIEW_LIMIT: usize = 6;
-const RECIPIENT_PREVIEW_LIMIT: usize = 12;
 
 #[derive(Debug, Default)]
 pub struct ReaderState {
     pub html_view: bool,
     initially_expanded: HashSet<MessageId>,
     message_overrides: HashMap<MessageId, bool>,
-    fully_listed_recipients: HashSet<MessageId>,
+    /// The messages that show every address of their sender and recipients.
+    open_envelopes: HashSet<MessageId>,
     /// The message the user last opened, which message shortcuts act on and the page shows.
     pub(crate) focused_message: Option<MessageId>,
     pub(crate) open_quotes: HashSet<QuoteKey>,
@@ -119,13 +122,7 @@ struct BarAction {
 }
 
 fn display_name(address: &EmailAddress) -> String {
-    address
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&address.email)
-        .to_string()
+    distinct_name(address).unwrap_or(&address.email).to_string()
 }
 
 pub(crate) fn sender_name(detail: &MessageDetail) -> String {
@@ -703,7 +700,6 @@ impl PigeonWorkspace {
                     .text_color(colors.text_2)
                     .child(self.render_people(
                         format!("participants-{}", detail.summary.id),
-                        "",
                         listed,
                         cx,
                     ))
@@ -930,7 +926,7 @@ impl PigeonWorkspace {
         let content = if is_open {
             self.render_open_header(message, is_toggle, cx)
         } else {
-            let chevron = self.render_chevron(message_id, false, cx);
+            let chevron = self.render_chevron(format!("message-chevron-{message_id}"), false, cx);
             let note = cx.noon().colors.text_3;
             self.render_closed_header(message, note, Some(chevron), cx)
         };
@@ -955,12 +951,7 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    fn render_chevron(
-        &self,
-        message_id: MessageId,
-        is_open: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_chevron(&self, id: String, is_open: bool, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.noon().colors;
         div()
             .flex_shrink_0()
@@ -969,7 +960,7 @@ impl PigeonWorkspace {
             .items_center()
             .justify_center()
             .spring_to(
-                SharedString::from(format!("message-chevron-{message_id}")),
+                SharedString::from(id),
                 if is_open { 90.0 } else { 0.0 },
                 move |el, degrees| {
                     el.child(
@@ -1004,115 +995,73 @@ impl PigeonWorkspace {
         let message_id = message.message.id;
         let sender = sender_name(message);
         let time_label = self.render_message_time(message, colors.text_3);
-        let chevron = is_toggle.then(|| self.render_chevron(message_id, true, cx));
-        let email = message
-            .message
-            .from
-            .first()
-            .map(|address| address.email.clone())
-            .unwrap_or_default();
-        let recipients: Vec<&EmailAddress> = message
-            .message
-            .to
-            .iter()
-            .chain(&message.message.cc)
-            .collect();
-        let lists_everyone = self.reader.fully_listed_recipients.contains(&message_id);
-        let listed = if lists_everyone {
-            recipients.len()
-        } else {
-            recipients.len().min(RECIPIENT_PREVIEW_LIMIT)
-        };
-        let hidden = recipients.len() - listed;
+        let chevron = is_toggle
+            .then(|| self.render_chevron(format!("message-chevron-{message_id}"), true, cx));
+        let from = message.message.from.first();
+        let email = from.filter(|address| distinct_name(address).is_some());
+        let envelope = MessageEnvelope::of(&message.message, self.backend.display_timezone());
+        let shows_envelope = self.reader.open_envelopes.contains(&message_id);
+        let sender_line = div()
+            .id(SharedString::from(format!("message-sender-{message_id}")))
+            .debug_selector(|| "message-sender".to_string())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x(px(6.0))
+            .when_some(from.cloned(), |el, address| {
+                el.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_address_menu(&address, event.position, window, cx);
+                    }),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(TypeScale::SM))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.text_1)
+                    .child(sender.clone()),
+            )
+            .when_some(email, |el, address| {
+                el.child(
+                    div()
+                        .debug_selector(|| "message-sender-email".to_string())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(TypeScale::XS))
+                        .text_color(colors.text_3)
+                        .child(format!("<{}>", address.email)),
+                )
+            });
         div()
             .flex()
             .items_start()
             .gap(px(10.0))
-            .child(Avatar::new(sender.clone()).size(AvatarSize::Sm))
+            .child(Avatar::new(sender).size(AvatarSize::Sm))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
                     .child(
                         div()
-                            .id(SharedString::from(format!("message-sender-{message_id}")))
-                            .debug_selector(|| "message-sender".to_string())
                             .flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .gap_x(px(6.0))
-                            .when_some(message.message.from.first().cloned(), |el, address| {
-                                el.on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_address_menu(
-                                            &address,
-                                            event.position,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(TypeScale::SM))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.text_1)
-                                    .child(sender),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(TypeScale::XS))
-                                    .text_color(colors.text_3)
-                                    .child(email),
-                            ),
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(sender_line)
+                            .child(time_label)
+                            .children(chevron),
                     )
-                    .when(!recipients.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_x(px(4.0))
-                                .text_size(px(TypeScale::XS))
-                                .text_color(colors.text_3)
-                                .child(self.render_people(
-                                    format!("recipients-{message_id}"),
-                                    "to ",
-                                    &recipients[..listed],
-                                    cx,
-                                ))
-                                .when(hidden > 0, |el| {
-                                    el.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "more-recipients-{message_id}"
-                                            )))
-                                            .cursor_pointer()
-                                            .hover(|style| style.text_color(colors.text_1))
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.reader
-                                                        .fully_listed_recipients
-                                                        .insert(message_id);
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(format!("and {hidden} more")),
-                                    )
-                                }),
-                        )
+                    .child(self.render_envelope_toggle(message_id, &envelope, shows_envelope, cx))
+                    .when(shows_envelope, |el| {
+                        el.child(self.render_envelope(message_id, &envelope, cx))
                     }),
             )
-            .child(time_label)
-            .children(chevron)
             .into_any_element()
     }
 
@@ -1166,7 +1115,6 @@ impl PigeonWorkspace {
     fn render_people(
         &self,
         id: String,
-        prefix: &'static str,
         people: &[&EmailAddress],
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1175,7 +1123,6 @@ impl PigeonWorkspace {
             let person = (*address).clone();
             let name = display_name(address);
             let separator = if index < last { "," } else { "" };
-            let lead = if index == 0 { prefix } else { "" };
             let email: SharedString = address.email.clone().into();
             div()
                 .id(SharedString::from(format!("{id}-{index}")))
@@ -1187,7 +1134,7 @@ impl PigeonWorkspace {
                         this.open_address_menu(&person, event.position, window, cx);
                     }),
                 )
-                .child(format!("{lead}{name}{separator}"))
+                .child(format!("{name}{separator}"))
         });
         div()
             .flex()
@@ -1304,7 +1251,7 @@ impl PigeonWorkspace {
             })
             .unwrap_or_default();
         self.reader.message_overrides.clear();
-        self.reader.fully_listed_recipients.clear();
+        self.reader.open_envelopes.clear();
         self.reader.focused_message = None;
         self.reader.open_quotes.clear();
         self.reader.failed_reply = None;

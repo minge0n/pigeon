@@ -308,6 +308,14 @@ impl MailStorePort for PimStoreMailAdapter {
             .await
     }
 
+    async fn mutation_account_and_created_at(
+        &self,
+        mutation_id: MutationId,
+    ) -> Result<Option<(AccountId, DateTime<Utc>)>, PortError> {
+        self.blocking(move |store| store.mutation_account_and_created_at(mutation_id))
+            .await
+    }
+
     async fn mark_mutation_in_flight(&self, mutation_id: MutationId) -> Result<(), PortError> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {

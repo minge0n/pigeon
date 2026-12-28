@@ -908,6 +908,13 @@ pub trait MailStorePort: Send + Sync {
             .collect())
     }
 
+    async fn mutation_account_and_created_at(
+        &self,
+        _mutation_id: MutationId,
+    ) -> Result<Option<(AccountId, DateTime<Utc>)>, PortError> {
+        Ok(None)
+    }
+
     async fn mark_mutation_in_flight(&self, mutation_id: MutationId) -> Result<(), PortError>;
 
     async fn mark_send_smtp_transmitted(&self, _mutation_id: MutationId) -> Result<(), PortError> {

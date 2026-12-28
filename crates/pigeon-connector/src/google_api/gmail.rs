@@ -8,7 +8,7 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::DateTime;
 use pigeon_core::mime::{decode_text_bytes, extract_charset_from_content_type, parse_mime_message};
 use pigeon_core::model::{
-    AccountIdentity, BackfillOutcome, BackfillRequest, CollectionKind,
+    AccountId, AccountIdentity, BackfillOutcome, BackfillRequest, CollectionKind,
     DEFAULT_RECENT_FULL_BODY_COUNT, DeferredAttachmentMeta, FolderPath, HydratedPayload,
     HydrationMode, MutationId, MutationReceipt, ProviderCapabilities, RemoteCollection,
     RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress, SystemRole, normalize_filename_nfc,
@@ -450,6 +450,18 @@ impl GmailApiClient {
         resp.json().map_err(GoogleApiError::Connector)
     }
 
+    pub async fn get_thread_minimal(&self, thread_id: &str) -> Result<GmailThread, GoogleApiError> {
+        let encoded = percent_encode_segment(thread_id);
+        let resp = self
+            .http
+            .get(
+                &self.url(&format!("/threads/{encoded}")),
+                &[("format", "minimal".to_string())],
+            )
+            .await?;
+        resp.json().map_err(GoogleApiError::Connector)
+    }
+
     pub async fn get_attachment(
         &self,
         message_id: &str,
@@ -729,6 +741,7 @@ pub struct GmailApiDriver {
     idle_watcher: Option<ImapIdleWatcher>,
     attempted_send_message_ids: HashSet<String>,
     draft_message_ids: HashMap<String, String>,
+    expanded_thread_ids: HashSet<String>,
 }
 
 impl GmailApiDriver {
@@ -759,6 +772,7 @@ impl GmailApiDriver {
             idle_watcher,
             attempted_send_message_ids: HashSet::new(),
             draft_message_ids: HashMap::new(),
+            expanded_thread_ids: HashSet::new(),
         })
     }
 
@@ -874,6 +888,52 @@ impl GmailApiDriver {
             join_set.spawn(async move {
                 let _permit = permit;
                 let res = client.get_thread_metadata(&tid).await;
+                (idx, res)
+            });
+        }
+
+        let mut ordered: BTreeMap<usize, GmailThread> = BTreeMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            let (idx, res) = joined
+                .map_err(|err| ConnectorError::Transient(format!("fetch task failed: {err}")))?;
+            match res {
+                Ok(thread) => {
+                    ordered.insert(idx, thread);
+                }
+                Err(err) if err.is_not_found() => {}
+                Err(err) => return Err(err.into_connector_error()),
+            }
+        }
+        Ok(ordered.into_values().collect())
+    }
+
+    async fn fetch_threads_minimal_bounded(
+        &self,
+        thread_ids: &[String],
+    ) -> Result<Vec<GmailThread>, ConnectorError> {
+        let mut unique_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for tid in thread_ids {
+            let trimmed = tid.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_ids.push(trimmed.to_string());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let semaphore = Arc::new(Semaphore::new(self.max_concurrent_fetches));
+        let mut join_set = JoinSet::new();
+        for (idx, tid) in unique_ids.into_iter().enumerate() {
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ConnectorError::Transient("fetch semaphore closed".to_string()))?;
+            let client = self.client.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let res = client.get_thread_minimal(&tid).await;
                 (idx, res)
             });
         }
@@ -1142,6 +1202,7 @@ impl GmailApiDriver {
                 .await?;
             let mut sibling_items: Vec<SyncDeltaItem> = Vec::new();
             for thread in expanded_threads {
+                self.expanded_thread_ids.insert(thread.id.clone());
                 for mut msg in thread.messages {
                     if !fetched_message_ids.insert(msg.id.clone()) {
                         continue;
@@ -1320,6 +1381,7 @@ impl GmailApiDriver {
             let mut candidate_siblings: Vec<GmailStructuredMessage> = Vec::new();
             let mut seen_candidates: HashSet<String> = HashSet::new();
             for thread in expanded_threads {
+                self.expanded_thread_ids.insert(thread.id.clone());
                 for mut msg in thread.messages {
                     if fetched_ids_set.contains(&msg.id)
                         || deleted_ids.contains(&msg.id)
@@ -1364,7 +1426,7 @@ impl GmailApiDriver {
                     map_message_labels_to_collections(full_labels, &self.known_collection_ids);
                 delta_items.push(SyncDeltaItem::MessageUpserted(HydratedPayload {
                     remote_id: remote_id.clone(),
-                    remote_thread_id: None,
+                    remote_thread_id: delta.thread_id.clone(),
                     collection_remote_ids,
                     is_unread,
                     is_starred,
@@ -1441,14 +1503,72 @@ impl GmailApiDriver {
         })
     }
 
-    async fn delete_or_trash_message(&self, message_id: &str) -> Result<bool, ConnectorError> {
+    async fn delete_or_trash_resolved_message(
+        &self,
+        message_id: &str,
+        draft_id_fallback: Option<&str>,
+    ) -> Result<bool, ConnectorError> {
         match self.client.delete_message(message_id).await {
             Ok(()) => Ok(true),
             Err(err) if err.is_not_found() => Ok(true),
             Err(err) if err.is_forbidden() => {
-                // `gmail.modify` allows `/trash` while permanent `DELETE /messages/{id}` requires `mail.google.com`.
+                if let Some(draft_id) = draft_id_fallback
+                    && self.client.delete_draft(draft_id).await.is_ok()
+                {
+                    return Ok(true);
+                }
                 self.client
                     .trash_message(message_id)
+                    .await
+                    .map_err(GoogleApiError::into_connector_error)?;
+                Ok(false)
+            }
+            Err(err) => Err(err.into_connector_error()),
+        }
+    }
+
+    async fn delete_target_message(
+        &mut self,
+        remote_id: &str,
+        is_draft: bool,
+    ) -> Result<bool, ConnectorError> {
+        if let Some(cached_msg_id) = self.draft_message_ids.get(remote_id).cloned() {
+            return self
+                .delete_or_trash_resolved_message(&cached_msg_id, Some(remote_id))
+                .await;
+        }
+        if remote_id.starts_with("r-") {
+            return match self.client.get_draft_message_id(remote_id).await {
+                Ok(Some(resolved)) => {
+                    self.draft_message_ids
+                        .insert(remote_id.to_string(), resolved.clone());
+                    self.delete_or_trash_resolved_message(&resolved, Some(remote_id))
+                        .await
+                }
+                Ok(None) => Ok(true),
+                Err(draft_err) if draft_err.is_not_found() => Ok(true),
+                Err(draft_err) => Err(draft_err.into_connector_error()),
+            };
+        }
+        match self.client.delete_message(remote_id).await {
+            Ok(()) => Ok(true),
+            Err(err) if is_draft && (err.is_not_found() || err.status() == Some(400)) => {
+                match self.client.get_draft_message_id(remote_id).await {
+                    Ok(Some(resolved)) => {
+                        self.draft_message_ids
+                            .insert(remote_id.to_string(), resolved.clone());
+                        self.delete_or_trash_resolved_message(&resolved, Some(remote_id))
+                            .await
+                    }
+                    Ok(None) => Ok(true),
+                    Err(draft_err) if draft_err.is_not_found() => Ok(true),
+                    Err(draft_err) => Err(draft_err.into_connector_error()),
+                }
+            }
+            Err(err) if err.is_not_found() => Ok(true),
+            Err(err) if err.is_forbidden() => {
+                self.client
+                    .trash_message(remote_id)
                     .await
                     .map_err(GoogleApiError::into_connector_error)?;
                 Ok(false)
@@ -1784,14 +1904,68 @@ impl AccountSyncDriver for GmailApiDriver {
                 missing_ids.push(id.clone());
             }
         }
+        let mut fetched_ids = HashSet::new();
+        let mut matched_thread_ids = Vec::new();
+        let mut seen_threads = HashSet::new();
         for chunk in missing_ids.chunks(DELTA_FLUSH_BATCH_SIZE) {
             let payloads = self.fetch_full_messages_bounded(chunk).await?;
+            for payload in &payloads {
+                fetched_ids.insert(payload.remote_id.clone());
+                if let Some(tid) = payload.remote_thread_id.as_deref()
+                    && !tid.is_empty()
+                    && seen_threads.insert(tid.to_string())
+                {
+                    matched_thread_ids.push(tid.to_string());
+                }
+            }
             let items: Vec<SyncDeltaItem> = payloads
                 .into_iter()
                 .map(SyncDeltaItem::MessageUpserted)
                 .collect();
             if !items.is_empty() {
                 context.sink.push_batch(items).await?;
+            }
+        }
+        if !matched_thread_ids.is_empty() {
+            let expanded_threads = self
+                .fetch_threads_metadata_bounded(&matched_thread_ids)
+                .await?;
+            let mut candidate_siblings = Vec::new();
+            let mut seen_candidates = HashSet::new();
+            for thread in expanded_threads {
+                self.expanded_thread_ids.insert(thread.id.clone());
+                for mut msg in thread.messages {
+                    if fetched_ids.contains(&msg.id) || !seen_candidates.insert(msg.id.clone()) {
+                        continue;
+                    }
+                    if msg
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        msg.thread_id = Some(thread.id.clone());
+                    }
+                    candidate_siblings.push(msg);
+                }
+            }
+            if !candidate_siblings.is_empty() {
+                let candidate_ids: Vec<String> =
+                    candidate_siblings.iter().map(|m| m.id.clone()).collect();
+                let already_stored = context
+                    .store
+                    .known_remote_message_ids(context.account_id, candidate_ids)
+                    .await?;
+                let sibling_items: Vec<SyncDeltaItem> = candidate_siblings
+                    .into_iter()
+                    .filter(|msg| !already_stored.contains(&msg.id))
+                    .map(|msg| {
+                        SyncDeltaItem::MessageUpserted(self.metadata_message_to_payload(msg))
+                    })
+                    .collect();
+                for chunk in sibling_items.chunks(DELTA_FLUSH_BATCH_SIZE) {
+                    context.sink.push_batch(chunk.to_vec()).await?;
+                }
             }
         }
         Ok(matched_ids)
@@ -1854,6 +2028,97 @@ impl GmailApiDriver {
             }
         }
         Ok(targets)
+    }
+
+    async fn expand_unstored_thread_targets(
+        &mut self,
+        mutation_ids: &[MutationId],
+        remote_thread_ids: &[String],
+        targets: &mut Vec<MutationTargetMessage>,
+        store: &dyn MailStorePort,
+        inbox_only: bool,
+    ) -> Result<(), ConnectorError> {
+        let unexpanded: Vec<String> = remote_thread_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !self.expanded_thread_ids.contains(*s))
+            .map(str::to_string)
+            .collect();
+        if unexpanded.is_empty() {
+            return Ok(());
+        }
+
+        let mut account_id: Option<AccountId> = None;
+        let mut max_created_at_ms = i64::MIN;
+        for &mutation_id in mutation_ids {
+            if let Some((aid, created_at)) =
+                store.mutation_account_and_created_at(mutation_id).await?
+            {
+                account_id = Some(aid);
+                max_created_at_ms = max_created_at_ms.max(created_at.timestamp_millis());
+            }
+        }
+        let Some(account_id) = account_id else {
+            return Ok(());
+        };
+
+        let threads = self.fetch_threads_minimal_bounded(&unexpanded).await?;
+        if threads.is_empty() {
+            return Ok(());
+        }
+
+        let mut scoped_ids: HashSet<String> = targets.iter().map(|t| t.remote_id.clone()).collect();
+        let mut candidates: Vec<GmailStructuredMessage> = Vec::new();
+        let mut seen_candidates = HashSet::new();
+        for thread in threads {
+            self.expanded_thread_ids.insert(thread.id);
+            for msg in thread.messages {
+                if scoped_ids.contains(&msg.id) || !seen_candidates.insert(msg.id.clone()) {
+                    continue;
+                }
+                if let Some(msg_ms) = msg
+                    .internal_date
+                    .as_deref()
+                    .and_then(|raw| raw.parse::<i64>().ok())
+                    && msg_ms > max_created_at_ms
+                {
+                    continue;
+                }
+                let in_trash = msg.label_ids.iter().any(|l| l == "TRASH");
+                let in_spam = msg.label_ids.iter().any(|l| l == "SPAM");
+                if in_trash || in_spam {
+                    continue;
+                }
+                let is_draft = msg.label_ids.iter().any(|l| l == "DRAFT");
+                if inbox_only {
+                    let in_inbox = msg.label_ids.iter().any(|l| l == "INBOX");
+                    if !in_inbox || is_draft {
+                        continue;
+                    }
+                }
+                candidates.push(msg);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let candidate_ids: Vec<String> = candidates.iter().map(|m| m.id.clone()).collect();
+        let known_stored = store
+            .known_remote_message_ids(account_id, candidate_ids)
+            .await?;
+        for msg in candidates {
+            if !known_stored.contains(&msg.id) && scoped_ids.insert(msg.id.clone()) {
+                let is_draft = msg.label_ids.iter().any(|l| l == "DRAFT");
+                let is_sent = msg.label_ids.iter().any(|l| l == "SENT");
+                targets.push(MutationTargetMessage {
+                    remote_id: msg.id,
+                    is_draft,
+                    is_sent,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn resolved_gmail_message_id(&self, target: &MutationTargetMessage) -> String {
@@ -2019,12 +2284,22 @@ impl GmailApiDriver {
                 if let Some(store) = store
                     && !mutation_ids.is_empty()
                 {
-                    let targets: Vec<MutationTargetMessage> = self
+                    let mut targets: Vec<MutationTargetMessage> = self
                         .resolve_store_targets(mutation_ids, store)
                         .await?
                         .into_iter()
                         .filter(|t| !t.is_draft)
                         .collect();
+                    if *is_done {
+                        self.expand_unstored_thread_targets(
+                            mutation_ids,
+                            remote_thread_ids,
+                            &mut targets,
+                            store,
+                            true,
+                        )
+                        .await?;
+                    }
                     let deleted_remote_ids = self
                         .batch_modify_messages_allowing_not_found(&targets, &add, &remove)
                         .await?;
@@ -2066,12 +2341,22 @@ impl GmailApiDriver {
                 if let Some(store) = store
                     && !mutation_ids.is_empty()
                 {
-                    let targets: Vec<MutationTargetMessage> = self
+                    let mut targets: Vec<MutationTargetMessage> = self
                         .resolve_store_targets(mutation_ids, store)
                         .await?
                         .into_iter()
                         .filter(|t| !t.is_draft)
                         .collect();
+                    if remove.iter().any(|label| label == "INBOX") {
+                        self.expand_unstored_thread_targets(
+                            mutation_ids,
+                            remote_thread_ids,
+                            &mut targets,
+                            store,
+                            true,
+                        )
+                        .await?;
+                    }
                     let deleted_remote_ids = self
                         .batch_modify_messages_allowing_not_found(&targets, &add, &remove)
                         .await?;
@@ -2138,7 +2423,15 @@ impl GmailApiDriver {
                 if let Some(store) = store
                     && !mutation_ids.is_empty()
                 {
-                    let targets = self.resolve_store_targets(mutation_ids, store).await?;
+                    let mut targets = self.resolve_store_targets(mutation_ids, store).await?;
+                    self.expand_unstored_thread_targets(
+                        mutation_ids,
+                        remote_thread_ids,
+                        &mut targets,
+                        store,
+                        false,
+                    )
+                    .await?;
                     let mut deleted_remote_ids = Vec::new();
                     for target in &targets {
                         if !self.trash_target_message(target).await? {
@@ -2293,9 +2586,24 @@ impl GmailApiDriver {
                 ..
             } => {
                 let mut deleted_remote_ids = Vec::new();
-                if !remote_message_ids.is_empty() {
+                if let Some(store) = store
+                    && !mutation_ids.is_empty()
+                {
+                    let targets = self.resolve_store_targets(mutation_ids, store).await?;
+                    for target in targets {
+                        if self
+                            .delete_target_message(&target.remote_id, target.is_draft)
+                            .await?
+                        {
+                            deleted_remote_ids.push(target.remote_id);
+                        }
+                    }
+                } else if !remote_message_ids.is_empty() {
                     for message_id in remote_message_ids {
-                        if self.delete_or_trash_message(message_id).await? {
+                        if self
+                            .delete_target_message(message_id, message_id.starts_with("r-"))
+                            .await?
+                        {
                             deleted_remote_ids.push(message_id.clone());
                         }
                     }
@@ -2342,7 +2650,10 @@ impl GmailApiDriver {
                 }
                 let mut deleted_remote_ids = Vec::new();
                 for message_id in target_ids {
-                    if self.delete_or_trash_message(&message_id).await? {
+                    if self
+                        .delete_target_message(&message_id, message_id.starts_with("r-"))
+                        .await?
+                    {
                         deleted_remote_ids.push(message_id);
                     }
                 }

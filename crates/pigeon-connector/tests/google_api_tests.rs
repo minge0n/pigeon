@@ -5689,3 +5689,809 @@ async fn gmail_multi_subthread_and_coalesced_mutations_update_all_scoped_message
     handle.shutdown().await.expect("shutdown");
     join.await.expect("join");
 }
+
+#[tokio::test]
+async fn gmail_partially_backfilled_archive_move_trash_covers_unstored_older_siblings_without_mutating_new_replies()
+ {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.partial-mut".to_string()));
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+
+    struct CallRecorder {
+        calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+        status: u16,
+    }
+    impl Respond for CallRecorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let method = req.method.to_string();
+            let path = req.url.path().to_string();
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            if let Ok(mut guard) = self.calls.try_lock() {
+                guard.push((method, path, body));
+            }
+            ResponseTemplate::new(self.status)
+        }
+    }
+
+    let older_ms = (Utc::now().timestamp_millis() - 3_600_000).to_string();
+    let recent_ms = (Utc::now().timestamp_millis() - 60_000).to_string();
+    let future_ms = (Utc::now().timestamp_millis() + 300_000).to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/gt-partial-arch"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gt-partial-arch",
+            "messages": [
+                { "id": "gm-arch-old", "threadId": "gt-partial-arch", "labelIds": ["INBOX"], "internalDate": older_ms },
+                { "id": "gm-arch-new", "threadId": "gt-partial-arch", "labelIds": ["INBOX"], "internalDate": recent_ms },
+                { "id": "gm-arch-future", "threadId": "gt-partial-arch", "labelIds": ["INBOX"], "internalDate": future_ms },
+                { "id": "gm-arch-draft", "threadId": "gt-partial-arch", "labelIds": ["DRAFT"], "internalDate": older_ms }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/gt-partial-move"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gt-partial-move",
+            "messages": [
+                { "id": "gm-move-old", "threadId": "gt-partial-move", "labelIds": ["INBOX"], "internalDate": older_ms },
+                { "id": "gm-move-new", "threadId": "gt-partial-move", "labelIds": ["INBOX"], "internalDate": recent_ms }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/threads/gt-partial-trash"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gt-partial-trash",
+            "messages": [
+                { "id": "gm-trash-old", "threadId": "gt-partial-trash", "labelIds": ["INBOX"], "internalDate": older_ms },
+                { "id": "gm-trash-new", "threadId": "gt-partial-trash", "labelIds": ["INBOX"], "internalDate": recent_ms },
+                { "id": "gm-trash-late-stored", "threadId": "gt-partial-trash", "labelIds": ["INBOX"], "internalDate": recent_ms }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/batchModify"))
+        .respond_with(CallRecorder {
+            calls: Arc::clone(&recorded),
+            status: 204,
+        })
+        .mount(&server)
+        .await;
+
+    for mid in ["gm-trash-old", "gm-trash-new", "gm-trash-late-stored"] {
+        Mock::given(method("POST"))
+            .and(path(format!("/gmail/v1/users/me/messages/{mid}/trash")))
+            .respond_with(CallRecorder {
+                calls: Arc::clone(&recorded),
+                status: 200,
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let inbox_col = pigeon_core::model::CollectionId::new_v7();
+    let all_mail_col = pigeon_core::model::CollectionId::new_v7();
+    let project_col = pigeon_core::model::CollectionId::new_v7();
+    let trash_col = pigeon_core::model::CollectionId::new_v7();
+    for (id, remote_id, name, role) in [
+        (inbox_col, "INBOX", "Inbox", Some(SystemRole::Inbox)),
+        (
+            all_mail_col,
+            "ALL_MAIL",
+            "All Mail",
+            Some(SystemRole::AllMail),
+        ),
+        (project_col, "Label_Project", "Project", None),
+        (trash_col, "TRASH", "Trash", Some(SystemRole::Trash)),
+    ] {
+        store
+            .upsert_collection(&pigeon_core::model::Collection {
+                id,
+                account_id: account.id,
+                remote_id: remote_id.to_string(),
+                display_name: name.to_string(),
+                kind: pigeon_core::model::CollectionKind::GmailLabel,
+                system_role: role,
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert col");
+    }
+
+    let seed_msg = |remote_id: &str, rtid: &str, subj: &str| {
+        let now = Utc::now();
+        pigeon_store::IngestMessage {
+            message: pigeon_core::model::Message {
+                id: pigeon_core::model::MessageId::new_v7(),
+                thread_id: pigeon_core::model::ThreadId::new_v7(),
+                account_id: account.id,
+                remote_id: remote_id.to_string(),
+                rfc_message_id: Some(format!("<{remote_id}@partial.test>")),
+                header_fingerprint: format!("fp-{remote_id}"),
+                orphaned_at: None,
+                in_reply_to: None,
+                references: Vec::new(),
+                from: vec![pigeon_core::model::EmailAddress::new(
+                    None::<String>,
+                    "bob@example.test",
+                )],
+                to: vec![pigeon_core::model::EmailAddress::new(
+                    None::<String>,
+                    "alice@example.test",
+                )],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                subject: subj.to_string(),
+                novel_snippet: subj.to_string(),
+                plain_search_text: subj.to_string(),
+                sent_at: now - chrono::Duration::minutes(1),
+                received_at: now - chrono::Duration::minutes(1),
+                is_unread: false,
+                is_starred: false,
+                is_draft: false,
+                is_optimistic_send: false,
+                body_cache_state: pigeon_core::model::BodyCacheState::BodyCached,
+                sanitized_html_relpath: None,
+                quoted_html_relpath: None,
+                raw_eml_relpath: None,
+            },
+            remote_thread_id: Some(rtid.to_string()),
+            collection_ids: vec![(inbox_col, None), (all_mail_col, None)],
+            attachments: Vec::new(),
+            invite_links: Vec::new(),
+        }
+    };
+
+    let tids = store
+        .apply_mail_sync_batch(
+            account.id,
+            pigeon_store::MailSyncBatch {
+                upserted_messages: vec![
+                    seed_msg("gm-arch-new", "gt-partial-arch", "Partial Archive"),
+                    seed_msg("gm-move-new", "gt-partial-move", "Partial Move"),
+                    seed_msg("gm-trash-new", "gt-partial-trash", "Partial Trash"),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("seed partial threads");
+    assert_eq!(tids.len(), 3);
+
+    let inbox = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("list inbox");
+    let arch_tid = inbox
+        .items
+        .iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-partial-arch"))
+        .expect("arch tid")
+        .id;
+    let move_tid = inbox
+        .items
+        .iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-partial-move"))
+        .expect("move tid")
+        .id;
+    let trash_tid = inbox
+        .items
+        .iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-partial-trash"))
+        .expect("trash tid")
+        .id;
+
+    // Queue Archive, Move, and Trash BEFORE a late stored reply arrives on gt-partial-trash.
+    store
+        .mark_done_archive(account.id, arch_tid)
+        .expect("archive");
+    store
+        .move_thread(account.id, move_tid, project_col, Some(inbox_col))
+        .expect("move");
+    store.move_to_trash(account.id, trash_tid).expect("trash");
+
+    // Simulate a late stored reply arriving on gt-partial-trash after Trash was queued.
+    store
+        .apply_mail_sync_batch(
+            account.id,
+            pigeon_store::MailSyncBatch {
+                upserted_messages: vec![seed_msg(
+                    "gm-trash-late-stored",
+                    "gt-partial-trash",
+                    "Re: Partial Trash",
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("late reply");
+
+    let (dirty_tx, _dirty_rx) = async_channel::bounded(64);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.flush_outbox().await.expect("flush outbox");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    let calls: Vec<_> = recorded.lock().await.drain(..).collect();
+
+    let archived_ids: std::collections::BTreeSet<String> = calls
+        .iter()
+        .filter(|(m, p, b)| {
+            m == "POST"
+                && p == "/gmail/v1/users/me/messages/batchModify"
+                && b["addLabelIds"] == json!([])
+                && b["removeLabelIds"] == json!(["INBOX"])
+        })
+        .flat_map(|(_, _, b)| b["ids"].as_array().cloned().unwrap_or_default())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        archived_ids,
+        ["gm-arch-new", "gm-arch-old"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        "archive must cover unstored older INBOX sibling without touching future reply or draft: {calls:?}"
+    );
+
+    let moved_ids: std::collections::BTreeSet<String> = calls
+        .iter()
+        .filter(|(m, p, b)| {
+            m == "POST"
+                && p == "/gmail/v1/users/me/messages/batchModify"
+                && b["addLabelIds"] == json!(["Label_Project"])
+                && b["removeLabelIds"] == json!(["INBOX"])
+        })
+        .flat_map(|(_, _, b)| b["ids"].as_array().cloned().unwrap_or_default())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        moved_ids,
+        ["gm-move-new", "gm-move-old"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        "move removing INBOX must cover unstored older INBOX sibling: {calls:?}"
+    );
+
+    let trashed_paths: std::collections::BTreeSet<String> = calls
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.ends_with("/trash"))
+        .map(|(_, p, _)| p.clone())
+        .collect();
+    assert_eq!(
+        trashed_paths,
+        [
+            "/gmail/v1/users/me/messages/gm-trash-new/trash",
+            "/gmail/v1/users/me/messages/gm-trash-old/trash",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+        "trash must cover unstored older sibling while leaving locally-stored late reply untouched: {calls:?}"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}
+
+#[tokio::test]
+async fn gmail_delete_forever_resolves_r_draft_id_and_never_deletes_messages_r_prefix() {
+    use wiremock::matchers::path_regex;
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.del-draft".to_string()));
+    let delete_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    struct DeleteRecorder {
+        calls: Arc<Mutex<Vec<String>>>,
+        forbidden_path: Option<String>,
+    }
+    impl Respond for DeleteRecorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let p = req.url.path().to_string();
+            if let Ok(mut guard) = self.calls.try_lock() {
+                guard.push(p.clone());
+            }
+            if self.forbidden_path.as_deref() == Some(p.as_str()) {
+                return ResponseTemplate::new(403).set_body_json(json!({
+                    "error": { "code": 403, "message": "Insufficient Permission" }
+                }));
+            }
+            ResponseTemplate::new(204)
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/drafts/r-111111"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "r-111111",
+            "message": { "id": "gm-draft-resolved-1" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/drafts/r-222222"))
+        .and(query_param("format", "minimal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "r-222222",
+            "message": { "id": "gm-draft-resolved-2" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/gmail/v1/users/me/(messages|drafts)/.+$"))
+        .respond_with(DeleteRecorder {
+            calls: Arc::clone(&delete_calls),
+            forbidden_path: Some("/gmail/v1/users/me/messages/gm-draft-resolved-2".to_string()),
+        })
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let trash_col = pigeon_core::model::CollectionId::new_v7();
+    store
+        .upsert_collection(&pigeon_core::model::Collection {
+            id: trash_col,
+            account_id: account.id,
+            remote_id: "TRASH".to_string(),
+            display_name: "Trash".to_string(),
+            kind: pigeon_core::model::CollectionKind::GmailLabel,
+            system_role: Some(SystemRole::Trash),
+            unread_threads: 0,
+            total_threads: 0,
+            imap_uid_validity: None,
+            imap_uid_next: None,
+            imap_highest_modseq: None,
+            imap_min_synced_uid: None,
+            path: Default::default(),
+        })
+        .expect("upsert trash");
+
+    let seed_trashed_draft = |draft_id: &str| {
+        let now = Utc::now();
+        pigeon_store::IngestMessage {
+            message: pigeon_core::model::Message {
+                id: pigeon_core::model::MessageId::new_v7(),
+                thread_id: pigeon_core::model::ThreadId::new_v7(),
+                account_id: account.id,
+                remote_id: draft_id.to_string(),
+                rfc_message_id: Some(format!("<{draft_id}@draft.test>")),
+                header_fingerprint: format!("fp-{draft_id}"),
+                orphaned_at: None,
+                in_reply_to: None,
+                references: Vec::new(),
+                from: vec![pigeon_core::model::EmailAddress::new(
+                    None::<String>,
+                    "alice@example.test",
+                )],
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                subject: "Draft to purge".to_string(),
+                novel_snippet: String::new(),
+                plain_search_text: String::new(),
+                sent_at: now,
+                received_at: now,
+                is_unread: false,
+                is_starred: false,
+                is_draft: true,
+                is_optimistic_send: false,
+                body_cache_state: pigeon_core::model::BodyCacheState::BodyCached,
+                sanitized_html_relpath: None,
+                quoted_html_relpath: None,
+                raw_eml_relpath: None,
+            },
+            remote_thread_id: Some(format!("gt-{draft_id}")),
+            collection_ids: vec![(trash_col, None)],
+            attachments: Vec::new(),
+            invite_links: Vec::new(),
+        }
+    };
+
+    let tids = store
+        .apply_mail_sync_batch(
+            account.id,
+            pigeon_store::MailSyncBatch {
+                upserted_messages: vec![
+                    seed_trashed_draft("r-111111"),
+                    seed_trashed_draft("r-222222"),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("seed trashed drafts");
+    assert_eq!(tids.len(), 2);
+
+    for tid in tids {
+        store
+            .delete_thread_forever(account.id, tid)
+            .expect("queue delete forever");
+    }
+
+    let (dirty_tx, _dirty_rx) = async_channel::bounded(64);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.flush_outbox().await.expect("flush delete forever");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    let calls: Vec<String> = delete_calls.lock().await.drain(..).collect();
+    assert!(
+        !calls.iter().any(|p| p.contains("/messages/r-")),
+        "DeleteForever must never call DELETE /messages/r-...: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|p| p == "/gmail/v1/users/me/messages/gm-draft-resolved-1"),
+        "r-111111 must resolve to underlying message ID: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|p| p == "/gmail/v1/users/me/drafts/r-222222"),
+        "403 on DELETE /messages/{{resolved}} must fall back to DELETE /drafts/r-222222: {calls:?}"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}
+
+#[tokio::test]
+async fn gmail_live_sync_static_message_id_stays_separate_and_history_unspam_rejoins_with_remote_thread_id()
+ {
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.cc-unspam".to_string()));
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "alice@example.test",
+            "historyId": "700"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "SPAM", "name": "SPAM", "type": "system" },
+                { "id": "Label_1", "name": "FilterTag", "type": "user" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [
+                { "id": "gm-cc-1", "threadId": "gt-cc-1" },
+                { "id": "gm-cc-2", "threadId": "gt-cc-2" },
+                { "id": "gm-cc-3", "threadId": "gt-cc-3" },
+                { "id": "gm-cc-4", "threadId": "gt-cc-4" },
+                { "id": "gm-cc-5", "threadId": "gt-cc-5" },
+                { "id": "gm-ooo-child", "threadId": "gt-ooo-child" },
+                { "id": "gm-ooo-parent", "threadId": "gt-ooo-parent" },
+                { "id": "gm-phish-labeled", "threadId": "gt-phish-labeled" },
+                { "id": "gm-fp-reply", "threadId": "gt-fp-reply" },
+                { "id": "gm-fp-solo", "threadId": "gt-fp-solo" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let msg_defs = [
+        (
+            "gm-cc-1",
+            "gt-cc-1",
+            vec!["INBOX"],
+            "Notice 1",
+            "<static@crosscert.example>",
+            None,
+            "1798180001000",
+        ),
+        (
+            "gm-cc-2",
+            "gt-cc-2",
+            vec!["INBOX"],
+            "Notice 2",
+            "<static@crosscert.example>",
+            None,
+            "1798180002000",
+        ),
+        (
+            "gm-cc-3",
+            "gt-cc-3",
+            vec!["INBOX"],
+            "Notice 3",
+            "<static@crosscert.example>",
+            None,
+            "1798180003000",
+        ),
+        (
+            "gm-cc-4",
+            "gt-cc-4",
+            vec!["INBOX"],
+            "Notice 4",
+            "<static@crosscert.example>",
+            None,
+            "1798180004000",
+        ),
+        (
+            "gm-cc-5",
+            "gt-cc-5",
+            vec!["INBOX"],
+            "Notice 5",
+            "<static@crosscert.example>",
+            None,
+            "1798180005000",
+        ),
+        (
+            "gm-ooo-child",
+            "gt-ooo-child",
+            vec!["INBOX"],
+            "Re: Deal",
+            "<ooo-15@deal.test>",
+            Some("<ooo-1@deal.test>"),
+            "1798180020000",
+        ),
+        (
+            "gm-ooo-parent",
+            "gt-ooo-parent",
+            vec!["INBOX"],
+            "Deal",
+            "<ooo-1@deal.test>",
+            None,
+            "1798180010000",
+        ),
+        (
+            "gm-phish-labeled",
+            "gt-phish-labeled",
+            vec!["SPAM", "Label_1"],
+            "Re: Deal",
+            "<phish@evil.test>",
+            Some("<ooo-1@deal.test>"),
+            "1798180030000",
+        ),
+        (
+            "gm-fp-reply",
+            "gt-fp-reply",
+            vec!["SPAM"],
+            "Re: Deal",
+            "<fp-reply@deal.test>",
+            Some("<ooo-15@deal.test>"),
+            "1798180040000",
+        ),
+        (
+            "gm-fp-solo",
+            "gt-fp-solo",
+            vec!["SPAM"],
+            "Solo Newsletter",
+            "<fp-solo@news.test>",
+            None,
+            "1798180050000",
+        ),
+    ];
+
+    for (id, tid, labels, subj, mid, irt, date_ms) in msg_defs {
+        let mut headers = vec![
+            json!({ "name": "From", "value": "sender@example.test" }),
+            json!({ "name": "To", "value": "alice@example.test" }),
+            json!({ "name": "Subject", "value": subj }),
+            json!({ "name": "Message-ID", "value": mid }),
+            json!({ "name": "Date", "value": "Fri, 25 Dec 2026 09:00:00 +0000" }),
+        ];
+        if let Some(in_reply_to) = irt {
+            headers.push(json!({ "name": "In-Reply-To", "value": in_reply_to }));
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/gmail/v1/users/me/messages/{id}")))
+            .and(query_param("format", "full"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": id,
+                "threadId": tid,
+                "labelIds": labels,
+                "snippet": subj,
+                "internalDate": date_ms,
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": headers,
+                    "body": { "size": 4, "data": URL_SAFE_NO_PAD.encode("body") }
+                }
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    // History delta un-spams gm-fp-reply and gm-fp-solo (simulating "Not spam" on Gmail Web).
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .and(query_param("startHistoryId", "700"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "historyId": "705",
+            "history": [
+                {
+                    "id": "701",
+                    "labelsRemoved": [
+                        {
+                            "message": { "id": "gm-fp-reply", "threadId": "gt-fp-reply", "labelIds": ["INBOX"] },
+                            "labelIds": ["SPAM"]
+                        },
+                        {
+                            "message": { "id": "gm-fp-solo", "threadId": "gt-fp-solo", "labelIds": ["INBOX"] },
+                            "labelIds": ["SPAM"]
+                        }
+                    ],
+                    "labelsAdded": [
+                        {
+                            "message": { "id": "gm-fp-reply", "threadId": "gt-fp-reply", "labelIds": ["INBOX"] },
+                            "labelIds": ["INBOX"]
+                        },
+                        {
+                            "message": { "id": "gm-fp-solo", "threadId": "gt-fp-solo", "labelIds": ["INBOX"] },
+                            "labelIds": ["INBOX"]
+                        }
+                    ]
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let inbox_initial = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox initial");
+    assert_eq!(
+        inbox_initial.items.len(),
+        6,
+        "5 Crosscert messages must stay in 5 threads + 1 merged out-of-order Deal thread; SPAM+Label_1 must stay isolated"
+    );
+    let deal_tid = inbox_initial
+        .items
+        .iter()
+        .find(|t| t.message_count == 2)
+        .expect("merged Deal thread")
+        .id;
+
+    // Trigger history delta to un-spam gm-fp-reply and gm-fp-solo.
+    handle.sync_now().await.expect("history sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let inbox_after = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox after history");
+    assert_eq!(inbox_after.items.len(), 7);
+    let deal_after = inbox_after
+        .items
+        .iter()
+        .find(|t| t.id == deal_tid)
+        .expect("deal after unspam");
+    assert_eq!(
+        deal_after.message_count, 3,
+        "un-spammed reply must rejoin Deal thread immediately on history sync"
+    );
+    let solo_after = inbox_after
+        .items
+        .iter()
+        .find(|t| t.subject == "Solo Newsletter")
+        .expect("solo unspammed thread");
+    assert_eq!(
+        solo_after.remote_thread_id.as_deref(),
+        Some("gt-fp-solo"),
+        "un-spammed standalone thread must retain its remote_thread_id"
+    );
+
+    let spam_after = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Spam),
+            Some(account.id),
+            20,
+            None,
+        )
+        .expect("spam after");
+    assert_eq!(
+        spam_after.items.len(),
+        1,
+        "only SPAM+Label_1 phishing message must remain in Spam"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}

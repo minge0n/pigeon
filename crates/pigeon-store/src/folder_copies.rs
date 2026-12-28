@@ -1374,6 +1374,28 @@ impl PimStore {
         })
     }
 
+    pub fn mutation_account_and_created_at(
+        &self,
+        mutation_id: MutationId,
+    ) -> StoreResult<Option<(AccountId, DateTime<Utc>)>> {
+        self.read_pool().with_conn(|conn| {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT account_id, created_at_ms FROM outbox_mutations WHERE id = ?1",
+                    [mutation_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            row.map(|(aid, created_at_ms)| {
+                let account_id: AccountId = parse_id(aid)?;
+                let created_at =
+                    DateTime::from_timestamp_millis(created_at_ms).unwrap_or_else(Utc::now);
+                Ok((account_id, created_at))
+            })
+            .transpose()
+        })
+    }
+
     pub fn outbox_mutation_thread_ids(
         &self,
         mutations: &[OutboxMutation],

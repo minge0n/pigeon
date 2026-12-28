@@ -843,6 +843,7 @@ pub trait MailStorePort: Send + Sync {
             .map(|remote_id| MutationTargetMessage {
                 remote_id,
                 is_draft: false,
+                is_sent: false,
             })
             .collect())
     }

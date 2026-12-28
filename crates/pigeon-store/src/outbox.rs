@@ -22,9 +22,9 @@ use crate::codec::{
 };
 use crate::error::{StoreError, StoreResult};
 use crate::folder_copies::{
-    CopyFlags, FolderMember, MemberScope, MemberSource, add_membership_tx, bind_copy_tx,
-    collection_with_role_tx, has_copies_tx, members_in_scope, refresh_thread_tx, remote_draft_id,
-    remove_copy_tx, remove_memberships_tx, scope_of, show_members_moved_tx, thread_has_copies_tx,
+    CopyFlags, MemberScope, MemberSource, add_membership_tx, bind_copy_tx, collection_with_role_tx,
+    has_copies_tx, members_in_scope, refresh_thread_tx, remote_draft_id, remove_copy_tx,
+    remove_memberships_tx, scope_of, show_members_moved_tx, thread_has_copies_tx,
     thread_of_message_tx,
 };
 use crate::imap_reconcile::{
@@ -2303,11 +2303,30 @@ fn show_thread_refiled_tx(
     );
     let mut moved_regular = false;
     if is_restore_from_discard {
-        let (draft_members, regular_members): (Vec<FolderMember>, Vec<FolderMember>) =
-            members.into_iter().partition(|member| member.is_draft);
+        let mut draft_members = Vec::new();
+        let mut sent_members = Vec::new();
+        let mut regular_members = Vec::new();
+        let restore_sent_to_sent = target_role == Some(SystemRole::Archive);
+        for member in members {
+            if member.is_draft {
+                draft_members.push(member);
+            } else if restore_sent_to_sent && member.is_sent {
+                sent_members.push(member);
+            } else {
+                regular_members.push(member);
+            }
+        }
         if !regular_members.is_empty() {
             show_members_moved_tx(tx, &regular_members, target, now)?;
             moved_regular = true;
+        }
+        if !sent_members.is_empty() {
+            let sent_target = collection_with_role_tx(tx, account_id, SystemRole::Sent)?;
+            let effective_sent_target = sent_target.or(target);
+            show_members_moved_tx(tx, &sent_members, effective_sent_target, now)?;
+            if sent_target.is_none() {
+                moved_regular = true;
+            }
         }
         if !draft_members.is_empty() {
             match collection_with_role_tx(tx, account_id, SystemRole::Drafts)? {
@@ -3007,27 +3026,34 @@ fn file_unlinked_thread_tx(
     thread_id: ThreadId,
     is_done: bool,
 ) -> StoreResult<()> {
-    let inbox = collection_with_role_tx(tx, account_id, SystemRole::Inbox)?;
-    let archive = collection_with_role_tx(tx, account_id, SystemRole::Archive)?;
-    let (left, entered) = if is_done {
-        (inbox, archive)
+    let scope = if is_done {
+        MemberScope::Done
     } else {
-        (archive, inbox)
+        MemberScope::Reopen
     };
-    if let Some(collection_id) = left {
-        tx.execute(
-            "DELETE FROM message_collections
-             WHERE collection_id = ?1
-               AND message_id IN (SELECT id FROM messages WHERE thread_id = ?2)",
-            [collection_id.to_string(), thread_id.to_string()],
-        )?;
+    let members = members_in_scope(tx, thread_id, MemberSource::ShownFolders, scope)?;
+    if members.is_empty() {
+        return Ok(());
     }
-    if let Some(collection_id) = entered {
-        tx.execute(
-            "INSERT OR IGNORE INTO message_collections (message_id, collection_id)
-             SELECT id, ?1 FROM messages WHERE thread_id = ?2 AND is_draft = 0",
-            [collection_id.to_string(), thread_id.to_string()],
-        )?;
+    if is_done {
+        remove_memberships_tx(tx, &members)?;
+        if let Some(archive) = collection_with_role_tx(tx, account_id, SystemRole::Archive)? {
+            let archive_key = archive.to_string();
+            for member in &members {
+                add_membership_tx(tx, &member.message_id, &archive_key)?;
+            }
+        }
+    } else if let Some(inbox) = collection_with_role_tx(tx, account_id, SystemRole::Inbox)? {
+        let inbox_key = inbox.to_string();
+        for member in &members {
+            if member.role == Some(SystemRole::Archive) {
+                tx.execute(
+                    "DELETE FROM message_collections WHERE message_id = ?1 AND collection_id = ?2",
+                    [&member.message_id, &member.collection_id.to_string()],
+                )?;
+            }
+            add_membership_tx(tx, &member.message_id, &inbox_key)?;
+        }
     }
     Ok(())
 }

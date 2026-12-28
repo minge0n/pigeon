@@ -1758,7 +1758,7 @@ impl GmailApiDriver {
                             deleted_remote_ids.push(message_id.clone());
                         }
                     }
-                } else {
+                } else if store.is_none() {
                     for thread_id in remote_thread_ids {
                         let _ = self.delete_or_trash_thread(thread_id).await?;
                     }

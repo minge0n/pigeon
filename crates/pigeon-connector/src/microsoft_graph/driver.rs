@@ -21,10 +21,11 @@ use crate::google_cal_oauth::BearerTokenProvider;
 use crate::imap_smtp::{ImapAuth, ImapIdleConfig, ImapIdleWatcher};
 use crate::microsoft_graph::GraphHttpClient;
 use crate::microsoft_graph::mail::{
-    self, GraphMessageItem, discover_folders, fetch_attachment_bytes, fetch_message_delta_page,
-    fetch_message_full, fetch_message_metadata, fetch_messages_full_bounded, fetch_raw_mime,
-    initial_folder_delta_url, list_conversation_messages, list_folder_message_ids, move_message,
-    search_messages, send_mime_mail, set_message_flagged, set_message_read, upsert_draft,
+    self, ConversationMessageInfo, GraphMessageItem, discover_folders, fetch_attachment_bytes,
+    fetch_message_delta_page, fetch_message_full, fetch_message_metadata,
+    fetch_messages_full_bounded, fetch_raw_mime, initial_folder_delta_url,
+    list_conversation_messages, list_folder_message_ids, move_message, search_messages,
+    send_mime_mail, set_message_flagged, set_message_read, upsert_draft,
 };
 use crate::microsoft_graph::oauth::{MICROSOFT_GRAPH_BASE_URL, fetch_microsoft_userinfo_from};
 
@@ -89,7 +90,22 @@ pub struct MicrosoftGraphMailDriver {
     idle_watcher: Option<ImapIdleWatcher>,
     folders: Vec<RemoteCollection>,
     role_to_folder_id: HashMap<SystemRole, String>,
+    folder_id_to_role: HashMap<String, SystemRole>,
     total_items_by_folder: HashMap<String, u32>,
+}
+
+#[derive(Clone, Copy)]
+enum GraphFallbackScope<'a> {
+    Done,
+    Reopen,
+    Trash,
+    Untrash,
+    Spam,
+    NotSpam,
+    Move {
+        from: &'a [String],
+        to: &'a [String],
+    },
 }
 
 impl MicrosoftGraphMailDriver {
@@ -114,6 +130,7 @@ impl MicrosoftGraphMailDriver {
             idle_watcher,
             folders: Vec::new(),
             role_to_folder_id: HashMap::new(),
+            folder_id_to_role: HashMap::new(),
             total_items_by_folder: HashMap::new(),
         })
     }
@@ -132,44 +149,169 @@ impl MicrosoftGraphMailDriver {
             .unwrap_or_else(|| well_known.to_string())
     }
 
+    fn apply_discovered_folders(&mut self, discovered: mail::DiscoveredFolders) {
+        self.folder_id_to_role = discovered
+            .collections
+            .iter()
+            .filter_map(|col| col.system_role.map(|role| (col.remote_id.clone(), role)))
+            .collect();
+        self.folders = discovered.collections;
+        self.role_to_folder_id = discovered.role_to_folder_id;
+        self.total_items_by_folder = discovered.total_items_by_folder;
+    }
+
     async fn ensure_folders(&mut self) -> Result<(), ConnectorError> {
         if self.folders.is_empty() {
             let discovered = discover_folders(&self.client).await?;
-            self.folders = discovered.collections;
-            self.role_to_folder_id = discovered.role_to_folder_id;
-            self.total_items_by_folder = discovered.total_items_by_folder;
+            self.apply_discovered_folders(discovered);
         }
         Ok(())
     }
 
-    async fn resolve_target_messages(
+    fn filter_fallback_messages(
         &self,
-        mutation_ids: &[MutationId],
-        remote_thread_ids: &[String],
-        store: Option<&dyn MailStorePort>,
-    ) -> Result<Vec<MutationTargetMessage>, ConnectorError> {
-        let mut targets: Vec<MutationTargetMessage> = Vec::new();
-        let mut seen: BTreeSet<String> = BTreeSet::new();
+        messages: Vec<ConversationMessageInfo>,
+        scope: GraphFallbackScope<'_>,
+    ) -> Vec<ConversationMessageInfo> {
+        use SystemRole::{Archive, Drafts, Inbox, Sent, Snoozed, Spam, Trash};
 
-        if let Some(store) = store {
-            for &mutation_id in mutation_ids {
-                for target in store.mutation_target_messages(mutation_id).await? {
-                    if seen.insert(target.remote_id.clone()) {
-                        targets.push(target);
-                    }
+        let role_of = |msg: &ConversationMessageInfo| -> Option<SystemRole> {
+            msg.parent_folder_id
+                .as_deref()
+                .and_then(|id| self.folder_id_to_role.get(id).copied())
+        };
+        let is_kept = |msg: &ConversationMessageInfo| -> bool {
+            !msg.is_draft && matches!(role_of(msg), None | Some(Inbox | Archive | Snoozed))
+        };
+        let first_tier = |pool: &[ConversationMessageInfo],
+                          tiers: &[&[SystemRole]]|
+         -> Vec<ConversationMessageInfo> {
+            let kept: Vec<ConversationMessageInfo> =
+                pool.iter().filter(|msg| is_kept(msg)).cloned().collect();
+            if !kept.is_empty() {
+                return kept;
+            }
+            tiers
+                .iter()
+                .map(|roles| {
+                    pool.iter()
+                        .filter(|msg| role_of(msg).is_some_and(|r| roles.contains(&r)))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .find(|tier| !tier.is_empty())
+                .unwrap_or_default()
+        };
+        let append_drafts = |mut chosen: Vec<ConversationMessageInfo>,
+                             pool: &[ConversationMessageInfo]| {
+            for msg in pool {
+                if (msg.is_draft || role_of(msg) == Some(Drafts))
+                    && !chosen.iter().any(|existing| existing.id == msg.id)
+                {
+                    chosen.push(msg.clone());
+                }
+            }
+            chosen
+        };
+
+        match scope {
+            GraphFallbackScope::Done => messages
+                .into_iter()
+                .filter(|msg| !msg.is_draft && role_of(msg) == Some(Inbox))
+                .collect(),
+            GraphFallbackScope::Reopen => messages
+                .into_iter()
+                .filter(|msg| !msg.is_draft && role_of(msg) == Some(Archive))
+                .collect(),
+            GraphFallbackScope::Untrash => messages
+                .into_iter()
+                .filter(|msg| role_of(msg) == Some(Trash))
+                .collect(),
+            GraphFallbackScope::NotSpam => messages
+                .into_iter()
+                .filter(|msg| role_of(msg) == Some(Spam))
+                .collect(),
+            GraphFallbackScope::Trash => {
+                let pool: Vec<ConversationMessageInfo> = messages
+                    .into_iter()
+                    .filter(|msg| role_of(msg) != Some(Trash))
+                    .collect();
+                let chosen = first_tier(&pool, &[&[Spam], &[Sent], &[Drafts]]);
+                append_drafts(chosen, &pool)
+            }
+            GraphFallbackScope::Spam => {
+                let pool: Vec<ConversationMessageInfo> = messages
+                    .into_iter()
+                    .filter(|msg| role_of(msg) != Some(Spam))
+                    .collect();
+                let chosen = first_tier(&pool, &[&[Trash], &[Drafts]]);
+                append_drafts(chosen, &pool)
+            }
+            GraphFallbackScope::Move { from, to } => {
+                let pool: Vec<ConversationMessageInfo> = messages
+                    .into_iter()
+                    .filter(|msg| {
+                        !msg.parent_folder_id
+                            .as_deref()
+                            .is_some_and(|id| to.iter().any(|dest| dest == id))
+                    })
+                    .collect();
+                if from.is_empty() {
+                    first_tier(&pool, &[&[Trash, Spam], &[Sent]])
+                } else {
+                    pool.into_iter()
+                        .filter(|msg| {
+                            msg.parent_folder_id
+                                .as_deref()
+                                .is_some_and(|id| from.iter().any(|src| src == id))
+                        })
+                        .collect()
                 }
             }
         }
-        if !targets.is_empty() {
-            return Ok(targets);
+    }
+
+    async fn resolve_store_targets(
+        &self,
+        mutation_ids: &[MutationId],
+        store: &dyn MailStorePort,
+    ) -> Result<Vec<MutationTargetMessage>, ConnectorError> {
+        let mut targets = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &mutation_id in mutation_ids {
+            for target in store.mutation_target_messages(mutation_id).await? {
+                if seen.insert(target.remote_id.clone()) {
+                    targets.push(target);
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    async fn resolve_target_messages(
+        &mut self,
+        mutation_ids: &[MutationId],
+        remote_thread_ids: &[String],
+        scope: GraphFallbackScope<'_>,
+        store: Option<&dyn MailStorePort>,
+    ) -> Result<Vec<MutationTargetMessage>, ConnectorError> {
+        if let Some(store) = store
+            && !mutation_ids.is_empty()
+        {
+            return self.resolve_store_targets(mutation_ids, store).await;
         }
 
+        self.ensure_folders().await?;
+        let mut targets: Vec<MutationTargetMessage> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         for conv_id in remote_thread_ids {
-            for (remote_id, is_draft) in list_conversation_messages(&self.client, conv_id).await? {
-                if seen.insert(remote_id.clone()) {
+            let msgs = list_conversation_messages(&self.client, conv_id).await?;
+            for msg in self.filter_fallback_messages(msgs, scope) {
+                if seen.insert(msg.id.clone()) {
                     targets.push(MutationTargetMessage {
-                        remote_id,
-                        is_draft,
+                        remote_id: msg.id,
+                        is_draft: msg.is_draft,
+                        is_sent: false,
                     });
                 }
             }
@@ -189,8 +331,13 @@ impl MicrosoftGraphMailDriver {
                 is_done,
                 ..
             } => {
+                let scope = if *is_done {
+                    GraphFallbackScope::Done
+                } else {
+                    GraphFallbackScope::Reopen
+                };
                 let targets = self
-                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, scope, store)
                     .await?;
                 let destination = if *is_done {
                     self.destination_for_role(SystemRole::Archive, "archive")
@@ -205,13 +352,18 @@ impl MicrosoftGraphMailDriver {
             RemoteMutation::MoveThreads {
                 remote_thread_ids,
                 add_collection_remote_ids,
+                remove_collection_remote_ids,
                 ..
             } => {
                 let Some(destination) = add_collection_remote_ids.first() else {
                     return Ok(MutationReceipt::default());
                 };
+                let scope = GraphFallbackScope::Move {
+                    from: remove_collection_remote_ids,
+                    to: add_collection_remote_ids,
+                };
                 let targets = self
-                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, scope, store)
                     .await?;
                 for target in targets {
                     let _ = move_message(&self.client, &target.remote_id, destination).await?;
@@ -240,7 +392,12 @@ impl MicrosoftGraphMailDriver {
                 remote_thread_ids, ..
             } => {
                 let targets = self
-                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
+                    .resolve_target_messages(
+                        mutation_ids,
+                        remote_thread_ids,
+                        GraphFallbackScope::Trash,
+                        store,
+                    )
                     .await?;
                 let destination = self.destination_for_role(SystemRole::Trash, "deleteditems");
                 for target in targets {
@@ -254,7 +411,12 @@ impl MicrosoftGraphMailDriver {
                 ..
             } => {
                 let targets = self
-                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
+                    .resolve_target_messages(
+                        mutation_ids,
+                        remote_thread_ids,
+                        GraphFallbackScope::Untrash,
+                        store,
+                    )
                     .await?;
                 let regular_dest = if *restore_to_inbox {
                     self.destination_for_role(SystemRole::Inbox, "inbox")
@@ -262,11 +424,18 @@ impl MicrosoftGraphMailDriver {
                     self.destination_for_role(SystemRole::Archive, "archive")
                 };
                 let drafts_dest = self.destination_for_role(SystemRole::Drafts, "drafts");
+                let sent_dest = self
+                    .role_to_folder_id
+                    .get(&SystemRole::Sent)
+                    .cloned()
+                    .or_else(|| self.folders.is_empty().then(|| "sentitems".to_string()));
                 for target in targets {
                     let destination = if target.is_draft {
-                        &drafts_dest
+                        drafts_dest.as_str()
+                    } else if target.is_sent && !*restore_to_inbox {
+                        sent_dest.as_deref().unwrap_or(regular_dest.as_str())
                     } else {
-                        &regular_dest
+                        regular_dest.as_str()
                     };
                     let _ = move_message(&self.client, &target.remote_id, destination).await?;
                 }
@@ -277,8 +446,13 @@ impl MicrosoftGraphMailDriver {
                 is_spam,
                 ..
             } => {
+                let scope = if *is_spam {
+                    GraphFallbackScope::Spam
+                } else {
+                    GraphFallbackScope::NotSpam
+                };
                 let targets = self
-                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
+                    .resolve_target_messages(mutation_ids, remote_thread_ids, scope, store)
                     .await?;
                 if *is_spam {
                     let destination = self.destination_for_role(SystemRole::Spam, "junkemail");
@@ -300,44 +474,53 @@ impl MicrosoftGraphMailDriver {
                 Ok(MutationReceipt::default())
             }
             RemoteMutation::DeleteForever {
-                remote_thread_ids,
-                remote_message_ids,
-                ..
+                remote_message_ids, ..
             } => {
-                let mut targets = self
-                    .resolve_target_messages(mutation_ids, remote_thread_ids, store)
-                    .await?;
-                if targets.is_empty() {
-                    targets.extend(remote_message_ids.iter().cloned().map(|remote_id| {
-                        MutationTargetMessage {
+                let targets = if let Some(store) = store
+                    && !mutation_ids.is_empty()
+                {
+                    self.resolve_store_targets(mutation_ids, store).await?
+                } else {
+                    let mut seen = BTreeSet::new();
+                    remote_message_ids
+                        .iter()
+                        .filter(|id| seen.insert((*id).clone()))
+                        .cloned()
+                        .map(|remote_id| MutationTargetMessage {
                             remote_id,
                             is_draft: false,
-                        }
-                    }));
-                }
+                            is_sent: false,
+                        })
+                        .collect()
+                };
+                let mut deleted_remote_ids = Vec::with_capacity(targets.len());
                 for target in targets {
                     mail::delete_message(&self.client, &target.remote_id).await?;
+                    deleted_remote_ids.push(target.remote_id);
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::EmptyFolder {
                 collection_remote_id,
                 ..
             } => {
-                let mut ids: BTreeSet<String> =
+                let ids: BTreeSet<String> =
                     list_folder_message_ids(&self.client, collection_remote_id)
                         .await?
                         .into_iter()
                         .collect();
-                if let Some(store) = store {
-                    for &mutation_id in mutation_ids {
-                        ids.extend(store.mutation_message_remote_ids(mutation_id).await?);
-                    }
-                }
+                let mut deleted_remote_ids = Vec::with_capacity(ids.len());
                 for id in ids {
                     mail::delete_message(&self.client, &id).await?;
+                    deleted_remote_ids.push(id);
                 }
-                Ok(MutationReceipt::default())
+                Ok(MutationReceipt {
+                    deleted_remote_ids,
+                    ..MutationReceipt::default()
+                })
             }
             RemoteMutation::UpsertDraft {
                 remote_draft_id,
@@ -571,10 +754,9 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
 
     async fn list_collections(&mut self) -> Result<Vec<RemoteCollection>, ConnectorError> {
         let discovered = discover_folders(&self.client).await?;
-        self.folders = discovered.collections.clone();
-        self.role_to_folder_id = discovered.role_to_folder_id;
-        self.total_items_by_folder = discovered.total_items_by_folder;
-        Ok(discovered.collections)
+        let collections = discovered.collections.clone();
+        self.apply_discovered_folders(discovered);
+        Ok(collections)
     }
 
     async fn pull_delta(

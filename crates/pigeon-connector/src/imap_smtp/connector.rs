@@ -12,7 +12,7 @@ use pigeon_core::model::{
     PushTransportMode, RemoteCollection, RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress,
     SystemRole, imap_copy_id, parse_imap_copy_id,
 };
-use pigeon_store::{CopyFlags, CopyRef, FolderCopies, MessageIdentity};
+use pigeon_store::{CopyFlags, FolderCopies, MessageIdentity};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -717,17 +717,32 @@ impl ImapSmtpConnector {
         regular_role: SystemRole,
     ) -> Result<MutationReceipt, ConnectorError> {
         let mut draft_folders = Vec::new();
+        let mut sent_folders = Vec::new();
         let mut regular_folders = Vec::new();
+        let restore_sent_to_sent = regular_role == SystemRole::Archive;
         for folder in copies {
-            let (drafts, regular): (Vec<CopyRef>, Vec<CopyRef>) = folder
-                .copies
-                .iter()
-                .cloned()
-                .partition(|copy| copy.is_draft);
+            let mut drafts = Vec::new();
+            let mut sent = Vec::new();
+            let mut regular = Vec::new();
+            for copy in &folder.copies {
+                if copy.is_draft {
+                    drafts.push(copy.clone());
+                } else if restore_sent_to_sent && copy.is_sent {
+                    sent.push(copy.clone());
+                } else {
+                    regular.push(copy.clone());
+                }
+            }
             if !drafts.is_empty() {
                 draft_folders.push(FolderCopies {
                     collection_remote_id: folder.collection_remote_id.clone(),
                     copies: drafts,
+                });
+            }
+            if !sent.is_empty() {
+                sent_folders.push(FolderCopies {
+                    collection_remote_id: folder.collection_remote_id.clone(),
+                    copies: sent,
                 });
             }
             if !regular.is_empty() {
@@ -739,19 +754,7 @@ impl ImapSmtpConnector {
         }
 
         let mut receipt = MutationReceipt::default();
-        if !regular_folders.is_empty() {
-            let moved = self
-                .move_to_role(session, &regular_folders, regular_role)
-                .await?;
-            receipt.moves.extend(moved.moves);
-            receipt
-                .created_collections
-                .extend(moved.created_collections);
-        }
-        if !draft_folders.is_empty() {
-            let moved = self
-                .move_to_role(session, &draft_folders, SystemRole::Drafts)
-                .await?;
+        let merge_receipt = |receipt: &mut MutationReceipt, moved: MutationReceipt| {
             receipt.moves.extend(moved.moves);
             for created in moved.created_collections {
                 if !receipt
@@ -762,6 +765,30 @@ impl ImapSmtpConnector {
                     receipt.created_collections.push(created);
                 }
             }
+        };
+        if !regular_folders.is_empty() {
+            let moved = self
+                .move_to_role(session, &regular_folders, regular_role)
+                .await?;
+            merge_receipt(&mut receipt, moved);
+        }
+        if !sent_folders.is_empty() {
+            if self.folders.is_empty() {
+                self.refresh_folders(session).await?;
+            }
+            let sent_role = if self.system_folder(SystemRole::Sent).is_some() {
+                SystemRole::Sent
+            } else {
+                regular_role
+            };
+            let moved = self.move_to_role(session, &sent_folders, sent_role).await?;
+            merge_receipt(&mut receipt, moved);
+        }
+        if !draft_folders.is_empty() {
+            let moved = self
+                .move_to_role(session, &draft_folders, SystemRole::Drafts)
+                .await?;
+            merge_receipt(&mut receipt, moved);
         }
         Ok(receipt)
     }

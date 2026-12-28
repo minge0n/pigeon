@@ -274,10 +274,13 @@ impl MailStorePort for PimStoreMailAdapter {
         mutation: &OutboxMutation,
     ) -> Result<RemoteMutation, PortError> {
         let store = self.store.clone();
+        let mutation_id = mutation.id;
         let op = mutation.op.clone();
-        tokio::task::spawn_blocking(move || resolve_remote_mutation_blocking(&store, &op))
-            .await
-            .map_err(map_join_err)?
+        tokio::task::spawn_blocking(move || {
+            resolve_remote_mutation_blocking(&store, mutation_id, &op)
+        })
+        .await
+        .map_err(map_join_err)?
     }
 
     async fn mutation_message_remote_ids(
@@ -1209,6 +1212,7 @@ fn upload_answer(
 
 fn resolve_remote_mutation_blocking(
     store: &PimStore,
+    mutation_id: MutationId,
     op: &OutboxOp,
 ) -> Result<RemoteMutation, PortError> {
     let remote_threads = |thread_ids: &[ThreadId]| {
@@ -1263,7 +1267,7 @@ fn resolve_remote_mutation_blocking(
         OutboxOp::DeleteThreadsForever { thread_ids } => Ok(RemoteMutation::DeleteForever {
             remote_thread_ids: remote_threads(thread_ids)?,
             remote_message_ids: store
-                .resolve_thread_message_remote_ids(thread_ids)
+                .message_remote_ids_for_mutation(mutation_id)
                 .map_err(map_store_err)?,
             copies: copies()?,
         }),

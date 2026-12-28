@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use pigeon_core::model::{
-    AccountId, BodyCacheState, CollectionId, MessageId, MutationId, OutboxMutation, OutboxOp,
-    RemoteMessageRef, SyncCursor, SystemRole, ThreadId, imap_copy_id,
+    AccountId, BodyCacheState, CollectionId, EmailAddress, MessageId, MutationId, OutboxMutation,
+    OutboxOp, RemoteMessageRef, SyncCursor, SystemRole, ThreadId, imap_copy_id,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::codec::{dt_to_ms, parse_id, parse_json, parse_opt_id};
 use crate::error::StoreResult;
-use crate::outbox::{UndoSnapshot, apply_pending_thread_overlays_tx};
+use crate::outbox::{ThreadUndoSnapshot, UndoSnapshot, apply_pending_thread_overlays_tx};
 use crate::writer::{PimStore, recompute_thread_aggregates_tx};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,12 +37,14 @@ pub struct CopyRef {
     pub uid: u32,
     pub rfc_message_id: Option<String>,
     pub is_draft: bool,
+    pub is_sent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationTargetMessage {
     pub remote_id: String,
     pub is_draft: bool,
+    pub is_sent: bool,
 }
 
 /// Marks the `remote_id` of a message that is only known by its copies.
@@ -260,12 +262,14 @@ pub(crate) fn refresh_thread_tx(tx: &Transaction<'_>, thread_id: ThreadId) -> St
 #[derive(Debug, Clone)]
 pub(crate) struct FolderMember {
     pub message_id: String,
+    pub remote_id: String,
     pub collection_id: CollectionId,
     collection_remote_id: String,
-    role: Option<SystemRole>,
+    pub role: Option<SystemRole>,
     uids: Vec<u32>,
     rfc_message_id: Option<String>,
     pub is_draft: bool,
+    pub is_sent: bool,
 }
 
 /// Which side of a thread to look at. A mutation is sent for the copies the server holds; what
@@ -274,6 +278,33 @@ pub(crate) struct FolderMember {
 pub(crate) enum MemberSource {
     ServerCopies,
     ShownFolders,
+}
+
+fn is_sent_from_account(is_draft: bool, from_addr_json: &str, primary_email: &str) -> bool {
+    if is_draft {
+        return false;
+    }
+    let account_email = primary_email.trim().to_ascii_lowercase();
+    if account_email.is_empty() {
+        return false;
+    }
+    parse_json::<Vec<EmailAddress>>(from_addr_json)
+        .unwrap_or_default()
+        .iter()
+        .any(|addr| addr.normalized_email() == account_email)
+}
+
+fn mark_sent_role_members(members: &mut [FolderMember]) {
+    let sent_ids: BTreeSet<String> = members
+        .iter()
+        .filter(|member| !member.is_draft && member.role == Some(SystemRole::Sent))
+        .map(|member| member.message_id.clone())
+        .collect();
+    for member in members {
+        if !member.is_draft && sent_ids.contains(&member.message_id) {
+            member.is_sent = true;
+        }
+    }
 }
 
 fn thread_members(
@@ -289,20 +320,25 @@ fn thread_members(
         String,
         String,
         String,
+        String,
         Option<String>,
         Option<i64>,
         Option<String>,
         bool,
+        String,
+        String,
     );
     let rows: Vec<Row> = conn
         .prepare(&format!(
-            "SELECT member.message_id, member.collection_id, c.remote_id, c.system_role, {uid},
-                    m.rfc_message_id, m.is_draft
+            "SELECT member.message_id, m.remote_id, member.collection_id, c.remote_id,
+                    c.system_role, {uid}, m.rfc_message_id, m.is_draft, m.from_addr_json,
+                    a.primary_email
              FROM messages m
+             JOIN accounts a ON a.id = m.account_id
              JOIN {table} member ON member.message_id = m.id
              JOIN collections c ON c.id = member.collection_id
              WHERE m.thread_id = ?1
-             ORDER BY 1, 2, 5"
+             ORDER BY 1, 3, 6"
         ))?
         .query_map([thread_id.to_string()], |r| {
             Ok((
@@ -313,32 +349,181 @@ fn thread_members(
                 r.get(4)?,
                 r.get(5)?,
                 r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
             ))
         })?
         .collect::<Result<_, _>>()?;
 
     let mut members: Vec<FolderMember> = Vec::new();
-    for (message_id, collection_id, collection_remote_id, role, uid, rfc_message_id, is_draft) in
-        rows
+    for (
+        message_id,
+        remote_id,
+        collection_id,
+        collection_remote_id,
+        role,
+        uid,
+        rfc_message_id,
+        is_draft,
+        from_addr_json,
+        primary_email,
+    ) in rows
     {
         let collection_id = parse_id(collection_id)?;
         let uid = uid.and_then(|uid| u32::try_from(uid).ok());
+        let role: Option<SystemRole> = parse_opt_id(role)?;
+        let is_sent = !is_draft
+            && (role == Some(SystemRole::Sent)
+                || is_sent_from_account(is_draft, &from_addr_json, &primary_email));
         match members.last_mut() {
             Some(last) if last.message_id == message_id && last.collection_id == collection_id => {
                 last.uids.extend(uid);
             }
             _ => members.push(FolderMember {
                 message_id,
+                remote_id,
                 collection_id,
                 collection_remote_id,
-                role: parse_opt_id(role)?,
+                role,
                 uids: uid.into_iter().collect(),
                 rfc_message_id,
                 is_draft,
+                is_sent,
             }),
         }
     }
+    mark_sent_role_members(&mut members);
     Ok(members)
+}
+
+fn snapshot_thread_members(
+    conn: &Connection,
+    snapshot: &ThreadUndoSnapshot,
+) -> StoreResult<Vec<FolderMember>> {
+    if snapshot.folders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut msg_stmt = conn.prepare(
+        "SELECT m.remote_id, m.rfc_message_id, m.is_draft, m.from_addr_json, a.primary_email
+         FROM messages m
+         JOIN accounts a ON a.id = m.account_id
+         WHERE m.id = ?1",
+    )?;
+    let mut col_stmt =
+        conn.prepare("SELECT remote_id, system_role FROM collections WHERE id = ?1")?;
+
+    #[derive(Clone)]
+    struct SnapshotMessageRow {
+        remote_id: String,
+        rfc_message_id: Option<String>,
+        is_draft: bool,
+        is_sent: bool,
+    }
+
+    let mut msg_cache: HashMap<MessageId, Option<SnapshotMessageRow>> = HashMap::new();
+    let mut col_cache: HashMap<CollectionId, Option<(String, Option<SystemRole>)>> = HashMap::new();
+    let mut seen: BTreeSet<(MessageId, CollectionId)> = BTreeSet::new();
+    let mut members: Vec<FolderMember> = Vec::new();
+
+    for &(message_id, collection_id) in &snapshot.folders {
+        if !seen.insert((message_id, collection_id)) {
+            continue;
+        }
+        let msg_info = if let Some(cached) = msg_cache.get(&message_id) {
+            cached.clone()
+        } else {
+            let loaded = msg_stmt
+                .query_row([message_id.to_string()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .optional()?
+                .map(
+                    |(remote_id, rfc_message_id, is_draft, from_json, primary_email)| {
+                        let is_sent = is_sent_from_account(is_draft, &from_json, &primary_email);
+                        SnapshotMessageRow {
+                            remote_id,
+                            rfc_message_id,
+                            is_draft,
+                            is_sent,
+                        }
+                    },
+                );
+            msg_cache.insert(message_id, loaded.clone());
+            loaded
+        };
+        let Some(msg_row) = msg_info else {
+            continue;
+        };
+
+        let col_info = if let Some(cached) = col_cache.get(&collection_id) {
+            cached.clone()
+        } else {
+            let loaded = col_stmt
+                .query_row([collection_id.to_string()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+                .map(|(col_remote_id, role)| {
+                    Ok::<_, crate::error::StoreError>((col_remote_id, parse_opt_id(role)?))
+                })
+                .transpose()?;
+            col_cache.insert(collection_id, loaded.clone());
+            loaded
+        };
+        let Some((collection_remote_id, role)) = col_info else {
+            continue;
+        };
+
+        members.push(FolderMember {
+            message_id: message_id.to_string(),
+            remote_id: msg_row.remote_id,
+            collection_id,
+            collection_remote_id,
+            role,
+            uids: Vec::new(),
+            rfc_message_id: msg_row.rfc_message_id,
+            is_draft: msg_row.is_draft,
+            is_sent: !msg_row.is_draft && (msg_row.is_sent || role == Some(SystemRole::Sent)),
+        });
+    }
+    mark_sent_role_members(&mut members);
+    Ok(members)
+}
+
+fn unfiled_draft_targets(
+    conn: &Connection,
+    snapshot: &ThreadUndoSnapshot,
+) -> StoreResult<Vec<MutationTargetMessage>> {
+    let filed: BTreeSet<MessageId> = snapshot.folders.iter().map(|(mid, _)| *mid).collect();
+    let mut stmt = conn.prepare("SELECT remote_id, is_draft FROM messages WHERE id = ?1")?;
+    let mut targets = Vec::new();
+    for flag in &snapshot.message_flags {
+        if filed.contains(&flag.message_id) {
+            continue;
+        }
+        let row: Option<(String, bool)> = stmt
+            .query_row([flag.message_id.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((remote_id, true)) = row
+            && is_server_assigned(&remote_id)
+        {
+            targets.push(MutationTargetMessage {
+                remote_id,
+                is_draft: true,
+                is_sent: false,
+            });
+        }
+    }
+    Ok(targets)
 }
 
 /// Which of a thread's folder members a triage action takes along.
@@ -420,16 +605,23 @@ pub(crate) fn members_in_scope(
     source: MemberSource,
     scope: MemberScope<'_>,
 ) -> StoreResult<Vec<FolderMember>> {
+    let members = thread_members(conn, thread_id, source)?;
+    Ok(filter_members_in_scope(members, scope))
+}
+
+fn filter_members_in_scope(
+    mut members: Vec<FolderMember>,
+    scope: MemberScope<'_>,
+) -> Vec<FolderMember> {
     use SystemRole::{AllMail, Archive, Drafts, Inbox, Sent, Spam, Trash};
 
-    let mut members = thread_members(conn, thread_id, source)?;
     let with_role = |members: Vec<FolderMember>, roles: &[SystemRole]| {
         members
             .into_iter()
             .filter(|member| member.role.is_some_and(|role| roles.contains(&role)))
             .collect::<Vec<_>>()
     };
-    Ok(match scope {
+    match scope {
         MemberScope::Done => with_role(members, &[Inbox]),
         MemberScope::Reopen => {
             let roles_of = |message_id: &str| -> BTreeSet<&'static str> {
@@ -483,7 +675,7 @@ pub(crate) fn members_in_scope(
                 members
             }
         }
-    })
+    }
 }
 
 pub(crate) fn scope_of(op: &OutboxOp) -> Option<(&[ThreadId], MemberScope<'_>)> {
@@ -781,6 +973,7 @@ impl PimStore {
                         uid: *uid,
                         rfc_message_id: member.rfc_message_id.clone(),
                         is_draft: member.is_draft,
+                        is_sent: member.is_sent,
                     }));
                 }
             }
@@ -912,25 +1105,20 @@ impl PimStore {
         mutation_id: MutationId,
     ) -> StoreResult<Vec<MutationTargetMessage>> {
         self.read_pool().with_conn(|conn| {
-            let op_json: Option<String> = conn
+            let row: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT op_json FROM outbox_mutations WHERE id = ?1",
+                    "SELECT op_json, undo_snapshot_json FROM outbox_mutations WHERE id = ?1",
                     [mutation_id.to_string()],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            let Some(op_json) = op_json else {
+            let Some((op_json, snapshot_json)) = row else {
                 return Ok(Vec::new());
             };
             let op: OutboxOp = parse_json(&op_json)?;
-            let thread_ids = match &op {
-                OutboxOp::SetThreadsDone { thread_ids, .. }
-                | OutboxOp::MoveThreads { thread_ids, .. }
-                | OutboxOp::TrashThreads { thread_ids }
-                | OutboxOp::UntrashThreads { thread_ids, .. }
-                | OutboxOp::SetThreadsSpam { thread_ids, .. }
-                | OutboxOp::DeleteThreadsForever { thread_ids }
-                | OutboxOp::EmptyCollection { thread_ids, .. } => thread_ids.as_slice(),
+            let snapshot: UndoSnapshot = parse_json(&snapshot_json)?;
+
+            match &op {
                 OutboxOp::SetReadState { message_ids, .. }
                 | OutboxOp::SetStarredState { message_ids, .. } => {
                     return Ok(remote_ids_of_messages(conn, message_ids)?
@@ -938,72 +1126,96 @@ impl PimStore {
                         .map(|remote_id| MutationTargetMessage {
                             remote_id,
                             is_draft: false,
+                            is_sent: false,
                         })
                         .collect());
+                }
+                OutboxOp::EmptyCollection {
+                    collection_id,
+                    thread_ids,
+                    ..
+                } => {
+                    let mut stmt = conn.prepare(
+                        "SELECT m.remote_id, m.is_draft, m.from_addr_json, a.primary_email
+                         FROM message_collections mc
+                         JOIN messages m ON m.id = mc.message_id
+                         JOIN accounts a ON a.id = m.account_id
+                         WHERE mc.collection_id = ?1 AND m.thread_id = ?2",
+                    )?;
+                    let mut out = Vec::new();
+                    let mut seen = BTreeSet::new();
+                    let col_key = collection_id.to_string();
+                    for thread_id in thread_ids {
+                        let rows = stmt.query_map([&col_key, &thread_id.to_string()], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, bool>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })?;
+                        for row in rows {
+                            let (remote_id, is_draft, from_json, primary_email) = row?;
+                            if is_server_assigned(&remote_id) && seen.insert(remote_id.clone()) {
+                                let is_sent =
+                                    is_sent_from_account(is_draft, &from_json, &primary_email);
+                                out.push(MutationTargetMessage {
+                                    remote_id,
+                                    is_draft,
+                                    is_sent,
+                                });
+                            }
+                        }
+                    }
+                    return Ok(out);
                 }
                 OutboxOp::UpsertDraft { .. }
                 | OutboxOp::DeleteDraft { .. }
                 | OutboxOp::SendMessage { .. } => return Ok(Vec::new()),
+                _ => {}
+            }
+
+            let Some((thread_ids, scope)) = scope_of(&op) else {
+                return Ok(Vec::new());
             };
 
             let mut out = Vec::new();
             let mut seen = BTreeSet::new();
-            for thread_id in thread_ids {
-                let rows: Vec<(String, bool, bool)> = conn
-                    .prepare(
-                        "SELECT m.remote_id, m.is_draft,
-                                (EXISTS (
-                                    SELECT 1 FROM message_collections mc
-                                    JOIN collections c ON c.id = mc.collection_id
-                                    WHERE mc.message_id = m.id AND c.system_role = 'sent'
-                                ) AND NOT EXISTS (
-                                    SELECT 1 FROM message_collections mc
-                                    JOIN collections c ON c.id = mc.collection_id
-                                    WHERE mc.message_id = m.id AND COALESCE(c.system_role, '') != 'sent'
-                                )) AS sent_only
-                         FROM messages m
-                         WHERE m.thread_id = ?1
-                         ORDER BY m.received_at_ms ASC",
-                    )?
-                    .query_map([thread_id.to_string()], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                let primary: Vec<(&str, bool)> = rows
-                    .iter()
-                    .filter(|(rid, is_draft, sent_only)| {
-                        is_server_assigned(rid) && !is_draft && !sent_only
-                    })
-                    .map(|(rid, is_draft, _)| (rid.as_str(), *is_draft))
-                    .collect();
-                let mut chosen: Vec<(&str, bool)> = if !primary.is_empty() {
-                    primary
-                } else {
-                    rows.iter()
-                        .filter(|(rid, _, _)| is_server_assigned(rid))
-                        .map(|(rid, is_draft, _)| (rid.as_str(), *is_draft))
-                        .collect()
+            for &thread_id in thread_ids {
+                let matching_snapshot = match &snapshot {
+                    UndoSnapshot::Thread(snap) if snap.thread_id == thread_id => Some(snap),
+                    _ => None,
                 };
-                if matches!(
-                    op,
-                    OutboxOp::TrashThreads { .. }
-                        | OutboxOp::UntrashThreads { .. }
-                        | OutboxOp::SetThreadsSpam { .. }
-                        | OutboxOp::DeleteThreadsForever { .. }
-                ) {
-                    chosen.extend(
-                        rows.iter()
-                            .filter(|(rid, is_draft, _)| is_server_assigned(rid) && *is_draft)
-                            .map(|(rid, is_draft, _)| (rid.as_str(), *is_draft)),
-                    );
-                }
-                for (rid, is_draft) in chosen {
-                    if seen.insert(rid.to_string()) {
+                let pre_mutation_members = if let Some(snap) = matching_snapshot {
+                    snapshot_thread_members(conn, snap)?
+                } else {
+                    let server = thread_members(conn, thread_id, MemberSource::ServerCopies)?;
+                    if !server.is_empty() {
+                        server
+                    } else {
+                        thread_members(conn, thread_id, MemberSource::ShownFolders)?
+                    }
+                };
+                let chosen = filter_members_in_scope(pre_mutation_members, scope);
+                for member in &chosen {
+                    if is_server_assigned(&member.remote_id)
+                        && seen.insert(member.remote_id.clone())
+                    {
                         out.push(MutationTargetMessage {
-                            remote_id: rid.to_string(),
-                            is_draft,
+                            remote_id: member.remote_id.clone(),
+                            is_draft: member.is_draft,
+                            is_sent: member.is_sent,
                         });
+                    }
+                }
+                if let Some(snap) = matching_snapshot
+                    && (matches!(scope, MemberScope::Trash | MemberScope::Spam)
+                        || (matches!(scope, MemberScope::Delete) && chosen.is_empty()))
+                {
+                    for draft in unfiled_draft_targets(conn, snap)? {
+                        if seen.insert(draft.remote_id.clone()) {
+                            out.push(draft);
+                        }
                     }
                 }
             }

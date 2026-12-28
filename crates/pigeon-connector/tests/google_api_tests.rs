@@ -4491,3 +4491,186 @@ async fn gmail_delete_forever_in_split_threads_deletes_only_trash_or_spam_messag
     handle.shutdown().await.expect("shutdown");
     join.await.expect("join");
 }
+
+#[tokio::test]
+async fn gmail_split_delete_forever_with_mark_read_preserves_live_inbox_message() {
+    use wiremock::matchers::path_regex;
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.split-rd".to_string()));
+    let deleted_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "TRASH", "name": "TRASH", "type": "system" },
+                { "id": "UNREAD", "name": "UNREAD", "type": "system" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "alice@example.test",
+            "historyId": "9200"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [
+                { "id": "gm-rd-trash", "threadId": "gt-rd-split" },
+                { "id": "gm-rd-live", "threadId": "gt-rd-split" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    for (id, labels, subject) in [
+        ("gm-rd-trash", json!(["TRASH"]), "Split Read Delete"),
+        (
+            "gm-rd-live",
+            json!(["INBOX", "UNREAD"]),
+            "Re: Split Read Delete",
+        ),
+    ] {
+        let raw = sample_rfc5322(
+            "bob@example.test",
+            "alice@example.test",
+            subject,
+            &format!("<{id}@example.test>"),
+            subject,
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("/gmail/v1/users/me/messages/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": id,
+                "threadId": "gt-rd-split",
+                "labelIds": labels,
+                "raw": raw
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/gmail/v1/users/me/messages/.+/modify$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gm-rd-live",
+            "labelIds": ["INBOX"]
+        })))
+        .mount(&server)
+        .await;
+
+    struct DeletePathRecorder {
+        paths: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Respond for DeletePathRecorder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            self.paths
+                .lock()
+                .expect("lock")
+                .push(req.url.path().to_string());
+            ResponseTemplate::new(204)
+        }
+    }
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/gmail/v1/users/me/(messages|threads)/.+$"))
+        .respond_with(DeletePathRecorder {
+            paths: Arc::clone(&deleted_paths),
+        })
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "alice@example.test");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("initial sync");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let split_tid = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Inbox),
+            Some(account.id),
+            20,
+            None,
+        )
+        .expect("inbox list")
+        .items
+        .into_iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("gt-rd-split"))
+        .expect("split thread")
+        .id;
+
+    store
+        .set_unread(account.id, split_tid, false)
+        .expect("queue mark read");
+    store
+        .delete_thread_forever(account.id, split_tid)
+        .expect("queue delete forever");
+    handle.flush_outbox().await.expect("flush outbox");
+    wait_for_empty_mail_outbox(&store, account.id).await;
+
+    assert_eq!(
+        *deleted_paths.lock().expect("lock"),
+        vec!["/gmail/v1/users/me/messages/gm-rd-trash".to_string()]
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-rd-trash")
+            .expect("lookup deleted")
+            .is_none()
+    );
+    assert!(
+        store
+            .find_message_id_by_remote(account.id, "gm-rd-live")
+            .expect("lookup live")
+            .is_some()
+    );
+    assert!(
+        store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Inbox),
+                Some(account.id),
+                20,
+                None
+            )
+            .expect("inbox after flush")
+            .items
+            .iter()
+            .any(|t| t.id == split_tid),
+        "live Gmail Inbox message must stay visible in Inbox after MarkRead + DeleteForever"
+    );
+    assert_eq!(
+        store
+            .purge_expired_soft_orphans(Utc::now() + chrono::Duration::days(8))
+            .expect("purge"),
+        0
+    );
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}

@@ -2045,3 +2045,785 @@ fn delete_forever_after_thread_merge_never_targets_merged_inbox_message() {
             .is_empty()
     );
 }
+
+#[test]
+fn pending_overlays_stay_snapshot_scoped_across_refreshes_replies_and_coalescing() {
+    let (_dir, store) = make_store();
+    let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+    let make_role_col = |remote: &str, role: SystemRole| {
+        let id = CollectionId::new_v7();
+        store
+            .upsert_collection(&Collection {
+                id,
+                account_id,
+                remote_id: remote.to_string(),
+                display_name: remote.to_string(),
+                kind: CollectionKind::ImapFolder,
+                system_role: Some(role),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert collection");
+        id
+    };
+    let trash_id = make_role_col("Trash", SystemRole::Trash);
+    let sent_id = make_role_col("Sent", SystemRole::Sent);
+    let all_mail_id = make_role_col("ALLMAIL", SystemRole::AllMail);
+    let base_ms = 1_760_000_000_000i64;
+
+    let msg_folders_and_orphan = |tid: ThreadId| -> Vec<(String, Vec<String>, bool)> {
+        store
+            .read_pool()
+            .with_conn(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT m.remote_id,
+                            COALESCE((
+                                SELECT group_concat(col.remote_id, '+')
+                                FROM message_collections mc
+                                JOIN collections col ON col.id = mc.collection_id
+                                WHERE mc.message_id = m.id
+                                ORDER BY col.remote_id
+                            ), ''),
+                            m.orphaned_at_ms IS NOT NULL
+                     FROM messages m
+                     WHERE m.thread_id = ?1
+                     ORDER BY m.sent_at_ms ASC",
+                )?;
+                let rows = stmt
+                    .query_map([tid.to_string()], |r| {
+                        let remote_id: String = r.get(0)?;
+                        let joined: String = r.get(1)?;
+                        let orphaned: bool = r.get(2)?;
+                        let mut cols: Vec<String> = joined
+                            .split('+')
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        cols.sort();
+                        Ok((remote_id, cols, orphaned))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .expect("inspect thread messages")
+    };
+
+    // 1. Split Trash + Inbox with pending DeleteForever: new Inbox reply stays live and visible.
+    let split_del_tid = ThreadId::new_v7();
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![
+                    make_ingest_message(
+                        account_id,
+                        split_del_tid,
+                        "s1-inbox",
+                        "Split Delete",
+                        "M1 inbox",
+                        base_ms,
+                        vec![inbox_id],
+                    ),
+                    make_ingest_message(
+                        account_id,
+                        split_del_tid,
+                        "s1-trash",
+                        "Split Delete",
+                        "M2 trash",
+                        base_ms + 1,
+                        vec![trash_id],
+                    ),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("ingest split delete");
+    let del_out = store
+        .delete_thread_forever(account_id, split_del_tid)
+        .expect("queue delete forever");
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![make_ingest_message(
+                    account_id,
+                    split_del_tid,
+                    "s1-reply",
+                    "Split Delete",
+                    "M3 reply",
+                    base_ms + 2,
+                    vec![inbox_id],
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("ingest reply while delete pending");
+    assert_eq!(
+        store
+            .message_remote_ids_for_mutation(del_out.mutation_id)
+            .expect("delete targets"),
+        vec!["s1-trash".to_string()]
+    );
+    assert_eq!(
+        msg_folders_and_orphan(split_del_tid),
+        vec![
+            ("s1-inbox".to_string(), vec!["INBOX".to_string()], false),
+            ("s1-trash".to_string(), vec![], true),
+            ("s1-reply".to_string(), vec!["INBOX".to_string()], false),
+        ]
+    );
+    store
+        .complete_mail_mutation_with_receipt(
+            del_out.mutation_id,
+            pigeon_core::model::MutationReceipt {
+                deleted_remote_ids: vec!["s1-trash".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("complete delete");
+    assert_eq!(
+        msg_folders_and_orphan(split_del_tid),
+        vec![
+            ("s1-inbox".to_string(), vec!["INBOX".to_string()], false),
+            ("s1-reply".to_string(), vec!["INBOX".to_string()], false),
+        ]
+    );
+
+    // 2. Gmail-style labels (Trash + Inbox/AllMail): MarkRead completing before DeleteForever never strips INBOX.
+    let gmail_split_tid = ThreadId::new_v7();
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![
+                    make_ingest_message(
+                        account_id,
+                        gmail_split_tid,
+                        "gm-del-1",
+                        "Gmail Split",
+                        "Trashed",
+                        base_ms + 10,
+                        vec![trash_id],
+                    ),
+                    make_ingest_message(
+                        account_id,
+                        gmail_split_tid,
+                        "gm-live-2",
+                        "Gmail Split",
+                        "Live inbox",
+                        base_ms + 11,
+                        vec![inbox_id, all_mail_id],
+                    ),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("ingest gmail split");
+    let read_out = store
+        .set_unread(account_id, gmail_split_tid, false)
+        .expect("mark read");
+    let gmail_del_out = store
+        .delete_thread_forever(account_id, gmail_split_tid)
+        .expect("queue gmail delete forever");
+    store
+        .complete_mail_mutation_with_receipt(read_out.mutation_id, Default::default())
+        .expect("complete mark read first");
+    assert_eq!(
+        msg_folders_and_orphan(gmail_split_tid),
+        vec![
+            ("gm-del-1".to_string(), vec![], true),
+            (
+                "gm-live-2".to_string(),
+                vec!["ALLMAIL".to_string(), "INBOX".to_string()],
+                false,
+            ),
+        ]
+    );
+    store
+        .complete_mail_mutation_with_receipt(
+            gmail_del_out.mutation_id,
+            pigeon_core::model::MutationReceipt {
+                deleted_remote_ids: vec!["gm-del-1".to_string()],
+                ..Default::default()
+            },
+        )
+        .expect("complete gmail delete");
+    assert_eq!(
+        store
+            .purge_expired_soft_orphans(Utc::now() + Duration::days(8))
+            .expect("purge"),
+        0
+    );
+    assert!(
+        store
+            .get_thread_summary(gmail_split_tid)
+            .expect("summary")
+            .expect("thread exists")
+            .in_inbox
+    );
+
+    // 3. Inbox + Sent with pending Trash: unrelated refresh and Untrash never shift Sent into Trash.
+    let sent_trash_tid = ThreadId::new_v7();
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![
+                    make_ingest_message(
+                        account_id,
+                        sent_trash_tid,
+                        "st-inbox",
+                        "Inbox Plus Sent",
+                        "Received",
+                        base_ms + 20,
+                        vec![inbox_id],
+                    ),
+                    make_ingest_message(
+                        account_id,
+                        sent_trash_tid,
+                        "st-sent",
+                        "Inbox Plus Sent",
+                        "Sent copy",
+                        base_ms + 21,
+                        vec![sent_id],
+                    ),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("ingest inbox + sent");
+    let trash_out = store
+        .move_to_trash(account_id, sent_trash_tid)
+        .expect("queue trash");
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![make_ingest_message(
+                    account_id,
+                    sent_trash_tid,
+                    "st-sent",
+                    "Inbox Plus Sent",
+                    "Sent copy",
+                    base_ms + 21,
+                    vec![sent_id],
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("unrelated sent refresh while trash pending");
+    assert_eq!(
+        msg_folders_and_orphan(sent_trash_tid),
+        vec![
+            ("st-inbox".to_string(), vec!["Trash".to_string()], false),
+            ("st-sent".to_string(), vec!["Sent".to_string()], false),
+        ]
+    );
+    let untrash_out = store
+        .untrash_thread(account_id, sent_trash_tid, true)
+        .expect("queue untrash while trash pending");
+    assert_eq!(
+        store
+            .message_remote_ids_for_mutation(trash_out.mutation_id)
+            .expect("trash targets"),
+        vec!["st-inbox".to_string()]
+    );
+    assert_eq!(
+        store
+            .message_remote_ids_for_mutation(untrash_out.mutation_id)
+            .expect("untrash targets"),
+        vec!["st-inbox".to_string()]
+    );
+    store
+        .complete_mail_mutation(trash_out.mutation_id)
+        .expect("complete trash");
+    store
+        .complete_mail_mutation(untrash_out.mutation_id)
+        .expect("complete untrash");
+    assert_eq!(
+        msg_folders_and_orphan(sent_trash_tid),
+        vec![
+            ("st-inbox".to_string(), vec!["INBOX".to_string()], false),
+            ("st-sent".to_string(), vec!["Sent".to_string()], false),
+        ]
+    );
+
+    // 4. Archive pending when a new Inbox reply arrives: reply stays visible in Inbox.
+    let arch_reply_tid = ThreadId::new_v7();
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![make_ingest_message(
+                    account_id,
+                    arch_reply_tid,
+                    "ar-1",
+                    "Archive Race",
+                    "Original",
+                    base_ms + 30,
+                    vec![inbox_id],
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("ingest archive thread");
+    let arch_out = store
+        .mark_done_archive(account_id, arch_reply_tid)
+        .expect("queue archive");
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![make_ingest_message(
+                    account_id,
+                    arch_reply_tid,
+                    "ar-2",
+                    "Archive Race",
+                    "Fresh reply",
+                    base_ms + 31,
+                    vec![inbox_id],
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("ingest reply while archive pending");
+    assert_eq!(
+        store
+            .message_remote_ids_for_mutation(arch_out.mutation_id)
+            .expect("archive targets"),
+        vec!["ar-1".to_string()]
+    );
+    assert_eq!(
+        msg_folders_and_orphan(arch_reply_tid),
+        vec![
+            ("ar-1".to_string(), vec!["ARCHIVE".to_string()], false),
+            ("ar-2".to_string(), vec!["INBOX".to_string()], false),
+        ]
+    );
+    store
+        .complete_mail_mutation(arch_out.mutation_id)
+        .expect("complete archive");
+    let arch_summary = store
+        .get_thread_summary(arch_reply_tid)
+        .expect("summary")
+        .expect("exists");
+    assert!(arch_summary.in_inbox && !arch_summary.is_done_archived);
+
+    // 5. Muted thread: Archive + MarkRead + muted reply -> coalesce merges UndoSnapshots.
+    let muted_tid = ThreadId::new_v7();
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![make_ingest_message(
+                    account_id,
+                    muted_tid,
+                    "mu-1",
+                    "Muted Coalesce",
+                    "First",
+                    base_ms + 40,
+                    vec![inbox_id],
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("ingest muted thread");
+    store
+        .mute_thread(account_id, muted_tid, true)
+        .expect("mute");
+    store
+        .mark_done_archive(account_id, muted_tid)
+        .expect("archive muted");
+    store
+        .set_unread(account_id, muted_tid, false)
+        .expect("intervening mark read");
+    let mut muted_reply = make_ingest_message(
+        account_id,
+        muted_tid,
+        "mu-2",
+        "Muted Coalesce",
+        "Muted group reply",
+        base_ms + 41,
+        vec![inbox_id],
+    );
+    muted_reply.message.to = vec![EmailAddress::new(Some("Team"), "team@example.com")];
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![muted_reply],
+                ..Default::default()
+            },
+        )
+        .expect("ingest muted reply");
+    let coalesced = store
+        .coalesce_pending_mail_mutations(account_id)
+        .expect("coalesce pending mutations");
+    assert_eq!(coalesced, 1);
+    let done_mutation = store
+        .list_pending_mail_outbox(account_id)
+        .expect("list pending")
+        .into_iter()
+        .find(|m| matches!(m.op, OutboxOp::SetThreadsDone { is_done: true, .. }))
+        .expect("remaining SetThreadsDone");
+    let mut targets = store
+        .message_remote_ids_for_mutation(done_mutation.id)
+        .expect("coalesced targets");
+    targets.sort();
+    assert_eq!(targets, vec!["mu-1".to_string(), "mu-2".to_string()]);
+}
+
+#[test]
+fn archive_undo_preserves_soft_orphans_and_woken_snooze_from_sent_or_custom_shows_in_inbox() {
+    let base_ms = 1_760_000_000_000i64;
+
+    // 1. Graph/label soft-orphaned message stays orphaned after Archive -> Undo.
+    {
+        let (_dir, store) = make_store();
+        let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+        let tid = ThreadId::new_v7();
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![
+                        make_ingest_message(
+                            account_id,
+                            tid,
+                            "or-live",
+                            "Orphan Guard",
+                            "Live",
+                            base_ms,
+                            vec![inbox_id],
+                        ),
+                        make_ingest_message(
+                            account_id,
+                            tid,
+                            "or-gone",
+                            "Orphan Guard",
+                            "Deleted elsewhere",
+                            base_ms + 1,
+                            vec![inbox_id],
+                        ),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest");
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    collection_updates: vec![MessageCollectionDelta {
+                        remote_id: "or-gone".to_string(),
+                        add_collection_ids: vec![],
+                        remove_collection_ids: vec![inbox_id],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("soft orphan remote delete");
+        store.mark_done_archive(account_id, tid).expect("archive");
+        store.reopen_to_inbox(account_id, tid).expect("undo");
+        assert_eq!(
+            store
+                .get_thread_detail(tid)
+                .expect("detail")
+                .expect("exists")
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .purge_expired_soft_orphans(Utc::now() + Duration::days(30))
+                .expect("purge"),
+            1
+        );
+    }
+
+    // 2. IMAP vanished copy (soft orphan) stays orphaned after Archive -> Undo.
+    {
+        let (_dir, store) = make_store();
+        let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+        let mut m1 = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "imap-1",
+            "IMAP Orphan",
+            "Live",
+            base_ms,
+            vec![],
+        );
+        m1.collection_ids = vec![(inbox_id, Some(1))];
+        m1.remote_thread_id = None;
+        let mut m2 = make_ingest_message(
+            account_id,
+            ThreadId::new_v7(),
+            "imap-2",
+            "Re: IMAP Orphan",
+            "Vanished elsewhere",
+            base_ms + 1,
+            vec![],
+        );
+        m2.collection_ids = vec![(inbox_id, Some(2))];
+        m2.remote_thread_id = None;
+        m2.message.in_reply_to = m1.message.rfc_message_id.clone();
+        m2.message.references = vec![m1.message.rfc_message_id.clone().expect("rfc id")];
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![m1, m2],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest imap");
+        let tid = store
+            .list_folder_threads(FolderScope::Collection(inbox_id), None, 20, None)
+            .expect("list")
+            .items[0]
+            .id;
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    vanished_copies: vec![(inbox_id, 2)],
+                    ..Default::default()
+                },
+            )
+            .expect("vanish copy");
+        store.mark_done_archive(account_id, tid).expect("archive");
+        store.reopen_to_inbox(account_id, tid).expect("undo");
+        assert_eq!(
+            store
+                .get_thread_detail(tid)
+                .expect("detail")
+                .expect("exists")
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .purge_expired_soft_orphans(Utc::now() + Duration::days(30))
+                .expect("purge"),
+            1
+        );
+    }
+
+    // 3. Message soft-orphaned *after* Archive is queued stays orphaned on Undo.
+    {
+        let (_dir, store) = make_store();
+        let (account_id, inbox_id, _archive_id) = seed_account_and_inbox(&store);
+        let tid = ThreadId::new_v7();
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![
+                        make_ingest_message(
+                            account_id,
+                            tid,
+                            "mid-1",
+                            "Mid-flight Delete",
+                            "Keep",
+                            base_ms,
+                            vec![inbox_id],
+                        ),
+                        make_ingest_message(
+                            account_id,
+                            tid,
+                            "mid-2",
+                            "Mid-flight Delete",
+                            "Deleted while archived",
+                            base_ms + 1,
+                            vec![inbox_id],
+                        ),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest");
+        store.mark_done_archive(account_id, tid).expect("archive");
+        let archive_id = store
+            .list_collections(account_id)
+            .expect("cols")
+            .into_iter()
+            .find(|c| c.system_role == Some(SystemRole::Archive))
+            .expect("archive col")
+            .id;
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    collection_updates: vec![MessageCollectionDelta {
+                        remote_id: "mid-2".to_string(),
+                        add_collection_ids: vec![],
+                        remove_collection_ids: vec![inbox_id, archive_id],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("soft orphan mid-flight");
+        store.reopen_to_inbox(account_id, tid).expect("undo");
+        assert_eq!(
+            store
+                .get_thread_detail(tid)
+                .expect("detail")
+                .expect("exists")
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .purge_expired_soft_orphans(Utc::now() + Duration::days(30))
+                .expect("purge"),
+            1
+        );
+    }
+
+    // 4. Woken snooze from Sent-only or custom folder shows in Inbox immediately and after completion.
+    for role in [Some(SystemRole::Sent), None] {
+        let (_dir, store) = make_store();
+        let (account_id, _inbox_id, _archive_id) = seed_account_and_inbox(&store);
+        let col_id = CollectionId::new_v7();
+        store
+            .upsert_collection(&Collection {
+                id: col_id,
+                account_id,
+                remote_id: if role.is_some() { "Sent" } else { "Projects" }.to_string(),
+                display_name: if role.is_some() { "Sent" } else { "Projects" }.to_string(),
+                kind: CollectionKind::ImapFolder,
+                system_role: role,
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert folder");
+        let tid = ThreadId::new_v7();
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![make_ingest_message(
+                        account_id,
+                        tid,
+                        "snz-1",
+                        "Follow Up",
+                        "Body",
+                        base_ms,
+                        vec![col_id],
+                    )],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest");
+        store
+            .snooze_thread(
+                account_id,
+                tid,
+                Utc::now() - Duration::minutes(1),
+                vec![],
+                Utc::now(),
+            )
+            .expect("snooze");
+        let woken = store.wake_due_snoozes(Utc::now()).expect("wake");
+        assert_eq!(woken, vec![tid]);
+
+        let pending_summary = store
+            .get_thread_summary(tid)
+            .expect("summary")
+            .expect("exists");
+        assert!(
+            pending_summary.in_inbox && !pending_summary.is_done_archived,
+            "woken snooze for role {role:?} must show in Inbox immediately while pending"
+        );
+        let pending = store.list_pending_mail_outbox(account_id).expect("pending");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            store
+                .message_remote_ids_for_mutation(pending[0].id)
+                .expect("targets"),
+            vec!["snz-1".to_string()]
+        );
+        store
+            .complete_mail_mutation_with_receipt(pending[0].id, Default::default())
+            .expect("complete wake");
+        let completed_summary = store
+            .get_thread_summary(tid)
+            .expect("summary")
+            .expect("exists");
+        assert!(
+            completed_summary.in_inbox && !completed_summary.is_done_archived,
+            "woken snooze for role {role:?} must remain in Inbox after completion"
+        );
+    }
+
+    // 5. Woken snooze from Trash-only must NOT pull Trash mail into Inbox.
+    {
+        let (_dir, store) = make_store();
+        let (account_id, _inbox_id, _archive_id) = seed_account_and_inbox(&store);
+        let trash_id = CollectionId::new_v7();
+        store
+            .upsert_collection(&Collection {
+                id: trash_id,
+                account_id,
+                remote_id: "Trash".to_string(),
+                display_name: "Trash".to_string(),
+                kind: CollectionKind::ImapFolder,
+                system_role: Some(SystemRole::Trash),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert trash");
+        let tid = ThreadId::new_v7();
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![make_ingest_message(
+                        account_id,
+                        tid,
+                        "snz-trash",
+                        "Trashed Thread",
+                        "Body",
+                        base_ms,
+                        vec![trash_id],
+                    )],
+                    ..Default::default()
+                },
+            )
+            .expect("ingest trash");
+        store
+            .snooze_thread(
+                account_id,
+                tid,
+                Utc::now() - Duration::minutes(1),
+                vec![],
+                Utc::now(),
+            )
+            .expect("snooze");
+        store.wake_due_snoozes(Utc::now()).expect("wake");
+        let summary = store
+            .get_thread_summary(tid)
+            .expect("summary")
+            .expect("exists");
+        assert!(!summary.in_inbox && summary.in_trash_only);
+    }
+}

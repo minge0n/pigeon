@@ -5368,3 +5368,359 @@ fn local_not_spam_and_imap_junk_to_inbox_rejoin_parent_thread_immediately() {
         "both IMAP Junk -> INBOX orders must rejoin their parent threads"
     );
 }
+
+#[test]
+fn not_spam_undo_restores_isolated_spam_thread_across_timestamp_orders_and_sync_states() {
+    let base_ms = 1_766_100_000_000i64;
+
+    for spam_is_older in [false, true] {
+        for wait_for_send in [false, true] {
+            let (_dir, store) = make_store();
+            let account_id = AccountId::new_v7();
+            store
+                .upsert_account(&Account {
+                    id: account_id,
+                    provider: ProviderKind::ImapSmtpCalDav,
+                    primary_email: "alice@example.test".to_string(),
+                    display_name: "Alice".to_string(),
+                    accent_color_hex: 0x3b82f6,
+                    mail_sync_cursor: SyncCursor::None,
+                    mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+                    cal_capabilities: CalendarCapabilities::caldav_default(),
+                    settings: AccountSettings::default(),
+                    created_at: Utc::now(),
+                })
+                .expect("upsert account");
+
+            let inbox_id = CollectionId::new_v7();
+            let spam_id = CollectionId::new_v7();
+            for (id, remote_id, name, role) in [
+                (inbox_id, "INBOX", "Inbox", SystemRole::Inbox),
+                (spam_id, "Junk", "Junk", SystemRole::Spam),
+            ] {
+                store
+                    .upsert_collection(&Collection {
+                        id,
+                        account_id,
+                        remote_id: remote_id.to_string(),
+                        display_name: name.to_string(),
+                        kind: CollectionKind::ImapFolder,
+                        system_role: Some(role),
+                        unread_threads: 0,
+                        total_threads: 0,
+                        imap_uid_validity: Some(1),
+                        imap_uid_next: None,
+                        imap_highest_modseq: None,
+                        imap_min_synced_uid: None,
+                        path: Default::default(),
+                    })
+                    .expect("upsert collection");
+            }
+
+            let (inbox_subj, spam_subj, mut inbox_msg, mut spam_msg) = if spam_is_older {
+                let mut root_spam = make_ingest_message(
+                    account_id,
+                    ThreadId::new_v7(),
+                    "imap:root",
+                    "Plan",
+                    "Older spam root",
+                    base_ms,
+                    vec![],
+                );
+                root_spam.remote_thread_id = None;
+                root_spam.collection_ids = vec![(spam_id, Some(10))];
+                root_spam.message.rfc_message_id = Some("<root@example.test>".to_string());
+
+                let mut reply_inbox = make_ingest_message(
+                    account_id,
+                    ThreadId::new_v7(),
+                    "imap:reply",
+                    "Re: Plan",
+                    "Newer inbox reply",
+                    base_ms + 5_000,
+                    vec![],
+                );
+                reply_inbox.remote_thread_id = None;
+                reply_inbox.collection_ids = vec![(inbox_id, Some(11))];
+                reply_inbox.message.rfc_message_id = Some("<reply@example.test>".to_string());
+                reply_inbox.message.in_reply_to = Some("<root@example.test>".to_string());
+                reply_inbox.message.references = vec!["<root@example.test>".to_string()];
+                ("Re: Plan", "Plan", reply_inbox, root_spam)
+            } else {
+                let mut root_inbox = make_ingest_message(
+                    account_id,
+                    ThreadId::new_v7(),
+                    "imap:root",
+                    "Plan",
+                    "Older inbox root",
+                    base_ms,
+                    vec![],
+                );
+                root_inbox.remote_thread_id = None;
+                root_inbox.collection_ids = vec![(inbox_id, Some(10))];
+                root_inbox.message.rfc_message_id = Some("<root@example.test>".to_string());
+
+                let mut reply_spam = make_ingest_message(
+                    account_id,
+                    ThreadId::new_v7(),
+                    "imap:reply",
+                    "Re: Plan",
+                    "Newer spam reply",
+                    base_ms + 5_000,
+                    vec![],
+                );
+                reply_spam.remote_thread_id = None;
+                reply_spam.collection_ids = vec![(spam_id, Some(11))];
+                reply_spam.message.rfc_message_id = Some("<reply@example.test>".to_string());
+                reply_spam.message.in_reply_to = Some("<root@example.test>".to_string());
+                reply_spam.message.references = vec!["<root@example.test>".to_string()];
+                ("Plan", "Re: Plan", root_inbox, reply_spam)
+            };
+
+            let spam_mid = spam_msg.message.id;
+            let spam_uid = spam_msg.collection_ids[0].1.expect("spam uid");
+            inbox_msg.message.header_fingerprint = "fp-inbox-msg".to_string();
+            spam_msg.message.header_fingerprint = "fp-spam-msg".to_string();
+
+            store
+                .apply_mail_sync_batch(
+                    account_id,
+                    MailSyncBatch {
+                        upserted_messages: vec![inbox_msg, spam_msg],
+                        ..Default::default()
+                    },
+                )
+                .expect("seed pair");
+
+            let spam_before = store
+                .list_folder_threads(
+                    FolderScope::Role(SystemRole::Spam),
+                    Some(account_id),
+                    20,
+                    None,
+                )
+                .expect("spam before");
+            assert_eq!(spam_before.items.len(), 1);
+            let spam_tid = spam_before.items[0].id;
+
+            let outcome = store
+                .set_thread_spam(account_id, spam_tid, false)
+                .expect("not spam");
+            assert_eq!(outcome.affected_message_ids, vec![spam_mid]);
+
+            let inbox_merged = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(account_id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 20,
+                    cursor: None,
+                })
+                .expect("merged inbox");
+            assert_eq!(inbox_merged.items.len(), 1);
+            assert_eq!(inbox_merged.items[0].message_count, 2);
+
+            if !wait_for_send {
+                let cancelled = store
+                    .cancel_waiting_mutation(outcome.mutation_id)
+                    .expect("cancel offline not-spam");
+                assert!(cancelled);
+            } else {
+                let claimed = store
+                    .claim_next_mail_mutation(account_id, Utc::now())
+                    .expect("claim")
+                    .expect("not-spam op");
+                assert_eq!(claimed.id, outcome.mutation_id);
+                let receipt = pigeon_core::model::MutationReceipt {
+                    moves: vec![pigeon_core::model::FolderMove {
+                        source_remote_id: "Junk".to_string(),
+                        target_remote_id: "INBOX".to_string(),
+                        target_uid_validity: Some(1),
+                        uids: vec![pigeon_core::model::MovedUid {
+                            source: spam_uid,
+                            target: Some(42),
+                        }],
+                    }],
+                    ..pigeon_core::model::MutationReceipt::default()
+                };
+                store
+                    .complete_mail_mutation_with_receipt(claimed.id, receipt)
+                    .expect("complete not-spam");
+
+                let undo_outcomes = store
+                    .move_messages(
+                        account_id,
+                        outcome.affected_message_ids.clone(),
+                        spam_id,
+                        Some(inbox_id),
+                    )
+                    .expect("post-send undo move_messages");
+                assert_eq!(undo_outcomes.len(), 1);
+                let undo_copies = store
+                    .copies_for_mutation(undo_outcomes[0].mutation_id)
+                    .expect("undo copies");
+                assert_eq!(undo_copies.len(), 1);
+                assert_eq!(undo_copies[0].collection_remote_id, "INBOX");
+                let undo_uids: Vec<u32> = undo_copies[0].copies.iter().map(|c| c.uid).collect();
+                assert_eq!(
+                    undo_uids,
+                    vec![42],
+                    "post-send undo must target only the unspammed UID (spam_is_older={spam_is_older})"
+                );
+            }
+
+            let inbox_after = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(account_id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 20,
+                    cursor: None,
+                })
+                .expect("inbox after undo");
+            let spam_after = store
+                .list_folder_threads(
+                    FolderScope::Role(SystemRole::Spam),
+                    Some(account_id),
+                    20,
+                    None,
+                )
+                .expect("spam after undo");
+
+            assert_eq!(
+                inbox_after.items.len(),
+                1,
+                "inbox must have 1 thread (spam_is_older={spam_is_older}, sent={wait_for_send})"
+            );
+            assert_eq!(inbox_after.items[0].message_count, 1);
+            assert_eq!(inbox_after.items[0].subject, inbox_subj);
+
+            assert_eq!(
+                spam_after.items.len(),
+                1,
+                "spam must have 1 isolated thread (spam_is_older={spam_is_older}, sent={wait_for_send})"
+            );
+            assert_eq!(spam_after.items[0].message_count, 1);
+            assert_eq!(spam_after.items[0].subject, spam_subj);
+            assert_ne!(inbox_after.items[0].id, spam_after.items[0].id);
+        }
+    }
+}
+
+#[test]
+fn remote_sync_moving_one_message_into_spam_splits_it_into_an_isolated_spam_thread() {
+    let (_dir, store) = make_store();
+    let account_id = AccountId::new_v7();
+    store
+        .upsert_account(&Account {
+            id: account_id,
+            provider: ProviderKind::GoogleApi,
+            primary_email: "alice@example.test".to_string(),
+            display_name: "Alice".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::google_api_default(),
+            cal_capabilities: CalendarCapabilities::google_api_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc::now(),
+        })
+        .expect("upsert account");
+
+    let inbox_id = CollectionId::new_v7();
+    let spam_id = CollectionId::new_v7();
+    for (id, remote_id, name, role) in [
+        (inbox_id, "INBOX", "Inbox", SystemRole::Inbox),
+        (spam_id, "SPAM", "Spam", SystemRole::Spam),
+    ] {
+        store
+            .upsert_collection(&Collection {
+                id,
+                account_id,
+                remote_id: remote_id.to_string(),
+                display_name: name.to_string(),
+                kind: CollectionKind::GmailLabel,
+                system_role: Some(role),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert collection");
+    }
+
+    let base_ms = 1_766_200_000_000i64;
+    let mut parent = make_ingest_message(
+        account_id,
+        ThreadId::new_v7(),
+        "gm-parent",
+        "Design Spec",
+        "Parent message",
+        base_ms,
+        vec![inbox_id],
+    );
+    parent.remote_thread_id = Some("gt-spec".to_string());
+    parent.message.rfc_message_id = Some("<spec-root@example.test>".to_string());
+
+    let mut reply = make_ingest_message(
+        account_id,
+        ThreadId::new_v7(),
+        "gm-reply",
+        "Re: Design Spec",
+        "Reply marked spam remotely",
+        base_ms + 5_000,
+        vec![inbox_id],
+    );
+    reply.remote_thread_id = Some("gt-spec".to_string());
+    reply.message.rfc_message_id = Some("<spec-reply@example.test>".to_string());
+    reply.message.in_reply_to = Some("<spec-root@example.test>".to_string());
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![parent, reply],
+                ..Default::default()
+            },
+        )
+        .expect("seed merged inbox thread");
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                collection_updates: vec![MessageCollectionDelta {
+                    remote_id: "gm-reply".to_string(),
+                    add_collection_ids: vec![spam_id],
+                    remove_collection_ids: vec![inbox_id],
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("remote spam label delta");
+
+    let inbox_after = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account_id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 20,
+            cursor: None,
+        })
+        .expect("inbox after remote spam");
+    let spam_after = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Spam),
+            Some(account_id),
+            20,
+            None,
+        )
+        .expect("spam after remote spam");
+
+    assert_eq!(inbox_after.items.len(), 1);
+    assert_eq!(inbox_after.items[0].message_count, 1);
+    assert_eq!(inbox_after.items[0].subject, "Design Spec");
+    assert_eq!(spam_after.items.len(), 1);
+    assert_eq!(spam_after.items[0].message_count, 1);
+    assert_eq!(spam_after.items[0].subject, "Re: Design Spec");
+    assert_ne!(inbox_after.items[0].id, spam_after.items[0].id);
+}

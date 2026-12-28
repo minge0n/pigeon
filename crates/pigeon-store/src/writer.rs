@@ -36,10 +36,9 @@ use crate::folder_copies::{
 };
 use crate::imap_reconcile::{
     DeletedMessage, IdentifiedMessage, adopt_uid_validity_tx, collection_is_spam_tx,
-    delete_thread_references_for_thread_tx, find_message_by_identity, is_spam_isolated_thread_tx,
-    merge_threads_tx, message_is_in_spam_tx, purge_expired_soft_orphans_tx,
-    reconcile_split_threads_on_startup, reconcile_unspammed_message_tx,
-    remove_missing_collections_tx, resolve_unified_thread_tx,
+    find_message_by_identity, has_spam_collection_tx, isolate_spam_messages_tx, merge_threads_tx,
+    message_is_in_spam_tx, purge_expired_soft_orphans_tx, reconcile_split_threads_on_startup,
+    reconcile_unspammed_messages_tx, remove_missing_collections_tx, resolve_unified_thread_tx,
 };
 use crate::invite_states::known_rsvp_of_thread;
 use crate::keychain::CredentialVault;
@@ -50,8 +49,8 @@ use crate::outbox::{
     coalesce_pending_mail_outbox_tx, complete_mail_mutation_tx, delete_draft_tx,
     empty_collection_tx, enqueue_calendar_rsvp_tx, enqueue_send_once_tx,
     enqueue_send_with_hold_and_draft_tx, enqueue_send_with_hold_tx, enqueue_thread_op_tx,
-    flush_due_holds_tx, is_message_overlaid_by_pending_folder_op_tx, move_thread_to_trash_tx,
-    purge_calendar_outbox_for_calendars_tx, record_contact_interaction_tx,
+    flush_due_holds_tx, is_message_overlaid_by_pending_folder_op_tx, move_messages_tx,
+    move_thread_to_trash_tx, purge_calendar_outbox_for_calendars_tx, record_contact_interaction_tx,
     recover_outbox_on_startup_tx, rollback_calendar_mutation_tx, rollback_mail_mutation_tx,
     save_draft_tx, set_thread_done_tx, set_thread_starred_tx, set_thread_unread_tx,
     snooze_thread_tx, unsnooze_thread_tx, untrash_thread_tx, wake_due_snoozes_tx,
@@ -1503,6 +1502,7 @@ impl PimStore {
 
             let now = Utc::now();
             let mut unspammed_candidates: Vec<MessageId> = Vec::new();
+            let mut spam_isolation_candidates: BTreeSet<ThreadId> = BTreeSet::new();
             for (collection_id, uid_validity) in batch.uid_validities {
                 touched_threads.extend(adopt_uid_validity_tx(
                     tx,
@@ -1720,6 +1720,7 @@ impl PimStore {
                 for merged_tid in &resolved.merged_thread_ids {
                     touched_threads.remove(merged_tid);
                     muted_threads_to_suppress.remove(merged_tid);
+                    spam_isolation_candidates.remove(merged_tid);
                 }
                 let thread_id = resolved.thread_id;
                 if let Some(known) = &identified
@@ -1879,6 +1880,9 @@ impl PimStore {
                 }
 
                 index_message_tx(tx, rowid)?;
+                if has_spam_collection_tx(tx, &item.collection_ids)? {
+                    spam_isolation_candidates.insert(thread_id);
+                }
                 touched_threads.insert(thread_id);
             }
 
@@ -1906,48 +1910,21 @@ impl PimStore {
                 let now_in_spam = message_is_in_spam_tx(tx, &message_id)?;
                 if (was_in_spam || was_orphaned) && !now_in_spam {
                     unspammed_candidates.push(located.message_id);
-                } else if !was_in_spam
-                    && now_in_spam
-                    && is_spam_isolated_thread_tx(tx, thread_id)?
-                {
-                    delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
+                } else if !was_in_spam && now_in_spam {
+                    spam_isolation_candidates.insert(thread_id);
                 }
                 touched_threads.insert(thread_id);
             }
 
-            let mut seen_unspammed = BTreeSet::new();
-            for msg_id in unspammed_candidates {
-                if !seen_unspammed.insert(msg_id) {
-                    continue;
-                }
-                let msg_id_str = msg_id.to_string();
-                let is_filed: bool = tx.query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM message_collections mc
-                         JOIN messages m ON m.id = mc.message_id
-                         WHERE mc.message_id = ?1 AND m.orphaned_at_ms IS NULL
-                     )",
-                    [&msg_id_str],
-                    |r| r.get(0),
-                )?;
-                if !is_filed || message_is_in_spam_tx(tx, &msg_id_str)? {
-                    continue;
-                }
-                let Some(current_tid) = thread_of_message_tx(tx, &msg_id_str)? else {
-                    continue;
-                };
-                let resolved =
-                    reconcile_unspammed_message_tx(tx, account_id, msg_id, current_tid)?;
-                for merged_tid in &resolved.merged_thread_ids {
+            if !unspammed_candidates.is_empty() {
+                let (reconciled, merged) =
+                    reconcile_unspammed_messages_tx(tx, account_id, &unspammed_candidates)?;
+                for merged_tid in &merged {
                     touched_threads.remove(merged_tid);
                     muted_threads_to_suppress.remove(merged_tid);
+                    spam_isolation_candidates.remove(merged_tid);
                 }
-                if resolved.thread_id != current_tid
-                    && !resolved.merged_thread_ids.contains(&current_tid)
-                {
-                    touched_threads.insert(current_tid);
-                }
-                touched_threads.insert(resolved.thread_id);
+                touched_threads.extend(reconciled);
             }
 
             for change in batch.flag_changes {
@@ -1984,7 +1961,7 @@ impl PimStore {
                     [&msg_id_str],
                     |r| r.get(0),
                 )?;
-                let mut thread_id: ThreadId = parse_id(tid_str)?;
+                let thread_id: ThreadId = parse_id(tid_str)?;
                 if is_filed {
                     tx.execute(
                         "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
@@ -1997,25 +1974,20 @@ impl PimStore {
                 let now_in_spam = message_is_in_spam_tx(tx, &msg_id_str)?;
                 if was_in_spam && !now_in_spam && is_filed {
                     let msg_id: MessageId = parse_id(msg_id_str.clone())?;
-                    let resolved =
-                        reconcile_unspammed_message_tx(tx, account_id, msg_id, thread_id)?;
-                    for merged_tid in &resolved.merged_thread_ids {
+                    let (reconciled, merged) =
+                        reconcile_unspammed_messages_tx(tx, account_id, &[msg_id])?;
+                    for merged_tid in &merged {
                         touched_threads.remove(merged_tid);
                         muted_threads_to_suppress.remove(merged_tid);
+                        spam_isolation_candidates.remove(merged_tid);
                     }
-                    if resolved.thread_id != thread_id {
-                        if !resolved.merged_thread_ids.contains(&thread_id) {
-                            touched_threads.insert(thread_id);
-                        }
-                        thread_id = resolved.thread_id;
+                    touched_threads.extend(reconciled);
+                } else {
+                    if !was_in_spam && now_in_spam {
+                        spam_isolation_candidates.insert(thread_id);
                     }
-                } else if !was_in_spam
-                    && now_in_spam
-                    && is_spam_isolated_thread_tx(tx, thread_id)?
-                {
-                    delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
+                    touched_threads.insert(thread_id);
                 }
-                touched_threads.insert(thread_id);
             }
 
             for remote_id in batch.deleted_remote_ids {
@@ -2042,18 +2014,27 @@ impl PimStore {
                 )?;
             }
 
-            let mut updated_thread_ids = Vec::with_capacity(touched_threads.len());
+            let mut updated_thread_ids = BTreeSet::new();
             for suppressed_tid in &muted_threads_to_suppress {
                 recompute_thread_aggregates_tx(tx, *suppressed_tid)?;
                 let _ = set_thread_done_tx(tx, account_id, *suppressed_tid, true, now)?;
             }
-            for thread_id in touched_threads {
-                if !muted_threads_to_suppress.contains(&thread_id) {
-                    refresh_thread_tx(tx, thread_id)?;
+            for thread_id in &touched_threads {
+                if !muted_threads_to_suppress.contains(thread_id) {
+                    refresh_thread_tx(tx, *thread_id)?;
                 }
-                updated_thread_ids.push(thread_id);
+                updated_thread_ids.insert(*thread_id);
+            }
+            for candidate_tid in spam_isolation_candidates {
+                if let Some(split_spam_tid) =
+                    isolate_spam_messages_tx(tx, account_id, candidate_tid)?
+                {
+                    updated_thread_ids.insert(candidate_tid);
+                    updated_thread_ids.insert(split_spam_tid);
+                }
             }
 
+            let updated_thread_ids: Vec<ThreadId> = updated_thread_ids.into_iter().collect();
             if !updated_thread_ids.is_empty() {
                 dirty.push(DirtyEvent::ThreadsChanged {
                     account_id,
@@ -2363,6 +2344,21 @@ impl PimStore {
             remove_collections: from.into_iter().collect(),
         };
         self.enqueue_thread_op(account_id, thread_id, op)
+    }
+
+    /// Files only the listed live `message_ids` in `to`. With `from`, only copies in `from` move.
+    /// Moving a subset of a thread's messages into Spam splits them into an isolated spam thread.
+    pub fn move_messages(
+        &self,
+        account_id: AccountId,
+        message_ids: Vec<MessageId>,
+        to: CollectionId,
+        from: Option<CollectionId>,
+    ) -> StoreResult<Vec<MutationOutcome>> {
+        let now = Utc::now();
+        self.inner
+            .writer
+            .transact(move |tx| move_messages_tx(tx, account_id, message_ids, to, from, now))
     }
 
     pub fn set_thread_spam(

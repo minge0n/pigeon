@@ -28,9 +28,10 @@ use crate::folder_copies::{
     thread_of_message_tx,
 };
 use crate::imap_reconcile::{
-    DeletedMessage, adopt_uid_validity_tx, delete_message_tx,
+    DeletedMessage, adopt_uid_validity_tx, collection_is_spam_tx, delete_message_tx,
     delete_thread_references_for_thread_tx, follow_folder_move_tx, is_spam_isolated_thread_tx,
-    message_is_in_spam_tx, reconcile_unspammed_message_tx,
+    isolate_spam_messages_tx, message_is_in_spam_tx, reconcile_unspammed_messages_tx,
+    split_messages_to_new_thread_tx,
 };
 use crate::invite_states::{MailedAnswerUndo, undo_mailed_answer_tx};
 use crate::search::index_message_tx;
@@ -42,6 +43,8 @@ pub struct MutationOutcome {
     pub mutation_seq: i64,
     pub coalesced: bool,
     pub cancelled_opposite: bool,
+    #[serde(default)]
+    pub affected_message_ids: Vec<MessageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +251,14 @@ pub(crate) fn capture_thread_snapshot(
     tx: &Transaction<'_>,
     thread_id: ThreadId,
 ) -> StoreResult<ThreadUndoSnapshot> {
+    capture_thread_snapshot_for_messages(tx, thread_id, None)
+}
+
+fn capture_thread_snapshot_for_messages(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    only_message_ids: Option<&HashSet<MessageId>>,
+) -> StoreResult<ThreadUndoSnapshot> {
     let tid = thread_id.to_string();
     let row = tx
         .query_row(
@@ -278,7 +289,7 @@ pub(crate) fn capture_thread_snapshot(
          WHERE thread_id = ?1 AND orphaned_at_ms IS NULL
          ORDER BY sent_at_ms ASC",
     )?;
-    let message_flags = stmt
+    let mut message_flags = stmt
         .query_map([&tid], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -297,7 +308,7 @@ pub(crate) fn capture_thread_snapshot(
         })
         .collect::<StoreResult<Vec<_>>>()?;
 
-    let folders = tx
+    let mut folders: Vec<(MessageId, CollectionId)> = tx
         .prepare(
             "SELECT member.message_id, member.collection_id FROM message_collections member
              JOIN messages m ON m.id = member.message_id
@@ -310,6 +321,11 @@ pub(crate) fn capture_thread_snapshot(
         .into_iter()
         .map(|(message_id, collection_id)| Ok((parse_id(message_id)?, parse_id(collection_id)?)))
         .collect::<StoreResult<_>>()?;
+
+    if let Some(allowed) = only_message_ids {
+        message_flags.retain(|flag| allowed.contains(&flag.message_id));
+        folders.retain(|(mid, _)| allowed.contains(mid));
+    }
 
     Ok(ThreadUndoSnapshot {
         thread_id,
@@ -471,6 +487,7 @@ pub(crate) fn set_thread_done_tx(
                         mutation_seq: existing_seq,
                         coalesced: true,
                         cancelled_opposite: true,
+                        affected_message_ids: Vec::new(),
                     },
                     vec![DirtyEvent::ThreadsChanged {
                         account_id,
@@ -504,6 +521,7 @@ pub(crate) fn set_thread_done_tx(
                     mutation_seq: existing_seq,
                     coalesced: true,
                     cancelled_opposite: false,
+                    affected_message_ids: Vec::new(),
                 },
                 vec![DirtyEvent::ThreadsChanged {
                     account_id,
@@ -524,6 +542,7 @@ pub(crate) fn set_thread_done_tx(
                 mutation_seq: 0,
                 coalesced: true,
                 cancelled_opposite: false,
+                affected_message_ids: Vec::new(),
             },
             vec![DirtyEvent::ThreadsChanged {
                 account_id,
@@ -559,6 +578,7 @@ pub(crate) fn set_thread_done_tx(
             mutation_seq,
             coalesced: false,
             cancelled_opposite: false,
+            affected_message_ids: Vec::new(),
         },
         vec![DirtyEvent::ThreadsChanged {
             account_id,
@@ -611,6 +631,7 @@ pub(crate) fn set_thread_starred_tx(
                         mutation_seq: existing_seq,
                         coalesced: true,
                         cancelled_opposite: true,
+                        affected_message_ids: Vec::new(),
                     },
                     vec![DirtyEvent::ThreadsChanged {
                         account_id,
@@ -625,6 +646,7 @@ pub(crate) fn set_thread_starred_tx(
                     mutation_seq: existing_seq,
                     coalesced: true,
                     cancelled_opposite: false,
+                    affected_message_ids: Vec::new(),
                 },
                 vec![DirtyEvent::ThreadsChanged {
                     account_id,
@@ -637,7 +659,7 @@ pub(crate) fn set_thread_starred_tx(
     let mutation_id = MutationId::new_v7();
     let mutation_seq = next_mail_mutation_seq(tx)?;
     let op = OutboxOp::SetStarredState {
-        message_ids,
+        message_ids: message_ids.clone(),
         is_starred,
     };
     insert_mail_outbox_row(
@@ -660,6 +682,7 @@ pub(crate) fn set_thread_starred_tx(
             mutation_seq,
             coalesced: false,
             cancelled_opposite: false,
+            affected_message_ids: message_ids,
         },
         vec![DirtyEvent::ThreadsChanged {
             account_id,
@@ -717,6 +740,7 @@ pub(crate) fn set_thread_unread_tx(
                         mutation_seq: existing_seq,
                         coalesced: true,
                         cancelled_opposite: true,
+                        affected_message_ids: Vec::new(),
                     },
                     vec![DirtyEvent::ThreadsChanged {
                         account_id,
@@ -731,6 +755,7 @@ pub(crate) fn set_thread_unread_tx(
                     mutation_seq: existing_seq,
                     coalesced: true,
                     cancelled_opposite: false,
+                    affected_message_ids: Vec::new(),
                 },
                 vec![DirtyEvent::ThreadsChanged {
                     account_id,
@@ -743,7 +768,7 @@ pub(crate) fn set_thread_unread_tx(
     let mutation_id = MutationId::new_v7();
     let mutation_seq = next_mail_mutation_seq(tx)?;
     let op = OutboxOp::SetReadState {
-        message_ids,
+        message_ids: message_ids.clone(),
         is_unread,
     };
     insert_mail_outbox_row(
@@ -766,6 +791,7 @@ pub(crate) fn set_thread_unread_tx(
             mutation_seq,
             coalesced: false,
             cancelled_opposite: false,
+            affected_message_ids: message_ids,
         },
         vec![DirtyEvent::ThreadsChanged {
             account_id,
@@ -821,8 +847,36 @@ pub(crate) fn enqueue_thread_op_tx(
     op: OutboxOp,
     now: DateTime<Utc>,
 ) -> StoreResult<(MutationOutcome, Vec<DirtyEvent>)> {
+    enqueue_scoped_thread_op_tx(tx, account_id, thread_id, op, None, now)
+}
+
+fn op_adds_spam_tx(tx: &Transaction<'_>, op: &OutboxOp) -> StoreResult<bool> {
+    match op {
+        OutboxOp::SetThreadsSpam { is_spam: true, .. } => Ok(true),
+        OutboxOp::MoveThreads {
+            add_collections, ..
+        } => {
+            for cid in add_collections {
+                if collection_is_spam_tx(tx, &cid.to_string())? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn enqueue_scoped_thread_op_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    thread_id: ThreadId,
+    op: OutboxOp,
+    only_message_ids: Option<&HashSet<MessageId>>,
+    now: DateTime<Utc>,
+) -> StoreResult<(MutationOutcome, Vec<DirtyEvent>)> {
     let tid = thread_id.to_string();
-    let was_in_spam_ids: Vec<MessageId> = tx
+    let mut was_in_spam_ids: Vec<MessageId> = tx
         .prepare(
             "SELECT DISTINCT m.id
              FROM messages m
@@ -837,8 +891,28 @@ pub(crate) fn enqueue_thread_op_tx(
         .into_iter()
         .map(parse_id)
         .collect::<StoreResult<_>>()?;
-    let snapshot = capture_thread_snapshot(tx, thread_id)?;
-    cancel_snooze_tx(tx, &tid)?;
+    if let Some(allowed) = only_message_ids {
+        was_in_spam_ids.retain(|id| allowed.contains(id));
+    }
+
+    let snapshot = capture_thread_snapshot_for_messages(tx, thread_id, only_message_ids)?;
+    let affected_message_ids = if let Some((_, scope)) = scope_of(&op) {
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for member in members_in_scope_for_overlay(tx, thread_id, Some(&snapshot), scope)? {
+            let mid: MessageId = parse_id(member.message_id)?;
+            if seen.insert(mid) {
+                ids.push(mid);
+            }
+        }
+        ids
+    } else {
+        Vec::new()
+    };
+
+    if only_message_ids.is_none() {
+        cancel_snooze_tx(tx, &tid)?;
+    }
 
     let mutation_id = MutationId::new_v7();
     let mutation_seq = next_mail_mutation_seq(tx)?;
@@ -866,44 +940,13 @@ pub(crate) fn enqueue_thread_op_tx(
                 | OutboxOp::EmptyCollection { .. }
         )
     {
-        let mut threads_to_refresh = BTreeSet::new();
-        for msg_id in was_in_spam_ids {
-            let msg_id_str = msg_id.to_string();
-            let is_filed: bool = tx.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM message_collections mc
-                     JOIN messages m ON m.id = mc.message_id
-                     WHERE mc.message_id = ?1 AND m.orphaned_at_ms IS NULL
-                 )",
-                [&msg_id_str],
-                |r| r.get(0),
-            )?;
-            if !is_filed || message_is_in_spam_tx(tx, &msg_id_str)? {
-                continue;
-            }
-            let Some(current_tid) = thread_of_message_tx(tx, &msg_id_str)? else {
-                continue;
-            };
-            let resolved = reconcile_unspammed_message_tx(tx, account_id, msg_id, current_tid)?;
-            for merged_tid in &resolved.merged_thread_ids {
-                threads_to_refresh.remove(merged_tid);
-                dirty_threads.insert(*merged_tid);
-            }
-            if resolved.thread_id != current_tid
-                && !resolved.merged_thread_ids.contains(&current_tid)
-            {
-                threads_to_refresh.insert(current_tid);
-                dirty_threads.insert(current_tid);
-            }
-            threads_to_refresh.insert(resolved.thread_id);
-            dirty_threads.insert(resolved.thread_id);
+        let (touched, merged) = reconcile_unspammed_messages_tx(tx, account_id, &was_in_spam_ids)?;
+        for tid in &touched {
+            refresh_thread_tx(tx, *tid)?;
         }
-        for tid in threads_to_refresh {
-            refresh_thread_tx(tx, tid)?;
-        }
-    } else if matches!(op, OutboxOp::SetThreadsSpam { is_spam: true, .. })
-        && is_spam_isolated_thread_tx(tx, thread_id)?
-    {
+        dirty_threads.extend(touched);
+        dirty_threads.extend(merged);
+    } else if op_adds_spam_tx(tx, &op)? && is_spam_isolated_thread_tx(tx, thread_id)? {
         delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
     }
 
@@ -913,12 +956,155 @@ pub(crate) fn enqueue_thread_op_tx(
             mutation_seq,
             coalesced: false,
             cancelled_opposite: false,
+            affected_message_ids,
         },
         vec![DirtyEvent::ThreadsChanged {
             account_id,
             thread_ids: dirty_threads.into_iter().collect(),
         }],
     ))
+}
+
+pub(crate) fn move_messages_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    message_ids: Vec<MessageId>,
+    to: CollectionId,
+    from: Option<CollectionId>,
+    now: DateTime<Utc>,
+) -> StoreResult<(Vec<MutationOutcome>, Vec<DirtyEvent>)> {
+    let mut unique_ids = Vec::with_capacity(message_ids.len());
+    let mut seen_ids = HashSet::with_capacity(message_ids.len());
+    for mid in message_ids {
+        if seen_ids.insert(mid) {
+            unique_ids.push(mid);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let aid_str = account_id.to_string();
+    let to_str = to.to_string();
+    let to_exists: bool = tx
+        .query_row(
+            "SELECT 1 FROM collections WHERE id = ?1 AND account_id = ?2",
+            params![&to_str, &aid_str],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !to_exists {
+        return Err(StoreError::NotFound {
+            kind: "collection",
+            id: to_str,
+        });
+    }
+    let to_is_spam = collection_is_spam_tx(tx, &to_str)?;
+
+    let mut groups: Vec<(ThreadId, Vec<MessageId>)> = Vec::new();
+    let mut group_index: BTreeMap<ThreadId, usize> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT thread_id FROM messages
+             WHERE id = ?1 AND account_id = ?2 AND orphaned_at_ms IS NULL",
+        )?;
+        for &mid in &unique_ids {
+            let Some(tid_str) = stmt
+                .query_row(params![mid.to_string(), &aid_str], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let tid: ThreadId = parse_id(tid_str)?;
+            if let Some(&idx) = group_index.get(&tid) {
+                groups[idx].1.push(mid);
+            } else {
+                group_index.insert(tid, groups.len());
+                groups.push((tid, vec![mid]));
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Err(StoreError::NotFound {
+            kind: "message",
+            id: unique_ids[0].to_string(),
+        });
+    }
+
+    let remove_collections: Vec<CollectionId> = from.into_iter().collect();
+    let add_collections = vec![to];
+    let mut outcomes = Vec::with_capacity(groups.len());
+    let mut dirty_threads = BTreeSet::new();
+
+    for (current_tid, group_msg_ids) in groups {
+        let group_set: HashSet<MessageId> = group_msg_ids.iter().copied().collect();
+        let target_tid = if to_is_spam {
+            let live_ids: Vec<MessageId> = tx
+                .prepare("SELECT id FROM messages WHERE thread_id = ?1 AND orphaned_at_ms IS NULL")?
+                .query_map([current_tid.to_string()], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(parse_id)
+                .collect::<StoreResult<_>>()?;
+            let has_other_live = live_ids.iter().any(|id| !group_set.contains(id));
+            if has_other_live {
+                let pre_snap =
+                    capture_thread_snapshot_for_messages(tx, current_tid, Some(&group_set))?;
+                let scope = MemberScope::Move {
+                    from: &remove_collections,
+                    to: &add_collections,
+                };
+                let movable =
+                    !members_in_scope_for_overlay(tx, current_tid, Some(&pre_snap), scope)?
+                        .is_empty();
+                if movable {
+                    let split_tid = split_messages_to_new_thread_tx(
+                        tx,
+                        account_id,
+                        current_tid,
+                        &group_msg_ids,
+                    )?;
+                    refresh_thread_tx(tx, current_tid)?;
+                    recompute_thread_aggregates_tx(tx, split_tid)?;
+                    dirty_threads.insert(current_tid);
+                    split_tid
+                } else {
+                    current_tid
+                }
+            } else {
+                current_tid
+            }
+        } else {
+            current_tid
+        };
+
+        let op = OutboxOp::MoveThreads {
+            thread_ids: vec![target_tid],
+            add_collections: add_collections.clone(),
+            remove_collections: remove_collections.clone(),
+        };
+        let (outcome, group_dirty) =
+            enqueue_scoped_thread_op_tx(tx, account_id, target_tid, op, Some(&group_set), now)?;
+        outcomes.push(outcome);
+        for event in group_dirty {
+            if let DirtyEvent::ThreadsChanged { thread_ids, .. } = event {
+                dirty_threads.extend(thread_ids);
+            }
+        }
+    }
+
+    let dirty = if dirty_threads.is_empty() {
+        Vec::new()
+    } else {
+        vec![DirtyEvent::ThreadsChanged {
+            account_id,
+            thread_ids: dirty_threads.into_iter().collect(),
+        }]
+    };
+    Ok((outcomes, dirty))
 }
 
 pub(crate) fn empty_collection_tx(
@@ -1753,6 +1939,7 @@ pub(crate) fn enqueue_send_with_hold_and_draft_tx(
             mutation_seq,
             coalesced: false,
             cancelled_opposite: false,
+            affected_message_ids: vec![msg_id],
         },
         vec![
             DirtyEvent::MessagesChanged {
@@ -2326,6 +2513,13 @@ pub(crate) fn rollback_mail_mutation_tx(
                 }
             }
 
+            let mut was_in_spam_before = Vec::new();
+            for flag in &snap.message_flags {
+                if message_is_in_spam_tx(tx, &flag.message_id.to_string())? {
+                    was_in_spam_before.push(flag.message_id);
+                }
+            }
+
             let op: OutboxOp = parse_json(&op_json)?;
             let restore_orphans = !matches!(
                 op,
@@ -2345,9 +2539,24 @@ pub(crate) fn rollback_mail_mutation_tx(
                 )?;
             }
             refresh_thread_tx(tx, snap.thread_id)?;
+
+            let mut dirty_threads = BTreeSet::from([snap.thread_id]);
+            if let Some(split_spam_tid) = isolate_spam_messages_tx(tx, account_id, snap.thread_id)?
+            {
+                dirty_threads.insert(split_spam_tid);
+            }
+            if !was_in_spam_before.is_empty() {
+                let (touched, merged) =
+                    reconcile_unspammed_messages_tx(tx, account_id, &was_in_spam_before)?;
+                for touched_tid in &touched {
+                    refresh_thread_tx(tx, *touched_tid)?;
+                }
+                dirty_threads.extend(touched);
+                dirty_threads.extend(merged);
+            }
             dirty.push(DirtyEvent::ThreadsChanged {
                 account_id,
-                thread_ids: vec![snap.thread_id],
+                thread_ids: dirty_threads.into_iter().collect(),
             });
         }
         UndoSnapshot::SendHold(send) => {
@@ -2453,7 +2662,7 @@ fn restore_unlinked_folders_tx(
     Ok(())
 }
 
-fn strip_message_from_pending_snapshots_tx(
+pub(crate) fn strip_message_from_pending_snapshots_tx(
     tx: &Transaction<'_>,
     thread_id: ThreadId,
     message_id: MessageId,
@@ -3122,6 +3331,7 @@ pub(crate) fn enqueue_calendar_rsvp_tx(
             mutation_seq,
             coalesced: false,
             cancelled_opposite: false,
+            affected_message_ids: Vec::new(),
         },
         vec![DirtyEvent::CalendarChanged {
             account_id: req.account_id,

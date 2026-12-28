@@ -746,7 +746,7 @@ mod macos_sandbox_tests {
         let headings = ask(
             webview,
             r#"[...document.querySelectorAll(".gpui-heading")]
-                .map((it) => it.innerText.replace(/\s+/g, " ") + " " + getComputedStyle(it).display)
+                .map((it) => it.innerText.replace(/\s+/g, " ").trim() + " " + getComputedStyle(it).display)
                 .join("\n")"#,
         );
         assert_eq!(
@@ -809,7 +809,7 @@ mod macos_sandbox_tests {
               sender.scrollIntoView({ block: "center" });
               const { left, top, height } = sender.getBoundingClientRect();
               const hit = document.elementFromPoint(left + 5, top + height / 2);
-              return hit === sender ? sender.innerText : `covered by ${hit?.className}`;
+              return hit === sender ? sender.innerText.trim() : `covered by ${hit?.className}`;
             }).join("\n")"#,
         );
         assert_eq!(seen, ["Sender <0>", "Sender <1>", "Sender <2>"]);

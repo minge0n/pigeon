@@ -2,10 +2,10 @@ schema = 1
 id = "TSK-048"
 type = "task"
 title = "Unify Conversation Threading, Whole-Thread Gmail Fetch, Startup Self-Heal, and Scoped Gmail Mutations"
-description = "Eliminate split and mid-sync broken conversations across Gmail, Microsoft Graph, and IMAP-to-OAuth migrations for Pigeon 0.2.1 while keeping SQLite SCHEMA_VERSION = 5 unchanged. Includes Round-2 and Round-3 audit closures: PimStore::move_messages message-scoped moves and Not Spam undo re-isolation, spam-snapshot and pending-overlay guards in rollback_mail_mutation_tx / isolate_spam_messages_tx, full-resync stored spam isolation in writer.rs, Gmail move-to-Spam unstored inbox skip, and migrated IMAP sent-date proximity guard."
+description = "Eliminate split and mid-sync broken conversations across Gmail, Microsoft Graph, and IMAP-to-OAuth migrations for Pigeon 0.2.1 while keeping SQLite SCHEMA_VERSION = 5 unchanged. Includes Round-2 through Round-4 audit closures: PimStore::move_messages message-scoped moves and Not Spam undo re-isolation, spam-snapshot and pending spam-adding overlay (op_adds_spam_tx) guards in rollback_mail_mutation_tx / isolate_spam_messages_tx, full-resync stored spam isolation in writer.rs, Gmail move-to-Spam unstored inbox skip, and migrated IMAP sent-date proximity guard."
 status = "active"
 created_at = 2026-12-28T19:55:00+09:00
-updated_at = 2026-12-28T23:45:00+09:00
+updated_at = 2026-12-29T00:08:00+09:00
 
 [metadata]
 acceptance = [
@@ -13,7 +13,7 @@ acceptance = [
   "Re-upserting and hydrating stored messages preserves message and thread identity and unifies threads via normalized RFC headers and remote_thread_id while ignoring reused static Message-IDs, rejecting RFC 822 free-text prose tokens, guarding migrated IMAP subject fallback with sent-date proximity, and isolating any SystemRole::Spam message regardless of extra user labels or full-resync re-upsert path.",
   "PimStore::open automatically self-heals pre-existing split non-spam threads and backfills missing thread_references atomically and idempotently with zero schema change, while preserving active Scheduled/Waking snoozes over Completed/Cancelled rows on merge.",
   "Gmail Done, Reopen, Move, Trash, Untrash, Spam/Unspam, and DeleteForever mutations operate per scoped message ID across coalesced mutation_ids, unified multi-threadId conversations, partially backfilled threads (skipping unstored inbox expansion on moves to Spam), and r-... Gmail draft IDs.",
-  "PimStore::move_messages and undo receipts scope post-send Not Spam undo to the moved messages, isolate spam on undo/rollback only when the rolled-back snapshot restores a SystemRole::Spam collection and no pending folder op overlays the message, and preserve newer queued Mark as Spam ops when an earlier op rolls back.",
+  "PimStore::move_messages and undo receipts scope post-send Not Spam undo to the moved messages, isolate spam on undo/rollback only when the rolled-back snapshot restores a SystemRole::Spam collection and no pending spam-adding op (op_adds_spam_tx) overlays the message, and preserve newer queued Mark as Spam ops when an earlier op rolls back while re-isolating spam when an earlier Not Spam rolls back ahead of a queued Move or Archive.",
 ]
 instructions = [
   "Keep SQLite SCHEMA_VERSION = 5 unchanged and never modify crates/pigeon-ui/ or crates/noon/.",
@@ -28,7 +28,7 @@ order = 15.0
 qa = [
   {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test jwz_tests --test model_tests --locked", evidence = "", expected = "RFC 822 prose rejection and JWZ tokenization suites pass."},
   {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --test mail_and_cal_queries --locked", evidence = "", expected = "Store threading, static ID guard, migrated sent-date proximity guard, spam+label and full-resync spam isolation, rollback guard, message-scoped moves, snooze merge, hydration stability, and startup self-healing suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --locked", evidence = "", expected = "Gmail whole-thread fetch, subject-rename threading, scoped per-message mutations, IMAP Not Spam offline/post-send undo, and refused-op rollback before Mark as Spam suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --locked", evidence = "", expected = "Gmail whole-thread fetch, subject-rename threading, scoped per-message mutations, IMAP Not Spam offline/post-send undo, refused-op rollback before Mark as Spam, and refused Not Spam before Move suites pass."},
   {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked workspace check, clippy, tests, shellcheck, actionlint, and spec-graph checks pass."},
   {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = "", expected = "Public repository hygiene and release signer checks pass."},
 ]

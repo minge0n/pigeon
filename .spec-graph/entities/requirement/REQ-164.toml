@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-164"
+type = "requirement"
+title = "Attachment Names Always Show Their Extension"
+description = "An attachment name that is too long for its chip loses its middle, not its end: the start of the name, an ellipsis, the last characters before the extension, and the whole extension stay in view (123…01.pdf). A name that fits is shown unchanged. The full name stays available in tooltips, to screen readers, and for saving and Quick Look."
+status = "active"
+created_at = 2026-12-28T17:27:00+09:00
+updated_at = 2026-12-28T17:27:00+09:00
+
+[metadata]
+source = "Owner request for 0.2.0: show attachment names with their extension, like 123...1.pdf (PHS-011, TSK-046)"
+
+[[relations]]
+to = "ACT-164"
+type = "has_criterion"

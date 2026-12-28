@@ -1,0 +1,26 @@
+schema = 1
+id = "API-164"
+type = "interface"
+title = "noon::FileName and File Chips"
+description = "noon::FileName draws a file name on one line and passes the ellipsis plus the end of the name to GPUI as the overflow marker, so the name is one shaped line and is cut once, at its measured width. noon::Chip::file adds the size, the full-name tooltip, and accessibility labels for the composer. The reader chip uses FileName directly."
+status = "active"
+created_at = 2026-12-28T17:27:00+09:00
+updated_at = 2026-12-28T17:27:00+09:00
+
+[metadata]
+paths = [
+  "crates/noon/src/components/text.rs",
+  "crates/noon/src/components/badge.rs",
+  "crates/noon/src/components/tooltip.rs",
+  "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/src/composer_view.rs",
+  "crates/pigeon-ui/src/reader_attachments.rs",
+]
+
+[[relations]]
+to = "API-148"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-164"
+type = "implements"

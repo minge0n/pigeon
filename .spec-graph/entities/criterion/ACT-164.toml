@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-164"
+type = "criterion"
+title = "Middle Truncation in Every Attachment Chip"
+description = "With real macOS fonts in Light, Dark, and True Black, reader chips (simplified and original views, main window, viewer window, Expand All) and composer chips draw long names as start + ellipsis + tail, with the extension inside the chip and inside its pane. ASCII, Hangul (composed and decomposed), multi-part extensions (.tar.gz, .min.js), names without an extension, and leading-dot names are covered. Names that fit are drawn unchanged with no ellipsis or gap. Tooltips and accessibility labels carry the full name."
+status = "active"
+created_at = 2026-12-28T17:27:00+09:00
+updated_at = 2026-12-28T17:27:00+09:00

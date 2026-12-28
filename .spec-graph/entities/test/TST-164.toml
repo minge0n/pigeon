@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-164"
+type = "test"
+title = "Attachment Name Rendering Suite"
+description = "Draws the production reader and composer offscreen with Metal and the macOS fonts in all three themes, and compares the pixels of long names with the shortened name that is expected. Unit tests cover how the end of a name is chosen."
+status = "active"
+created_at = 2026-12-28T17:27:00+09:00
+updated_at = 2026-12-28T17:27:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test attachment_downloads --test composer_writing --locked"
+paths = [
+  "crates/noon/src/components/text.rs",
+  "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/tests/attachment_names.rs",
+]
+
+[[relations]]
+to = "ACT-164"
+type = "verifies"
+
+[[relations]]
+to = "API-164"
+type = "verifies"

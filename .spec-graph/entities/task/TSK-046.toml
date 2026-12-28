@@ -1,0 +1,73 @@
+schema = 1
+id = "TSK-046"
+type = "task"
+title = "Keep the Extension Visible in Attachment Names"
+description = "Replace tail truncation and fixed character counts in the reader and composer attachment chips with middle truncation at the measured width, so the extension is always visible."
+status = "active"
+created_at = 2026-12-28T17:27:00+09:00
+updated_at = 2026-12-28T17:27:00+09:00
+
+[metadata]
+acceptance = [
+  "12345678901.pdf in a chip that is too narrow shows its first characters, an ellipsis, and 01.pdf; 2026년_하반기_정산보고서_최종본_1.pdf ends in 1.pdf; .tar.gz and .min.js stay whole.",
+  "The extension is never clipped by the chip or its pane in Light, Dark, and True Black, at the minimum and the usual window sizes.",
+  "Names that fit are drawn exactly as before, with no ellipsis and no gap.",
+  "Tooltips and accessibility labels carry the full name; Save As, Save All, and Quick Look still use the full name.",
+]
+instructions = [
+  "Add noon::FileName and use it in the reader chip and in noon::Chip::file for the composer.",
+  "Compose decomposed Hangul in the names of attached files, so that they are measured as they are drawn.",
+  "Add an offscreen rendering test with the macOS fonts, and record redacted evidence in .spec-graph/evidence/TSK-046.md.",
+]
+must_not = [
+  "Never steal macOS focus during tests or verification runs.",
+]
+order = 13.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test attachment_downloads --test composer_writing --locked", evidence = "", expected = "Attachment name rendering, download, and composer tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "The full workspace gate passes."},
+]
+references = [
+  "crates/noon/src/components/text.rs",
+  "crates/noon/src/components/badge.rs",
+  "crates/pigeon-ui/src/reader_attachments.rs",
+  "crates/pigeon-ui/src/composer_view.rs",
+  "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/tests/attachment_names.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-164"
+type = "covers"
+
+[[relations]]
+to = "ACT-164"
+type = "covers"
+
+[[relations]]
+to = "API-164"
+type = "covers"
+
+[[relations]]
+to = "TST-164"
+type = "covers"
+
+[[relations]]
+to = "REQ-164"
+type = "delivers"
+
+[[relations]]
+to = "ACT-164"
+type = "delivers"
+
+[[relations]]
+to = "API-164"
+type = "delivers"
+
+[[relations]]
+to = "TST-164"
+type = "delivers"

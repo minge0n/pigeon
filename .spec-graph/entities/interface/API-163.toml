@@ -1,11 +1,11 @@
 schema = 1
 id = "API-163"
 type = "interface"
-title = "pigeon-store & pigeon-connector: Draft Trash Queries, Aggregates, Copy Scope, and Gmail Sync"
-description = "pigeon-store::{mail_queries, writer, folder_copies, outbox} exclude trashed/spammed drafts from Drafts folder listings, per-account collections, in:drafts search, and Drafts counts; count trashed/spammed drafts in thread aggregates (in_trash_only); include Drafts members in MemberScope::Trash and server-assigned drafts in message_remote_ids_for_mutation for TrashThreads/DeleteThreadsForever; and file unfiled local drafts into Trash/Spam during show_thread_refiled_tx. pigeon-connector::google_api::gmail excludes DRAFT when TRASH or SPAM is present in labelIds or added in history sync."
+title = "pigeon-store, pigeon-connector & pigeon-ui: Draft Trash Queries, Aggregates, Copy Scope, Gmail Sync, and Composer Lifecycle"
+description = "pigeon-store::{mail_queries, writer, folder_copies, outbox} exclude trashed/spammed drafts from Drafts folder listings, per-account collections, in:drafts search, and Drafts counts; count trashed/spammed drafts in thread aggregates (in_trash_only); include Drafts members in MemberScope::Trash and server-assigned drafts in message_remote_ids_for_mutation for TrashThreads/DeleteThreadsForever; and file unfiled local drafts into Trash/Spam during show_thread_refiled_tx. pigeon-connector::google_api::gmail excludes DRAFT when TRASH or SPAM is present in labelIds or added in history sync. pigeon-ui::{sqlite_backend, composer_window, composer, composer_autosave, folder_actions, thread_list_triage} flush and close open draft composers on trash/delete and restore draft-only threads to Drafts on undo."
 status = "active"
 created_at = 2026-12-28T12:45:00+09:00
-updated_at = 2026-12-28T12:45:00+09:00
+updated_at = 2026-12-28T13:05:00+09:00
 
 [metadata]
 crate = "pigeon-store"
@@ -15,6 +15,12 @@ paths = [
   "crates/pigeon-store/src/folder_copies.rs",
   "crates/pigeon-store/src/outbox.rs",
   "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/composer_window.rs",
+  "crates/pigeon-ui/src/composer.rs",
+  "crates/pigeon-ui/src/composer_autosave.rs",
+  "crates/pigeon-ui/src/folder_actions.rs",
+  "crates/pigeon-ui/src/thread_list_triage.rs",
 ]
 
 [[relations]]

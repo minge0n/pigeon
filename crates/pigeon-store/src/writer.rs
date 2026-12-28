@@ -15,7 +15,7 @@ use pigeon_core::model::{
     Collection, CollectionId, DirtyEvent, EmailAddress, EventAttendee, EventId, InviteLink,
     Message, MessageId, MutationId, MutationReceipt, OutboxMutation, OutboxOp, OutboxStatus,
     ProviderCapabilities, ProviderKind, RemoteCollection, SenderPreference, SnoozeEntry,
-    SyncCursor, SystemRole, ThreadId, ThreadSummary, normalize_subject,
+    SyncCursor, SystemRole, ThreadId, ThreadSummary, normalize_message_id, normalize_subject,
 };
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -35,8 +35,10 @@ use crate::folder_copies::{
     remote_ids_of_messages, thread_of_message_tx, unbind_copy_tx,
 };
 use crate::imap_reconcile::{
-    DeletedMessage, IdentifiedMessage, adopt_uid_validity_tx, find_message_by_identity,
-    merge_threads_tx, purge_expired_soft_orphans_tx, reconcile_split_threads_on_startup,
+    DeletedMessage, IdentifiedMessage, adopt_uid_validity_tx,
+    delete_thread_references_for_thread_tx, find_message_by_identity, is_spam_isolated_thread_tx,
+    merge_threads_tx, message_is_in_spam_tx, purge_expired_soft_orphans_tx,
+    reconcile_split_threads_on_startup, reconcile_unspammed_message_tx,
     remove_missing_collections_tx, resolve_unified_thread_tx,
 };
 use crate::invite_states::known_rsvp_of_thread;
@@ -1513,6 +1515,9 @@ impl PimStore {
             }
 
             for mut item in batch.upserted_messages {
+                if let Some(raw_mid) = item.message.rfc_message_id.as_deref() {
+                    item.message.rfc_message_id = normalize_message_id(raw_mid);
+                }
                 let has_uids = item.collection_ids.iter().any(|(_, uid)| uid.is_some());
                 let identified = if !has_uids {
                     if let Some(known) =
@@ -1546,12 +1551,24 @@ impl PimStore {
                 } else if let Some(known) = message_at_copies_tx(tx, &item.collection_ids)? {
                     Some(known)
                 } else {
-                    find_message_by_identity(
+                    match find_message_by_identity(
                         tx,
                         account_id,
                         item.message.rfc_message_id.as_deref(),
                         &item.message.header_fingerprint,
-                    )?
+                    )? {
+                        Some(known)
+                            if !has_conflicting_uid_in_same_folder_tx(
+                                tx,
+                                known.message_id,
+                                &item.message.header_fingerprint,
+                                &item.collection_ids,
+                            )? =>
+                        {
+                            Some(known)
+                        }
+                        _ => None,
+                    }
                 };
                 let already_exists = identified.is_some();
                 if has_uids && identified.is_none() {
@@ -1564,6 +1581,7 @@ impl PimStore {
                     let resolved = resolve_unified_thread_tx(
                         tx,
                         account_id,
+                        Some(known.message_id),
                         Some(known.thread_id),
                         &item,
                     )?;
@@ -1672,6 +1690,7 @@ impl PimStore {
                 let resolved = resolve_unified_thread_tx(
                     tx,
                     account_id,
+                    identified.as_ref().map(|known| known.message_id),
                     identified.as_ref().map(|known| known.thread_id),
                     &item,
                 )?;
@@ -1874,6 +1893,7 @@ impl PimStore {
                 let Some((msg_id_str, tid_str)) = row else {
                     continue;
                 };
+                let was_in_spam = message_is_in_spam_tx(tx, &msg_id_str)?;
                 for col_id in &delta.add_collection_ids {
                     add_membership_tx(tx, &msg_id_str, &col_id.to_string())?;
                 }
@@ -1888,7 +1908,7 @@ impl PimStore {
                     [&msg_id_str],
                     |r| r.get(0),
                 )?;
-                let thread_id: ThreadId = parse_id(tid_str)?;
+                let mut thread_id: ThreadId = parse_id(tid_str)?;
                 if is_filed {
                     tx.execute(
                         "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
@@ -1897,6 +1917,27 @@ impl PimStore {
                 } else if !is_message_overlaid_by_pending_folder_op_tx(tx, thread_id, &msg_id_str)?
                 {
                     orphan_message_tx(tx, &msg_id_str, now)?;
+                }
+                let now_in_spam = message_is_in_spam_tx(tx, &msg_id_str)?;
+                if was_in_spam && !now_in_spam && is_filed {
+                    let msg_id: MessageId = parse_id(msg_id_str.clone())?;
+                    let resolved =
+                        reconcile_unspammed_message_tx(tx, account_id, msg_id, thread_id)?;
+                    for merged_tid in &resolved.merged_thread_ids {
+                        touched_threads.remove(merged_tid);
+                        muted_threads_to_suppress.remove(merged_tid);
+                    }
+                    if resolved.thread_id != thread_id {
+                        if !resolved.merged_thread_ids.contains(&thread_id) {
+                            touched_threads.insert(thread_id);
+                        }
+                        thread_id = resolved.thread_id;
+                    }
+                } else if !was_in_spam
+                    && now_in_spam
+                    && is_spam_isolated_thread_tx(tx, thread_id)?
+                {
+                    delete_thread_references_for_thread_tx(tx, account_id, thread_id)?;
                 }
                 touched_threads.insert(thread_id);
             }
@@ -3428,6 +3469,42 @@ fn stored_remote_is_server_assigned_tx(
         )
         .optional()?;
     Ok(remote_id.is_some_and(|id| is_server_assigned(&id)))
+}
+
+fn has_conflicting_uid_in_same_folder_tx(
+    tx: &Transaction<'_>,
+    known_message_id: MessageId,
+    incoming_fingerprint: &str,
+    collection_ids: &[(CollectionId, Option<u32>)],
+) -> StoreResult<bool> {
+    let mid_str = known_message_id.to_string();
+    let stored_fp: Option<String> = tx
+        .query_row(
+            "SELECT header_fingerprint FROM messages WHERE id = ?1",
+            [&mid_str],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if stored_fp.as_deref() == Some(incoming_fingerprint) {
+        return Ok(false);
+    }
+    for (col_id, uid) in collection_ids {
+        let Some(incoming_uid) = uid else {
+            continue;
+        };
+        let has_other_uid: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM message_copies
+                 WHERE message_id = ?1 AND collection_id = ?2 AND imap_uid != ?3
+             )",
+            params![&mid_str, col_id.to_string(), i64::from(*incoming_uid)],
+            |r| r.get(0),
+        )?;
+        if has_other_uid {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn change_remote_flags_tx(

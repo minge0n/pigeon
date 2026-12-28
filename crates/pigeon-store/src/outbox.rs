@@ -2406,6 +2406,84 @@ fn strip_message_from_pending_snapshots_tx(
     Ok(())
 }
 
+pub(crate) fn is_message_overlaid_by_pending_folder_op_tx(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    message_id: &str,
+) -> StoreResult<bool> {
+    let tid = thread_id.to_string();
+    let ops: Vec<(String, String, String)> = tx
+        .prepare(
+            "SELECT account_id, op_json, undo_snapshot_json FROM outbox_mutations
+             WHERE target_entity_kind = 'thread'
+               AND target_entity_id = ?1
+               AND status IN ('pending_hold', 'queued', 'in_flight', 'retry_backoff', 'paused')
+             ORDER BY mutation_seq ASC",
+        )?
+        .query_map([&tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+
+    for (account_id, op_json, snap_json) in ops {
+        let op: OutboxOp = parse_json(&op_json)?;
+        if !matches!(
+            op,
+            OutboxOp::SetThreadsDone { .. }
+                | OutboxOp::TrashThreads { .. }
+                | OutboxOp::UntrashThreads { .. }
+                | OutboxOp::SetThreadsSpam { .. }
+                | OutboxOp::MoveThreads { .. }
+        ) {
+            continue;
+        }
+        let Some((_, scope)) = scope_of(&op) else {
+            continue;
+        };
+        let thread_snapshot = match parse_json::<UndoSnapshot>(&snap_json) {
+            Ok(UndoSnapshot::Thread(snap)) if snap.thread_id == thread_id => Some(snap),
+            _ => None,
+        };
+        let Some(snap) = thread_snapshot else {
+            return Ok(true);
+        };
+        let members = members_in_scope_for_overlay(tx, thread_id, Some(&snap), scope)?;
+        if members.iter().any(|member| member.message_id == message_id) {
+            return Ok(true);
+        }
+        let filed_in_snap: HashSet<MessageId> = snap.folders.iter().map(|(mid, _)| *mid).collect();
+        let is_unfiled_in_snap = snap.message_flags.iter().any(|flag| {
+            !filed_in_snap.contains(&flag.message_id) && flag.message_id.to_string() == message_id
+        });
+        if !is_unfiled_in_snap {
+            continue;
+        }
+        match op {
+            OutboxOp::SetThreadsDone { is_done: false, .. } if members.is_empty() => {
+                let account_id: AccountId = parse_id(account_id)?;
+                if collection_with_role_tx(tx, account_id, SystemRole::Archive)?.is_none()
+                    && collection_with_role_tx(tx, account_id, SystemRole::AllMail)?.is_none()
+                {
+                    return Ok(true);
+                }
+            }
+            OutboxOp::TrashThreads { .. } | OutboxOp::SetThreadsSpam { is_spam: true, .. } => {
+                let is_draft: bool = tx
+                    .query_row(
+                        "SELECT is_draft FROM messages WHERE id = ?1",
+                        [message_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if is_draft {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn apply_pending_thread_overlays_tx(
     tx: &Transaction<'_>,
     thread_id: ThreadId,

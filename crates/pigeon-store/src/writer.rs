@@ -48,11 +48,11 @@ use crate::outbox::{
     coalesce_pending_mail_outbox_tx, complete_mail_mutation_tx, delete_draft_tx,
     empty_collection_tx, enqueue_calendar_rsvp_tx, enqueue_send_once_tx,
     enqueue_send_with_hold_and_draft_tx, enqueue_send_with_hold_tx, enqueue_thread_op_tx,
-    flush_due_holds_tx, move_thread_to_trash_tx, purge_calendar_outbox_for_calendars_tx,
-    record_contact_interaction_tx, recover_outbox_on_startup_tx, rollback_calendar_mutation_tx,
-    rollback_mail_mutation_tx, save_draft_tx, set_thread_done_tx, set_thread_starred_tx,
-    set_thread_unread_tx, snooze_thread_tx, unsnooze_thread_tx, untrash_thread_tx,
-    wake_due_snoozes_tx,
+    flush_due_holds_tx, is_message_overlaid_by_pending_folder_op_tx, move_thread_to_trash_tx,
+    purge_calendar_outbox_for_calendars_tx, record_contact_interaction_tx,
+    recover_outbox_on_startup_tx, rollback_calendar_mutation_tx, rollback_mail_mutation_tx,
+    save_draft_tx, set_thread_done_tx, set_thread_starred_tx, set_thread_unread_tx,
+    snooze_thread_tx, unsnooze_thread_tx, untrash_thread_tx, wake_due_snoozes_tx,
 };
 use crate::schema::{configure_reader_connection, configure_writer_connection, migrate};
 use crate::search::{index_message_tx, unindexed_messages};
@@ -1856,27 +1856,17 @@ impl PimStore {
                     [&msg_id_str],
                     |r| r.get(0),
                 )?;
+                let thread_id: ThreadId = parse_id(tid_str)?;
                 if is_filed {
                     tx.execute(
                         "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
                         [&msg_id_str],
                     )?;
-                } else {
-                    let has_pending_thread_op: bool = tx.query_row(
-                        "SELECT EXISTS(
-                             SELECT 1 FROM outbox_mutations
-                             WHERE target_entity_kind = 'thread'
-                               AND target_entity_id = ?1
-                               AND status IN ('pending_hold', 'queued', 'in_flight', 'retry_backoff', 'paused')
-                         )",
-                        [&tid_str],
-                        |r| r.get(0),
-                    )?;
-                    if !has_pending_thread_op {
-                        orphan_message_tx(tx, &msg_id_str, now)?;
-                    }
+                } else if !is_message_overlaid_by_pending_folder_op_tx(tx, thread_id, &msg_id_str)?
+                {
+                    orphan_message_tx(tx, &msg_id_str, now)?;
                 }
-                touched_threads.insert(parse_id(tid_str)?);
+                touched_threads.insert(thread_id);
             }
 
             for remote_id in batch.deleted_remote_ids {

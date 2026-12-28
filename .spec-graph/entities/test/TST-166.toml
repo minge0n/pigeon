@@ -5,10 +5,10 @@ title = "Unified Threading, Whole-Thread Gmail Fetch, Startup Self-Heal, and Sco
 description = "Production-path tests covering RFC 822 free-text In-Reply-To rejection, reused static Message-ID isolation, migrated IMAP sent-date proximity guard, subject-rename split prevention, 15-message middle-hydration stability without BodyCached downgrade, active snooze precedence on thread merge, whole-thread Gmail threads.get active expansion on initial and history sync, multi-threadId and partially backfilled Gmail folder mutations (skipping unstored inbox expansion on moves to Spam, plus Done, Reopen, Move, Spam, Unspam, Trash, Untrash, DeleteForever with r-... draft IDs), PimStore::move_messages and Not Spam offline/post-send undo, rollback spam-snapshot guard before pending Mark as Spam, full-resync stored spam isolation, and startup self-healing with full Spam+label isolation and idempotent second open."
 status = "active"
 created_at = 2026-12-28T19:55:00+09:00
-updated_at = 2026-12-28T23:45:00+09:00
+updated_at = 2026-12-29T00:35:00+09:00
 
 [metadata]
-command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test jwz_tests --test model_tests --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --test mail_and_cal_queries --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --locked"
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test jwz_tests --test model_tests --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test outbox_and_shadowing --test jwz_imap_move_tests --test mail_and_cal_queries --locked && PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --test microsoft_graph_tests --locked"
 paths = [
   "crates/pigeon-core/tests/jwz_tests.rs",
   "crates/pigeon-core/tests/model_tests.rs",
@@ -17,6 +17,7 @@ paths = [
   "crates/pigeon-store/tests/mail_and_cal_queries.rs",
   "crates/pigeon-connector/tests/google_api_tests.rs",
   "crates/pigeon-connector/tests/imap_smtp_tests.rs",
+  "crates/pigeon-connector/tests/microsoft_graph_tests.rs",
   "crates/pigeon-ui/tests/imap_caldav_e2e.rs",
 ]
 

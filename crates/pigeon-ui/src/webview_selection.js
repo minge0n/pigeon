@@ -61,7 +61,9 @@
   function markupOf(range) {
     const copy = document.createElement("div");
     copy.append(range.cloneContents());
-    for (const element of copy.querySelectorAll("style, img, template")) element.remove();
+    // What is folded away was not on the screen, so whoever copies does not know that it is there.
+    const unseen = "style, img, template, details:not([open]) > :not(summary)";
+    for (const element of copy.querySelectorAll(unseen)) element.remove();
     for (const element of copy.querySelectorAll("*")) {
       for (const { name } of [...element.attributes]) {
         if (!KEPT.has(name)) element.removeAttribute(name);

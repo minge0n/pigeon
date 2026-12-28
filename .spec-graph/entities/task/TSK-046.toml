@@ -3,9 +3,9 @@ id = "TSK-046"
 type = "task"
 title = "Keep the Extension Visible in Attachment Names"
 description = "Replace tail truncation and fixed character counts in the reader and composer attachment chips with middle truncation at the measured width, so the extension is always visible."
-status = "active"
+status = "resolved"
 created_at = 2026-12-28T17:27:00+09:00
-updated_at = 2026-12-28T17:27:00+09:00
+updated_at = 2026-12-28T18:18:00+09:00
 
 [metadata]
 acceptance = [
@@ -24,8 +24,8 @@ must_not = [
 ]
 order = 13.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test attachment_downloads --test composer_writing --locked", evidence = "", expected = "Attachment name rendering, download, and composer tests pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "The full workspace gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test attachment_names --test attachment_downloads --test composer_writing --locked", evidence = ".spec-graph/evidence/TSK-046.md", expected = "Attachment name rendering, download, and composer tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-046.md", expected = "The full workspace gate passes."},
 ]
 references = [
   "crates/noon/src/components/text.rs",

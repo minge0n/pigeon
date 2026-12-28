@@ -3,9 +3,9 @@ id = "TSK-044"
 type = "task"
 title = "Expandable Message Envelope Headers & Folded-Details Copy Hygiene"
 description = "Replace the compact prose recipient line below the sender with a labeled summary that expands into a full From, Reply-To, To, Cc, Bcc, and Date grid with full email addresses and per-address copy/compose menus in both the native GPUI reader and full conversation pages, while excluding closed details elements from WKWebView rich-text copies."
-status = "active"
+status = "resolved"
 created_at = 2026-12-28T12:15:00+09:00
-updated_at = 2026-12-28T12:15:00+09:00
+updated_at = 2026-12-28T18:18:00+09:00
 
 [metadata]
 acceptance = [
@@ -25,7 +25,7 @@ must_not = [
 ]
 order = 11.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "All checks passed (full)."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-044.md", expected = "All checks passed (full)."},
 ]
 references = [
   "crates/pigeon-ui/src/reader/envelope.rs",

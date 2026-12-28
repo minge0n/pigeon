@@ -3,9 +3,9 @@ id = "TSK-043"
 type = "task"
 title = "Software Update Window With Scrollable Release Notes"
 description = "Release notes with 40 lines were cut off in Settings: they sat in a box 180 px high inside a page that scrolls as well, a wheel event moved both, and nothing showed that there was more. Move the update out of Settings into a window of its own, with a pinned header, notes that wrap and scroll, and pinned buttons, and let the schedule, the menu, the palette, Settings and the sidebar open it."
-status = "active"
+status = "resolved"
 created_at = 2026-12-28T11:55:53+09:00
-updated_at = 2026-12-28T11:55:53+09:00
+updated_at = 2026-12-28T18:18:00+09:00
 
 [metadata]
 acceptance = [
@@ -25,7 +25,7 @@ must_not = [
 ]
 order = 10.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "All checks passed (full)."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-043.md", expected = "All checks passed (full)."},
 ]
 references = [
   "crates/pigeon-ui/src/update_window.rs",

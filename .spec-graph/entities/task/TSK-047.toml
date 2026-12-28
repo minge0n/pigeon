@@ -3,9 +3,9 @@ id = "TSK-047"
 type = "task"
 title = "Close Event Details and Editors by Clicking the Calendar"
 description = "A click on an empty part of the calendar closes the open details or editor instead of starting an event, and a click on another event switches to it at once."
-status = "active"
+status = "resolved"
 created_at = 2026-12-28T18:00:00+09:00
-updated_at = 2026-12-28T18:00:00+09:00
+updated_at = 2026-12-28T18:18:00+09:00
 
 [metadata]
 acceptance = [
@@ -24,8 +24,8 @@ must_not = [
 ]
 order = 14.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test calendar_background_clicks --test calendar_grid --test calendar_interactions --test calendar_keyboard --test calendar_popup --test calendar_backends --test event_windows --test pinned_calendar --locked", evidence = "", expected = "The calendar suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "The full workspace gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test calendar_background_clicks --test calendar_grid --test calendar_interactions --test calendar_keyboard --test calendar_popup --test calendar_backends --test event_windows --test pinned_calendar --locked", evidence = ".spec-graph/evidence/TSK-047.md", expected = "The calendar suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-047.md", expected = "The full workspace gate passes."},
 ]
 references = [
   "crates/pigeon-ui/src/calendar_drag.rs",

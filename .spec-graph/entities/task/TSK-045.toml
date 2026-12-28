@@ -3,9 +3,9 @@ id = "TSK-045"
 type = "task"
 title = "Fix Draft Move-to-Trash Across pigeon-store and pigeon-connector"
 description = "Close all five backend root causes preventing standalone and reply drafts from moving cleanly out of Drafts into Trash across SQLite queries/counts, thread aggregate computation, MemberScope::Trash and Graph mutation remote-ID selection, unfiled local draft refiling, and Gmail [\"DRAFT\", \"TRASH\"] sync."
-status = "active"
+status = "resolved"
 created_at = 2026-12-28T12:45:00+09:00
-updated_at = 2026-12-28T17:15:00+09:00
+updated_at = 2026-12-28T18:18:00+09:00
 
 [metadata]
 acceptance = [
@@ -32,8 +32,8 @@ must_not = [
 ]
 order = 12.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push check, workspace tests, shellcheck, and actionlint pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = "", expected = "Public repo hygiene and release signer tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-045.md", expected = "Full locked pre-push check, workspace tests, shellcheck, and actionlint pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-updater --test public_repo_hygiene --test release_signer --locked", evidence = ".spec-graph/evidence/TSK-045.md", expected = "Public repo hygiene and release signer tests pass."},
 ]
 references = [
   "crates/pigeon-store/src/mail_queries.rs",

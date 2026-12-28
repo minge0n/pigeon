@@ -14,10 +14,10 @@ while [[ $# -gt 0 ]]; do
 Usage: ./scripts/check.sh [--pre-commit]
 
 Runs Pigeon workspace verification gates.
-  --pre-commit  Fast gate: rustfmt, storybook check, clippy -D warnings,
-                Noon house-rules lint tests, commit message lint, and
-                spec-graph validation.
-  (default)     Full gate: all --pre-commit checks plus `cargo test --workspace --locked`.
+  --pre-commit  Fast gate: rustfmt, clippy -D warnings, Noon house-rules lint
+                tests, commit message lint, and spec-graph validation.
+  (default)     Full gate: all --pre-commit checks plus workspace tests
+                (via cargo-nextest when installed, with cargo test fallback).
 EOF
             exit 0
             ;;
@@ -48,11 +48,16 @@ run_step() {
     "$@"
 }
 
+export PIGEON_QA_BACKGROUND="${PIGEON_QA_BACKGROUND:-1}"
+
 run_step "rustfmt" cargo fmt --all -- --check
-run_step "noon storybook check" cargo check --example storybook -p noon --locked
 run_step "workspace clippy" cargo clippy --workspace --all-targets --locked -- -D warnings
-run_step "noon house-rules lint" cargo test -p noon --test house_rules_lint --locked
-run_step "pigeon-ui noon house-rules gate" cargo test -p pigeon-ui --test noon_house_rules_gate --locked
+if [[ "$MODE" == "pre-commit" ]]; then
+    run_step "noon house-rules lint" cargo test --workspace \
+        --test house_rules_lint \
+        --test noon_house_rules_gate \
+        --locked
+fi
 run_step "commit message lint" "$SCRIPT_DIR/check-commit-msg.sh" --since-baseline
 
 SPEC_GRAPH_BIN=""
@@ -70,7 +75,18 @@ elif [[ -d ".spec-graph" ]]; then
 fi
 
 if [[ "$MODE" == "full" ]]; then
-    run_step "workspace tests" cargo test --workspace --locked
+    if cargo nextest --version >/dev/null 2>&1; then
+        run_step "workspace tests (nextest)" cargo nextest run --workspace --locked
+        run_step "macos main-thread harness tests" cargo test --workspace \
+            --test webview_sandbox \
+            --test painted_colors \
+            --test attachment_names \
+            --test platform_text_rendering \
+            --locked
+        run_step "workspace doc-tests" cargo test --workspace --doc --locked
+    else
+        run_step "workspace tests" cargo test --workspace --locked
+    fi
 fi
 
 echo "All checks passed ($MODE)."

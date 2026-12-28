@@ -1,0 +1,18 @@
+[profile.default]
+fail-fast = false
+# Custom `harness = false` macOS main-thread binaries do not implement libtest's
+# `--list --format terse` protocol and are executed via `cargo test` in scripts/check.sh.
+default-filter = "not (binary(webview_sandbox) | binary(painted_colors) | binary(attachment_names) | binary(platform_text_rendering))"
+
+# Isolate the 250-message sync test at the start of the run (zero drain bubble)
+# so concurrent SQLite/APFS fsync storms cannot trip its 5s sync deadline.
+[[profile.default.overrides]]
+filter = "package(pigeon-connector) & test(gmail_initial_sync_paginates_up_to_recent_full_body_count_250)"
+priority = 100
+threads-required = "num-test-threads"
+
+# Start the 50k-thread FTS benchmark early so it overlaps with CPU-bound tests
+# instead of trailing at the end of the run.
+[[profile.default.overrides]]
+filter = "package(pigeon-store) & test(search_over_fifty_thousand_threads_of_mail_stays_interactive)"
+priority = 50

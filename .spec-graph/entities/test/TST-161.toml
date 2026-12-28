@@ -1,0 +1,20 @@
+schema = 1
+id = "TST-161"
+type = "test"
+title = "#[gpui::test] Software Update Window Suite"
+description = "cargo test -p pigeon-ui --test updater_ui --test workspace_seams: the window against a loopback feed, with 50 release notes, at its smallest size, during a download, and opened from the schedule, the menu, Settings and the sidebar."
+status = "active"
+created_at = 2026-12-28T11:55:53+09:00
+updated_at = 2026-12-28T11:55:53+09:00
+
+[metadata]
+command = "cargo test -p pigeon-ui --test updater_ui --test workspace_seams"
+paths = ["crates/pigeon-ui/tests/updater_ui.rs", "crates/pigeon-ui/tests/workspace_seams.rs"]
+
+[[relations]]
+to = "ACT-161"
+type = "verifies"
+
+[[relations]]
+to = "API-161"
+type = "verifies"

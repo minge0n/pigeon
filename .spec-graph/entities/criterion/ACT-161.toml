@@ -1,0 +1,8 @@
+schema = 1
+id = "ACT-161"
+type = "criterion"
+title = "One Update Window: Wrapped Notes, Reachable Last Line, Pinned Buttons & One Automatic Opening per Version"
+description = "With 50 release notes, some of them several lines long, every line wraps inside the notes pane, scrolling reaches the last one, the scroll position survives download progress, and the header and the buttons stay inside the window at its smallest size. A version that a scheduled check finds opens the window once per session and never takes the keyboard. Later, Escape and Cmd+W close it. Check for Updates in the menu, the palette and Settings, View Update in Settings and the sidebar notice open it again or bring it forward, and there is never a second one."
+status = "active"
+created_at = 2026-12-28T11:55:53+09:00
+updated_at = 2026-12-28T11:55:53+09:00

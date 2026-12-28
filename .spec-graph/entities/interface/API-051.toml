@@ -2,10 +2,10 @@ schema = 1
 id = "API-051"
 type = "interface"
 title = "update_channel Preference, Channel Switcher, ALPHA Badge & Switch to Stable Action (Settings -> General)"
-description = "pigeon-ui::preferences adds optional update_channel to Preferences (defaulting to UpdateChannel::default_for(running_version) when absent so alpha builds stay on Alpha until the user switches); pigeon-ui::updater_ui adds the switcher, the version row with its badge and the Switch to Stable button to the section that pigeon-ui::settings shows in General; UpdaterController observes the preference, passes the channel to pigeon-updater and restarts the check; the workspace update banner names a channel switch as such. The automatic-check setting stays in updates.json."
+description = "pigeon-ui::preferences adds optional update_channel to Preferences (defaulting to UpdateChannel::default_for(running_version) when absent so alpha builds stay on Alpha until the user switches); pigeon-ui::updater_ui adds the switcher and the version row with its badge to the section that pigeon-ui::settings shows in General, and the update window (API-161) has the Switch to Stable button; UpdaterController observes the preference, passes the channel to pigeon-updater and restarts the check; the workspace update banner names a channel switch as such. The automatic-check setting stays in updates.json."
 status = "active"
 created_at = 2026-12-24T20:20:00+09:00
-updated_at = 2026-12-24T22:45:00+09:00
+updated_at = 2026-12-28T12:02:57+09:00
 
 [metadata]
 crate = "pigeon-ui"

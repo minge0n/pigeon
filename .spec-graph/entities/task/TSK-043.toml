@@ -1,0 +1,71 @@
+schema = 1
+id = "TSK-043"
+type = "task"
+title = "Software Update Window With Scrollable Release Notes"
+description = "Release notes with 40 lines were cut off in Settings: they sat in a box 180 px high inside a page that scrolls as well, a wheel event moved both, and nothing showed that there was more. Move the update out of Settings into a window of its own, with a pinned header, notes that wrap and scroll, and pinned buttons, and let the schedule, the menu, the palette, Settings and the sidebar open it."
+status = "active"
+created_at = 2026-12-28T11:55:53+09:00
+updated_at = 2026-12-28T11:55:53+09:00
+
+[metadata]
+acceptance = [
+  "50 release notes with long lines wrap without truncation, and the last one can be scrolled into view (updater_ui.rs).",
+  "The header and the buttons stay inside the window at 460 x 360 px, and the scroll position survives download progress.",
+  "A scheduled check opens the window once per version and session without taking the keyboard; a manual check, Settings and the sidebar bring the one window forward.",
+  "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh passes.",
+]
+instructions = [
+  "Plan the window in the graph, then add update_window.rs and release_notes.rs to crates/pigeon-ui and take the notes and the install steps out of the Settings card.",
+  "Cover the window with #[gpui::test] cases against the loopback feed and look at offscreen pictures of it in all three themes.",
+  "Run ./scripts/check.sh and record redacted evidence in .spec-graph/evidence/TSK-043.md.",
+]
+must_not = [
+  "Never open a second update window.",
+  "Never take the keyboard for an update that the user did not ask about.",
+]
+order = 10.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "All checks passed (full)."},
+]
+references = [
+  "crates/pigeon-ui/src/update_window.rs",
+  "crates/pigeon-ui/src/release_notes.rs",
+  "crates/pigeon-ui/src/updater_ui.rs",
+  "crates/pigeon-ui/tests/updater_ui.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-161"
+type = "covers"
+
+[[relations]]
+to = "ACT-161"
+type = "covers"
+
+[[relations]]
+to = "API-161"
+type = "covers"
+
+[[relations]]
+to = "TST-161"
+type = "covers"
+
+[[relations]]
+to = "REQ-161"
+type = "delivers"
+
+[[relations]]
+to = "ACT-161"
+type = "delivers"
+
+[[relations]]
+to = "API-161"
+type = "delivers"
+
+[[relations]]
+to = "TST-161"
+type = "delivers"

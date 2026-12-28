@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-161"
+type = "requirement"
+title = "Software Update Window With Readable Release Notes of Any Length"
+description = "A new version of Pigeon is offered in a window of its own, like in other Mac apps. The release notes in it can be read from the first line to the last one at every window size, no matter how long they are, while the version and the buttons stay in view. Settings and the sidebar only point to that window."
+status = "active"
+created_at = 2026-12-28T11:55:53+09:00
+updated_at = 2026-12-28T11:55:53+09:00
+
+[metadata]
+source = "Owner report on 0.0.2-alpha.101: long release notes were cut off in Settings, and the update should open in its own window (PHS-011, TSK-043)"
+
+[[relations]]
+to = "ACT-161"
+type = "has_criterion"

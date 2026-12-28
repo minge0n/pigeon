@@ -1,0 +1,24 @@
+schema = 1
+id = "API-161"
+type = "interface"
+title = "pigeon-ui::update_window & release_notes: Software Update Window"
+description = "pigeon-ui::update_window shows the status of UpdaterController in a window of its own: a pinned header, the scrolling release notes and a pinned row of buttons. pigeon-ui::release_notes turns the notes of a release into headings, items and paragraphs and draws them wrapped, items with a hanging indent. show_update_window opens the window or brings it forward; UpdaterController opens it without the keyboard when a scheduled check finds a version for the first time in a session."
+status = "active"
+created_at = 2026-12-28T11:55:53+09:00
+updated_at = 2026-12-28T11:55:53+09:00
+
+[metadata]
+crate = "pigeon-ui"
+paths = ["crates/pigeon-ui/src/update_window.rs", "crates/pigeon-ui/src/release_notes.rs", "crates/pigeon-ui/src/updater_ui.rs", "crates/pigeon-ui/src/windows.rs", "crates/pigeon-ui/src/secondary_windows.rs", "crates/pigeon-ui/src/actions.rs"]
+
+[[relations]]
+to = "API-021"
+type = "depends_on"
+
+[[relations]]
+to = "API-051"
+type = "depends_on"
+
+[[relations]]
+to = "REQ-161"
+type = "implements"

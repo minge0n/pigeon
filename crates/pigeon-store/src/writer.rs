@@ -49,10 +49,10 @@ use crate::outbox::{
     empty_collection_tx, enqueue_calendar_rsvp_tx, enqueue_send_once_tx,
     enqueue_send_with_hold_and_draft_tx, enqueue_send_with_hold_tx, enqueue_thread_op_tx,
     flush_due_holds_tx, move_thread_to_trash_tx, purge_calendar_outbox_for_calendars_tx,
-    record_contact_interaction_tx, recover_outbox_on_startup_tx, rollback_calendar_mutation_tx,
-    rollback_mail_mutation_tx, save_draft_tx, set_thread_done_tx, set_thread_starred_tx,
-    set_thread_unread_tx, snooze_thread_tx, unsnooze_thread_tx, untrash_thread_tx,
-    wake_due_snoozes_tx,
+    reconcile_collection_delta_with_pending_snapshots_tx, record_contact_interaction_tx,
+    recover_outbox_on_startup_tx, rollback_calendar_mutation_tx, rollback_mail_mutation_tx,
+    save_draft_tx, set_thread_done_tx, set_thread_starred_tx, set_thread_unread_tx,
+    snooze_thread_tx, unsnooze_thread_tx, untrash_thread_tx, wake_due_snoozes_tx,
 };
 use crate::schema::{configure_reader_connection, configure_writer_connection, migrate};
 use crate::search::{index_message_tx, unindexed_messages};
@@ -1624,7 +1624,13 @@ impl PimStore {
                             Some(uid) => {
                                 locate_copy_tx(tx, &message_id, &collection_id, *uid, flags)?;
                             }
-                            None => add_membership_tx(tx, &message_id, &collection_id)?,
+                            None => {
+                                add_membership_tx(tx, &message_id, &collection_id)?;
+                                tx.execute(
+                                    "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
+                                    [&message_id],
+                                )?;
+                            }
                         }
                     }
                     touched_threads.insert(known.thread_id);
@@ -1836,6 +1842,8 @@ impl PimStore {
                 let Some((msg_id_str, tid_str)) = row else {
                     continue;
                 };
+                let message_id: MessageId = parse_id(msg_id_str.clone())?;
+                let thread_id: ThreadId = parse_id(tid_str)?;
                 for col_id in &delta.add_collection_ids {
                     add_membership_tx(tx, &msg_id_str, &col_id.to_string())?;
                 }
@@ -1845,11 +1853,25 @@ impl PimStore {
                         params![msg_id_str, col_id.to_string()],
                     )?;
                 }
-                let is_filed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM message_collections WHERE message_id = ?1)",
-                    [&msg_id_str],
-                    |r| r.get(0),
-                )?;
+                let server_still_filed = if !has_copies_tx(tx, &msg_id_str)? {
+                    reconcile_collection_delta_with_pending_snapshots_tx(
+                        tx,
+                        thread_id,
+                        message_id,
+                        &delta.add_collection_ids,
+                        &delta.remove_collection_ids,
+                    )?
+                } else {
+                    None
+                };
+                let is_filed: bool = match server_still_filed {
+                    Some(filed) => filed,
+                    None => tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM message_collections WHERE message_id = ?1)",
+                        [&msg_id_str],
+                        |r| r.get(0),
+                    )?,
+                };
                 if is_filed {
                     tx.execute(
                         "UPDATE messages SET orphaned_at_ms = NULL WHERE id = ?1",
@@ -1858,7 +1880,7 @@ impl PimStore {
                 } else {
                     orphan_message_tx(tx, &msg_id_str, now)?;
                 }
-                touched_threads.insert(parse_id(tid_str)?);
+                touched_threads.insert(thread_id);
             }
 
             for remote_id in batch.deleted_remote_ids {

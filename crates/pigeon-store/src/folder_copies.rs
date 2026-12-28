@@ -619,7 +619,7 @@ fn filter_members_in_scope(
     mut members: Vec<FolderMember>,
     scope: MemberScope<'_>,
 ) -> Vec<FolderMember> {
-    use SystemRole::{AllMail, Archive, Drafts, Inbox, Sent, Snoozed, Spam, Trash};
+    use SystemRole::{AllMail, Archive, Drafts, Inbox, Sent, Spam, Trash};
 
     let with_role = |members: Vec<FolderMember>, roles: &[SystemRole]| {
         members
@@ -637,7 +637,7 @@ fn filter_members_in_scope(
                     .filter_map(|member| member.role.map(SystemRole::as_str))
                     .collect()
             };
-            let archived: Vec<FolderMember> = members
+            members
                 .iter()
                 .filter(|member| {
                     let roles = roles_of(&member.message_id);
@@ -650,21 +650,6 @@ fn filter_members_in_scope(
                     }
                 })
                 .cloned()
-                .collect();
-            if !archived.is_empty() || members.iter().any(|member| member.role == Some(Inbox)) {
-                return archived;
-            }
-            let custom_or_snoozed: Vec<FolderMember> = members
-                .iter()
-                .filter(|member| !member.is_draft && matches!(member.role, None | Some(Snoozed)))
-                .cloned()
-                .collect();
-            if !custom_or_snoozed.is_empty() {
-                return custom_or_snoozed;
-            }
-            members
-                .into_iter()
-                .filter(|member| !member.is_draft && member.role == Some(Sent))
                 .collect()
         }
         MemberScope::Untrash => with_role(members, &[Trash]),
@@ -1009,8 +994,9 @@ impl PimStore {
     }
 
     /// The server copies a queued outbox mutation applies to, grouped by folder.
-    /// Permanent deletions fail closed against the pre-mutation snapshot so merged or out-of-scope
-    /// messages are never expunged.
+    /// When a pre-mutation thread snapshot is present, selection is scoped to its members so
+    /// replies arriving while the mutation waits are never included; permanent deletions fail
+    /// closed without a matching snapshot.
     pub fn copies_for_mutation(&self, mutation_id: MutationId) -> StoreResult<Vec<FolderCopies>> {
         self.read_pool().with_conn(|conn| {
             let row: Option<(String, String)> = conn
@@ -1031,27 +1017,59 @@ impl PimStore {
 
             let mut by_folder: BTreeMap<String, Vec<CopyRef>> = BTreeMap::new();
             for &thread_id in thread_ids {
-                let members = if matches!(scope, MemberScope::Delete) {
-                    let UndoSnapshot::Thread(snap) = &snapshot else {
-                        continue;
-                    };
-                    if snap.thread_id != thread_id {
-                        continue;
-                    }
+                let matching_snapshot = match &snapshot {
+                    UndoSnapshot::Thread(snap) if snap.thread_id == thread_id => Some(snap),
+                    _ => None,
+                };
+                let members = if let Some(snap) = matching_snapshot {
                     let allowed: BTreeSet<(String, CollectionId)> =
                         filter_members_in_scope(snapshot_thread_members(conn, snap)?, scope)
                             .into_iter()
                             .map(|member| (member.message_id, member.collection_id))
                             .collect();
-                    if allowed.is_empty() {
+                    let filed_in_snap: BTreeSet<MessageId> =
+                        snap.folders.iter().map(|(mid, _)| *mid).collect();
+                    let unfiled_in_snap: BTreeSet<String> = snap
+                        .message_flags
+                        .iter()
+                        .filter(|flag| !filed_in_snap.contains(&flag.message_id))
+                        .map(|flag| flag.message_id.to_string())
+                        .collect();
+                    if allowed.is_empty() && unfiled_in_snap.is_empty() {
                         continue;
                     }
                     thread_members(conn, thread_id, MemberSource::ServerCopies)?
                         .into_iter()
                         .filter(|member| {
-                            allowed.contains(&(member.message_id.clone(), member.collection_id))
+                            if allowed.contains(&(member.message_id.clone(), member.collection_id))
+                            {
+                                return true;
+                            }
+                            if !unfiled_in_snap.contains(&member.message_id) {
+                                return false;
+                            }
+                            match scope {
+                                MemberScope::Trash => {
+                                    member.is_draft && member.role != Some(SystemRole::Trash)
+                                }
+                                MemberScope::Spam => {
+                                    member.is_draft && member.role != Some(SystemRole::Spam)
+                                }
+                                MemberScope::Delete => member.is_draft && allowed.is_empty(),
+                                MemberScope::Reopen => {
+                                    !member.is_draft
+                                        && allowed.is_empty()
+                                        && matches!(
+                                            member.role,
+                                            Some(SystemRole::Archive | SystemRole::AllMail)
+                                        )
+                                }
+                                _ => false,
+                            }
                         })
                         .collect()
+                } else if matches!(scope, MemberScope::Delete) {
+                    continue;
                 } else {
                     members_in_scope(conn, thread_id, MemberSource::ServerCopies, scope)?
                 };

@@ -324,7 +324,12 @@ pub(crate) fn capture_thread_snapshot(
     })
 }
 
-fn merge_thread_undo_snapshot(base: &mut ThreadUndoSnapshot, newer: ThreadUndoSnapshot) -> bool {
+fn merge_thread_undo_snapshot(
+    tx: &Transaction<'_>,
+    base: &mut ThreadUndoSnapshot,
+    newer: ThreadUndoSnapshot,
+    same_done_scope: Option<MemberScope<'_>>,
+) -> StoreResult<bool> {
     let known_messages: HashSet<MessageId> = base
         .message_flags
         .iter()
@@ -332,6 +337,37 @@ fn merge_thread_undo_snapshot(base: &mut ThreadUndoSnapshot, newer: ThreadUndoSn
         .chain(base.folders.iter().map(|(mid, _)| *mid))
         .collect();
     let mut merged = false;
+
+    if let Some(scope) = same_done_scope {
+        let base_in_scope: HashSet<String> =
+            members_in_scope_for_overlay(tx, base.thread_id, Some(base), scope)?
+                .into_iter()
+                .map(|member| member.message_id)
+                .collect();
+        let newer_in_scope: HashSet<String> =
+            members_in_scope_for_overlay(tx, newer.thread_id, Some(&newer), scope)?
+                .into_iter()
+                .map(|member| member.message_id)
+                .collect();
+        let promoted: HashSet<MessageId> = known_messages
+            .iter()
+            .copied()
+            .filter(|mid| {
+                let key = mid.to_string();
+                !base_in_scope.contains(&key) && newer_in_scope.contains(&key)
+            })
+            .collect();
+        if !promoted.is_empty() {
+            base.folders.retain(|(mid, _)| !promoted.contains(mid));
+            for &(mid, cid) in &newer.folders {
+                if promoted.contains(&mid) && !base.folders.contains(&(mid, cid)) {
+                    base.folders.push((mid, cid));
+                }
+            }
+            merged = true;
+        }
+    }
+
     for flag in newer.message_flags {
         if !known_messages.contains(&flag.message_id) {
             base.message_flags.push(flag);
@@ -344,7 +380,61 @@ fn merge_thread_undo_snapshot(base: &mut ThreadUndoSnapshot, newer: ThreadUndoSn
             merged = true;
         }
     }
-    merged
+    Ok(merged)
+}
+
+fn has_unfiled_non_draft_in_snapshot_tx(
+    tx: &Transaction<'_>,
+    snapshot: &ThreadUndoSnapshot,
+) -> StoreResult<bool> {
+    let filed_in_snap: HashSet<MessageId> = snapshot.folders.iter().map(|(mid, _)| *mid).collect();
+    let mut stmt = tx.prepare(
+        "SELECT 1 FROM messages m
+         WHERE m.id = ?1
+           AND m.is_draft = 0
+           AND m.orphaned_at_ms IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM message_collections mc WHERE mc.message_id = m.id
+           )",
+    )?;
+    for flag in &snapshot.message_flags {
+        if !filed_in_snap.contains(&flag.message_id)
+            && stmt
+                .query_row([flag.message_id.to_string()], |_| Ok(()))
+                .optional()?
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn set_thread_done_has_targets_tx(
+    tx: &Transaction<'_>,
+    account_id: AccountId,
+    thread_id: ThreadId,
+    snapshot: &ThreadUndoSnapshot,
+    is_done: bool,
+) -> StoreResult<bool> {
+    if collection_with_role_tx(tx, account_id, SystemRole::Inbox)?.is_none() {
+        return Ok(true);
+    }
+    let scope = if is_done {
+        MemberScope::Done
+    } else {
+        MemberScope::Reopen
+    };
+    if !members_in_scope_for_overlay(tx, thread_id, Some(snapshot), scope)?.is_empty() {
+        return Ok(true);
+    }
+    if !is_done
+        && collection_with_role_tx(tx, account_id, SystemRole::Archive)?.is_none()
+        && collection_with_role_tx(tx, account_id, SystemRole::AllMail)?.is_none()
+    {
+        return has_unfiled_non_draft_in_snapshot_tx(tx, snapshot);
+    }
+    Ok(false)
 }
 
 pub(crate) fn set_thread_done_tx(
@@ -388,8 +478,13 @@ pub(crate) fn set_thread_done_tx(
             }
         } else {
             let current_snap = capture_thread_snapshot(tx, thread_id)?;
+            let same_scope = if is_done {
+                MemberScope::Done
+            } else {
+                MemberScope::Reopen
+            };
             if let Ok(UndoSnapshot::Thread(mut prev_snap)) = parse_json(&existing_snap_json)
-                && merge_thread_undo_snapshot(&mut prev_snap, current_snap)
+                && merge_thread_undo_snapshot(tx, &mut prev_snap, current_snap, Some(same_scope))?
             {
                 tx.execute(
                     "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
@@ -418,6 +513,22 @@ pub(crate) fn set_thread_done_tx(
 
     let snapshot = capture_thread_snapshot(tx, thread_id)?;
     cancel_snooze_tx(tx, &tid)?;
+
+    if !set_thread_done_has_targets_tx(tx, account_id, thread_id, &snapshot, is_done)? {
+        refresh_thread_tx(tx, thread_id)?;
+        return Ok((
+            MutationOutcome {
+                mutation_id: MutationId::new_v7(),
+                mutation_seq: 0,
+                coalesced: true,
+                cancelled_opposite: false,
+            },
+            vec![DirtyEvent::ThreadsChanged {
+                account_id,
+                thread_ids: vec![thread_id],
+            }],
+        ));
+    }
 
     let mutation_id = MutationId::new_v7();
     let mutation_seq = next_mail_mutation_seq(tx)?;
@@ -882,22 +993,23 @@ pub(crate) fn wake_due_snoozes_tx(
     now: DateTime<Utc>,
 ) -> StoreResult<(Vec<ThreadId>, Vec<DirtyEvent>)> {
     let now_ms = dt_to_ms(now);
-    let due: Vec<(String, String)> = {
+    let due: Vec<(String, String, String)> = {
         let mut stmt = tx.prepare(
-            "SELECT thread_id, account_id FROM snooze_entries
+            "SELECT thread_id, account_id, restore_collections_json FROM snooze_entries
              WHERE state = 'scheduled' AND wake_at_ms <= ?1
              ORDER BY wake_at_ms ASC",
         )?;
-        stmt.query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?
+        stmt.query_map([now_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?
     };
 
     let mut woken = Vec::with_capacity(due.len());
     let mut dirty = Vec::with_capacity(due.len());
 
-    for (tid_str, aid_str) in due {
+    for (tid_str, aid_str, restore_json) in due {
         let thread_id: ThreadId = parse_id(tid_str.clone())?;
         let account_id: AccountId = parse_id(aid_str)?;
+        let restore_collections: Vec<CollectionId> = parse_json(&restore_json).unwrap_or_default();
         let snapshot = capture_thread_snapshot(tx, thread_id)?;
 
         tx.execute(
@@ -905,25 +1017,37 @@ pub(crate) fn wake_due_snoozes_tx(
             params![tid_str, snooze_state_as_str(SnoozeState::Completed)],
         )?;
 
-        let mutation_id = MutationId::new_v7();
-        let mutation_seq = next_mail_mutation_seq(tx)?;
-        let op = OutboxOp::SetThreadsDone {
-            thread_ids: vec![thread_id],
-            is_done: false,
-        };
-        insert_mail_outbox_row(
-            tx,
-            mutation_id,
-            account_id,
-            OutboxTargetKind::Thread,
-            &tid_str,
-            mutation_seq,
-            &op,
-            &UndoSnapshot::Thread(snapshot),
-            OutboxStatus::Queued,
-            None,
-            now,
-        )?;
+        let inbox_id = collection_with_role_tx(tx, account_id, SystemRole::Inbox)?;
+        let restore_includes_inbox = inbox_id.is_some_and(|id| restore_collections.contains(&id));
+        let has_reopen_targets =
+            set_thread_done_has_targets_tx(tx, account_id, thread_id, &snapshot, false)?;
+        let has_inbox =
+            !members_in_scope_for_overlay(tx, thread_id, Some(&snapshot), MemberScope::Done)?
+                .is_empty();
+        let should_queue_reopen = (restore_includes_inbox && (has_inbox || has_reopen_targets))
+            || (restore_collections.is_empty() && has_reopen_targets);
+
+        if should_queue_reopen {
+            let mutation_id = MutationId::new_v7();
+            let mutation_seq = next_mail_mutation_seq(tx)?;
+            let op = OutboxOp::SetThreadsDone {
+                thread_ids: vec![thread_id],
+                is_done: false,
+            };
+            insert_mail_outbox_row(
+                tx,
+                mutation_id,
+                account_id,
+                OutboxTargetKind::Thread,
+                &tid_str,
+                mutation_seq,
+                &op,
+                &UndoSnapshot::Thread(snapshot),
+                OutboxStatus::Queued,
+                None,
+                now,
+            )?;
+        }
         refresh_thread_tx(tx, thread_id)?;
 
         woken.push(thread_id);
@@ -943,32 +1067,68 @@ pub(crate) fn unsnooze_thread_tx(
     now: DateTime<Utc>,
 ) -> StoreResult<Vec<DirtyEvent>> {
     let tid = thread_id.to_string();
-    let snapshot = capture_thread_snapshot(tx, thread_id)?;
+    let restore_collections: Vec<CollectionId> = tx
+        .query_row(
+            "SELECT restore_collections_json FROM snooze_entries WHERE thread_id = ?1",
+            [&tid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .as_deref()
+        .map(parse_json)
+        .transpose()?
+        .unwrap_or_default();
+
     tx.execute(
         "UPDATE snooze_entries SET state = ?2 WHERE thread_id = ?1",
         params![tid, snooze_state_as_str(SnoozeState::Cancelled)],
     )?;
 
-    let mutation_id = MutationId::new_v7();
-    let mutation_seq = next_mail_mutation_seq(tx)?;
-    let op = OutboxOp::SetThreadsDone {
-        thread_ids: vec![thread_id],
-        is_done: false,
-    };
-    insert_mail_outbox_row(
-        tx,
-        mutation_id,
-        account_id,
-        OutboxTargetKind::Thread,
-        &tid,
-        mutation_seq,
-        &op,
-        &UndoSnapshot::Thread(snapshot),
-        OutboxStatus::Queued,
-        None,
-        now,
-    )?;
+    if let Some((
+        existing_id,
+        _,
+        OutboxOp::SetThreadsDone { is_done: true, .. },
+        existing_snap_json,
+    )) = find_latest_queued_thread_op(tx, &tid)?
+    {
+        tx.execute(
+            "DELETE FROM outbox_mutations WHERE id = ?1",
+            [existing_id.to_string()],
+        )?;
+        if let Ok(UndoSnapshot::Thread(prev_snap)) = parse_json(&existing_snap_json) {
+            restore_unlinked_folders_tx(tx, &prev_snap, false)?;
+        }
+    }
+
     refresh_thread_tx(tx, thread_id)?;
+
+    let inbox_id = collection_with_role_tx(tx, account_id, SystemRole::Inbox)?;
+    let restore_includes_inbox = inbox_id.is_some_and(|id| restore_collections.contains(&id));
+    if restore_includes_inbox || restore_collections.is_empty() {
+        let snapshot = capture_thread_snapshot(tx, thread_id)?;
+        if set_thread_done_has_targets_tx(tx, account_id, thread_id, &snapshot, false)? {
+            let mutation_id = MutationId::new_v7();
+            let mutation_seq = next_mail_mutation_seq(tx)?;
+            let op = OutboxOp::SetThreadsDone {
+                thread_ids: vec![thread_id],
+                is_done: false,
+            };
+            insert_mail_outbox_row(
+                tx,
+                mutation_id,
+                account_id,
+                OutboxTargetKind::Thread,
+                &tid,
+                mutation_seq,
+                &op,
+                &UndoSnapshot::Thread(snapshot),
+                OutboxStatus::Queued,
+                None,
+                now,
+            )?;
+            refresh_thread_tx(tx, thread_id)?;
+        }
+    }
 
     Ok(vec![DirtyEvent::ThreadsChanged {
         account_id,
@@ -2205,6 +2365,121 @@ fn restore_unlinked_folders_tx(
         }
     }
     Ok(())
+}
+
+pub(crate) fn reconcile_collection_delta_with_pending_snapshots_tx(
+    tx: &Transaction<'_>,
+    thread_id: ThreadId,
+    message_id: MessageId,
+    add_collection_ids: &[CollectionId],
+    remove_collection_ids: &[CollectionId],
+) -> StoreResult<Option<bool>> {
+    if add_collection_ids.is_empty() && remove_collection_ids.is_empty() {
+        return Ok(None);
+    }
+    let tid = thread_id.to_string();
+    let mid_str = message_id.to_string();
+    let pending: Vec<(String, String, String)> = tx
+        .prepare(
+            "SELECT id, op_json, undo_snapshot_json FROM outbox_mutations
+             WHERE target_entity_kind = 'thread'
+               AND target_entity_id = ?1
+               AND status IN ('pending_hold', 'queued', 'in_flight', 'retry_backoff', 'paused')
+             ORDER BY mutation_seq ASC",
+        )?
+        .query_map([&tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut parsed: Vec<(String, ThreadUndoSnapshot)> = Vec::new();
+    let mut overlaid = false;
+    for (id, op_json, snap_json) in pending {
+        if let (Ok(op), Ok(UndoSnapshot::Thread(snap))) = (
+            parse_json::<OutboxOp>(&op_json),
+            parse_json::<UndoSnapshot>(&snap_json),
+        ) && snap.thread_id == thread_id
+        {
+            if !overlaid
+                && let Some((_, scope)) = scope_of(&op)
+                && members_in_scope_for_overlay(tx, thread_id, Some(&snap), scope)?
+                    .iter()
+                    .any(|member| member.message_id == mid_str)
+            {
+                overlaid = true;
+            }
+            parsed.push((id, snap));
+        }
+    }
+
+    if !overlaid {
+        return Ok(None);
+    }
+
+    let Some(earliest_idx) = parsed.iter().position(|(_, snap)| {
+        snap.folders.iter().any(|(mid, _)| *mid == message_id)
+            || snap
+                .message_flags
+                .iter()
+                .any(|flag| flag.message_id == message_id)
+    }) else {
+        return Ok(None);
+    };
+
+    let mut server_folders: Vec<CollectionId> = parsed[earliest_idx]
+        .1
+        .folders
+        .iter()
+        .filter(|(mid, _)| *mid == message_id)
+        .map(|(_, cid)| *cid)
+        .collect();
+    server_folders.retain(|cid| !remove_collection_ids.contains(cid));
+    for &cid in add_collection_ids {
+        if !server_folders.contains(&cid) {
+            server_folders.push(cid);
+        }
+    }
+
+    if server_folders.is_empty()
+        && add_collection_ids.is_empty()
+        && !remove_collection_ids.is_empty()
+    {
+        for (id, mut snap) in parsed {
+            let before_folders = snap.folders.len();
+            let before_flags = snap.message_flags.len();
+            snap.folders.retain(|(mid, _)| *mid != message_id);
+            snap.message_flags
+                .retain(|flag| flag.message_id != message_id);
+            if snap.folders.len() != before_folders || snap.message_flags.len() != before_flags {
+                tx.execute(
+                    "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
+                    params![id, serde_json::to_string(&UndoSnapshot::Thread(snap))?],
+                )?;
+            }
+        }
+        return Ok(Some(false));
+    }
+
+    let (earliest_id, mut earliest_snap) = parsed.swap_remove(earliest_idx);
+    let existing: Vec<CollectionId> = earliest_snap
+        .folders
+        .iter()
+        .filter(|(mid, _)| *mid == message_id)
+        .map(|(_, cid)| *cid)
+        .collect();
+    if existing != server_folders {
+        earliest_snap.folders.retain(|(mid, _)| *mid != message_id);
+        for cid in &server_folders {
+            earliest_snap.folders.push((message_id, *cid));
+        }
+        tx.execute(
+            "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
+            params![
+                earliest_id,
+                serde_json::to_string(&UndoSnapshot::Thread(earliest_snap))?,
+            ],
+        )?;
+    }
+
+    Ok(Some(!server_folders.is_empty()))
 }
 
 pub(crate) fn apply_pending_thread_overlays_tx(
@@ -3493,32 +3768,44 @@ pub(crate) fn coalesce_pending_mail_outbox_tx(
         .collect::<Result<Vec<_>, _>>()?
     };
 
-    let mut latest_done_by_target: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut latest_done_by_target: BTreeMap<String, (String, Option<bool>, String)> =
+        BTreeMap::new();
     let mut drop_ids: Vec<String> = Vec::new();
     let mut merged_snapshot_by_target: BTreeMap<String, String> = BTreeMap::new();
 
     for (id, target_id, op_json, snap_json) in rows {
         let op: OutboxOp = parse_json(&op_json)?;
-        if matches!(op, OutboxOp::SetThreadsDone { .. })
-            && let Some((prev_id, prev_snap)) =
-                latest_done_by_target.insert(target_id.clone(), (id, snap_json.clone()))
-        {
-            let entry = merged_snapshot_by_target
-                .entry(target_id)
-                .or_insert(prev_snap);
-            if let (Ok(UndoSnapshot::Thread(mut base)), Ok(UndoSnapshot::Thread(newer))) = (
-                parse_json::<UndoSnapshot>(entry),
-                parse_json::<UndoSnapshot>(&snap_json),
-            ) && merge_thread_undo_snapshot(&mut base, newer)
+        if let OutboxOp::SetThreadsDone { is_done, .. } = op {
+            let next_direction = match latest_done_by_target.get(&target_id) {
+                Some((_, prev_dir, _)) if *prev_dir == Some(is_done) => Some(is_done),
+                Some(_) => None,
+                None => Some(is_done),
+            };
+            if let Some((prev_id, prev_dir, prev_snap)) = latest_done_by_target
+                .insert(target_id.clone(), (id, next_direction, snap_json.clone()))
             {
-                *entry = serde_json::to_string(&UndoSnapshot::Thread(base))?;
+                let same_scope = (prev_dir == Some(is_done)).then_some(if is_done {
+                    MemberScope::Done
+                } else {
+                    MemberScope::Reopen
+                });
+                let entry = merged_snapshot_by_target
+                    .entry(target_id)
+                    .or_insert(prev_snap);
+                if let (Ok(UndoSnapshot::Thread(mut base)), Ok(UndoSnapshot::Thread(newer))) = (
+                    parse_json::<UndoSnapshot>(entry),
+                    parse_json::<UndoSnapshot>(&snap_json),
+                ) && merge_thread_undo_snapshot(tx, &mut base, newer, same_scope)?
+                {
+                    *entry = serde_json::to_string(&UndoSnapshot::Thread(base))?;
+                }
+                drop_ids.push(prev_id);
             }
-            drop_ids.push(prev_id);
         }
     }
 
     for (target_id, merged_snap) in merged_snapshot_by_target {
-        if let Some((keep_id, _)) = latest_done_by_target.get(&target_id) {
+        if let Some((keep_id, _, _)) = latest_done_by_target.get(&target_id) {
             tx.execute(
                 "UPDATE outbox_mutations SET undo_snapshot_json = ?2 WHERE id = ?1",
                 params![keep_id, merged_snap],

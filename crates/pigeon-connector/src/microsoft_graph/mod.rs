@@ -45,6 +45,11 @@ struct GraphErrorBody {
     message: Option<String>,
 }
 
+pub(crate) enum GraphWriteStatus {
+    Applied,
+    NotFound(ConnectorError),
+}
+
 #[derive(Clone)]
 pub(crate) struct GraphHttpClient {
     base_url: String,
@@ -167,6 +172,29 @@ impl GraphHttpClient {
         }
     }
 
+    pub(crate) async fn get_item_exists(
+        &self,
+        path_or_url: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<bool, ConnectorError> {
+        match self
+            .send_raw_status(Method::GET, path_or_url, extra_headers, None, None)
+            .await?
+        {
+            (StatusCode::NOT_FOUND, bytes) => {
+                if graph_error_code(&bytes)
+                    .is_none_or(|code| code.eq_ignore_ascii_case("ErrorItemNotFound"))
+                {
+                    Ok(false)
+                } else {
+                    Err(classify_graph_error(StatusCode::NOT_FOUND, &bytes, None))
+                }
+            }
+            (status, _) if status.is_success() => Ok(true),
+            (status, bytes) => Err(classify_graph_error(status, &bytes, None)),
+        }
+    }
+
     pub(crate) async fn post_json<B: serde::Serialize, T: DeserializeOwned>(
         &self,
         path_or_url: &str,
@@ -190,12 +218,12 @@ impl GraphHttpClient {
         })
     }
 
-    pub(crate) async fn post_json_allowing_not_found<B: serde::Serialize>(
+    pub(crate) async fn post_json_status<B: serde::Serialize>(
         &self,
         path_or_url: &str,
         extra_headers: &[(&str, &str)],
         body: &B,
-    ) -> Result<bool, ConnectorError> {
+    ) -> Result<GraphWriteStatus, ConnectorError> {
         let payload = serde_json::to_vec(body).map_err(|err| {
             ConnectorError::Permanent(format!("failed serializing Microsoft Graph payload: {err}"))
         })?;
@@ -209,15 +237,12 @@ impl GraphHttpClient {
             )
             .await?
         {
-            (StatusCode::NOT_FOUND, bytes) => {
-                if graph_error_code(&bytes)
-                    .is_some_and(|code| code.eq_ignore_ascii_case("ErrorFolderNotFound"))
-                {
-                    return Err(classify_graph_error(StatusCode::NOT_FOUND, &bytes, None));
-                }
-                Ok(false)
-            }
-            (status, _) if status.is_success() => Ok(true),
+            (StatusCode::NOT_FOUND, bytes) => Ok(GraphWriteStatus::NotFound(classify_graph_error(
+                StatusCode::NOT_FOUND,
+                &bytes,
+                None,
+            ))),
+            (status, _) if status.is_success() => Ok(GraphWriteStatus::Applied),
             (status, bytes) => Err(classify_graph_error(status, &bytes, None)),
         }
     }
@@ -283,12 +308,12 @@ impl GraphHttpClient {
         })
     }
 
-    pub(crate) async fn patch_json_allowing_not_found<B: serde::Serialize>(
+    pub(crate) async fn patch_json_status<B: serde::Serialize>(
         &self,
         path_or_url: &str,
         extra_headers: &[(&str, &str)],
         body: &B,
-    ) -> Result<bool, ConnectorError> {
+    ) -> Result<GraphWriteStatus, ConnectorError> {
         let payload = serde_json::to_vec(body).map_err(|err| {
             ConnectorError::Permanent(format!("failed serializing Microsoft Graph payload: {err}"))
         })?;
@@ -302,8 +327,12 @@ impl GraphHttpClient {
             )
             .await?
         {
-            (StatusCode::NOT_FOUND, _) => Ok(false),
-            (status, _) if status.is_success() => Ok(true),
+            (StatusCode::NOT_FOUND, bytes) => Ok(GraphWriteStatus::NotFound(classify_graph_error(
+                StatusCode::NOT_FOUND,
+                &bytes,
+                None,
+            ))),
+            (status, _) if status.is_success() => Ok(GraphWriteStatus::Applied),
             (status, bytes) => Err(classify_graph_error(status, &bytes, None)),
         }
     }

@@ -17,7 +17,7 @@ use url::form_urlencoded;
 use crate::driver::{
     ConnectorError, RemoteSearchQuery, build_rfc5322_header_bytes, synthesize_body_only_rfc5322,
 };
-use crate::microsoft_graph::{GraphHttpClient, percent_encode_segment};
+use crate::microsoft_graph::{GraphHttpClient, GraphWriteStatus, percent_encode_segment};
 
 pub(crate) const IMMUTABLE_ID_HEADERS: [(&str, &str); 1] = [("Prefer", "IdType=\"ImmutableId\"")];
 const MESSAGE_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,bodyPreview,isRead,isDraft,hasAttachments,flag";
@@ -631,6 +631,19 @@ pub(crate) enum MessageMutationOutcome {
     NotFound,
 }
 
+async fn confirm_message_deleted(
+    client: &GraphHttpClient,
+    message_id: &str,
+    not_found_err: ConnectorError,
+) -> Result<MessageMutationOutcome, ConnectorError> {
+    let encoded = percent_encode_segment(message_id);
+    let path = format!("/me/messages/{encoded}?$select=id");
+    if client.get_item_exists(&path, &IMMUTABLE_ID_HEADERS).await? {
+        return Err(not_found_err);
+    }
+    Ok(MessageMutationOutcome::NotFound)
+}
+
 pub(crate) async fn move_message(
     client: &GraphHttpClient,
     message_id: &str,
@@ -638,18 +651,17 @@ pub(crate) async fn move_message(
 ) -> Result<MessageMutationOutcome, ConnectorError> {
     let encoded = percent_encode_segment(message_id);
     let path = format!("/me/messages/{encoded}/move");
-    let found = client
-        .post_json_allowing_not_found(
+    match client
+        .post_json_status(
             &path,
             &IMMUTABLE_ID_HEADERS,
             &MoveMessageBody { destination_id },
         )
-        .await?;
-    Ok(if found {
-        MessageMutationOutcome::Applied
-    } else {
-        MessageMutationOutcome::NotFound
-    })
+        .await?
+    {
+        GraphWriteStatus::Applied => Ok(MessageMutationOutcome::Applied),
+        GraphWriteStatus::NotFound(err) => confirm_message_deleted(client, message_id, err).await,
+    }
 }
 
 #[derive(Serialize)]
@@ -665,14 +677,13 @@ pub(crate) async fn set_message_read(
 ) -> Result<MessageMutationOutcome, ConnectorError> {
     let encoded = percent_encode_segment(message_id);
     let path = format!("/me/messages/{encoded}");
-    let found = client
-        .patch_json_allowing_not_found(&path, &IMMUTABLE_ID_HEADERS, &PatchReadBody { is_read })
-        .await?;
-    Ok(if found {
-        MessageMutationOutcome::Applied
-    } else {
-        MessageMutationOutcome::NotFound
-    })
+    match client
+        .patch_json_status(&path, &IMMUTABLE_ID_HEADERS, &PatchReadBody { is_read })
+        .await?
+    {
+        GraphWriteStatus::Applied => Ok(MessageMutationOutcome::Applied),
+        GraphWriteStatus::NotFound(err) => confirm_message_deleted(client, message_id, err).await,
+    }
 }
 
 #[derive(Serialize)]
@@ -694,20 +705,19 @@ pub(crate) async fn set_message_flagged(
     let encoded = percent_encode_segment(message_id);
     let path = format!("/me/messages/{encoded}");
     let flag_status = if is_starred { "flagged" } else { "notFlagged" };
-    let found = client
-        .patch_json_allowing_not_found(
+    match client
+        .patch_json_status(
             &path,
             &IMMUTABLE_ID_HEADERS,
             &PatchFlagBody {
                 flag: PatchFlagStatus { flag_status },
             },
         )
-        .await?;
-    Ok(if found {
-        MessageMutationOutcome::Applied
-    } else {
-        MessageMutationOutcome::NotFound
-    })
+        .await?
+    {
+        GraphWriteStatus::Applied => Ok(MessageMutationOutcome::Applied),
+        GraphWriteStatus::NotFound(err) => confirm_message_deleted(client, message_id, err).await,
+    }
 }
 
 pub(crate) async fn delete_message(

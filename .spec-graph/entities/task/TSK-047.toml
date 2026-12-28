@@ -24,7 +24,7 @@ must_not = [
 ]
 order = 14.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test calendar_background_clicks --test calendar_grid --test calendar_interactions --test calendar_keyboard --test calendar_popup --test event_windows --test pinned_calendar --locked", evidence = "", expected = "The calendar suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test calendar_background_clicks --test calendar_grid --test calendar_interactions --test calendar_keyboard --test calendar_popup --test calendar_backends --test event_windows --test pinned_calendar --locked", evidence = "", expected = "The calendar suites pass."},
   {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "The full workspace gate passes."},
 ]
 references = [

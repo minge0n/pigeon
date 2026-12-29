@@ -183,8 +183,7 @@ fn make_imap_ingest(
             is_draft: false,
             is_optimistic_send: false,
             body_cache_state: body_state,
-            sanitized_html_relpath: raw_eml_relpath
-                .map(|_| format!("rendered/{remote_id}.ast.json")),
+            sanitized_html_relpath: raw_eml_relpath.map(|_| format!("rendered/{msg_id}.ast.json")),
             quoted_html_relpath: None,
             raw_eml_relpath: raw_eml_relpath.map(str::to_string),
         },

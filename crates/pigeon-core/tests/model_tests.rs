@@ -217,6 +217,46 @@ fn nfc_filename_normalization_strips_bidi_spoofing_characters() {
 }
 
 #[test]
+fn nfc_filename_normalization_neutralizes_windows_hostile_and_reserved_names() {
+    let cases = [
+        ("C:evil.pdf", "C_evil.pdf"),
+        ("C:version.dll", "C_version.dll"),
+        (r"\\server\share\x.dll", "x.dll"),
+        ("file.txt:ads", "file.txt_ads"),
+        ("What now?.pdf", "What now_.pdf"),
+        ("a|b.pdf", "a_b.pdf"),
+        ("say \"hi\".pdf", "say _hi_.pdf"),
+        ("star*.csv", "star_.csv"),
+        ("a<b>c.txt", "a_b_c.txt"),
+        ("bad\x00\x1F\x7Fname.bin", "badname.bin"),
+        ("invite.ics\n", "invite.ics"),
+        ("CON.txt", "_CON.txt"),
+        ("nul.pdf", "_nul.pdf"),
+        ("nul.tar.gz", "_nul.tar.gz"),
+        ("com1", "_com1"),
+        ("COM\u{00B2}.log", "_COM\u{00B2}.log"),
+        ("lpt\u{00B3}", "_lpt\u{00B3}"),
+        ("CON .txt", "_CON .txt"),
+        ("trailing. .", "trailing"),
+        ("foo.", "foo"),
+        ("foo. ", "foo"),
+        (".", "attachment"),
+        ("..", "attachment"),
+        ("...", "attachment"),
+    ];
+
+    for (raw, expected) in cases {
+        let normalized = normalize_filename_nfc(raw);
+        assert_eq!(normalized, expected, "raw filename: {raw:?}");
+        assert_eq!(
+            normalize_filename_nfc(&normalized),
+            normalized,
+            "normalization must be idempotent for {raw:?}"
+        );
+    }
+}
+
+#[test]
 fn subject_and_message_id_normalization() {
     assert_eq!(
         normalize_subject("Re: Fwd: [gpui-mail]   Q4 Renewal  "),

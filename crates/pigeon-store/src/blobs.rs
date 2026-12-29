@@ -67,19 +67,38 @@ impl BlobStore {
     }
 
     pub fn resolve_path(&self, relpath: &str) -> StoreResult<PathBuf> {
+        if relpath.is_empty() || relpath.contains(['\\', '\0']) {
+            return Err(StoreError::InvalidBlobPath(relpath.to_string()));
+        }
         let rel = Path::new(relpath);
-        if rel.is_absolute() || relpath.is_empty() {
+        if rel.is_absolute() {
             return Err(StoreError::InvalidBlobPath(relpath.to_string()));
         }
 
-        let mut normalized = PathBuf::new();
+        let mut resolved = self.root.clone();
+        let mut segment_count = 0usize;
         for component in rel.components() {
             match component {
-                Component::Normal(part) => normalized.push(part),
+                Component::Normal(part) => {
+                    let Some(segment) = part.to_str() else {
+                        return Err(StoreError::InvalidBlobPath(relpath.to_string()));
+                    };
+                    if !is_safe_path_segment(segment) {
+                        return Err(StoreError::InvalidBlobPath(relpath.to_string()));
+                    }
+                    resolved.push(part);
+                    if !resolved.starts_with(&self.root) {
+                        return Err(StoreError::InvalidBlobPath(relpath.to_string()));
+                    }
+                    segment_count += 1;
+                }
                 _ => return Err(StoreError::InvalidBlobPath(relpath.to_string())),
             }
         }
-        Ok(self.root.join(normalized))
+        if segment_count == 0 || !resolved.starts_with(&self.root) {
+            return Err(StoreError::InvalidBlobPath(relpath.to_string()));
+        }
+        Ok(resolved)
     }
 
     pub fn write_raw_eml(&self, account_id: AccountId, raw_eml: &[u8]) -> StoreResult<StoredBlob> {
@@ -189,6 +208,9 @@ impl BlobStore {
         bytes: &[u8],
     ) -> StoreResult<StoredBlob> {
         let nfc_name = normalize_filename_nfc(filename);
+        if !is_safe_path_segment(&nfc_name) {
+            return Err(StoreError::InvalidBlobPath(nfc_name));
+        }
         let hash = sha256_hex(bytes);
         let shard = &hash[..2];
         let relpath = format!("{account_id}/attachments/{shard}/{hash}/{nfc_name}");
@@ -290,6 +312,17 @@ impl BlobStore {
     pub fn total_bytes(&self) -> u64 {
         dir_size_recursive(&self.root)
     }
+}
+
+fn is_safe_path_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.contains([':', '/', '\\', '\0'])
+        || matches!(segment, "." | "..")
+    {
+        return false;
+    }
+    let mut components = Path::new(segment).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
 fn delete_ast_files_recursive(dir: &Path, deleted: &mut usize) -> StoreResult<()> {

@@ -112,6 +112,72 @@ fn rendered_ast_html_ics_and_nfc_attachment_round_trip() {
     assert!(blobs.resolve_path("/etc/passwd").is_err());
 }
 
+#[test]
+fn attachment_storage_contains_windows_hostile_filenames_inside_blob_root() {
+    let dir = tempdir().expect("tempdir");
+    let blobs = BlobStore::new(dir.path().join("blobs")).expect("create blob store");
+    let account_id = AccountId::new_v7();
+
+    for hostile_relpath in [
+        "",
+        ".",
+        "..",
+        "C:version.dll",
+        "acct/attachments/ab/hash/C:version.dll",
+        "acct/attachments/ab/hash/file.txt:ads",
+        r"\\server\share\x.dll",
+    ] {
+        assert!(
+            blobs.resolve_path(hostile_relpath).is_err(),
+            "resolve_path must reject {hostile_relpath:?}"
+        );
+    }
+
+    let nfd_korean = "\u{1112}\u{116C}\u{110B}\u{1174}\u{1105}\u{1169}\u{11A8}.pdf";
+    let attachment_cases = [
+        ("C:evil.pdf", "C_evil.pdf"),
+        ("C:version.dll", "C_version.dll"),
+        (r"\\server\share\x.dll", "x.dll"),
+        ("file.txt:ads", "file.txt_ads"),
+        ("What now?.pdf", "What now_.pdf"),
+        ("a|b.pdf", "a_b.pdf"),
+        ("say \"hi\".pdf", "say _hi_.pdf"),
+        ("star*.csv", "star_.csv"),
+        ("CON.txt", "_CON.txt"),
+        ("nul.pdf", "_nul.pdf"),
+        ("com1", "_com1"),
+        ("trailing. .", "trailing"),
+        (nfd_korean, "회의록.pdf"),
+    ];
+
+    for (index, (raw_name, expected_name)) in attachment_cases.iter().enumerate() {
+        let payload = format!("payload-{index}-{raw_name}").into_bytes();
+        let stored = blobs
+            .write_attachment(account_id, raw_name, &payload)
+            .unwrap_or_else(|err| panic!("write_attachment failed for {raw_name:?}: {err}"));
+        assert!(
+            stored.relpath.ends_with(&format!("/{expected_name}")),
+            "expected relpath ending with /{expected_name}, got {}",
+            stored.relpath
+        );
+        let resolved = blobs
+            .resolve_path(&stored.relpath)
+            .expect("resolve stored attachment");
+        assert!(
+            resolved.starts_with(blobs.root()),
+            "resolved path {} must stay inside {}",
+            resolved.display(),
+            blobs.root().display()
+        );
+        assert_eq!(
+            blobs
+                .read_attachment(&stored.relpath, Some(&stored.sha256_hex))
+                .expect("read back stored attachment"),
+            payload
+        );
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct TestCredential {
     username: String,

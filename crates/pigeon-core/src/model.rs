@@ -1649,26 +1649,82 @@ pub fn normalize_text_nfc(raw: &str) -> String {
     raw.nfc().collect()
 }
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+    )
+}
+
+fn is_windows_forbidden_filename_char(ch: char) -> bool {
+    matches!(ch, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+}
+
+fn is_windows_reserved_device_stem(stem: &str) -> bool {
+    let upper = stem.trim_end().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
 pub fn normalize_filename_nfc(raw: &str) -> String {
     let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     let cleaned: String = basename
         .nfc()
-        .filter(|ch| {
-            !ch.is_control()
-                && *ch != '\0'
-                && !matches!(
-                    *ch,
-                    '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{061C}'
-                )
+        .filter(|ch| !ch.is_control() && *ch != '\0' && !is_bidi_control(*ch))
+        .map(|ch| {
+            if is_windows_forbidden_filename_char(ch) {
+                '_'
+            } else {
+                ch
+            }
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "attachment".to_string()
+    let trimmed = cleaned
+        .trim_start()
+        .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return "attachment".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("");
+    if is_windows_reserved_device_stem(stem) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }

@@ -1,9 +1,10 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use lol_html::{RewriteStrSettings, doc_comments, element, rewrite_str, text};
 use url::Url;
+
+use super::dom::{ArenaDom, DomNodeKind};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SanitizeMetrics {
@@ -160,84 +161,200 @@ fn run_lol_html_prepass(
     rewrite_str(raw_html, settings)
 }
 
+const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
+
+fn is_allowed_sanitized_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "p"
+            | "div"
+            | "span"
+            | "br"
+            | "hr"
+            | "a"
+            | "strong"
+            | "b"
+            | "em"
+            | "i"
+            | "u"
+            | "s"
+            | "del"
+            | "strike"
+            | "code"
+            | "pre"
+            | "ul"
+            | "ol"
+            | "li"
+            | "blockquote"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "th"
+            | "td"
+            | "img"
+    )
+}
+
+fn is_clean_content_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script" | "style" | "noscript" | "iframe" | "object" | "svg" | "xml" | "head" | "title"
+    )
+}
+
+fn is_void_sanitized_tag(tag: &str) -> bool {
+    matches!(tag, "br" | "hr" | "img")
+}
+
+fn is_allowed_sanitized_attr(tag: &str, attr: &str) -> bool {
+    if attr == "data-pim-role" {
+        return true;
+    }
+    match tag {
+        "a" => matches!(attr, "href" | "title" | "aria-label" | "data-pim-cta"),
+        "img" => matches!(attr, "src" | "alt" | "title" | "width" | "height"),
+        "td" => matches!(attr, "colspan" | "rowspan" | "data-pim-cta"),
+        "th" => matches!(attr, "colspan" | "rowspan"),
+        "code" => attr == "data-pim-lang",
+        _ => false,
+    }
+}
+
+fn is_allowed_sanitized_url(raw: &str) -> bool {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_ascii_control())
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match Url::parse(trimmed) {
+        Ok(parsed) => matches!(parsed.scheme(), "http" | "https" | "mailto" | "cid"),
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            if trimmed.starts_with("//") {
+                return false;
+            }
+            let prefix = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+            !prefix.contains(':')
+        }
+        Err(_) => false,
+    }
+}
+
+fn push_html_escaped_text(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{00A0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_html_escaped_attr(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\u{00A0}' => out.push_str("&nbsp;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Linear-time HTML5 whitelist sanitizer avoiding `html5ever::serialize::write_escaped`'s
+/// quadratic scan on runs of bare `&` / `0xC2` bytes.
 fn run_ammonia_whitelist(html: &str) -> String {
-    let tags: HashSet<&str> = [
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "p",
-        "div",
-        "span",
-        "br",
-        "hr",
-        "a",
-        "strong",
-        "b",
-        "em",
-        "i",
-        "u",
-        "s",
-        "del",
-        "strike",
-        "code",
-        "pre",
-        "ul",
-        "ol",
-        "li",
-        "blockquote",
-        "table",
-        "thead",
-        "tbody",
-        "tfoot",
-        "tr",
-        "th",
-        "td",
-        "img",
-    ]
-    .into_iter()
-    .collect();
+    let dom = ArenaDom::parse_fragment_no_script(html);
+    let root = dom.node(0).children.first().copied().unwrap_or(0);
 
-    let mut tag_attributes: HashMap<&str, HashSet<&str>> = HashMap::new();
-    tag_attributes.insert(
-        "a",
-        ["href", "title", "aria-label", "data-pim-cta"]
-            .into_iter()
-            .collect(),
-    );
-    tag_attributes.insert(
-        "img",
-        ["src", "alt", "title", "width", "height"]
-            .into_iter()
-            .collect(),
-    );
-    tag_attributes.insert(
-        "td",
-        ["colspan", "rowspan", "data-pim-cta"].into_iter().collect(),
-    );
-    tag_attributes.insert("th", ["colspan", "rowspan"].into_iter().collect());
-    tag_attributes.insert("code", ["data-pim-lang"].into_iter().collect());
+    enum Step<'a> {
+        Enter(usize),
+        Close(&'a str),
+    }
 
-    let url_schemes: HashSet<&str> = ["http", "https", "mailto", "cid"].into_iter().collect();
+    let mut out = String::with_capacity(html.len().min(64 * 1024));
+    let mut stack: Vec<Step<'_>> = dom
+        .node(root)
+        .children
+        .iter()
+        .rev()
+        .map(|&id| Step::Enter(id))
+        .collect();
 
-    let mut builder = ammonia::Builder::empty();
-    builder
-        .tags(tags)
-        .tag_attributes(tag_attributes)
-        .add_generic_attributes(["data-pim-role"])
-        .url_schemes(url_schemes)
-        .strip_comments(true)
-        .clean_content_tags(
-            [
-                "script", "style", "noscript", "iframe", "object", "svg", "xml", "head", "title",
-            ]
-            .into_iter()
-            .collect(),
-        );
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Close(tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+            Step::Enter(id) => match &dom.node(id).kind {
+                DomNodeKind::Text(text) => push_html_escaped_text(&mut out, text),
+                DomNodeKind::Comment => {}
+                DomNodeKind::Document => {
+                    for &child in dom.node(id).children.iter().rev() {
+                        stack.push(Step::Enter(child));
+                    }
+                }
+                DomNodeKind::Element(el) => {
+                    if &*el.name.ns != HTML_NAMESPACE {
+                        continue;
+                    }
+                    let tag = el.name.local.as_ref();
+                    if is_clean_content_tag(tag) {
+                        continue;
+                    }
+                    if !is_allowed_sanitized_tag(tag) {
+                        for &child in dom.node(id).children.iter().rev() {
+                            stack.push(Step::Enter(child));
+                        }
+                        continue;
+                    }
+                    out.push('<');
+                    out.push_str(tag);
+                    for (name, value) in &el.attrs {
+                        let lower_name = name.to_ascii_lowercase();
+                        if !is_allowed_sanitized_attr(tag, &lower_name) {
+                            continue;
+                        }
+                        if matches!((tag, lower_name.as_str()), ("a", "href") | ("img", "src"))
+                            && !is_allowed_sanitized_url(value)
+                        {
+                            continue;
+                        }
+                        out.push(' ');
+                        out.push_str(&lower_name);
+                        out.push_str("=\"");
+                        push_html_escaped_attr(&mut out, value);
+                        out.push('"');
+                    }
+                    if tag == "a" {
+                        out.push_str(" rel=\"noopener noreferrer\"");
+                    }
+                    out.push('>');
+                    if !is_void_sanitized_tag(tag) {
+                        stack.push(Step::Close(tag));
+                        for &child in dom.node(id).children.iter().rev() {
+                            stack.push(Step::Enter(child));
+                        }
+                    }
+                }
+            },
+        }
+    }
 
-    builder.clean(html).to_string()
+    out
 }
 
 fn is_hidden_inline_style(style: &str) -> bool {
@@ -484,4 +601,22 @@ fn parse_style_px(style: &str, prop: &str) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_ampersand_flood_512kb_sanitizes_in_linear_time() {
+        let flood = "&".repeat(512 * 1024);
+        let t0 = std::time::Instant::now();
+        let sanitized = sanitize_email_html(&flood);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "sanitize_email_html on 512 KB bare '&' took {elapsed:?}"
+        );
+        assert_eq!(sanitized.html.len(), 512 * 1024 * 5);
+    }
 }

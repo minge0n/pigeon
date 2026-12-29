@@ -501,3 +501,32 @@ fn pathological_hr_quote_and_oversized_inline_css_stay_bounded_and_fast() {
     assert!(original.css.len() <= 512 * 1024 + 64);
     assert!(original.body.contains("Body"));
 }
+
+#[test]
+fn bare_ampersand_flood_512kb_finishes_in_linear_time() {
+    let flood = "&".repeat(512 * 1024);
+
+    let t0 = std::time::Instant::now();
+    let ast = build_email_ast(&EmailBodyInput {
+        html: Some(&flood),
+        plain_text: None,
+        known_cids: &BTreeSet::new(),
+        calendar_banner: None,
+    });
+    let ast_elapsed = t0.elapsed();
+
+    let t1 = std::time::Instant::now();
+    let original = OriginalHtml::read(&flood);
+    let original_elapsed = t1.elapsed();
+
+    assert!(
+        ast_elapsed < std::time::Duration::from_millis(500),
+        "build_email_ast on 512 KB bare '&' took {ast_elapsed:?}"
+    );
+    assert!(
+        original_elapsed < std::time::Duration::from_millis(500),
+        "OriginalHtml::read on 512 KB bare '&' took {original_elapsed:?}"
+    );
+    assert!(!ast.plain_search_text.is_empty());
+    assert!(!original.body.is_empty());
+}

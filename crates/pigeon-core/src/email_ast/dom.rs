@@ -63,6 +63,31 @@ impl ArenaDom {
         Self::parse_internal(html, scripting_enabled, None, UNCAPPED_VERIFY_MAX_DOM_NODES)
     }
 
+    pub(crate) fn parse_fragment_no_script(html: &str) -> Self {
+        let sink = ArenaTreeSink::new(Some(MAX_DOM_DEPTH as u16), MAX_DOM_NODES);
+        let context_elem = sink.create_element(
+            QualName::new(None, html5ever::ns!(html), LocalName::from("div")),
+            Vec::new(),
+            ElementFlags::default(),
+        );
+        let tree_builder = TreeBuilder::new_for_fragment(
+            sink,
+            context_elem,
+            None,
+            TreeBuilderOpts {
+                scripting_enabled: false,
+                ..TreeBuilderOpts::default()
+            },
+        );
+        let capped = DepthCappedTokenSink::new(tree_builder, Some(TOKEN_DEPTH_CAP), false);
+        let tokenizer = Tokenizer::new(capped, TokenizerOpts::default());
+        let input = BufferQueue::default();
+        input.push_back(StrTendril::from(html));
+        while !matches!(tokenizer.feed(&input), TokenizerResult::Done) {}
+        tokenizer.end();
+        tokenizer.sink.inner.sink.finish()
+    }
+
     fn parse_internal(
         html: &str,
         scripting_enabled: bool,

@@ -1,0 +1,22 @@
+schema = 1
+id = "TST-174"
+type = "test"
+title = "Show Every Message of a Long Conversation Above Its Page — Tests"
+description = "GPUI tests on a stored conversation open and close the list with the mouse and the keyboard, compare the rows in view, the header and the web view slot in a normal, a small and a forty-message case, and switch conversations."
+status = "active"
+created_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
+
+[metadata]
+command = "cargo test -p pigeon-ui --test html_reader --locked"
+paths = [
+  "crates/pigeon-ui/tests/html_reader.rs",
+]
+
+[[relations]]
+to = "ACT-174"
+type = "verifies"
+
+[[relations]]
+to = "API-174"
+type = "verifies"

@@ -1,0 +1,74 @@
+schema = 1
+id = "TSK-058"
+type = "task"
+title = "Open Conversations in Place in the Conversation List"
+description = "Turn the message count of a conversation into a disclosure button that shows its messages as indented rows of the same virtualized list, and open the selected message in the reader."
+status = "active"
+created_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
+
+[metadata]
+acceptance = [
+  "The button, Left and Right, and the command palette open and close a conversation without moving the list.",
+  "A click, J, K or an arrow key on a message shows that message in the original and the simplified view, and the list highlights the message that the reader shows.",
+  "New mail appears in an expanded conversation, and conversations that leave the list are forgotten.",
+  "Message rows read as children of their conversation in Light, Dark and True Black, in both densities.",
+]
+instructions = [
+  "Keep one uniform_list for conversations and messages.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-058.md and keep TSK-058 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never touch the live user database or steal macOS focus during tests.",
+  "Never violate Noon House Rules.",
+]
+order = 25.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test thread_list_messages --test painted_colors --locked", evidence = "", expected = "Message row suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+]
+references = [
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/thread_list_exit.rs",
+  "crates/pigeon-ui/src/thread_list_messages.rs",
+  "crates/pigeon-ui/src/thread_list_selection.rs",
+  "crates/pigeon-ui/src/thread_pages.rs",
+  "crates/pigeon-ui/tests/thread_list_messages.rs",
+  "crates/pigeon-ui/tests/painted_colors.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-175"
+type = "covers"
+
+[[relations]]
+to = "ACT-175"
+type = "covers"
+
+[[relations]]
+to = "API-175"
+type = "covers"
+
+[[relations]]
+to = "TST-175"
+type = "covers"
+
+[[relations]]
+to = "REQ-175"
+type = "delivers"
+
+[[relations]]
+to = "ACT-175"
+type = "delivers"
+
+[[relations]]
+to = "API-175"
+type = "delivers"
+
+[[relations]]
+to = "TST-175"
+type = "delivers"

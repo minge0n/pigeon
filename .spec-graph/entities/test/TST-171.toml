@@ -2,10 +2,10 @@ schema = 1
 id = "TST-171"
 type = "test"
 title = "Conversation Attachments Panel and Resizable Thread List — Tests"
-description = "GPUI UI integration tests verifying the conversation-wide attachments panel, resilient Save All and download vs. folder write failure messaging, jump-to-message, conversation list expand/drag/effective-width-only persistence/double-click reset, plus WebView sandbox harness coverage."
+description = "GPUI UI integration tests verifying the conversation-wide attachments panel, resilient Save All and download vs. folder write failure messaging, jump-to-message, conversation list drag/effective-width-only persistence/double-click reset, the absence of a width button and command, plus WebView sandbox harness coverage."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T18:15:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
 
 [metadata]
 command = "cargo test -p pigeon-ui --test conversation_attachments --test thread_list_width --test webview_sandbox --locked"

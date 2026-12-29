@@ -1,0 +1,68 @@
+schema = 1
+id = "TSK-057"
+type = "task"
+title = "Let the Message List of the Reader Grow to Every Message"
+description = "Add a toggle below the message list of the original view that opens it from three and a half rows to all messages, within the room that the header of the message and the page leave."
+status = "active"
+created_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
+
+[metadata]
+acceptance = [
+  "Conversations of four or more messages have the toggle, and shorter ones do not.",
+  "The list, the header of the open message and the web view never overlap, also with forty messages and in the smallest window.",
+  "The choice ends with the conversation, and the open message stays in view after a toggle.",
+]
+instructions = [
+  "Keep Expand All and Collapse All in the conversation bar as they are.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-057.md and keep TSK-057 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never touch the live user database or steal macOS focus during tests.",
+]
+order = 24.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test html_reader --locked", evidence = "", expected = "Reader suite passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+]
+references = [
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/tests/html_reader.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-174"
+type = "covers"
+
+[[relations]]
+to = "ACT-174"
+type = "covers"
+
+[[relations]]
+to = "API-174"
+type = "covers"
+
+[[relations]]
+to = "TST-174"
+type = "covers"
+
+[[relations]]
+to = "REQ-174"
+type = "delivers"
+
+[[relations]]
+to = "ACT-174"
+type = "delivers"
+
+[[relations]]
+to = "API-174"
+type = "delivers"
+
+[[relations]]
+to = "TST-174"
+type = "delivers"

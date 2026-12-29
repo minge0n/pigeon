@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-175"
+type = "test"
+title = "Open the Messages of a Conversation Inside the Conversation List — Tests"
+description = "GPUI tests on a stored mailbox go through the button, the keys and the palette in both densities and both views of the reader, deliver mail into an expanded conversation, and file and filter expanded conversations. painted_colors looks at the message rows in every theme."
+status = "active"
+created_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
+
+[metadata]
+command = "cargo test -p pigeon-ui --test thread_list_messages --test painted_colors --locked"
+paths = [
+  "crates/pigeon-ui/tests/painted_colors.rs",
+  "crates/pigeon-ui/tests/thread_list_messages.rs",
+]
+
+[[relations]]
+to = "ACT-175"
+type = "verifies"
+
+[[relations]]
+to = "API-175"
+type = "verifies"

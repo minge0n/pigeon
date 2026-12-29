@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-175"
+type = "criterion"
+title = "Open the Messages of a Conversation Inside the Conversation List — Acceptance"
+description = "The message count of a conversation is a disclosure button. It shows the messages below the conversation, oldest first like the reader, each with unread mark, sender, time, preview text and icons for files and invitations. The message in the reader is highlighted. A click, J, K or an arrow key on a message opens it in the original and the simplified view. Right opens a conversation and goes to its first message, Left goes back and closes it, and the command palette has the same command. Single messages have no button. Syncs refresh the rows, and conversations that leave the list are forgotten."
+status = "active"
+created_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
+
+[metadata]
+given = "The conversation list has conversations of one and of several messages"
+when = "The user opens a conversation in the list with its button, the keyboard or the command palette, and selects one of its messages"
+then = "The list shows the messages in place without scrolling, and the reader shows the selected message"

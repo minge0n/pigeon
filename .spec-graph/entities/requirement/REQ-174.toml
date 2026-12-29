@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-174"
+type = "requirement"
+title = "Show Every Message of a Long Conversation Above Its Page"
+description = "In the original view, the list of messages above the page shows three and a half rows. For a conversation of four or more messages the user must be able to open that list to its full length and close it again, while the header of the open message and its page keep enough room."
+status = "active"
+created_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
+
+[metadata]
+source = "User request of 2026-12-29: an expand button on the message list inside an opened threaded mail"
+
+[[relations]]
+to = "ACT-174"
+type = "has_criterion"

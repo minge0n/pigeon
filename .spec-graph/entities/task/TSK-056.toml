@@ -1,0 +1,73 @@
+schema = 1
+id = "TSK-056"
+type = "task"
+title = "Remove the Width Button of the Conversation List and Keep Its Divider"
+description = "Remove the column-width button, its action, palette command and preference that 0.2.2 added by mistake. Keep the divider with drag, double-click reset, clamping and persistence."
+status = "active"
+created_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
+
+[metadata]
+acceptance = [
+  "No button and no palette command widens the conversation list.",
+  "Dragging the divider, double-clicking it, the clamping in tight windows and the saved width work as in 0.2.2, and the pointer over the divider is the horizontal resize cursor.",
+  "A preferences file with thread_list_expanded loads with every other choice intact.",
+]
+instructions = [
+  "Remove ToggleThreadListWidth and thread_list_expanded with everything that only they used.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-056.md and keep TSK-056 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never touch the live user database or preferences, or steal macOS focus during tests.",
+]
+order = 23.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test thread_list_width --test preferences --locked", evidence = "", expected = "Width and preference suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+]
+references = [
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/palette.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/thread_list_width.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+  "crates/pigeon-ui/tests/preferences.rs",
+  "crates/pigeon-ui/tests/thread_list_width.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-171"
+type = "covers"
+
+[[relations]]
+to = "ACT-171"
+type = "covers"
+
+[[relations]]
+to = "API-171"
+type = "covers"
+
+[[relations]]
+to = "TST-171"
+type = "covers"
+
+[[relations]]
+to = "REQ-171"
+type = "delivers"
+
+[[relations]]
+to = "ACT-171"
+type = "delivers"
+
+[[relations]]
+to = "API-171"
+type = "delivers"
+
+[[relations]]
+to = "TST-171"
+type = "delivers"

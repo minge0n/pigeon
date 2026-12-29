@@ -2,10 +2,10 @@ schema = 1
 id = "API-171"
 type = "interface"
 title = "Conversation Attachments Panel, Resilient Save All, and Resizable Thread List"
-description = "conversation_attachments.rs and reader/reader_files/reader_attachments/reader_menus/webview integration deliver the conversation-wide attachment panel, resilient Save All, and distinct download vs. local-folder write error handling for Save All, single-file Save, and Export Message. thread_list_width.rs, thread_list.rs, preferences.rs, workspace.rs, actions.rs, palette.rs, and noon::utils::motion deliver expand/drag conversation list sizing (persisting only when effective width changes) with opaque width-only transitions."
+description = "conversation_attachments.rs and reader/reader_files/reader_attachments/reader_menus/webview integration deliver the conversation-wide attachment panel, resilient Save All, and distinct download vs. local-folder write error handling for Save All, single-file Save, and Export Message. thread_list_width.rs, thread_list.rs, preferences.rs, and noon::utils::motion deliver conversation list sizing by divider drag (persisting only when effective width changes) with opaque width-only transitions. A preferences file of 0.2.2 that still has thread_list_expanded loads, and the value is ignored."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T18:15:00+09:00
+updated_at = 2026-12-29T23:00:00+09:00
 
 [metadata]
 paths = [

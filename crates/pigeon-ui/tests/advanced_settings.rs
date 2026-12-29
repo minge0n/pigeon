@@ -2,7 +2,6 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use gpui::{ClipboardItem, Entity, Focusable, TestAppContext, VisualTestContext, px, size};
@@ -198,12 +197,15 @@ fn a_client_of_the_user_is_saved_privately_and_used_at_once(cx: &mut TestAppCont
     assert_eq!(tab.file(), "", "nothing is saved while typing");
     tab.save();
     assert!(tab.file().contains("my-client") && tab.file().contains("my-secret"));
-    let path = tab.env.data_dir_env_path();
-    let mode = std::fs::metadata(path)
-        .expect("the file")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
+    let file = std::fs::metadata(tab.env.data_dir_env_path());
+    let permissions = file.expect("the file").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
+    #[cfg(not(unix))]
+    assert!(!permissions.readonly());
     assert!(tab.backend.microsoft_sign_in_configured());
     assert_eq!(tab.status(), "Saved");
 

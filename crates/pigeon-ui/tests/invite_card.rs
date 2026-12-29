@@ -4,7 +4,6 @@
 mod servers;
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -258,14 +257,15 @@ fn a_reply_waits_for_the_server_in_plain_sight(cx: &mut TestAppContext) {
     });
 }
 
-fn set_writable(dir: &Path, is_writable: bool) {
-    for entry in std::fs::read_dir(dir).expect("list").flatten() {
-        if entry.path().is_dir() {
-            set_writable(&entry.path(), is_writable);
-        }
-    }
-    let mode = if is_writable { 0o700 } else { 0o500 };
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("change mode");
+/// Runs `act` while a file is in the place of the folder `dir`, so nothing can be saved there.
+fn without_folder<T>(dir: &Path, act: impl FnOnce() -> T) -> T {
+    let kept = dir.with_extension("kept");
+    std::fs::rename(dir, &kept).expect("move the folder away");
+    std::fs::write(dir, "").expect("take its place");
+    let result = act();
+    std::fs::remove_file(dir).expect("make room");
+    std::fs::rename(&kept, dir).expect("move the folder back");
+    result
 }
 
 #[gpui::test]
@@ -273,10 +273,10 @@ fn an_answer_that_fails_can_be_tried_again(cx: &mut TestAppContext) {
     let app = invited(cx);
     let mut card = Card::open(app.backend.clone(), cx);
     let files = app.dir.path().join("blobs");
-    set_writable(&files, false);
-    card.click("invite-accept");
-    let has_failed = card.shows("invite-reply-failed");
-    set_writable(&files, true);
+    let has_failed = without_folder(&files, || {
+        card.click("invite-accept");
+        card.shows("invite-reply-failed")
+    });
     assert!(has_failed, "the disk refuses the reply");
     assert!(card.toasts().is_empty());
     assert_eq!(stored_answer(&app.backend), Some(RsvpStatus::NeedsAction));

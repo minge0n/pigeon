@@ -1,6 +1,5 @@
 mod support;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -78,11 +77,15 @@ fn every_choice_survives_a_restart_in_a_private_file(cx: &mut TestAppContext) {
     assert_eq!(reloaded, saved);
     assert_eq!(reloaded.signature_for(account_id), Some("Min Kim\nAcme"));
 
-    let mode = std::fs::metadata(dir.path().join(PREFERENCES_FILE_NAME))
-        .expect("preferences are saved")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
+    let file = std::fs::metadata(dir.path().join(PREFERENCES_FILE_NAME));
+    let permissions = file.expect("preferences are saved").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
+    #[cfg(not(unix))]
+    assert!(!permissions.readonly());
     let files = std::fs::read_dir(dir.path()).expect("read dir").count();
     assert_eq!(files, 1, "no draft file is left behind");
 }
@@ -790,6 +793,7 @@ fn the_new_settings_work_from_the_keyboard(cx: &mut TestAppContext) {
     };
     choose_until("Mail notifications", |it| !it.enable_mail_notifications);
     choose_until("Calendar reminders", |it| !it.enable_calendar_notifications);
+    #[cfg(target_os = "macos")]
     choose_until("the Dock badge", |it| !it.show_dock_badge);
     let saved = reload(cx, dir.path());
     assert!(!saved.enable_mail_notifications);

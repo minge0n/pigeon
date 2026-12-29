@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pigeon_core::app_identity::ACTIVE_BUNDLE_ID;
 use pigeon_core::ical::Tz;
@@ -52,12 +52,20 @@ fn process_values_win_and_files_fill_blanks_in_order() {
 #[test]
 fn data_dir_prefers_the_pigeon_key_then_the_legacy_key_then_home() {
     let home = PigeonEnv::from_pairs([("HOME", "/home/me")]);
-    let default_dir = PathBuf::from("/home/me/Library/Application Support").join(ACTIVE_BUNDLE_ID);
+    let in_home = if cfg!(target_os = "macos") {
+        ["Library", "Application Support"]
+    } else if cfg!(target_os = "windows") {
+        ["AppData", "Local"]
+    } else {
+        [".local", "share"]
+    };
+    let default_dir: PathBuf = ["/home/me", in_home[0], in_home[1], ACTIVE_BUNDLE_ID]
+        .iter()
+        .collect();
     assert_eq!(home.data_dir(), default_dir);
-    assert_eq!(
-        home.display_path(&default_dir),
-        format!("~/Library/Application Support/{ACTIVE_BUNDLE_ID}")
-    );
+    let shown = home.display_path(&default_dir);
+    let shown: Vec<_> = Path::new(&shown).iter().collect();
+    assert_eq!(shown, ["~", in_home[0], in_home[1], ACTIVE_BUNDLE_ID]);
 
     let legacy = PigeonEnv::from_pairs([("HOME", "/home/me"), ("GPUI_MAIL_DATA_DIR", "/old")]);
     assert_eq!(legacy.data_dir(), PathBuf::from("/old"));

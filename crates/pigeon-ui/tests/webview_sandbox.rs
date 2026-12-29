@@ -2328,7 +2328,10 @@ mod macos_sandbox_tests {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
 fn main() {
-    #[cfg(target_os = "macos")]
     macos_sandbox_tests::run_all();
 }

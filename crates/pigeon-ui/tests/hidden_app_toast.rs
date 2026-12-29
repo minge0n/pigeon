@@ -3,6 +3,7 @@
 //! target has no test harness. Nothing shows on the screen: the main window is fully transparent,
 //! and the toast closes before it is drawn.
 
+#[cfg(target_os = "macos")]
 mod support;
 
 #[cfg(target_os = "macos")]
@@ -132,7 +133,11 @@ mod macos {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
 /// Answers `cargo nextest`, which lists the tests of a target before it runs them.
+#[cfg(target_os = "macos")]
 fn main() {
     let asks = |flag: &str| std::env::args().any(|argument| argument == flag);
     if asks("--list") {
@@ -141,6 +146,5 @@ fn main() {
         }
         return;
     }
-    #[cfg(target_os = "macos")]
     macos::run();
 }

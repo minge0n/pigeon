@@ -1,3 +1,6 @@
+//! The views of an update. Its releases are app bundles signed with `codesign`.
+#![cfg(target_os = "macos")]
+
 #[path = "../../pigeon-updater/tests/support/mod.rs"]
 mod support;
 

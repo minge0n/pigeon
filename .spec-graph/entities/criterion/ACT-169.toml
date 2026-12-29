@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-169"
+type = "criterion"
+title = "A Notification Never Brings the Main Window Along — Acceptance"
+description = "Mail and reminder clicks, from a toast and from Notification Center, open one viewer and leave the main window alone while it is closed, hidden, minimized or behind another app. Cmd-W, Escape, the close button and moving the mail to Trash return to the app from before. A composer or editor opened from the viewer continues the visit. Opening the main window ends it."
+status = "active"
+created_at = 2026-12-29T10:00:00+09:00
+updated_at = 2026-12-29T10:00:00+09:00
+
+[metadata]
+given = "Pigeon is behind another app, hidden or minimized, and notifications open a viewer window"
+when = "The user clicks a notification and later closes the window it opened"
+then = "The app from before the click is in front again, and the main window was neither opened, raised nor restored from the Dock"

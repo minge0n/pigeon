@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-169"
+type = "requirement"
+title = "A Notification Never Brings the Main Window Along"
+description = "A click on a notification that opens a viewer window shows only that window. Closing it, in any way, takes the user back to the app they came from. The main window stays as it was: hidden, minimized, or behind the other apps. Only an explicit request for the main window brings it forward."
+status = "active"
+created_at = 2026-12-29T10:00:00+09:00
+updated_at = 2026-12-29T10:00:00+09:00
+
+[metadata]
+source = "User request of 2026-12-29: closing the window that a notification opened must not bring the main window up"
+
+[[relations]]
+to = "ACT-169"
+type = "has_criterion"

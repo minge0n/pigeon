@@ -362,6 +362,16 @@ fn ai_commands(cx: &App) -> impl Iterator<Item = PaletteCommand> {
                 ExtractEvent,
             ),
         ),
+        (
+            AiCapability::NaturalLanguageSearch,
+            C::new(
+                "Search with AI",
+                "natural language find filter 자연어 검색",
+                IconName::Search,
+                None,
+                SearchWithAi,
+            ),
+        ),
     ];
     let offered =
         commands.map(|(capability, command)| ai::offers(capability, cx).then_some(command));

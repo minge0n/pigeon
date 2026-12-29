@@ -537,6 +537,9 @@ impl PigeonWorkspace {
         if !ai::offers(AiCapability::EventExtraction, cx) {
             self.reader.extraction = None;
         }
+        if !ai::offers(AiCapability::NaturalLanguageSearch, cx) {
+            self.mail.ai_search = None;
+        }
         cx.notify();
     }
 
@@ -1074,6 +1077,16 @@ impl PigeonWorkspace {
                 cx.listener(|this, _: &ToggleAiChat, window, cx| this.toggle_ai_chat(window, cx)),
             )
         })
+        .when(
+            ai::offers(AiCapability::NaturalLanguageSearch, cx),
+            |root| {
+                root.on_action(
+                    cx.listener(|this, _: &SearchWithAi, window, cx| {
+                        this.search_with_ai(window, cx)
+                    }),
+                )
+            },
+        )
         .on_action(
             cx.listener(|this, _: &ComposeNew, _, cx| this.open_composer(ComposeRequest::New, cx)),
         )

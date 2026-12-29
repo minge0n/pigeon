@@ -8,7 +8,9 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 use noon::{ControlHeight, FontWeight, NoonAppExt, Radius, TypeScale};
-use pigeon_core::text_buffer::{TextMotion, utf8_to_utf16_offset, utf16_len, utf16_range_to_utf8};
+use pigeon_core::text_buffer::{
+    TextEdit, TextMotion, utf8_to_utf16_offset, utf16_len, utf16_range_to_utf8,
+};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::actions::{
@@ -126,6 +128,17 @@ impl TextInput {
         window.notify_text_input_changed(&self.core.focus_handle);
         cx.emit(TextInputEvent::Changed(self.text().to_string()));
         cx.notify();
+    }
+
+    /// Replaces the whole text as one step that Undo takes back.
+    pub fn replace_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_preedit(window, cx);
+        self.core.buffer.apply_edit(TextEdit {
+            range: 0..self.text().len(),
+            replacement: text.to_string(),
+            selection: text.len()..text.len(),
+        });
+        self.text_changed(window, cx);
     }
 
     pub fn clear(&mut self, window: &Window, cx: &mut Context<Self>) {

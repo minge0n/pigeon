@@ -13,12 +13,14 @@ use noon::{
     NoonAppExt, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl, SegmentedSize, TypeScale,
     tabular_nums,
 };
+use pigeon_ai::AiCapability;
 use pigeon_core::ical::Tz;
 use pigeon_core::model::{
     AccountId, CollectionId, InboxFilterMode, RsvpStatus, ThreadId, ThreadSummary,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::ai;
 use crate::bridge::{MailboxScope, MessageSummary, ThreadDetail, ThreadListQuery};
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::folder_actions::drag_label;
@@ -293,6 +295,8 @@ pub struct MailState {
     pub(crate) resting_at: Option<usize>,
     /// Marks the open conversation read once the user has looked at it for a while.
     pub(crate) reading: Option<Task<()>>,
+    /// Turns the typed phrase into a filter. Dropping it stops the request.
+    pub(crate) ai_search: Option<Task<()>>,
 }
 
 impl MailState {
@@ -324,6 +328,7 @@ impl MailState {
             kept_row: None,
             resting_at: None,
             reading: None,
+            ai_search: None,
         }
     }
 
@@ -635,6 +640,7 @@ impl PigeonWorkspace {
 
     pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mail.search_open = false;
+        self.mail.ai_search = None;
         if !self.mail.search_query.is_empty() {
             self.mail.search_query.clear();
             self.mail
@@ -656,6 +662,7 @@ impl PigeonWorkspace {
         match event {
             TextInputEvent::Changed(text) => {
                 if *text != self.mail.search_query {
+                    self.mail.ai_search = None;
                     self.mail.search_query = text.clone();
                     self.reload_threads(cx);
                     cx.notify();
@@ -666,6 +673,9 @@ impl PigeonWorkspace {
                 cx.notify();
             }
             TextInputEvent::Cancelled => self.close_search(window, cx),
+            TextInputEvent::TabPressed if ai::offers(AiCapability::NaturalLanguageSearch, cx) => {
+                window.focus_next(cx)
+            }
             TextInputEvent::TabPressed
             | TextInputEvent::BackTabPressed
             | TextInputEvent::BackspaceOnEmpty => {}
@@ -894,7 +904,11 @@ impl PigeonWorkspace {
             )
     }
 
-    fn render_search_row(&self, window: &Window, cx: &App) -> Option<impl IntoElement + use<>> {
+    fn render_search_row(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         if !self.mail.search_open {
             return None;
         }
@@ -909,12 +923,19 @@ impl PigeonWorkspace {
                 .border_color(colors.border)
                 .child(
                     div()
+                        .debug_selector(|| "search-field".to_string())
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
                         .child(
-                            SearchField::new()
-                                .sm()
-                                .focused(is_focused)
-                                .child(self.mail.search_input.clone()),
+                            div().flex_1().min_w_0().child(
+                                SearchField::new()
+                                    .sm()
+                                    .focused(is_focused)
+                                    .child(self.mail.search_input.clone()),
+                            ),
                         )
+                        .children(self.render_ai_search_button(cx))
                         .rise_in("search-field", SETTLE_RISE_PX, MotionDuration::SETTLE),
                 ),
         )

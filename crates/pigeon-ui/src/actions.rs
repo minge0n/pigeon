@@ -74,6 +74,7 @@ actions!(
         ToggleAiChat,
         SummarizeConversation,
         ExtractEvent,
+        SearchWithAi,
         ToggleThreadListDensity,
         FocusSearch,
         SyncNow,

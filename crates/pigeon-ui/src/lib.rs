@@ -10,6 +10,7 @@ pub mod ai_chat;
 mod ai_chat_view;
 mod ai_proposals;
 mod ai_provider_settings;
+mod ai_search;
 mod ai_settings;
 pub mod alert_window;
 pub mod attachment_files;

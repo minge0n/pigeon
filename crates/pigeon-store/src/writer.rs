@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
 use pigeon_core::email_ast::{EmailBodyInput, build_email_ast};
-use pigeon_core::mime::parse_mime_message;
+use pigeon_core::mime::{cid_is_referenced, extract_html_referenced_cids, parse_mime_message};
 use pigeon_core::model::{
     Account, AccountId, AccountSettings, AttachmentMeta, BodyCacheState, Calendar,
     CalendarCapabilities, CalendarEvent, CalendarId, CalendarOccurrence, CalendarOutboxMutation,
@@ -549,6 +549,9 @@ impl PimStore {
         if let Err(err) = store.run_startup_charset_repair_once() {
             warn!("startup garbled-message repair skipped: {err}");
         }
+        if let Err(err) = store.repair_false_inline_attachments() {
+            warn!("startup inline-attachment repair skipped: {err}");
+        }
         Ok(store)
     }
 
@@ -611,6 +614,205 @@ impl PimStore {
         self.repair_garbled_messages_from_raw_eml()?;
         self.set_meta(CHARSET_REPAIR_META_KEY, "1")?;
         Ok(())
+    }
+
+    fn repair_false_inline_attachments(&self) -> StoreResult<usize> {
+        const INLINE_IMAGE_REPAIR_META_KEY: &str = "inline_image_repair_v1_max_rowid";
+
+        struct ImageInlineCandidate {
+            rowid: i64,
+            attachment_id: String,
+            thread_id: String,
+            message_id: String,
+            content_id: String,
+            raw_eml_relpath: String,
+        }
+
+        let body_cached_state = BodyCacheState::BodyCached.as_i64();
+        let (mut flip_ids, mut affected_thread_ids, image_candidates, out_of_sync_threads) =
+            self.inner.read_pool.with_conn(|conn| {
+                let mut flip_ids = Vec::<String>::new();
+                let mut affected_thread_ids = HashSet::<String>::new();
+
+                let mut definite_stmt = conn.prepare(
+                    "SELECT id, thread_id
+                     FROM attachments
+                     WHERE is_inline = 1
+                       AND is_calendar_invite = 0
+                       AND (
+                           LOWER(mime_type) NOT LIKE 'image/%'
+                           OR (TRIM(filename) != '' AND (content_id IS NULL OR TRIM(content_id) = ''))
+                       )",
+                )?;
+                for row in definite_stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })? {
+                    let (att_id, tid) = row?;
+                    flip_ids.push(att_id);
+                    affected_thread_ids.insert(tid);
+                }
+
+                let meta_exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta')",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)?;
+                let mut last_checked_rowid: i64 = if meta_exists {
+                    conn.query_row(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        [INLINE_IMAGE_REPAIR_META_KEY],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                let max_att_rowid: i64 = conn.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM attachments",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if last_checked_rowid > max_att_rowid {
+                    last_checked_rowid = 0;
+                }
+
+                let mut img_stmt = conn.prepare(
+                    "SELECT a.rowid, a.id, a.thread_id, a.message_id, a.content_id, m.raw_eml_relpath
+                     FROM attachments a
+                     JOIN messages m ON m.id = a.message_id
+                     WHERE a.rowid > ?1
+                       AND a.is_inline = 1
+                       AND a.is_calendar_invite = 0
+                       AND LOWER(a.mime_type) LIKE 'image/%'
+                       AND TRIM(a.filename) != ''
+                       AND a.content_id IS NOT NULL
+                       AND TRIM(a.content_id) != ''
+                       AND m.body_cache_state = ?2
+                       AND m.raw_eml_relpath IS NOT NULL
+                     ORDER BY a.message_id, a.rowid",
+                )?;
+                let image_candidates = img_stmt
+                    .query_map(params![last_checked_rowid, body_cached_state], |r| {
+                        Ok(ImageInlineCandidate {
+                            rowid: r.get(0)?,
+                            attachment_id: r.get(1)?,
+                            thread_id: r.get(2)?,
+                            message_id: r.get(3)?,
+                            content_id: r.get(4)?,
+                            raw_eml_relpath: r.get(5)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let mut sync_stmt = conn.prepare(
+                    "SELECT id
+                     FROM threads
+                     WHERE has_attachments != EXISTS (
+                         SELECT 1
+                         FROM attachments
+                         WHERE attachments.thread_id = threads.id
+                           AND attachments.is_inline = 0
+                           AND attachments.is_calendar_invite = 0
+                     )",
+                )?;
+                let out_of_sync_threads = sync_stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                Ok((
+                    flip_ids,
+                    affected_thread_ids,
+                    image_candidates,
+                    out_of_sync_threads,
+                ))
+            })?;
+
+        if flip_ids.is_empty() && image_candidates.is_empty() && out_of_sync_threads.is_empty() {
+            return Ok(0);
+        }
+
+        let new_max_checked_rowid = image_candidates.iter().map(|c| c.rowid).max();
+
+        let mut cached_message_id: Option<String> = None;
+        let mut cached_referenced_cids: Option<HashSet<String>> = None;
+        for candidate in &image_candidates {
+            if cached_message_id.as_deref() != Some(candidate.message_id.as_str()) {
+                cached_message_id = Some(candidate.message_id.clone());
+                cached_referenced_cids = self
+                    .inner
+                    .blobs
+                    .read_raw_eml(&candidate.raw_eml_relpath, None)
+                    .ok()
+                    .and_then(|raw| parse_mime_message(&raw).ok())
+                    .map(|parsed| {
+                        parsed
+                            .text_html
+                            .as_deref()
+                            .map(extract_html_referenced_cids)
+                            .unwrap_or_default()
+                    });
+            }
+            if let Some(referenced) = &cached_referenced_cids
+                && !cid_is_referenced(referenced, &candidate.content_id)
+            {
+                flip_ids.push(candidate.attachment_id.clone());
+                affected_thread_ids.insert(candidate.thread_id.clone());
+            }
+        }
+
+        for tid in out_of_sync_threads {
+            affected_thread_ids.insert(tid);
+        }
+
+        let repaired_count = flip_ids.len() + affected_thread_ids.len();
+        if repaired_count == 0 && new_max_checked_rowid.is_none() {
+            return Ok(0);
+        }
+
+        let thread_ids: Vec<String> = affected_thread_ids.into_iter().collect();
+        self.inner.writer.transact(move |tx| {
+            for att_id in &flip_ids {
+                tx.execute(
+                    "UPDATE attachments SET is_inline = 0 WHERE id = ?1 AND is_inline = 1",
+                    [att_id],
+                )?;
+            }
+            for tid in &thread_ids {
+                tx.execute(
+                    "UPDATE threads
+                     SET has_attachments = EXISTS (
+                         SELECT 1
+                         FROM attachments
+                         WHERE attachments.thread_id = threads.id
+                           AND attachments.is_inline = 0
+                           AND attachments.is_calendar_invite = 0
+                     )
+                     WHERE id = ?1",
+                    [tid],
+                )?;
+            }
+            if let Some(max_rowid) = new_max_checked_rowid {
+                tx.execute(
+                    "CREATE TABLE IF NOT EXISTS meta (
+                        key   TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    ) STRICT",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![INLINE_IMAGE_REPAIR_META_KEY, max_rowid.to_string()],
+                )?;
+            }
+            Ok(((), Vec::new()))
+        })?;
+
+        Ok(repaired_count)
     }
 
     fn load_message_attachment_cids(&self, message_id: MessageId) -> BTreeSet<String> {
@@ -3979,7 +4181,7 @@ pub(crate) fn recompute_thread_aggregates_tx(
     let is_done_archived = i64::from(has_filed && !has_inbox && !is_snoozed);
 
     let has_attachments: i64 = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attachments WHERE thread_id = ?1 AND is_inline = 0)",
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE thread_id = ?1 AND is_inline = 0 AND is_calendar_invite = 0)",
         [&tid],
         |r| r.get(0),
     )?;

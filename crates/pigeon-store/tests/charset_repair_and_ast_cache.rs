@@ -550,3 +550,393 @@ fn startup_repair_skips_after_meta_marker_and_ast_rebuild_preserves_banner_and_d
     );
     reopened_after_marker.shutdown().expect("shutdown 2");
 }
+
+#[test]
+fn startup_self_heal_repairs_false_inline_attachments_and_is_noop_on_second_open() {
+    use pigeon_core::model::{
+        AttachmentId, AttachmentMeta, CalendarCapabilities, FolderPath, SyncCursor,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+    let account_id = AccountId::new_v7();
+    let inbox_id = CollectionId::new_v7();
+    let sent_at = Utc.with_ymd_and_hms(2026, 12, 29, 9, 0, 0).unwrap();
+
+    let xltx_msg_id = MessageId::new_v7();
+    let xltx_thread_id = ThreadId::new_v7();
+    let mixed_msg_id = MessageId::new_v7();
+    let mixed_thread_id = ThreadId::new_v7();
+    let sig_msg_id = MessageId::new_v7();
+    let sig_thread_id = ThreadId::new_v7();
+
+    {
+        let store =
+            PimStore::open(config.clone(), Arc::new(MemoryCredentialVault::new())).expect("open");
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::GoogleApi,
+                primary_email: "me@example.test".to_string(),
+                display_name: "Me".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: SyncCursor::None,
+                mail_capabilities: ProviderCapabilities::google_api_default(),
+                cal_capabilities: CalendarCapabilities::google_api_default(),
+                settings: AccountSettings::default(),
+                created_at: sent_at,
+            })
+            .expect("account");
+        store
+            .upsert_collection(&Collection {
+                id: inbox_id,
+                account_id,
+                remote_id: "INBOX".to_string(),
+                display_name: "Inbox".to_string(),
+                kind: CollectionKind::GmailLabel,
+                system_role: Some(SystemRole::Inbox),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: FolderPath::default(),
+            })
+            .expect("collection");
+
+        let xltx_eml = concat!(
+            "From: sender@example.test\r\n",
+            "To: me@example.test\r\n",
+            "Subject: [Archive/Files] 팁스 과제 구입품 라벨_A4 6칸.xltx\r\n",
+            "Message-ID: <xltx-heal@example.test>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+            "<p>라벨 파일 첨부합니다.</p>"
+        );
+        let xltx_blob = store
+            .blobs()
+            .write_raw_eml(account_id, xltx_eml.as_bytes())
+            .expect("write xltx eml");
+
+        let mixed_eml = concat!(
+            "From: sender@example.test\r\n",
+            "To: me@example.test\r\n",
+            "Subject: Logo and unreferenced photos\r\n",
+            "Message-ID: <mixed-heal@example.test>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+            "<p>See logo <img src=\"cid:logo123\"></p>"
+        );
+        let mixed_blob = store
+            .blobs()
+            .write_raw_eml(account_id, mixed_eml.as_bytes())
+            .expect("write mixed eml");
+
+        let sig_eml = concat!(
+            "From: sender@example.test\r\n",
+            "To: me@example.test\r\n",
+            "Subject: Signature only\r\n",
+            "Message-ID: <sig-heal@example.test>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: text/html; charset=UTF-8\r\n\r\n",
+            "<p>Best,<br><img src=\"cid:sig99\"></p>"
+        );
+        let sig_blob = store
+            .blobs()
+            .write_raw_eml(account_id, sig_eml.as_bytes())
+            .expect("write sig eml");
+
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![
+                        IngestMessage {
+                            message: Message {
+                                id: xltx_msg_id,
+                                thread_id: xltx_thread_id,
+                                account_id,
+                                remote_id: "gm-xltx-heal".to_string(),
+                                rfc_message_id: Some("<xltx-heal@example.test>".to_string()),
+                                header_fingerprint: "fp-xltx-heal".to_string(),
+                                in_reply_to: None,
+                                references: Vec::new(),
+                                from: vec![EmailAddress::new(None::<String>, "sender@example.test")],
+                                to: vec![EmailAddress::new(None::<String>, "me@example.test")],
+                                cc: Vec::new(),
+                                bcc: Vec::new(),
+                                reply_to: Vec::new(),
+                                subject: "[Archive/Files] 팁스 과제 구입품 라벨_A4 6칸.xltx"
+                                    .to_string(),
+                                novel_snippet: "라벨 파일 첨부합니다.".to_string(),
+                                plain_search_text: "라벨 파일 첨부합니다.".to_string(),
+                                sent_at,
+                                received_at: sent_at,
+                                is_unread: true,
+                                is_starred: false,
+                                is_draft: false,
+                                is_optimistic_send: false,
+                                body_cache_state: BodyCacheState::BodyCached,
+                                sanitized_html_relpath: None,
+                                quoted_html_relpath: None,
+                                raw_eml_relpath: Some(xltx_blob.relpath),
+                                orphaned_at: None,
+                            },
+                            remote_thread_id: Some("thr-xltx-heal".to_string()),
+                            collection_ids: vec![(inbox_id, None)],
+                            attachments: vec![AttachmentMeta {
+                                id: AttachmentId::new_v7(),
+                                message_id: xltx_msg_id,
+                                thread_id: xltx_thread_id,
+                                remote_part_id: "gmail:gm-xltx-heal:att-1".to_string(),
+                                filename: "팁스 과제 구입품 라벨_A4 6칸.xltx".to_string(),
+                                mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.template".to_string(),
+                                byte_size: 14320,
+                                content_id: Some("f_my6zbqbu0".to_string()),
+                                is_inline: true,
+                                is_calendar_invite: false,
+                                sha256_hex: None,
+                                local_cache_relpath: None,
+                            }],
+                            invite_links: Vec::new(),
+                        },
+                        IngestMessage {
+                            message: Message {
+                                id: mixed_msg_id,
+                                thread_id: mixed_thread_id,
+                                account_id,
+                                remote_id: "gm-mixed-heal".to_string(),
+                                rfc_message_id: Some("<mixed-heal@example.test>".to_string()),
+                                header_fingerprint: "fp-mixed-heal".to_string(),
+                                in_reply_to: None,
+                                references: Vec::new(),
+                                from: vec![EmailAddress::new(None::<String>, "sender@example.test")],
+                                to: vec![EmailAddress::new(None::<String>, "me@example.test")],
+                                cc: Vec::new(),
+                                bcc: Vec::new(),
+                                reply_to: Vec::new(),
+                                subject: "Logo and unreferenced photos".to_string(),
+                                novel_snippet: "See logo".to_string(),
+                                plain_search_text: "See logo".to_string(),
+                                sent_at,
+                                received_at: sent_at,
+                                is_unread: true,
+                                is_starred: false,
+                                is_draft: false,
+                                is_optimistic_send: false,
+                                body_cache_state: BodyCacheState::BodyCached,
+                                sanitized_html_relpath: None,
+                                quoted_html_relpath: None,
+                                raw_eml_relpath: Some(mixed_blob.relpath),
+                                orphaned_at: None,
+                            },
+                            remote_thread_id: Some("thr-mixed-heal".to_string()),
+                            collection_ids: vec![(inbox_id, None)],
+                            attachments: vec![
+                                AttachmentMeta {
+                                    id: AttachmentId::new_v7(),
+                                    message_id: mixed_msg_id,
+                                    thread_id: mixed_thread_id,
+                                    remote_part_id: "gmail:gm-mixed-heal:att-logo".to_string(),
+                                    filename: "logo.png".to_string(),
+                                    mime_type: "image/png".to_string(),
+                                    byte_size: 512,
+                                    content_id: Some("logo123".to_string()),
+                                    is_inline: true,
+                                    is_calendar_invite: false,
+                                    sha256_hex: None,
+                                    local_cache_relpath: None,
+                                },
+                                AttachmentMeta {
+                                    id: AttachmentId::new_v7(),
+                                    message_id: mixed_msg_id,
+                                    thread_id: mixed_thread_id,
+                                    remote_part_id: "gmail:gm-mixed-heal:att-photo".to_string(),
+                                    filename: "photo.jpg".to_string(),
+                                    mime_type: "image/jpeg".to_string(),
+                                    byte_size: 8192,
+                                    content_id: Some("f_photo1".to_string()),
+                                    is_inline: true,
+                                    is_calendar_invite: false,
+                                    sha256_hex: None,
+                                    local_cache_relpath: None,
+                                },
+                                AttachmentMeta {
+                                    id: AttachmentId::new_v7(),
+                                    message_id: mixed_msg_id,
+                                    thread_id: mixed_thread_id,
+                                    remote_part_id: "gmail:gm-mixed-heal:att-apple".to_string(),
+                                    filename: "apple_shot.png".to_string(),
+                                    mime_type: "image/png".to_string(),
+                                    byte_size: 2048,
+                                    content_id: None,
+                                    is_inline: true,
+                                    is_calendar_invite: false,
+                                    sha256_hex: None,
+                                    local_cache_relpath: None,
+                                },
+                            ],
+                            invite_links: Vec::new(),
+                        },
+                        IngestMessage {
+                            message: Message {
+                                id: sig_msg_id,
+                                thread_id: sig_thread_id,
+                                account_id,
+                                remote_id: "gm-sig-heal".to_string(),
+                                rfc_message_id: Some("<sig-heal@example.test>".to_string()),
+                                header_fingerprint: "fp-sig-heal".to_string(),
+                                in_reply_to: None,
+                                references: Vec::new(),
+                                from: vec![EmailAddress::new(None::<String>, "sender@example.test")],
+                                to: vec![EmailAddress::new(None::<String>, "me@example.test")],
+                                cc: Vec::new(),
+                                bcc: Vec::new(),
+                                reply_to: Vec::new(),
+                                subject: "Signature only".to_string(),
+                                novel_snippet: "Best".to_string(),
+                                plain_search_text: "Best".to_string(),
+                                sent_at,
+                                received_at: sent_at,
+                                is_unread: false,
+                                is_starred: false,
+                                is_draft: false,
+                                is_optimistic_send: false,
+                                body_cache_state: BodyCacheState::BodyCached,
+                                sanitized_html_relpath: None,
+                                quoted_html_relpath: None,
+                                raw_eml_relpath: Some(sig_blob.relpath),
+                                orphaned_at: None,
+                            },
+                            remote_thread_id: Some("thr-sig-heal".to_string()),
+                            collection_ids: vec![(inbox_id, None)],
+                            attachments: vec![AttachmentMeta {
+                                id: AttachmentId::new_v7(),
+                                message_id: sig_msg_id,
+                                thread_id: sig_thread_id,
+                                remote_part_id: "gmail:gm-sig-heal:att-sig".to_string(),
+                                filename: "sig.png".to_string(),
+                                mime_type: "image/png".to_string(),
+                                byte_size: 256,
+                                content_id: Some("sig99".to_string()),
+                                is_inline: true,
+                                is_calendar_invite: false,
+                                sha256_hex: None,
+                                local_cache_relpath: None,
+                            }],
+                            invite_links: Vec::new(),
+                        },
+                    ],
+                    ..MailSyncBatch::default()
+                },
+            )
+            .expect("seed misclassified inline rows");
+
+        let seeded = store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 10,
+                cursor: None,
+            })
+            .expect("list seeded");
+        assert!(seeded.items.iter().all(|t| !t.has_attachments));
+        store.shutdown().expect("shutdown seeded");
+    }
+
+    let reopened =
+        PimStore::open(config.clone(), Arc::new(MemoryCredentialVault::new())).expect("reopen 1");
+    let xltx_tid = reopened
+        .get_message_thread_id(xltx_msg_id)
+        .expect("xltx tid")
+        .expect("exists");
+    let mixed_tid = reopened
+        .get_message_thread_id(mixed_msg_id)
+        .expect("mixed tid")
+        .expect("exists");
+    let sig_tid = reopened
+        .get_message_thread_id(sig_msg_id)
+        .expect("sig tid")
+        .expect("exists");
+
+    let xltx_detail = reopened
+        .get_thread_detail(xltx_tid)
+        .expect("xltx detail")
+        .expect("exists");
+    assert!(xltx_detail.thread.has_attachments);
+    assert!(!xltx_detail.attachments[0].is_inline);
+
+    let mixed_detail = reopened
+        .get_thread_detail(mixed_tid)
+        .expect("mixed detail")
+        .expect("exists");
+    assert!(mixed_detail.thread.has_attachments);
+    assert!(
+        mixed_detail
+            .attachments
+            .iter()
+            .find(|a| a.filename == "logo.png")
+            .expect("logo")
+            .is_inline
+    );
+    assert!(
+        !mixed_detail
+            .attachments
+            .iter()
+            .find(|a| a.filename == "photo.jpg")
+            .expect("photo")
+            .is_inline
+    );
+    assert!(
+        !mixed_detail
+            .attachments
+            .iter()
+            .find(|a| a.filename == "apple_shot.png")
+            .expect("apple_shot")
+            .is_inline
+    );
+
+    let sig_detail = reopened
+        .get_thread_detail(sig_tid)
+        .expect("sig detail")
+        .expect("exists");
+    assert!(!sig_detail.thread.has_attachments);
+    assert!(sig_detail.attachments[0].is_inline);
+
+    let watermark_after_first = reopened
+        .get_meta("inline_image_repair_v1_max_rowid")
+        .expect("meta");
+    assert!(watermark_after_first.is_some());
+    reopened.shutdown().expect("shutdown 1");
+
+    let change_counter_before: i64 = {
+        let conn = rusqlite::Connection::open(&config.db_path).expect("raw sqlite");
+        let bytes = std::fs::read(&config.db_path).expect("read db header");
+        drop(conn);
+        i64::from(u32::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27],
+        ]))
+    };
+
+    let reopened_again =
+        PimStore::open(config.clone(), Arc::new(MemoryCredentialVault::new())).expect("reopen 2");
+    assert_eq!(
+        reopened_again
+            .get_meta("inline_image_repair_v1_max_rowid")
+            .expect("meta 2"),
+        watermark_after_first
+    );
+    reopened_again.shutdown().expect("shutdown 2");
+
+    let change_counter_after: i64 = {
+        let bytes = std::fs::read(&config.db_path).expect("read db header 2");
+        i64::from(u32::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27],
+        ]))
+    };
+    assert_eq!(
+        change_counter_after, change_counter_before,
+        "second open must perform zero SQLite writes when already clean"
+    );
+}

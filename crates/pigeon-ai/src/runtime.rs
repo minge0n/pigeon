@@ -1,0 +1,220 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use serde::de::DeserializeOwned;
+
+use crate::error::AiError;
+use crate::json_extract::parse_structured_json;
+use crate::provider::AiProvider;
+use crate::provider::anthropic::AnthropicProvider;
+use crate::provider::claude_cli::ClaudeAgentCliProvider;
+use crate::provider::gemini::GeminiProvider;
+use crate::provider::openai::OpenAiCompatibleProvider;
+use crate::secret::SecretString;
+use crate::settings::{AiCapability, AiProviderConfig, AiProviderKind, AiSettings};
+use crate::types::{AiRequest, AiResponse, AiStream, ProviderAvailability, StructuredAiResponse};
+
+#[async_trait]
+pub trait CredentialStore: Send + Sync {
+    async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError>;
+}
+
+#[derive(Default)]
+pub struct NoCredentials;
+
+#[async_trait]
+impl CredentialStore for NoCredentials {
+    async fn resolve(&self, _key: &str) -> Result<Option<SecretString>, AiError> {
+        Ok(None)
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct StaticCredentialStore {
+    entries: HashMap<String, SecretString>,
+}
+
+impl StaticCredentialStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_credential(
+        mut self,
+        key: impl Into<String>,
+        secret: impl Into<SecretString>,
+    ) -> Self {
+        self.entries.insert(key.into(), secret.into());
+        self
+    }
+}
+
+#[async_trait]
+impl CredentialStore for StaticCredentialStore {
+    async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError> {
+        Ok(self.entries.get(key).cloned())
+    }
+}
+
+pub trait ProviderFactory: Send + Sync {
+    fn build(
+        &self,
+        config: &AiProviderConfig,
+        api_key: Option<SecretString>,
+    ) -> Result<Arc<dyn AiProvider>, AiError>;
+}
+
+#[derive(Default)]
+pub struct DefaultProviderFactory;
+
+impl ProviderFactory for DefaultProviderFactory {
+    fn build(
+        &self,
+        config: &AiProviderConfig,
+        api_key: Option<SecretString>,
+    ) -> Result<Arc<dyn AiProvider>, AiError> {
+        match config {
+            AiProviderConfig::Anthropic {
+                base_url, model, ..
+            } => {
+                let key = api_key.ok_or_else(|| AiError::AuthRequired {
+                    provider: AiProviderKind::Anthropic,
+                    detail: "missing Anthropic API key".to_owned(),
+                })?;
+                Ok(Arc::new(AnthropicProvider::new(base_url, model, key)?))
+            }
+            AiProviderConfig::OpenAiCompatible {
+                base_url,
+                model,
+                requires_api_key,
+                ..
+            } => {
+                if *requires_api_key && api_key.as_ref().is_none_or(SecretString::is_empty) {
+                    return Err(AiError::AuthRequired {
+                        provider: AiProviderKind::OpenAiCompatible,
+                        detail: "missing API key".to_owned(),
+                    });
+                }
+                Ok(Arc::new(OpenAiCompatibleProvider::new(
+                    base_url, model, api_key,
+                )?))
+            }
+            AiProviderConfig::Gemini {
+                base_url, model, ..
+            } => {
+                let key = api_key.ok_or_else(|| AiError::AuthRequired {
+                    provider: AiProviderKind::Gemini,
+                    detail: "missing Gemini API key".to_owned(),
+                })?;
+                Ok(Arc::new(GeminiProvider::new(base_url, model, key)?))
+            }
+            AiProviderConfig::ClaudeAgentCli {
+                binary_path,
+                model,
+                timeout_secs,
+            } => Ok(Arc::new(ClaudeAgentCliProvider::new(
+                binary_path.clone(),
+                model.clone(),
+                *timeout_secs,
+            ))),
+        }
+    }
+}
+
+pub struct AiRuntime {
+    settings: RwLock<AiSettings>,
+    credentials: Arc<dyn CredentialStore>,
+    factory: Arc<dyn ProviderFactory>,
+}
+
+impl AiRuntime {
+    pub fn new(settings: AiSettings, credentials: Arc<dyn CredentialStore>) -> Self {
+        Self::with_factory(settings, credentials, Arc::new(DefaultProviderFactory))
+    }
+
+    pub fn with_factory(
+        settings: AiSettings,
+        credentials: Arc<dyn CredentialStore>,
+        factory: Arc<dyn ProviderFactory>,
+    ) -> Self {
+        Self {
+            settings: RwLock::new(settings),
+            credentials,
+            factory,
+        }
+    }
+
+    pub fn settings(&self) -> AiSettings {
+        self.settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn update_settings(&self, next: AiSettings) {
+        let mut guard = self
+            .settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = next;
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.settings().enabled
+    }
+
+    pub fn is_capability_enabled(&self, capability: AiCapability) -> bool {
+        self.settings().is_capability_enabled(capability)
+    }
+
+    pub async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+        let provider = self.resolve_provider_for(request.capability).await?;
+        provider.complete(request).await
+    }
+
+    pub async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
+        let provider = self.resolve_provider_for(request.capability).await?;
+        provider.stream(request).await
+    }
+
+    pub async fn complete_structured<T: DeserializeOwned>(
+        &self,
+        request: &AiRequest,
+    ) -> Result<StructuredAiResponse<T>, AiError> {
+        let raw = self.complete(request).await?;
+        let value = parse_structured_json::<T>(&raw.text)?;
+        Ok(StructuredAiResponse { value, raw })
+    }
+
+    pub async fn probe(&self) -> Result<ProviderAvailability, AiError> {
+        let settings = self.settings();
+        if !settings.enabled {
+            return Err(AiError::Disabled);
+        }
+        let provider = self.build_provider(&settings.provider).await?;
+        provider.probe().await
+    }
+
+    async fn resolve_provider_for(
+        &self,
+        capability: AiCapability,
+    ) -> Result<Arc<dyn AiProvider>, AiError> {
+        let settings = self.settings();
+        if !settings.is_capability_enabled(capability) {
+            return Err(AiError::Disabled);
+        }
+        self.build_provider(&settings.provider).await
+    }
+
+    async fn build_provider(
+        &self,
+        config: &AiProviderConfig,
+    ) -> Result<Arc<dyn AiProvider>, AiError> {
+        let api_key = match config.credential_key() {
+            Some(key) => self.credentials.resolve(key).await?,
+            None => None,
+        };
+        self.factory.build(config, api_key)
+    }
+}

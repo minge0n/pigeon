@@ -6,6 +6,7 @@ members = [
     "crates/pigeon-store",
     "crates/pigeon-connector",
     "crates/pigeon-updater",
+    "crates/pigeon-ai",
     "crates/pigeon-ui",
     "crates/pigeon",
 ]
@@ -44,6 +45,7 @@ pigeon-core = { path = "crates/pigeon-core" }
 pigeon-store = { path = "crates/pigeon-store" }
 pigeon-connector = { path = "crates/pigeon-connector" }
 pigeon-updater = { path = "crates/pigeon-updater" }
+pigeon-ai = { path = "crates/pigeon-ai" }
 pigeon-ui = { path = "crates/pigeon-ui" }
 
 # GPUI Core & Desktop Platforms (macOS, Windows, Linux Wayland).

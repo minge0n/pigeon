@@ -103,7 +103,7 @@ fn format_full_time(at: DateTime<Utc>, tz: Tz) -> String {
 /// `None` when the name is missing or only repeats the email address.
 pub(crate) fn distinct_name(address: &EmailAddress) -> Option<String> {
     visible_name(address.name.as_deref())
-        .filter(|name| !name.eq_ignore_ascii_case(&visible_text(&address.email)))
+        .filter(|name| !visible_text(name).eq_ignore_ascii_case(&visible_text(&address.email)))
 }
 
 impl PigeonWorkspace {

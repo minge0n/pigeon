@@ -12,15 +12,26 @@ use crate::windows::{AccountChange, announce_account_change};
 pub(crate) const ACCOUNT_LABEL_PLACEHOLDER: &str = "Work";
 pub(crate) const SEND_AS_PLACEHOLDER: &str = "Alex Kim";
 
+/// The non-joiner and the joiner. They shape words in Persian and Indic scripts, and hold together
+/// emoji of several parts.
+const JOINERS: [char; 2] = ['\u{200C}', '\u{200D}'];
+
 /// `text` without the characters that turn it around, hide in it, or break its line. With them, a
 /// sender can make one address look like another.
 pub(crate) fn visible_text(text: &str) -> String {
+    let shown = visible_name_text(text).replace(JOINERS, "");
+    shown.trim().to_string()
+}
+
+/// [`visible_text`] with the joiners left in place.
+fn visible_name_text(text: &str) -> String {
     let is_disguise = |ch: char| {
         matches!(
             ch,
             '\u{00AD}'
                 | '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
+                | '\u{200B}'
+                | '\u{200E}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2060}'..='\u{206F}'
                 | '\u{FEFF}'
@@ -36,9 +47,10 @@ pub(crate) fn visible_text(text: &str) -> String {
     shown.trim().to_string()
 }
 
-/// What is left of a name once it is [`visible_text`].
+/// What can be shown of a name. It keeps its [`JOINERS`], unless there is nothing else in it.
 pub(crate) fn visible_name(name: Option<&str>) -> Option<String> {
-    name.map(visible_text).filter(|name| !name.is_empty())
+    name.filter(|name| !visible_text(name).is_empty())
+        .map(visible_name_text)
 }
 
 /// `Alex Kim`, or the address of someone without a name.
@@ -341,6 +353,19 @@ mod tests {
                 "김민지 · Ünal <minji@example.com>",
                 "김민지 · Ünal",
             ),
+            (
+                person("علی\u{200C}رضا", "ali\u{200C}@example.com"),
+                "علی\u{200C}رضا <ali@example.com>",
+                "علی\u{200C}رضا",
+            ),
+            (
+                person(
+                    "Mia 👩\u{200D}💻\u{200B}\u{202E}",
+                    "mia\u{200D}@example.com",
+                ),
+                "Mia 👩\u{200D}💻 <mia@example.com>",
+                "Mia 👩\u{200D}💻",
+            ),
         ] {
             assert_eq!(mailbox_text(&address), mailbox);
             assert_eq!(person_label(&address), label);
@@ -354,7 +379,11 @@ mod tests {
             .chain('\u{200B}'..='\u{200F}')
             .chain(['\u{061C}', '\u{2060}', '\u{FEFF}']);
         for mark in marks {
-            assert_eq!(visible_text(&format!("a{mark}b")), "ab", "{mark:?}");
+            let text = format!("a{mark}b");
+            assert_eq!(visible_text(&text), "ab", "{mark:?}");
+            if !JOINERS.contains(&mark) {
+                assert_eq!(visible_name(Some(&text)).as_deref(), Some("ab"), "{mark:?}");
+            }
         }
     }
 }

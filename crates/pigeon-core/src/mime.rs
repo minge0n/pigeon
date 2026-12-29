@@ -1356,15 +1356,60 @@ fn sanitize_comment_display_name(decoded: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn has_top_level_semicolon(bytes: &[u8]) -> bool {
+fn rfc2047_encoded_word_len(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"=?") {
+        return None;
+    }
+    let is_word_byte = |b: u8| (0x21..=0x7E).contains(&b) && b != b'?';
+    let mut i = 2;
+    let charset_start = i;
+    while i < bytes.len() && is_word_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == charset_start || bytes.get(i) != Some(&b'?') {
+        return None;
+    }
+    i += 1;
+
+    let encoding = *bytes.get(i)?;
+    if !matches!(encoding, b'B' | b'b' | b'Q' | b'q') || bytes.get(i + 1) != Some(&b'?') {
+        return None;
+    }
+    i += 2;
+
+    let text_start = i;
+    while i < bytes.len() && is_word_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == text_start || bytes.get(i..i + 2) != Some(b"?=") {
+        return None;
+    }
+    Some(i + 2)
+}
+
+fn last_top_level_semicolon(bytes: &[u8]) -> Option<usize> {
     let mut in_quotes = false;
     let mut escaped = false;
     let mut angle_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut encoded_word_end = 0usize;
+    let mut last_semi = None;
 
-    for &b in bytes {
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx < encoded_word_end {
+            continue;
+        }
         if escaped {
             escaped = false;
+            continue;
+        }
+        if b == b'='
+            && !in_quotes
+            && angle_depth == 0
+            && paren_depth == 0
+            && let Some(len) = rfc2047_encoded_word_len(&bytes[idx..])
+        {
+            encoded_word_end = idx + len;
             continue;
         }
         match b {
@@ -1374,11 +1419,11 @@ fn has_top_level_semicolon(bytes: &[u8]) -> bool {
             b'>' if !in_quotes && paren_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
             b'(' if !in_quotes => paren_depth += 1,
             b')' if !in_quotes => paren_depth = paren_depth.saturating_sub(1),
-            b';' if !in_quotes && angle_depth == 0 && paren_depth == 0 => return true,
+            b';' if !in_quotes && angle_depth == 0 && paren_depth == 0 => last_semi = Some(idx),
             _ => {}
         }
     }
-    false
+    last_semi
 }
 
 fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> Vec<EmailAddress> {
@@ -1387,11 +1432,25 @@ fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> V
     let mut escaped = false;
     let mut angle_depth = 0usize;
     let mut paren_depth = 0usize;
+    let mut encoded_word_end = 0usize;
+    let mut last_top_level_semi: Option<Option<usize>> = None;
     let mut start = 0usize;
 
     for (idx, &b) in raw_val.iter().enumerate() {
+        if idx < encoded_word_end {
+            continue;
+        }
         if escaped {
             escaped = false;
+            continue;
+        }
+        if b == b'='
+            && !in_quotes
+            && angle_depth == 0
+            && paren_depth == 0
+            && let Some(len) = rfc2047_encoded_word_len(&raw_val[idx..])
+        {
+            encoded_word_end = idx + len;
             continue;
         }
         match b {
@@ -1401,12 +1460,13 @@ fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> V
             b'>' if !in_quotes && paren_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
             b'(' if !in_quotes => paren_depth += 1,
             b')' if !in_quotes => paren_depth = paren_depth.saturating_sub(1),
-            b':' if !in_quotes
-                && angle_depth == 0
-                && paren_depth == 0
-                && has_top_level_semicolon(&raw_val[idx + 1..]) =>
-            {
-                start = idx + 1;
+            b':' if !in_quotes && angle_depth == 0 && paren_depth == 0 => {
+                let last_semi = *last_top_level_semi.get_or_insert_with(|| {
+                    last_top_level_semicolon(&raw_val[idx + 1..]).map(|rel| idx + 1 + rel)
+                });
+                if last_semi.is_some_and(|last| last > idx) {
+                    start = idx + 1;
+                }
             }
             b',' | b';' if !in_quotes && angle_depth == 0 && paren_depth == 0 => {
                 parts.push(&raw_val[start..idx]);

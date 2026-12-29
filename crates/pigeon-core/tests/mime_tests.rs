@@ -587,3 +587,51 @@ fn rfc5322_group_addresses_and_display_phrase_comments_parse_cleanly() {
     assert_eq!(parsed.reply_to[0].email, "real@example.com");
     assert_eq!(parsed.reply_to[0].name.as_deref(), Some("Spoofed"));
 }
+
+#[test]
+fn repeated_top_level_colons_in_512kb_address_header_parse_in_linear_time() {
+    let header_value = format!("(x){}", ":".repeat(16 * 1024));
+    let mut raw = String::with_capacity(512 * 1024 + 512);
+    raw.push_str("From: sender@example.com\r\n");
+    for _ in 0..32 {
+        raw.push_str("To: ");
+        raw.push_str(&header_value);
+        raw.push_str("\r\n");
+    }
+    raw.push_str("Subject: Linear colon scan\r\n\r\nBody\r\n");
+
+    let t0 = std::time::Instant::now();
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse 512 KB repeated colon headers");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "parse_mime_message on 512 KB repeated top-level ':' headers took {elapsed:?}"
+    );
+    assert_eq!(parsed.from.len(), 1);
+    assert_eq!(parsed.from[0].email, "sender@example.com");
+}
+
+#[test]
+fn rfc2047_encoded_word_colon_is_not_treated_as_group_terminator() {
+    let raw = concat!(
+        "From: attacker@evil.com (=?utf-8?q?x?= <boss@corp.com>)\r\n",
+        "To: =?utf-8?Q?A:_B?= <a@x.com>; b@x.com\r\n",
+        "Cc: =?utf-8?Q?Team?= : c@x.com, d@x.com;\r\n",
+        "Subject: Encoded word colon\r\n",
+        "\r\n",
+        "Body\r\n"
+    );
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse encoded word colon headers");
+
+    assert_eq!(parsed.from.len(), 1);
+    assert_eq!(parsed.from[0].email, "attacker@evil.com");
+
+    assert_eq!(parsed.to.len(), 2);
+    assert_eq!(parsed.to[0].email, "a@x.com");
+    assert_eq!(parsed.to[0].name.as_deref(), Some("A: B"));
+    assert_eq!(parsed.to[1].email, "b@x.com");
+    assert_eq!(parsed.to[1].name, None);
+
+    let cc_emails: Vec<&str> = parsed.cc.iter().map(|a| a.email.as_str()).collect();
+    assert_eq!(cc_emails, vec!["c@x.com", "d@x.com"]);
+}

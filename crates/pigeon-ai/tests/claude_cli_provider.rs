@@ -371,3 +371,69 @@ dd if=/dev/zero bs=1048576 count=6 2>/dev/null | tr '\0' 'a'
         "expected output cap Subprocess error, got {cap_err:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_stream_enforces_overall_timeout_and_kills_hung_subprocess() {
+    let dir = TempDir::new().expect("tempdir");
+    let pid_file = dir.path().join("stream_timeout.pid");
+    let script = write_mock_cli(
+        dir.path(),
+        "mock-claude-stream-hang",
+        &format!(
+            r#"
+cat >/dev/null
+printf '%s\n' "$$" > "{pid}"
+printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"partial"}}}}}}'
+exec sleep 30
+"#,
+            pid = pid_file.display()
+        ),
+    );
+
+    let provider = ClaudeAgentCliProvider::new(Some(script), None, 30);
+    let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("hi")])
+        .with_timeout_ms(250);
+    let mut stream = provider.stream(&req).await.expect("stream starts");
+
+    let first = stream.recv().await.expect("partial delta");
+    assert!(matches!(first, AiStreamEvent::Delta(ref d) if d == "partial"));
+
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.recv())
+        .await
+        .expect("stream must time out before test deadline")
+        .expect("timeout error event");
+    assert!(
+        matches!(
+            next,
+            AiStreamEvent::Error(AiError::Timeout {
+                provider: AiProviderKind::ClaudeAgentCli
+            })
+        ),
+        "expected Timeout event, got {next:?}"
+    );
+
+    let child_pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("pid written")
+        .trim()
+        .parse()
+        .expect("valid pid");
+    let mut exited = false;
+    for _ in 0..40 {
+        let status = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("check pid");
+        if !status.success() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "timed-out streaming child {child_pid} must be killed"
+    );
+}

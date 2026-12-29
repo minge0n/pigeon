@@ -307,10 +307,11 @@ pub async fn run_cli_stream(
     let producer = tokio::spawn(async move {
         let _sandbox_guard = sandbox_dir;
         let _extra_guard = extra_guard;
+        let deadline = tokio::time::Instant::now() + timeout;
 
         let stdin_task = tokio::spawn(async move {
-            tokio::time::timeout(
-                timeout,
+            tokio::time::timeout_at(
+                deadline,
                 write_stdin_allowing_early_exit(stdin, &prompt_bytes, cli_label),
             )
             .await
@@ -327,11 +328,12 @@ pub async fn run_cli_stream(
         let mut saw_stream_delta = false;
 
         loop {
-            let n = match stdout.read(&mut read_chunk).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(err) => {
+            let n = match tokio::time::timeout_at(deadline, stdout.read(&mut read_chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                Ok(Err(err)) => {
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
                     let _ = tx
                         .send(AiStreamEvent::Error(AiError::Subprocess {
                             detail: format!("failed reading {cli_label} stdout: {err}"),
@@ -339,10 +341,19 @@ pub async fn run_cli_stream(
                         .await;
                     return;
                 }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = tx
+                        .send(AiStreamEvent::Error(AiError::Timeout { provider }))
+                        .await;
+                    return;
+                }
             };
             total_stdout_bytes = total_stdout_bytes.saturating_add(n);
             if total_stdout_bytes > MAX_CLI_OUTPUT_BYTES {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 let _ = tx
                     .send(AiStreamEvent::Error(AiError::Subprocess {
                         detail: format!(
@@ -374,6 +385,7 @@ pub async fn run_cli_stream(
                 .await
                 {
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
                     return;
                 }
             }
@@ -397,28 +409,58 @@ pub async fn run_cli_stream(
             .await
             {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 return;
             }
         }
 
-        if let Ok(Err(_)) = stdin_task.await {
-            let _ = child.kill().await;
-            let _ = tx
-                .send(AiStreamEvent::Error(AiError::Timeout { provider }))
-                .await;
-            return;
+        match tokio::time::timeout_at(deadline, stdin_task).await {
+            Ok(Ok(Ok(Ok(())))) => {}
+            Ok(Ok(Ok(Err(err)))) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = tx.send(AiStreamEvent::Error(err)).await;
+                return;
+            }
+            Ok(Ok(Err(_))) | Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = tx
+                    .send(AiStreamEvent::Error(AiError::Timeout { provider }))
+                    .await;
+                return;
+            }
+            Ok(Err(_)) => {}
         }
 
-        let status = child.wait().await;
-        let stderr_buf = match stderr_task.await {
-            Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).to_string(),
-            Ok(Err(BoundedReadError::LimitExceeded)) => {
+        let status = match tokio::time::timeout_at(deadline, child.wait()).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = tx
+                    .send(AiStreamEvent::Error(AiError::Timeout { provider }))
+                    .await;
+                return;
+            }
+        };
+        let stderr_buf = match tokio::time::timeout_at(deadline, stderr_task).await {
+            Ok(Ok(Ok(bytes))) => String::from_utf8_lossy(&bytes).to_string(),
+            Ok(Ok(Err(BoundedReadError::LimitExceeded))) => {
                 let _ = tx
                     .send(AiStreamEvent::Error(AiError::Subprocess {
                         detail: format!(
                             "{cli_label} stderr exceeded {MAX_CLI_OUTPUT_BYTES} bytes limit"
                         ),
                     }))
+                    .await;
+                return;
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = tx
+                    .send(AiStreamEvent::Error(AiError::Timeout { provider }))
                     .await;
                 return;
             }
@@ -818,6 +860,7 @@ pub async fn complete_cli_react_tool_turn(
                     call_id,
                     name: call.name,
                     arguments,
+                    thought_signature: None,
                 }
             })
             .collect()

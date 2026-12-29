@@ -390,46 +390,145 @@ fn bounded_history_for_provider(
     messages: &[ChatTranscriptMessage],
     max_chars: usize,
 ) -> Vec<ChatTranscriptMessage> {
-    if messages.is_empty() {
+    let turns = split_user_led_turns(messages);
+    let Some((active_slice, older_turns)) = turns.split_last() else {
         return Vec::new();
-    }
+    };
 
-    let mut groups: Vec<&[ChatTranscriptMessage]> = Vec::new();
-    let mut idx = 0usize;
-    while idx < messages.len() {
-        let start = idx;
-        match &messages[idx] {
-            ChatTranscriptMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => {
-                idx += 1;
-                while idx < messages.len()
-                    && matches!(messages[idx], ChatTranscriptMessage::ToolResult(_))
-                {
-                    idx += 1;
-                }
-            }
-            _ => {
-                idx += 1;
-            }
-        }
-        groups.push(&messages[start..idx]);
-    }
+    let active_turn = fit_active_turn_to_budget(active_slice, max_chars);
+    let mut used_chars: usize = active_turn.iter().map(estimate_message_chars).sum();
+    let mut selected_older: Vec<&[ChatTranscriptMessage]> = Vec::new();
 
-    let mut selected_groups: Vec<&[ChatTranscriptMessage]> = Vec::new();
-    let mut used_chars = 0usize;
-    for (rev_idx, group) in groups.into_iter().rev().enumerate() {
-        let group_chars: usize = group.iter().map(estimate_message_chars).sum();
-        if rev_idx > 0 && used_chars.saturating_add(group_chars) > max_chars {
+    for turn in older_turns.iter().rev() {
+        let turn_chars: usize = turn.iter().map(estimate_message_chars).sum();
+        if used_chars.saturating_add(turn_chars) > max_chars {
             break;
         }
-        selected_groups.push(group);
-        used_chars = used_chars.saturating_add(group_chars);
+        selected_older.push(turn);
+        used_chars = used_chars.saturating_add(turn_chars);
     }
 
-    selected_groups.reverse();
-    selected_groups
-        .into_iter()
-        .flat_map(|g| g.iter().cloned())
+    selected_older.reverse();
+    let mut out = Vec::new();
+    for turn in selected_older {
+        out.extend(turn.iter().cloned());
+    }
+    out.extend(active_turn);
+    out
+}
+
+fn split_user_led_turns(messages: &[ChatTranscriptMessage]) -> Vec<&[ChatTranscriptMessage]> {
+    let mut turns = Vec::new();
+    let mut start: Option<usize> = None;
+
+    for (idx, msg) in messages.iter().enumerate() {
+        if matches!(msg, ChatTranscriptMessage::User { .. }) {
+            if let Some(prev_start) = start {
+                turns.push(&messages[prev_start..idx]);
+            }
+            start = Some(idx);
+        }
+    }
+    if let Some(last_start) = start {
+        turns.push(&messages[last_start..]);
+    }
+    turns
+}
+
+fn fit_active_turn_to_budget(
+    turn: &[ChatTranscriptMessage],
+    max_chars: usize,
+) -> Vec<ChatTranscriptMessage> {
+    let total_chars: usize = turn.iter().map(estimate_message_chars).sum();
+    if total_chars <= max_chars {
+        return turn.to_vec();
+    }
+
+    let mut fixed_chars = 0usize;
+    let mut tool_content_sizes = Vec::new();
+    for msg in turn {
+        match msg {
+            ChatTranscriptMessage::ToolResult(res) => {
+                fixed_chars = fixed_chars
+                    .saturating_add(res.call_id.len())
+                    .saturating_add(res.tool_name.len());
+                tool_content_sizes.push(serialized_json_len(&res.content));
+            }
+            other => {
+                fixed_chars = fixed_chars.saturating_add(estimate_message_chars(other));
+            }
+        }
+    }
+
+    if tool_content_sizes.is_empty() {
+        return turn.to_vec();
+    }
+
+    let per_tool_cap =
+        compute_waterfill_cap(&tool_content_sizes, max_chars.saturating_sub(fixed_chars));
+
+    turn.iter()
+        .map(|msg| match msg {
+            ChatTranscriptMessage::ToolResult(res) => {
+                let mut truncated = res.clone();
+                if serialized_json_len(&truncated.content) > per_tool_cap {
+                    truncated.content =
+                        truncate_tool_result_value(&truncated.content, per_tool_cap);
+                }
+                ChatTranscriptMessage::ToolResult(truncated)
+            }
+            other => other.clone(),
+        })
         .collect()
+}
+
+fn compute_waterfill_cap(sizes: &[usize], total_budget: usize) -> usize {
+    let mut sorted = sizes.to_vec();
+    sorted.sort_unstable();
+    let mut remaining_budget = total_budget;
+    for (idx, &size) in sorted.iter().enumerate() {
+        let remaining_items = sorted.len() - idx;
+        if size.saturating_mul(remaining_items) <= remaining_budget {
+            remaining_budget = remaining_budget.saturating_sub(size);
+        } else {
+            return remaining_budget / remaining_items;
+        }
+    }
+    usize::MAX
+}
+
+fn serialized_json_len(value: &serde_json::Value) -> usize {
+    serde_json::to_string(value).map_or(0, |s| s.len())
+}
+
+fn truncate_tool_result_value(value: &serde_json::Value, max_chars: usize) -> serde_json::Value {
+    const SUFFIX: &str = " [truncated]";
+
+    if max_chars <= 48 {
+        return json!({ "truncated": true, "preview": "[truncated]" });
+    }
+
+    let raw = match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let mut take_chars = max_chars.saturating_sub(48);
+
+    loop {
+        let prefix: String = raw.chars().take(take_chars).collect();
+        let candidate = json!({
+            "truncated": true,
+            "preview": format!("{prefix}{SUFFIX}"),
+        });
+        let encoded_len = serialized_json_len(&candidate);
+        if encoded_len <= max_chars || take_chars == 0 {
+            return candidate;
+        }
+        let excess = encoded_len - max_chars;
+        take_chars = take_chars
+            .saturating_sub(excess.max(1))
+            .min(take_chars * 3 / 4);
+    }
 }
 
 fn estimate_message_chars(msg: &ChatTranscriptMessage) -> usize {
@@ -441,6 +540,7 @@ fn estimate_message_chars(msg: &ChatTranscriptMessage) -> usize {
                 .map(|c| {
                     c.call_id.len()
                         + c.name.len()
+                        + c.thought_signature.as_ref().map_or(0, String::len)
                         + serde_json::to_string(&c.arguments).map_or(0, |s| s.len())
                 })
                 .sum();
@@ -458,11 +558,11 @@ fn estimate_message_chars(msg: &ChatTranscriptMessage) -> usize {
 mod tests {
     use serde_json::json;
 
-    use super::{AiChatSession, bounded_history_for_provider};
+    use super::{AiChatSession, bounded_history_for_provider, estimate_message_chars};
     use crate::types::{ChatTranscriptMessage, ToolCallRequest, ToolResultMessage};
 
     #[test]
-    fn bounded_history_keeps_tool_call_and_result_pairs_atomic() {
+    fn bounded_history_drops_complete_user_led_turns_and_always_starts_with_user() {
         let big = "a".repeat(200);
         let history = vec![
             ChatTranscriptMessage::User {
@@ -474,6 +574,7 @@ mod tests {
                     call_id: "c1".to_owned(),
                     name: "search_mail".to_owned(),
                     arguments: json!({"query": big}),
+                    thought_signature: None,
                 }],
             },
             ChatTranscriptMessage::ToolResult(ToolResultMessage {
@@ -494,16 +595,133 @@ mod tests {
             ChatTranscriptMessage::User { content } if content == "latest question"
         ));
 
-        let with_pair = bounded_history_for_provider(&history, 350);
-        assert_eq!(with_pair.len(), 3);
+        let mid_budget = bounded_history_for_provider(&history, 350);
+        assert_eq!(mid_budget.len(), 1);
         assert!(matches!(
-            &with_pair[0],
+            &mid_budget[0],
+            ChatTranscriptMessage::User { content } if content == "latest question"
+        ));
+
+        let full_budget = bounded_history_for_provider(&history, 600);
+        assert_eq!(full_budget.len(), 4);
+        assert!(matches!(
+            &full_budget[0],
+            ChatTranscriptMessage::User { content } if content.len() == 200
+        ));
+        assert!(matches!(
+            &full_budget[1],
             ChatTranscriptMessage::Assistant { tool_calls, .. } if tool_calls.len() == 1
         ));
         assert!(matches!(
-            &with_pair[1],
+            &full_budget[2],
             ChatTranscriptMessage::ToolResult(res) if res.call_id == "c1"
         ));
+    }
+
+    #[test]
+    fn active_turn_with_two_huge_threads_keeps_user_question_and_truncates_tool_results() {
+        let huge_a = "A".repeat(80_000);
+        let huge_b = "B".repeat(80_000);
+        let history = vec![
+            ChatTranscriptMessage::User {
+                content: "Compare thread 1 and thread 2".to_owned(),
+            },
+            ChatTranscriptMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c1".to_owned(),
+                    name: "read_thread".to_owned(),
+                    arguments: json!({"thread_id": "t1"}),
+                    thought_signature: None,
+                }],
+            },
+            ChatTranscriptMessage::ToolResult(ToolResultMessage {
+                call_id: "c1".to_owned(),
+                tool_name: "read_thread".to_owned(),
+                content: json!({"body": huge_a}),
+                is_error: false,
+            }),
+            ChatTranscriptMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: "c2".to_owned(),
+                    name: "read_thread".to_owned(),
+                    arguments: json!({"thread_id": "t2"}),
+                    thought_signature: None,
+                }],
+            },
+            ChatTranscriptMessage::ToolResult(ToolResultMessage {
+                call_id: "c2".to_owned(),
+                tool_name: "read_thread".to_owned(),
+                content: json!({"body": huge_b}),
+                is_error: false,
+            }),
+        ];
+
+        let bounded = bounded_history_for_provider(&history, 120_000);
+        assert_eq!(bounded.len(), 5);
+        assert!(matches!(
+            &bounded[0],
+            ChatTranscriptMessage::User { content } if content == "Compare thread 1 and thread 2"
+        ));
+        let total_chars: usize = bounded.iter().map(estimate_message_chars).sum();
+        assert!(total_chars <= 120_000, "total_chars was {total_chars}");
+        for idx in [2, 4] {
+            let ChatTranscriptMessage::ToolResult(res) = &bounded[idx] else {
+                panic!("expected tool result at {idx}");
+            };
+            assert_eq!(res.content["truncated"], json!(true));
+            assert!(
+                res.content["preview"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("[truncated]"))
+            );
+        }
+    }
+
+    #[test]
+    fn four_sequential_long_thread_questions_always_start_with_user() {
+        let mut history = Vec::new();
+        for i in 1..=4 {
+            history.push(ChatTranscriptMessage::User {
+                content: format!("Question {i} about long thread"),
+            });
+            history.push(ChatTranscriptMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCallRequest {
+                    call_id: format!("c{i}"),
+                    name: "read_thread".to_owned(),
+                    arguments: json!({"thread_id": format!("thr-{i}")}),
+                    thought_signature: None,
+                }],
+            });
+            history.push(ChatTranscriptMessage::ToolResult(ToolResultMessage {
+                call_id: format!("c{i}"),
+                tool_name: "read_thread".to_owned(),
+                content: json!({"body": "x".repeat(50_000)}),
+                is_error: false,
+            }));
+
+            let bounded = bounded_history_for_provider(&history, 120_000);
+            assert!(
+                matches!(&bounded[0], ChatTranscriptMessage::User { .. }),
+                "step {i} must start with User, got {:?}",
+                bounded[0]
+            );
+            assert!(
+                bounded.iter().any(|m| matches!(
+                    m,
+                    ChatTranscriptMessage::User { content }
+                        if content == &format!("Question {i} about long thread")
+                )),
+                "step {i} must retain current user question"
+            );
+
+            history.push(ChatTranscriptMessage::Assistant {
+                text: format!("Answer {i}"),
+                tool_calls: Vec::new(),
+            });
+        }
     }
 
     #[test]

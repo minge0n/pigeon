@@ -894,3 +894,205 @@ async fn chat_loop_caps_tool_calls_and_pending_actions_and_synthesizes_non_empty
         "tool calls per step must be capped at 12"
     );
 }
+
+#[tokio::test]
+async fn gemini_tool_loop_echoes_thought_signature_and_round_trips_persisted_session() {
+    let gemini_server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "name": "search_mail",
+                                "args": {"query": "receipt"}
+                            },
+                            "thoughtSignature": "SIG_ABC"
+                        }]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "Found receipt thread thr-42."}]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "Follow-up answered."}]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let creds = Arc::new(StaticCredentialStore::new().with_credential("gemini", "AIza-sig-test"));
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::Gemini {
+                base_url: format!("{}/v1beta", gemini_server.base_url),
+                model: "gemini-3-flash-preview".to_owned(),
+                credential_key: "gemini".to_owned(),
+            },
+            ..Default::default()
+        },
+        creds,
+    );
+    let executor = Arc::new(RecordingExecutor::new());
+    let mut session = AiChatSession::new();
+    let outcome = runtime
+        .run_chat_turn(&mut session, "Find my receipt", executor.clone(), None)
+        .await
+        .expect("gemini tool loop succeeds");
+    assert_eq!(outcome.assistant_text, "Found receipt thread thr-42.");
+
+    let persisted = session.to_persisted("sess-sig", "Receipt", 100, 200);
+    let encoded = serde_json::to_string(&persisted).expect("encode persisted session");
+    let decoded: pigeon_ai::PersistedChatSession =
+        serde_json::from_str(&encoded).expect("decode persisted session");
+    assert_eq!(decoded, persisted);
+
+    let mut restored = AiChatSession::from_persisted(decoded);
+    let followup = runtime
+        .run_chat_turn(&mut restored, "Any attachments?", executor, None)
+        .await
+        .expect("restored session turn succeeds");
+    assert_eq!(followup.assistant_text, "Follow-up answered.");
+
+    let reqs = gemini_server.requests();
+    assert_eq!(reqs.len(), 3);
+    let req2: serde_json::Value = serde_json::from_str(&reqs[1].body).expect("req2 json");
+    assert_eq!(
+        req2["contents"][1]["parts"][0]["thoughtSignature"],
+        "SIG_ABC"
+    );
+    let req3: serde_json::Value = serde_json::from_str(&reqs[2].body).expect("req3 json");
+    assert_eq!(
+        req3["contents"][1]["parts"][0]["thoughtSignature"],
+        "SIG_ABC"
+    );
+}
+
+struct HugeThreadExecutor;
+
+#[async_trait]
+impl PigeonToolExecutor for HugeThreadExecutor {
+    async fn execute_read_tool(
+        &self,
+        call: PigeonReadToolCall,
+    ) -> Result<serde_json::Value, String> {
+        match call {
+            PigeonReadToolCall::ReadThread { thread_id, .. } => Ok(json!({
+                "thread_id": thread_id,
+                "body": "Z".repeat(75_000),
+            })),
+            _ => Ok(json!({"ok": true})),
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_thread_reads_preserve_leading_user_message_on_anthropic_wire() {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "tool_use",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "read_thread",
+                        "input": {"thread_id": "thr-1"}
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_2",
+                        "name": "read_thread",
+                        "input": {"thread_id": "thr-2"}
+                    }
+                ]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "Compared both threads."}]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let creds = Arc::new(StaticCredentialStore::new().with_credential("anthropic", "sk-ant"));
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::Anthropic {
+                base_url: server.base_url.clone(),
+                model: "claude-sonnet-5-6".to_owned(),
+                credential_key: "anthropic".to_owned(),
+            },
+            ..Default::default()
+        },
+        creds,
+    );
+    let mut session = AiChatSession::new();
+    let outcome = runtime
+        .run_chat_turn(
+            &mut session,
+            "Compare thread 1 and thread 2",
+            Arc::new(HugeThreadExecutor),
+            None,
+        )
+        .await
+        .expect("turn succeeds");
+    assert_eq!(outcome.assistant_text, "Compared both threads.");
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    let req2: serde_json::Value = serde_json::from_str(&reqs[1].body).expect("req2 json");
+    assert_eq!(req2["messages"][0]["role"], "user");
+    assert_eq!(
+        req2["messages"][0]["content"],
+        "Compare thread 1 and thread 2"
+    );
+    assert_eq!(req2["messages"][1]["role"], "assistant");
+    assert_eq!(req2["messages"][2]["role"], "user");
+    assert!(
+        reqs[1].body.contains("[truncated]"),
+        "oversized tool results must be truncated to keep the user question"
+    );
+}

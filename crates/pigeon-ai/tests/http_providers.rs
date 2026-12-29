@@ -490,6 +490,7 @@ async fn anthropic_5_6_uses_output_config_and_omits_temperature_and_tool_choice(
 
     let body: serde_json::Value =
         serde_json::from_str(&server.requests()[0].body).expect("json body");
+    assert_eq!(body["max_tokens"], 16_384);
     assert!(
         body.get("temperature").is_none(),
         "5.6 models must not receive temperature"
@@ -694,4 +695,208 @@ async fn sse_streaming_preserves_multibyte_hangul_split_across_tcp_chunks() {
         }
     }
     assert_eq!(collected, "한글 테스트");
+}
+
+#[tokio::test]
+async fn anthropic_max_tokens_stop_reason_fails_on_truncated_structured_or_empty_tool_turn() {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "id": "msg_trunc_struct",
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "max_tokens",
+                "content": [{"type": "text", "text": "{\"title\":\"Cut off"}],
+                "usage": {"input_tokens": 50, "output_tokens": 16384}
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "id": "msg_trunc_empty",
+                "model": "claude-opus-5-6",
+                "stop_reason": "max_tokens",
+                "content": [{"type": "thinking", "thinking": "long reasoning..."}],
+                "usage": {"input_tokens": 80, "output_tokens": 16384}
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "id": "msg_trunc_tool",
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "max_tokens",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_trunc",
+                    "name": "draft_email",
+                    "input": {}
+                }],
+                "usage": {"input_tokens": 80, "output_tokens": 16384}
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let provider = AnthropicProvider::new(
+        server.base_url.clone(),
+        "claude-sonnet-5-6",
+        SecretString::new("sk-ant-trunc"),
+    )
+    .expect("construct provider");
+
+    let struct_req = AiRequest::new(AiCapability::EventExtraction, vec![AiMessage::user("sync")])
+        .with_response_schema(JsonSchemaSpec::new(
+            "event",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"]
+            }),
+        ));
+    let err = provider
+        .complete(&struct_req)
+        .await
+        .expect_err("truncated structured output must fail");
+    assert!(matches!(err, AiError::StructuredOutputInvalid { .. }));
+
+    let tool_req = pigeon_ai::ProviderToolTurnRequest {
+        capability: AiCapability::SidebarChat,
+        system_prompt: None,
+        messages: vec![pigeon_ai::ChatTranscriptMessage::User {
+            content: "Check mail".to_owned(),
+        }],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        timeout_ms: None,
+    };
+    let empty_err = provider
+        .complete_tool_turn(&tool_req)
+        .await
+        .expect_err("empty max_tokens tool turn must fail");
+    assert!(matches!(empty_err, AiError::StructuredOutputInvalid { .. }));
+
+    let tool_err = provider
+        .complete_tool_turn(&tool_req)
+        .await
+        .expect_err("truncated tool call must fail");
+    assert!(matches!(tool_err, AiError::StructuredOutputInvalid { .. }));
+
+    let reqs = server.requests();
+    for req in &reqs {
+        let body: serde_json::Value = serde_json::from_str(&req.body).expect("json");
+        assert_eq!(body["max_tokens"], 16_384);
+    }
+}
+
+#[tokio::test]
+async fn gemini_preserves_and_echoes_thought_signature_on_tool_calls() {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "name": "search_mail",
+                                "args": {"query": "invoice"}
+                            },
+                            "thoughtSignature": "SIG_ABC"
+                        }]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": "Found invoice"}]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let provider = GeminiProvider::new(
+        format!("{}/v1beta", server.base_url),
+        "gemini-3-flash-preview",
+        SecretString::new("AIza-thought-sig"),
+    )
+    .expect("provider");
+
+    let turn1_req = pigeon_ai::ProviderToolTurnRequest {
+        capability: AiCapability::SidebarChat,
+        system_prompt: None,
+        messages: vec![pigeon_ai::ChatTranscriptMessage::User {
+            content: "Find my invoice".to_owned(),
+        }],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        timeout_ms: None,
+    };
+    let turn1 = provider
+        .complete_tool_turn(&turn1_req)
+        .await
+        .expect("turn 1 succeeds");
+    assert_eq!(turn1.tool_calls.len(), 1);
+    assert_eq!(
+        turn1.tool_calls[0].thought_signature.as_deref(),
+        Some("SIG_ABC")
+    );
+
+    let turn2_req = pigeon_ai::ProviderToolTurnRequest {
+        capability: AiCapability::SidebarChat,
+        system_prompt: None,
+        messages: vec![
+            pigeon_ai::ChatTranscriptMessage::User {
+                content: "Find my invoice".to_owned(),
+            },
+            pigeon_ai::ChatTranscriptMessage::Assistant {
+                text: String::new(),
+                tool_calls: turn1.tool_calls,
+            },
+            pigeon_ai::ChatTranscriptMessage::ToolResult(pigeon_ai::ToolResultMessage {
+                call_id: "gemini_call_1".to_owned(),
+                tool_name: "search_mail".to_owned(),
+                content: serde_json::json!({"threads": []}),
+                is_error: false,
+            }),
+        ],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        timeout_ms: None,
+    };
+    let turn2 = provider
+        .complete_tool_turn(&turn2_req)
+        .await
+        .expect("turn 2 succeeds");
+    assert_eq!(turn2.text, "Found invoice");
+
+    let req2_body: serde_json::Value =
+        serde_json::from_str(&server.requests()[1].body).expect("json");
+    assert_eq!(
+        req2_body["contents"][1]["parts"][0]["thoughtSignature"],
+        "SIG_ABC"
+    );
 }

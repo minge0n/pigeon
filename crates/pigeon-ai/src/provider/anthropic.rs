@@ -21,7 +21,7 @@ use crate::types::{
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const DEFAULT_MAX_TOKENS: u32 = 2048;
+const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 16_384;
 
 #[derive(Debug)]
 pub struct AnthropicProvider {
@@ -88,7 +88,7 @@ impl AnthropicProvider {
 
         let mut body = json!({
             "model": self.model,
-            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS),
             "messages": messages,
             "stream": stream,
         });
@@ -180,7 +180,7 @@ impl AnthropicProvider {
 
         let mut body = json!({
             "model": self.model,
-            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS),
             "messages": messages,
             "tools": tools,
             "stream": false,
@@ -260,6 +260,7 @@ impl AiProvider for AnthropicProvider {
 
         let (tx, rx) = mpsc::channel(32);
         let default_model = self.model.clone();
+        let expects_structured = request.response_schema.is_some();
         let producer = tokio::spawn(async move {
             let mut bytes_stream = response.bytes_stream();
             let mut parser = SseParser::default();
@@ -308,6 +309,19 @@ impl AiProvider for AnthropicProvider {
                 )
                 .await
             {
+                return;
+            }
+
+            if finish_reason.as_deref() == Some("max_tokens")
+                && (expects_structured || accumulated.trim().is_empty())
+            {
+                let _ = tx
+                    .send(AiStreamEvent::Error(AiError::StructuredOutputInvalid {
+                        detail: "Anthropic response was truncated by the max_tokens limit"
+                            .to_owned(),
+                        raw_output: accumulated,
+                    }))
+                    .await;
                 return;
             }
 
@@ -394,10 +408,28 @@ impl AiProvider for AnthropicProvider {
                             call_id: id.unwrap_or_else(|| format!("toolu_{idx}")),
                             name: tool_name,
                             arguments: input,
+                            thought_signature: None,
                         });
                     }
                 }
                 AnthropicBlock::Other => {}
+            }
+        }
+
+        if parsed.stop_reason.as_deref() == Some("max_tokens") {
+            if !tool_calls.is_empty() {
+                return Err(AiError::StructuredOutputInvalid {
+                    detail: "Anthropic tool call was truncated by the max_tokens limit".to_owned(),
+                    raw_output: text,
+                });
+            }
+            if text.trim().is_empty() {
+                return Err(AiError::StructuredOutputInvalid {
+                    detail:
+                        "Anthropic response reached max_tokens before producing a reply or tool call"
+                            .to_owned(),
+                    raw_output: String::new(),
+                });
             }
         }
 
@@ -493,6 +525,24 @@ fn extract_anthropic_text(
             out.push_str(text);
         }
     }
+
+    if parsed.stop_reason.as_deref() == Some("max_tokens") {
+        if expects_structured {
+            return Err(AiError::StructuredOutputInvalid {
+                detail: "Anthropic structured output was truncated by the max_tokens limit"
+                    .to_owned(),
+                raw_output: out,
+            });
+        }
+        if out.trim().is_empty() {
+            return Err(AiError::StructuredOutputInvalid {
+                detail: "Anthropic response reached max_tokens before producing output text"
+                    .to_owned(),
+                raw_output: out,
+            });
+        }
+    }
+
     if !out.is_empty() {
         return Ok(out);
     }

@@ -1239,6 +1239,7 @@ fn extract_responses_output(parsed: &ResponsesApiResponse) -> (String, Vec<ToolC
                         call_id,
                         name: name.clone(),
                         arguments,
+                        thought_signature: None,
                     });
                 }
             }

@@ -399,6 +399,7 @@ impl AiProvider for OpenAiCompatibleProvider {
                             call_id: tc.id.unwrap_or_else(|| format!("call_{idx}")),
                             name: tc.function.name,
                             arguments,
+                            thought_signature: None,
                         }
                     })
                     .collect();

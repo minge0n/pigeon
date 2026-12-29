@@ -305,6 +305,7 @@ impl AiProvider for FakeAi {
                     call_id: format!("call-{index}-{name}"),
                     name: name.to_string(),
                     arguments,
+                    thought_signature: None,
                 });
                 (String::new(), calls.collect())
             }

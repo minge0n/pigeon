@@ -140,12 +140,16 @@ impl GeminiProvider {
                         parts.push(json!({ "text": text }));
                     }
                     for call in tool_calls {
-                        parts.push(json!({
+                        let mut part = json!({
                             "functionCall": {
                                 "name": call.name,
                                 "args": call.arguments,
                             }
-                        }));
+                        });
+                        if let Some(sig) = &call.thought_signature {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        parts.push(part);
                     }
                     if parts.is_empty() {
                         parts.push(json!({ "text": "..." }));
@@ -466,6 +470,7 @@ fn extract_gemini_tool_candidate(
                     call_id: format!("gemini_call_{}", idx + 1),
                     name: fc.name.clone(),
                     arguments: fc.args.clone().unwrap_or_else(|| json!({})),
+                    thought_signature: part.thought_signature.clone(),
                 });
             }
         }
@@ -499,6 +504,8 @@ struct GeminiContent {
 struct GeminiPart {
     text: Option<String>,
     function_call: Option<GeminiFunctionCall>,
+    #[serde(rename = "thoughtSignature", default)]
+    thought_signature: Option<String>,
 }
 
 #[derive(Deserialize)]

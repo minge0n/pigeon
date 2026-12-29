@@ -237,6 +237,48 @@ fn saving_all_files_keeps_every_version_and_what_was_there(cx: &mut TestAppConte
     assert_eq!(read("report 3.pdf"), "second");
 }
 
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut file = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(width, height)
+        .write_to(&mut file, image::ImageFormat::Png)
+        .expect("encode");
+    file.into_inner()
+}
+
+#[gpui::test]
+fn a_picture_that_cannot_be_drawn_is_listed_and_can_be_saved(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let thread_id = mailbox.deliver(Letter {
+        html: r#"<p>Hello</p><img src="cid:0@example.com"><img src="cid:1%40example.com">
+                 <img src="cid:2@example.com">"#,
+        ..Letter::default()
+    });
+    let (photo, panorama) = (png(3, 2), png(8193, 1));
+    let inline = |name, bytes| StoredFile {
+        is_inline: true,
+        ..StoredFile::downloaded(name, bytes)
+    };
+    let files = vec![
+        inline("photo.png", &photo),
+        inline("panorama.png", &panorama),
+        inline("drawing.svg", b"<svg/>"),
+    ];
+    mailbox.attach_to(thread_id, 0, files);
+    mailbox.backend(cx);
+    prefer_simplified_text(cx);
+    let (workspace, cx) = open(&mailbox, cx);
+    assert!(shows(cx, "attachment-chip"), "below the message");
+    assert!(shows(cx, "2 Attachments"), "the photo is in the text");
+
+    let folder = TempDir::new().expect("tempdir");
+    click(cx, BUTTON);
+    save_all_into(folder.path(), cx);
+    assert_eq!(toasts(&workspace, cx), ["Saved 2 attachments"]);
+    let read = |name: &str| std::fs::read(folder.path().join(name)).expect(name);
+    assert_eq!(read("panorama.png"), panorama);
+    assert_eq!(read("drawing.svg"), b"<svg/>");
+}
+
 #[gpui::test]
 fn a_file_that_cannot_be_downloaded_does_not_stop_the_others(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();

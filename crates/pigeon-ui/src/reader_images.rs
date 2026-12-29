@@ -6,7 +6,8 @@ use futures::lock::Mutex;
 use gpui::{Context, RenderImage};
 use noon::ToastTone;
 use pigeon_core::email_ast::ImageSource;
-use pigeon_core::model::{EmailAddress, MessageId, SenderPreference};
+use pigeon_core::mime::normalize_content_id;
+use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId, SenderPreference};
 
 use crate::bridge::{MessageDetail, TokioBridge};
 use crate::preferences::Preferences;
@@ -68,6 +69,29 @@ impl ReaderImages {
             Some(ImageState::Loading) => BodyImage::Loading,
             Some(ImageState::Ready(image)) => BodyImage::Ready(image.clone()),
             Some(ImageState::Failed) | None => BodyImage::Unavailable,
+        }
+    }
+
+    /// Whether the text of its message leaves out a picture that belongs there. It can then only be
+    /// seen as a file.
+    pub(crate) fn is_left_out(&self, attachment: &AttachmentMeta) -> bool {
+        if !attachment.is_inline || attachment.is_calendar_invite {
+            return false;
+        }
+        let message_id = attachment.message_id;
+        let state = attachment
+            .content_id
+            .as_deref()
+            .and_then(normalize_content_id)
+            .map(|id| ImageKey::Inline(message_id, id.to_ascii_lowercase()))
+            .and_then(|key| self.states.get(&key));
+        match state {
+            Some(state) => matches!(state, ImageState::Failed),
+            // The text can spell the id in a way that matches no file. Its picture is then missing.
+            None => self.states.iter().any(|(key, state)| {
+                matches!(key, ImageKey::Inline(id, _) if *id == message_id)
+                    && matches!(state, ImageState::Failed)
+            }),
         }
     }
 

@@ -10,7 +10,7 @@ use crate::bridge::MessageDetail;
 use crate::composer::{ComposeRequest, blocks_to_plain_text};
 use crate::link_tracking::open_message_link;
 use crate::platform_text::host;
-use crate::reader::{has_html_message, newest_message_id, previewable_attachments};
+use crate::reader::{has_html_message, listed_attachments, newest_message_id};
 use crate::reader_body::{MessageBodyHost, QuoteKey, outer_quote_keys};
 use crate::reader_images::sender_of;
 use crate::webview::{MailtoTarget, parse_mailto_url, supports_embedded_webview};
@@ -182,7 +182,7 @@ impl PigeonWorkspace {
             .mail
             .detail
             .iter()
-            .flat_map(previewable_attachments)
+            .flat_map(|detail| listed_attachments(detail, &self.reader.images))
             .filter(|other| other.message_id == message_id)
             .cloned()
             .collect();

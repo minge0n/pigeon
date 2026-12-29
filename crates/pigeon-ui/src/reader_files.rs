@@ -10,7 +10,7 @@ use crate::attachment_files::{
     downloads_directory, filename_label, is_program, safe_filename, unused_path,
 };
 use crate::bridge::{BackendError, MailUiBackend, QuickLookHost};
-use crate::reader::{newest_message_id, previewable_attachments};
+use crate::reader::{listed_attachments, newest_message_id};
 use crate::reader_attachments::{SERVER_OUT_OF_REACH, download_failure, is_out_of_reach};
 use crate::workspace::PigeonWorkspace;
 
@@ -103,7 +103,7 @@ impl PigeonWorkspace {
             .mail
             .detail
             .as_ref()
-            .and_then(|detail| previewable_attachments(detail).next())
+            .and_then(|detail| listed_attachments(detail, &self.reader.images).next())
             .map(|attachment| attachment.id);
         match first {
             Some(attachment_id) => self.preview_attachment(attachment_id, window, cx),

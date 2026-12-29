@@ -14,7 +14,7 @@ use crate::actions::{
 };
 use crate::attachment_files::human_size;
 use crate::bridge::{MessageDetail, ThreadDetail};
-use crate::reader::{format_message_time, has_html_message, previewable_attachments, sender_name};
+use crate::reader::{format_message_time, has_html_message, listed_attachments, sender_name};
 use crate::workspace::{Overlay, PigeonWorkspace};
 
 const PANEL_WIDTH_PX: f32 = 420.0;
@@ -44,7 +44,7 @@ fn count_label(count: usize) -> String {
 
 impl PigeonWorkspace {
     /// The files of every message in the order of the conversation. Pictures in the text are not
-    /// files of their own.
+    /// files of their own, unless Pigeon could not draw them.
     fn conversation_files<'a>(
         &self,
         detail: &'a ThreadDetail,
@@ -53,7 +53,7 @@ impl PigeonWorkspace {
         let messages = self.shown_messages(detail, cx).into_iter();
         messages
             .flat_map(|message| {
-                previewable_attachments(detail)
+                listed_attachments(detail, &self.reader.images)
                     .filter(|file| file.message_id == message.message.id)
                     .map(move |file| (file, message))
             })

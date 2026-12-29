@@ -199,13 +199,15 @@ pub(crate) fn has_html_message(detail: &ThreadDetail) -> bool {
     detail.messages.iter().any(has_html)
 }
 
-pub(crate) fn previewable_attachments(
-    detail: &ThreadDetail,
-) -> impl Iterator<Item = &AttachmentMeta> {
+/// The files of a conversation. A picture in the text is one of them only when it is not drawn.
+pub(crate) fn listed_attachments<'a>(
+    detail: &'a ThreadDetail,
+    images: &ReaderImages,
+) -> impl Iterator<Item = &'a AttachmentMeta> {
     detail
         .attachments
         .iter()
-        .filter(|attachment| !attachment.is_inline)
+        .filter(|attachment| !attachment.is_inline || images.is_left_out(attachment))
 }
 
 impl PigeonWorkspace {
@@ -965,7 +967,7 @@ impl PigeonWorkspace {
         message_id: MessageId,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let attachments: Vec<AnyElement> = previewable_attachments(detail)
+        let attachments: Vec<AnyElement> = listed_attachments(detail, &self.reader.images)
             .filter(|attachment| attachment.message_id == message_id)
             .map(|attachment| self.render_attachment_chip(attachment, cx))
             .collect();

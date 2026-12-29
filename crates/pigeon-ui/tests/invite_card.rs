@@ -12,8 +12,11 @@ use chrono::{Duration, Utc};
 use gpui::{Entity, Modifiers, Pixels, TestAppContext, VisualTestContext};
 use pigeon_connector::coordinator::CoordinatorConfig;
 use pigeon_core::mime::{OutgoingMessageDraft, build_rfc5322_message, parse_mime_message};
-use pigeon_core::model::{AccountId, EmailAddress, ItipMethod, RsvpStatus};
-use pigeon_store::PimStore;
+use pigeon_core::model::{
+    AccountId, AttachmentId, AttachmentMeta, BodyCacheState, EmailAddress, ItipMethod, Message,
+    MessageId, RsvpStatus, ThreadId,
+};
+use pigeon_store::{IngestMessage, MailSyncBatch, PimStore};
 use pigeon_ui::{
     LaunchOptions, MailUiBackend, PigeonWorkspace, SqliteMailUiBackend, ThreadListQuery,
     TokioRuntime,
@@ -283,4 +286,136 @@ fn an_answer_that_fails_can_be_tried_again(cx: &mut TestAppContext) {
     wait_until(card.cx, "the reply", || {
         answers(&app.server) == ["ACCEPTED"]
     });
+}
+
+#[gpui::test]
+fn opening_a_cached_invite_missing_links_self_heals_and_renders_the_card(cx: &mut TestAppContext) {
+    cx.update(|cx| pigeon_ui::register_ui(cx).expect("register UI"));
+    cx.executor().allow_parking();
+    let handle = cx.update(|cx| cx.global::<TokioRuntime>().handle());
+    let server = handle.block_on(MailServer::start());
+    let (_dir, store, account_id) = servers::open_store();
+    let backend = Arc::new(SqliteMailUiBackend::new(store.clone(), handle));
+    backend
+        .spawn_imap_caldav_coordinator(
+            account_id,
+            imap_config(&server),
+            auth(),
+            None,
+            quiet_config(),
+        )
+        .expect("start the account");
+    backend.trigger_sync(None).expect("initial sync");
+    wait_until(cx, "inbox collection synced", || {
+        store
+            .list_collections(account_id)
+            .ok()
+            .is_some_and(|cols| cols.iter().any(|c| c.remote_id == "INBOX"))
+    });
+
+    // Deliver a valid invite to the server, then pre-seed the store as an already-BodyCached
+    // message whose synthetic .eml.zst lacks text/calendar and has 0 invite_links.
+    deliver(&server, "SelfHeal", ItipMethod::Request, 0);
+    let inbox_id = store
+        .list_collections(account_id)
+        .expect("collections")
+        .into_iter()
+        .find(|c| c.remote_id == "INBOX")
+        .expect("inbox")
+        .id;
+    let raw_eml = concat!(
+        "From: alice@example.com\r\n",
+        "To: me@example.com\r\n",
+        "Subject: SelfHeal\r\n",
+        "Message-ID: <SelfHeal@example.com>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/plain; charset=UTF-8\r\n\r\n",
+        "Invite body without calendar part\r\n"
+    );
+    let raw_blob = store
+        .blobs()
+        .write_raw_eml(account_id, raw_eml.as_bytes())
+        .expect("write eml");
+    let msg_id = MessageId::new_v7();
+    let placeholder_tid = ThreadId::new_v7();
+    let now = Utc::now();
+    let ingest = IngestMessage {
+        message: Message {
+            id: msg_id,
+            thread_id: placeholder_tid,
+            account_id,
+            remote_id: "imap:selfheal".to_string(),
+            rfc_message_id: Some("<SelfHeal@example.com>".to_string()),
+            header_fingerprint: "fp-selfheal".to_string(),
+            orphaned_at: None,
+            in_reply_to: None,
+            references: Vec::new(),
+            from: vec![EmailAddress::new(None::<String>, "alice@example.com")],
+            to: vec![EmailAddress::new(None::<String>, ME)],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            subject: "SelfHeal".to_string(),
+            novel_snippet: "Invite body without calendar part".to_string(),
+            plain_search_text: "Invite body without calendar part".to_string(),
+            sent_at: now,
+            received_at: now,
+            is_unread: true,
+            is_starred: false,
+            is_draft: false,
+            is_optimistic_send: false,
+            body_cache_state: BodyCacheState::BodyCached,
+            sanitized_html_relpath: None,
+            quoted_html_relpath: None,
+            raw_eml_relpath: Some(raw_blob.relpath),
+        },
+        remote_thread_id: None,
+        collection_ids: vec![(inbox_id, Some(1))],
+        attachments: vec![AttachmentMeta {
+            id: AttachmentId::new_v7(),
+            message_id: msg_id,
+            thread_id: placeholder_tid,
+            remote_part_id: "imap:INBOX:1:2:base64".to_string(),
+            filename: "invite.ics".to_string(),
+            mime_type: "text/calendar".to_string(),
+            byte_size: 512,
+            content_id: None,
+            is_inline: false,
+            is_calendar_invite: true,
+            sha256_hex: None,
+            local_cache_relpath: None,
+        }],
+        invite_links: Vec::new(),
+    };
+    let batch = MailSyncBatch {
+        upserted_messages: vec![ingest],
+        ..MailSyncBatch::default()
+    };
+    store
+        .apply_mail_sync_batch(account_id, batch)
+        .expect("seed broken cached invite");
+
+    let tid = store
+        .get_message_thread_id(msg_id)
+        .expect("tid")
+        .expect("exists");
+    let before = backend.load_thread_detail(tid).expect("thread detail");
+    assert!(
+        before.correlated_invite.is_none(),
+        "before on-open rehydration there is no correlated invite"
+    );
+
+    // load_thread_detail triggered background rehydration; wait until correlated_invite appears
+    // and verify the RSVP card renders in the workspace.
+    wait_until(cx, "on-open self-heal correlated_invite", || {
+        backend
+            .load_thread_detail(tid)
+            .and_then(|detail| detail.correlated_invite)
+            .is_some()
+    });
+    let mut card = Card::open(backend.clone(), cx);
+    assert!(card.shows("invite-card"));
+    card.cx.update(|window, _| window.remove_window());
+    card.cx.run_until_parked();
+    backend.remove_coordinator(account_id);
 }

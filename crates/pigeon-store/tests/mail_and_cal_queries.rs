@@ -1695,3 +1695,38 @@ fn stored_extreme_calendar_timestamps_are_clamped_safely_for_all_timezones() {
     let _ = occurrences[0].occurrence_end.with_timezone(&seoul);
     let _ = occurrences[0].occurrence_end.with_timezone(&kiritimati);
 }
+
+#[test]
+fn writer_thread_recovers_from_panicking_transaction_and_rolls_back() {
+    let (_dir, store) = make_store();
+    store.set_meta("before_panic", "ok").expect("seed meta");
+
+    let err = store
+        .writer()
+        .transact::<(), _>(|tx| {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('should_rollback', 'dirty')",
+                [],
+            )?;
+            panic!("simulated writer task panic");
+        })
+        .expect_err("panicking writer task must return an error");
+
+    assert!(
+        matches!(err, pigeon_store::StoreError::InvalidState(_)),
+        "expected InvalidState error from caught panic, got {err:?}"
+    );
+    assert_eq!(
+        store.get_meta("should_rollback").expect("read meta"),
+        None,
+        "uncommitted write before panic must be rolled back"
+    );
+
+    store
+        .set_meta("after_panic", "alive")
+        .expect("writer thread must remain alive after panic");
+    assert_eq!(
+        store.get_meta("after_panic").expect("read after_panic"),
+        Some("alive".to_string())
+    );
+}

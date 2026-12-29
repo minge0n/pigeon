@@ -819,14 +819,19 @@ fn expand_all_day_master(
             .unwrap_or(DateTime::<Utc>::MAX_UTC)
             .with_timezone(&rrule::Tz::UTC);
 
-        for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
-            if dt > before_utc {
-                break;
+        let expanded_dates = catch_rrule_panic("all-day recurrence expansion", || {
+            let mut dates = Vec::new();
+            for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
+                if dt > before_utc {
+                    break;
+                }
+                if dt >= after_utc {
+                    dates.push(dt.date_naive());
+                }
             }
-            if dt >= after_utc {
-                candidate_dates.insert(dt.date_naive());
-            }
-        }
+            Ok(dates)
+        })?;
+        candidate_dates.extend(expanded_dates);
     }
 
     for date in candidate_dates {
@@ -882,14 +887,19 @@ fn expand_timed_master(
             .with_timezone(&rrule_tz);
         let before_dt = window_end.with_timezone(&rrule_tz);
 
-        for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
-            if dt > before_dt {
-                break;
+        let expanded_starts = catch_rrule_panic("timed recurrence expansion", || {
+            let mut starts = Vec::new();
+            for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
+                if dt > before_dt {
+                    break;
+                }
+                if dt >= after_dt {
+                    starts.push(dt.with_timezone(&Utc));
+                }
             }
-            if dt >= after_dt {
-                candidate_starts.insert(dt.with_timezone(&Utc));
-            }
-        }
+            Ok(starts)
+        })?;
+        candidate_starts.extend(expanded_starts);
     }
 
     for occ_start in candidate_starts {
@@ -968,12 +978,14 @@ pub(crate) fn series_starts(
     } else {
         timed_rule_set(master)?
     };
-    Ok(rrule_set
-        .all(limit)
-        .dates
-        .into_iter()
-        .map(|start| start.with_timezone(&Utc))
-        .collect())
+    catch_rrule_panic("series starts expansion", || {
+        Ok(rrule_set
+            .all(limit)
+            .dates
+            .into_iter()
+            .map(|start| start.with_timezone(&Utc))
+            .collect())
+    })
 }
 
 fn emit_single_event_occurrence(
@@ -1016,47 +1028,67 @@ fn emit_single_event_occurrence(
     }
 }
 
+fn catch_rrule_panic<T>(
+    context: &str,
+    f: impl FnOnce() -> Result<T, IcalError>,
+) -> Result<T, IcalError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => Err(IcalError::InvalidRecurrenceRule(format!(
+            "{context}: recurrence engine rejected malformed rule"
+        ))),
+    }
+}
+
 fn parse_and_validate_rrule(
     raw_rule: &str,
     local_start: DateTime<rrule::Tz>,
     iana_tz: Tz,
 ) -> Result<RRule, IcalError> {
+    if !raw_rule.is_ascii() {
+        return Err(IcalError::InvalidRecurrenceRule(
+            "recurrence rule must contain only ASCII characters".to_string(),
+        ));
+    }
+
     let stripped = raw_rule
         .trim()
         .strip_prefix("RRULE:")
         .or_else(|| raw_rule.trim().strip_prefix("rrule:"))
         .unwrap_or(raw_rule.trim());
 
-    let mut unvalidated: RRule<Unvalidated> = stripped
-        .parse()
-        .map_err(|e| IcalError::InvalidRecurrenceRule(format!("{stripped}: {e}")))?;
+    catch_rrule_panic(stripped, || {
+        let mut unvalidated: RRule<Unvalidated> = stripped
+            .parse()
+            .map_err(|e| IcalError::InvalidRecurrenceRule(format!("{stripped}: {e}")))?;
 
-    if matches!(
-        unvalidated.get_freq(),
-        rrule::Frequency::Secondly | rrule::Frequency::Minutely
-    ) {
-        return Err(IcalError::InvalidRecurrenceRule(format!(
-            "{stripped}: SECONDLY and MINUTELY frequencies are not supported"
-        )));
-    }
-
-    // rrule 0.14 requires UNTIL to be in Tz::UTC when DTSTART uses an IANA timezone.
-    if let Some(until) = unvalidated.get_until() {
-        let resolved_utc = if until.timezone() != rrule::Tz::UTC {
-            let naive = until.naive_local();
-            resolve_local_datetime(naive, iana_tz)
-        } else {
-            until.with_timezone(&Utc)
-        };
-        let clamped_utc = clamp_calendar_timestamp(resolved_utc);
-        if until.timezone() != rrule::Tz::UTC || clamped_utc != resolved_utc {
-            unvalidated = unvalidated.until(clamped_utc.with_timezone(&rrule::Tz::UTC));
+        if matches!(
+            unvalidated.get_freq(),
+            rrule::Frequency::Secondly | rrule::Frequency::Minutely
+        ) {
+            return Err(IcalError::InvalidRecurrenceRule(format!(
+                "{stripped}: SECONDLY and MINUTELY frequencies are not supported"
+            )));
         }
-    }
 
-    unvalidated
-        .validate(local_start)
-        .map_err(|e| IcalError::InvalidRecurrenceRule(format!("{stripped}: {e}")))
+        // rrule 0.14 requires UNTIL to be in Tz::UTC when DTSTART uses an IANA timezone.
+        if let Some(until) = unvalidated.get_until() {
+            let resolved_utc = if until.timezone() != rrule::Tz::UTC {
+                let naive = until.naive_local();
+                resolve_local_datetime(naive, iana_tz)
+            } else {
+                until.with_timezone(&Utc)
+            };
+            let clamped_utc = clamp_calendar_timestamp(resolved_utc);
+            if until.timezone() != rrule::Tz::UTC || clamped_utc != resolved_utc {
+                unvalidated = unvalidated.until(clamped_utc.with_timezone(&rrule::Tz::UTC));
+            }
+        }
+
+        unvalidated
+            .validate(local_start)
+            .map_err(|e| IcalError::InvalidRecurrenceRule(format!("{stripped}: {e}")))
+    })
 }
 
 fn build_vtimezone_map(ical: &ICalendar) -> HashMap<String, Tz> {

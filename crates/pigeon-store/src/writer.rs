@@ -339,8 +339,22 @@ impl StoreWriter {
                     };
                     match cmd_rx.recv_timeout(idle_after) {
                         Ok(WriterCommand::Execute(task)) => {
-                            if task(&mut conn, &dirty_hub) {
-                                dirty_since_checkpoint = true;
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    task(&mut conn, &dirty_hub)
+                                }));
+                            match outcome {
+                                Ok(true) => dirty_since_checkpoint = true,
+                                Ok(false) => {}
+                                Err(payload) => {
+                                    if !conn.is_autocommit() {
+                                        let _ = conn.execute_batch("ROLLBACK");
+                                    }
+                                    warn!(
+                                        panic = %panic_payload_message(payload.as_ref()),
+                                        "recovered from panic in store writer thread"
+                                    );
+                                }
                             }
                         }
                         Ok(WriterCommand::CheckpointPassive(reply)) => {
@@ -400,29 +414,40 @@ impl StoreWriter {
     {
         let (reply_tx, reply_rx) = mpsc::channel::<StoreResult<T>>();
         let task: WriteTask = Box::new(move |conn: &mut Connection, dirty_hub: &DirtyHub| {
-            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(tx) => tx,
-                Err(err) => {
-                    let store_err = StoreError::Sqlite(err);
-                    let _ = reply_tx.send(Err(store_err));
-                    return false;
-                }
-            };
-            match op(&tx) {
-                Ok((val, events)) => match tx.commit() {
-                    Ok(()) => {
-                        dirty_hub.publish(events);
-                        let _ = reply_tx.send(Ok(val));
-                        true
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(StoreError::Sqlite)?;
+                match op(&tx) {
+                    Ok((val, events)) => {
+                        tx.commit().map_err(StoreError::Sqlite)?;
+                        Ok((val, events))
                     }
                     Err(err) => {
-                        let _ = reply_tx.send(Err(StoreError::Sqlite(err)));
-                        false
+                        let _ = tx.rollback();
+                        Err(err)
                     }
-                },
-                Err(err) => {
-                    let _ = tx.rollback();
+                }
+            }));
+            match outcome {
+                Ok(Ok((val, events))) => {
+                    dirty_hub.publish(events);
+                    let _ = reply_tx.send(Ok(val));
+                    true
+                }
+                Ok(Err(err)) => {
                     let _ = reply_tx.send(Err(err));
+                    false
+                }
+                Err(payload) => {
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    let msg = panic_payload_message(payload.as_ref());
+                    warn!(panic = %msg, "recovered from panic inside store writer transaction");
+                    let _ = reply_tx.send(Err(StoreError::InvalidState(format!(
+                        "store writer task panicked: {msg}"
+                    ))));
                     false
                 }
             }
@@ -475,6 +500,16 @@ impl StoreWriter {
 impl Drop for StoreWriter {
     fn drop(&mut self) {
         let _ = self.shutdown();
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic payload".to_string()
     }
 }
 

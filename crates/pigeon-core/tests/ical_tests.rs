@@ -964,6 +964,84 @@ fn secondly_and_minutely_rrules_are_rejected_and_hourly_expansion_is_capped() {
 }
 
 #[test]
+fn non_ascii_rrule_returns_validation_error_without_panicking() {
+    let account_id = AccountId::new_v7();
+    let calendar_id = CalendarId::new_v7();
+    let start = Utc.with_ymd_and_hms(2026, 4, 1, 9, 0, 0).unwrap();
+    let ev = CalendarEvent {
+        id: EventId::new_v7(),
+        calendar_id,
+        account_id,
+        remote_id_or_href: String::new(),
+        remote_etag: None,
+        ical_uid: "non-ascii-rrule@evil.test".to_string(),
+        recurrence_id_utc: None,
+        sequence: 0,
+        summary: "Hangul BYDAY".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start,
+        end_utc: start + Duration::hours(1),
+        timezone_iana: "UTC".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: Some("FREQ=DAILY;BYDAY=한".to_string()),
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        organizer_dtstamp_utc: None,
+        self_rsvp: None,
+        raw_ics_relpath: None,
+    };
+
+    let err = expand_calendar_series(
+        &ev,
+        &[],
+        start - Duration::days(1),
+        start + Duration::days(7),
+        Tz::UTC,
+    )
+    .expect_err("non-ASCII RRULE must return Err instead of panicking");
+    assert!(matches!(
+        err,
+        pigeon_core::ical::IcalError::InvalidRecurrenceRule(_)
+    ));
+
+    let draft = pigeon_core::recurrence::EventDraft {
+        summary: "Hangul BYDAY".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start,
+        end_utc: start + Duration::hours(1),
+        is_all_day: false,
+        rrule: Some("RRULE:FREQ=DAILY;BYDAY=한".to_string()),
+        guests: Vec::new(),
+        timezone: Tz::UTC,
+        self_address: pigeon_core::model::EmailAddress::new(None::<String>, "me@example.com"),
+    };
+    let series_err = pigeon_core::recurrence::EventSeries::new_event(
+        pigeon_core::recurrence::NewEventIds {
+            event_id: EventId::new_v7(),
+            calendar_id,
+            account_id,
+        },
+        &draft,
+        start,
+    )
+    .expect_err("EventSeries::new_event must reject non-ASCII RRULE cleanly");
+    assert!(matches!(
+        series_err,
+        pigeon_core::recurrence::SeriesError::Ical(
+            pigeon_core::ical::IcalError::InvalidRecurrenceRule(_)
+        )
+    ));
+}
+
+#[test]
 fn meeting_url_sanitizer_rejects_non_http_schemes_and_unc_paths() {
     use pigeon_core::ical::sanitize_meeting_url;
 

@@ -238,7 +238,8 @@ fn noon_all_sources_and_examples_have_zero_house_rule_violations() {
             .strip_prefix(manifest_dir)
             .unwrap_or(&path)
             .display()
-            .to_string();
+            .to_string()
+            .replace('\\', "/");
         let src = std::fs::read_to_string(&path).expect("read rust source");
         let options = AuditOptions {
             allow_raw_hex_colors: rel == "src/tokens.rs",

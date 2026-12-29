@@ -48,7 +48,8 @@ fn all_workspace_ui_sources_pass_noon_house_rules() {
             .strip_prefix(workspace_root)
             .unwrap_or(&path)
             .display()
-            .to_string();
+            .to_string()
+            .replace('\\', "/");
         let src = std::fs::read_to_string(&path).expect("read source file");
         let options = AuditOptions {
             allow_raw_hex_colors: rel == "crates/noon/src/tokens.rs",

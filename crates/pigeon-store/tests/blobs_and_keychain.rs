@@ -118,18 +118,21 @@ fn attachment_storage_contains_windows_hostile_filenames_inside_blob_root() {
     let blobs = BlobStore::new(dir.path().join("blobs")).expect("create blob store");
     let account_id = AccountId::new_v7();
 
-    for hostile_relpath in [
-        "",
-        ".",
-        "..",
-        "C:version.dll",
-        "acct/attachments/ab/hash/C:version.dll",
-        "acct/attachments/ab/hash/file.txt:ads",
-        r"\\server\share\x.dll",
-    ] {
+    for hostile_relpath in ["", ".", "..", r"\\server\share\x.dll"] {
         assert!(
             blobs.resolve_path(hostile_relpath).is_err(),
             "resolve_path must reject {hostile_relpath:?}"
+        );
+    }
+    #[cfg(windows)]
+    for windows_hostile_relpath in [
+        "C:version.dll",
+        "acct/attachments/ab/hash/C:version.dll",
+        "acct/attachments/ab/hash/file.txt:ads",
+    ] {
+        assert!(
+            blobs.resolve_path(windows_hostile_relpath).is_err(),
+            "resolve_path must reject {windows_hostile_relpath:?} on Windows"
         );
     }
 
@@ -137,6 +140,7 @@ fn attachment_storage_contains_windows_hostile_filenames_inside_blob_root() {
     let attachment_cases = [
         ("C:evil.pdf", "C_evil.pdf"),
         ("C:version.dll", "C_version.dll"),
+        ("Re: 10:30 notes.pdf", "Re_ 10_30 notes.pdf"),
         (r"\\server\share\x.dll", "x.dll"),
         ("file.txt:ads", "file.txt_ads"),
         ("What now?.pdf", "What now_.pdf"),
@@ -467,6 +471,7 @@ struct FaultInjectingVault {
     inner: MemoryCredentialVault,
     fail_on_key: Mutex<Option<String>>,
     fail_get_on_key: Mutex<Option<String>>,
+    fail_delete_on_key: Mutex<Option<String>>,
 }
 
 impl FaultInjectingVault {
@@ -475,6 +480,7 @@ impl FaultInjectingVault {
             inner: MemoryCredentialVault::new(),
             fail_on_key: Mutex::new(None),
             fail_get_on_key: Mutex::new(None),
+            fail_delete_on_key: Mutex::new(None),
         }
     }
 
@@ -484,6 +490,10 @@ impl FaultInjectingVault {
 
     fn set_fail_get_on_key(&self, key: Option<String>) {
         *self.fail_get_on_key.lock().expect("lock") = key;
+    }
+
+    fn set_fail_delete_on_key(&self, key: Option<String>) {
+        *self.fail_delete_on_key.lock().expect("lock") = key;
     }
 }
 
@@ -507,6 +517,11 @@ impl CredentialVault for FaultInjectingVault {
     }
 
     fn delete_secret(&self, account_key: &str) -> StoreResult<()> {
+        if self.fail_delete_on_key.lock().expect("lock").as_deref() == Some(account_key) {
+            return Err(StoreError::Keychain(format!(
+                "simulated delete failure on {account_key}"
+            )));
+        }
         self.inner.delete_secret(account_key)
     }
 }
@@ -801,4 +816,294 @@ fn unix_store_and_blob_files_enforce_owner_only_permissions() {
             assert_eq!(mode, 0o600, "{suffix} must be 0600");
         }
     }
+}
+
+#[test]
+fn chunked_credential_vault_delete_retry_after_mid_chunk_failure_leaves_no_orphans() {
+    let vault = ChunkedCredentialVault::new(FaultInjectingVault::new());
+    let key = "acc:delete-retry-oauth";
+    let payload: Vec<u8> = (0..6_500).map(|i| b'M' + (i % 10) as u8).collect();
+
+    vault
+        .set_secret(key, &payload)
+        .expect("store 4-chunk secret");
+    vault
+        .inner()
+        .set_fail_delete_on_key(Some(format!("{key}#g0#chunk:1")));
+
+    let err = vault
+        .delete_secret(key)
+        .expect_err("mid-chunk delete failure must propagate");
+    assert!(
+        err.to_string().contains("simulated delete failure"),
+        "{err}"
+    );
+    assert!(
+        vault
+            .inner()
+            .get_secret(key)
+            .expect("probe header")
+            .is_some(),
+        "header must remain until chunks are deleted so retry knows chunk count"
+    );
+
+    vault.inner().set_fail_delete_on_key(None);
+    vault
+        .delete_secret(key)
+        .expect("retry delete must remove remaining chunks and header");
+
+    assert_eq!(vault.get_secret(key).expect("deleted"), None);
+    assert_eq!(vault.inner().get_secret(key).expect("header gone"), None);
+    for idx in 0..4 {
+        assert_eq!(
+            vault
+                .inner()
+                .get_secret(&format!("{key}#g0#chunk:{idx}"))
+                .expect("probe chunk"),
+            None,
+            "chunk {idx} must not be orphaned after delete retry"
+        );
+    }
+}
+
+#[test]
+fn legacy_colon_attachments_read_and_purge_and_batch_delete_continues_on_error() {
+    use chrono::{Duration, TimeZone, Utc};
+    use pigeon_core::model::{
+        Account, AccountSettings, AttachmentId, AttachmentMeta, BodyCacheState,
+        CalendarCapabilities, Collection, CollectionId, CollectionKind, Message,
+        ProviderCapabilities, ProviderKind, SystemRole, ThreadId,
+    };
+    use pigeon_store::writer::{IngestMessage, MailSyncBatch, PimStore, StoreConfig};
+
+    let dir = tempdir().expect("tempdir");
+    let store = PimStore::open(
+        StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+        Arc::new(MemoryCredentialVault::new()),
+    )
+    .expect("open store");
+    let account_id = AccountId::new_v7();
+    let ts = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+    store
+        .upsert_account(&Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "user@example.com".into(),
+            display_name: "Test".into(),
+            accent_color_hex: 0,
+            mail_sync_cursor: Default::default(),
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: ts,
+        })
+        .expect("upsert account");
+    let inbox = CollectionId::new_v7();
+    store
+        .upsert_collection(&Collection {
+            id: inbox,
+            account_id,
+            remote_id: "INBOX".into(),
+            display_name: "Inbox".into(),
+            kind: CollectionKind::ImapFolder,
+            system_role: Some(SystemRole::Inbox),
+            unread_threads: 0,
+            total_threads: 0,
+            imap_uid_validity: None,
+            imap_uid_next: None,
+            imap_highest_modseq: None,
+            imap_min_synced_uid: None,
+            path: Default::default(),
+        })
+        .expect("upsert inbox");
+
+    let make_ingest = |uid: u32, raw_rel: String, att_name: &str, att_rel: String| {
+        let (mid, tid) = (MessageId::new_v7(), ThreadId::new_v7());
+        IngestMessage {
+            message: Message {
+                id: mid,
+                thread_id: tid,
+                account_id,
+                remote_id: format!("r-{uid}"),
+                rfc_message_id: Some(format!("<r-{uid}@example.com>")),
+                header_fingerprint: format!("fp-{uid}"),
+                orphaned_at: None,
+                in_reply_to: None,
+                references: vec![],
+                from: vec![],
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                subject: format!("s-{uid}"),
+                novel_snippet: "n".into(),
+                plain_search_text: "n".into(),
+                sent_at: ts,
+                received_at: ts,
+                is_unread: false,
+                is_starred: false,
+                is_draft: false,
+                is_optimistic_send: false,
+                body_cache_state: BodyCacheState::BodyCached,
+                sanitized_html_relpath: None,
+                quoted_html_relpath: None,
+                raw_eml_relpath: Some(raw_rel),
+            },
+            remote_thread_id: None,
+            collection_ids: vec![(inbox, Some(uid))],
+            attachments: vec![AttachmentMeta {
+                id: AttachmentId::new_v7(),
+                message_id: mid,
+                thread_id: tid,
+                remote_part_id: "2".into(),
+                filename: att_name.into(),
+                mime_type: "application/pdf".into(),
+                byte_size: 4,
+                content_id: None,
+                is_inline: false,
+                is_calendar_invite: false,
+                sha256_hex: None,
+                local_cache_relpath: Some(att_rel),
+            }],
+            invite_links: vec![],
+        }
+    };
+
+    #[cfg(not(windows))]
+    {
+        let mut msgs = Vec::new();
+        let mut disk_relpaths = Vec::new();
+        for uid in 1..=3u32 {
+            let raw_rel = store
+                .blobs()
+                .write_raw_eml(
+                    account_id,
+                    format!("Subject: legacy {uid}\r\n\r\nx").as_bytes(),
+                )
+                .expect("write raw eml")
+                .relpath;
+            let body = format!("legacy-att-{uid}").into_bytes();
+            let stored = store
+                .blobs()
+                .write_attachment(account_id, "plain.pdf", &body)
+                .expect("write seed attachment");
+            let legacy_rel = stored.relpath.replace("plain.pdf", "Re: 10:30 notes.pdf");
+            std::fs::rename(
+                store.blobs().root().join(&stored.relpath),
+                store.blobs().root().join(&legacy_rel),
+            )
+            .expect("rename to legacy 0.2.x colon path");
+
+            assert_eq!(
+                store
+                    .blobs()
+                    .read_attachment(&legacy_rel, None)
+                    .expect("legacy 0.2.x colon attachment must remain readable"),
+                body
+            );
+
+            msgs.push(make_ingest(
+                uid,
+                raw_rel.clone(),
+                "Re: 10:30 notes.pdf",
+                legacy_rel.clone(),
+            ));
+            disk_relpaths.push(raw_rel);
+            disk_relpaths.push(legacy_rel);
+        }
+
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: msgs,
+                    ..Default::default()
+                },
+            )
+            .expect("ingest legacy messages");
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    vanished_copies: vec![(inbox, 1), (inbox, 2), (inbox, 3)],
+                    ..Default::default()
+                },
+            )
+            .expect("soft-orphan legacy messages");
+
+        let purged = store
+            .purge_expired_soft_orphans(Utc::now() + Duration::days(8))
+            .expect("purge expired legacy messages");
+        assert_eq!(purged, 3);
+        let root = store.blobs().root();
+        let remaining: Vec<_> = disk_relpaths
+            .iter()
+            .filter(|rel| root.join(rel).exists())
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "all legacy colon attachments and raw emls must be deleted, left: {remaining:?}"
+        );
+    }
+
+    let mut partial_msgs = Vec::new();
+    let mut valid_disk_relpaths = Vec::new();
+    for uid in 10..=12u32 {
+        let raw_rel = store
+            .blobs()
+            .write_raw_eml(
+                account_id,
+                format!("Subject: batch {uid}\r\n\r\nx").as_bytes(),
+            )
+            .expect("write raw eml")
+            .relpath;
+        valid_disk_relpaths.push(raw_rel.clone());
+        let att_rel = if uid == 10 {
+            "../invalid/escape.pdf".to_string()
+        } else {
+            let stored = store
+                .blobs()
+                .write_attachment(account_id, "report.pdf", format!("att-{uid}").as_bytes())
+                .expect("write valid attachment");
+            valid_disk_relpaths.push(stored.relpath.clone());
+            stored.relpath
+        };
+        partial_msgs.push(make_ingest(uid, raw_rel, "report.pdf", att_rel));
+    }
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: partial_msgs,
+                ..Default::default()
+            },
+        )
+        .expect("ingest batch messages");
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                vanished_copies: vec![(inbox, 10), (inbox, 11), (inbox, 12)],
+                ..Default::default()
+            },
+        )
+        .expect("soft-orphan batch messages");
+
+    let err = store
+        .purge_expired_soft_orphans(Utc::now() + Duration::days(8))
+        .expect_err("invalid attachment path must still surface an error");
+    assert!(
+        matches!(err, StoreError::InvalidBlobPath(_)),
+        "expected InvalidBlobPath, got {err:?}"
+    );
+    let root = store.blobs().root();
+    let remaining: Vec<_> = valid_disk_relpaths
+        .iter()
+        .filter(|rel| root.join(rel).exists())
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "batch file deletion must continue past errors and delete remaining valid files, left: {remaining:?}"
+    );
 }

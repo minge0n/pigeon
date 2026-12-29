@@ -3526,18 +3526,27 @@ impl PimStore {
     }
 
     fn delete_message_files(&self, deleted: &[DeletedMessage]) -> StoreResult<()> {
+        let mut first_err: Option<StoreError> = None;
+        let mut record = |res: StoreResult<()>| {
+            if let Err(err) = res {
+                first_err.get_or_insert(err);
+            }
+        };
         for message in deleted {
             if let Some(relpath) = &message.raw_eml_relpath {
-                self.delete_unreferenced_raw_eml(relpath)?;
+                record(self.delete_unreferenced_raw_eml(relpath).map(|_| ()));
             }
             if let Some(relpath) = &message.rendered_relpath {
-                self.blobs().delete_blob(relpath)?;
+                record(self.blobs().delete_blob(relpath));
             }
             for relpath in &message.attachment_relpaths {
-                self.delete_unreferenced_attachment(relpath)?;
+                record(self.delete_unreferenced_attachment(relpath));
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// The ids of every server copy of these messages.

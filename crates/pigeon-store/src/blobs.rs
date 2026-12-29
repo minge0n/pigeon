@@ -208,7 +208,7 @@ impl BlobStore {
         bytes: &[u8],
     ) -> StoreResult<StoredBlob> {
         let nfc_name = normalize_filename_nfc(filename);
-        if !is_safe_path_segment(&nfc_name) {
+        if nfc_name.contains(':') || !is_safe_path_segment(&nfc_name) {
             return Err(StoreError::InvalidBlobPath(nfc_name));
         }
         let hash = sha256_hex(bytes);
@@ -315,10 +315,11 @@ impl BlobStore {
 }
 
 fn is_safe_path_segment(segment: &str) -> bool {
-    if segment.is_empty()
-        || segment.contains([':', '/', '\\', '\0'])
-        || matches!(segment, "." | "..")
-    {
+    if segment.is_empty() || segment.contains(['/', '\\', '\0']) || matches!(segment, "." | "..") {
+        return false;
+    }
+    #[cfg(windows)]
+    if segment.contains(':') {
         return false;
     }
     let mut components = Path::new(segment).components();

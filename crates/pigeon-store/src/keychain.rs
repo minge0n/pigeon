@@ -326,18 +326,17 @@ impl<V: CredentialVault> ChunkedCredentialVault<V> {
         start: usize,
         known_end: usize,
     ) -> StoreResult<()> {
-        for index in start..known_end {
-            self.inner
-                .delete_secret(&slot.chunk_key(account_key, index))?;
-        }
-        let mut index = known_end.max(start);
-        while index < MAX_CHUNKS {
-            let key = slot.chunk_key(account_key, index);
+        let mut trailing_end = known_end.max(start);
+        while trailing_end < MAX_CHUNKS {
+            let key = slot.chunk_key(account_key, trailing_end);
             if self.inner.get_secret(&key)?.is_none() {
                 break;
             }
-            self.inner.delete_secret(&key)?;
-            index += 1;
+            trailing_end += 1;
+        }
+        for index in (start..trailing_end).rev() {
+            self.inner
+                .delete_secret(&slot.chunk_key(account_key, index))?;
         }
         Ok(())
     }
@@ -373,7 +372,6 @@ impl<V: CredentialVault> ChunkedCredentialVault<V> {
 
     fn delete_key_and_chunks(&self, account_key: &str) -> StoreResult<()> {
         let existing = self.existing_slot_and_count(account_key)?;
-        self.inner.delete_secret(account_key)?;
         let active_count = existing.map_or(0, |(_, count)| count);
         for slot in [
             ChunkSlot::Legacy,
@@ -389,6 +387,7 @@ impl<V: CredentialVault> ChunkedCredentialVault<V> {
                 }
             }
         }
+        self.inner.delete_secret(account_key)?;
         Ok(())
     }
 }

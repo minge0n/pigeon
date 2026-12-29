@@ -70,21 +70,18 @@ pub fn user_home_dir() -> Option<PathBuf> {
 }
 
 pub fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && may_execute(&meta))
+}
+
+#[cfg(unix)]
+fn may_execute(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn may_execute(_: &std::fs::Metadata) -> bool {
+    true
 }
 
 pub fn format_stdin_prompt(request: &AiRequest) -> String {

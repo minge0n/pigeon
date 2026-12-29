@@ -13,6 +13,7 @@ use pigeon_ai::{
     PigeonToolId, StaticCredentialStore, ToolSafety, TriageAction,
 };
 use serde_json::json;
+#[cfg(unix)]
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 

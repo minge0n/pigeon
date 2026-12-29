@@ -22,6 +22,12 @@ use crate::types::{
 pub const AGY_APP_DATA_DIR_NAME: &str = "pigeon-agy";
 const AGY_UNIFIED_SESSION_MARKER: &str = "antigravity-oauth-token-unified-session";
 const AGY_EPHEMERAL_SUBDIRS: [&str; 4] = ["conversations", "brain", "annotations", "log"];
+const AGY_EPHEMERAL_FILES: [&str; 4] = [
+    "cli.log",
+    "conversation_summaries.db",
+    "conversation_summaries.db-wal",
+    "conversation_summaries.db-shm",
+];
 
 pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)","unsandboxed(*)"]}}"#;
 
@@ -327,17 +333,7 @@ pub fn prune_agy_ephemeral_artifacts(
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let should_remove = if max_age.is_zero() {
-                true
-            } else {
-                entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|mtime| now.duration_since(mtime).ok())
-                    .is_some_and(|age| age >= max_age)
-            };
-            if !should_remove {
+            if !is_stale_path(&path, now, max_age) {
                 continue;
             }
             let outcome = if path.is_dir() {
@@ -350,7 +346,24 @@ pub fn prune_agy_ephemeral_artifacts(
             }
         }
     }
+    for file_name in AGY_EPHEMERAL_FILES {
+        let path = app_data_dir.join(file_name);
+        if path.is_file() && is_stale_path(&path, now, max_age) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
     Ok(removed)
+}
+
+fn is_stale_path(path: &Path, now: SystemTime, max_age: Duration) -> bool {
+    if max_age.is_zero() {
+        return true;
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .is_some_and(|age| age >= max_age)
 }
 
 fn sync_unified_session_marker(home: Option<&Path>, app_data_dir: &Path) {
@@ -546,13 +559,15 @@ mod tests {
     }
 
     #[test]
-    fn prunes_ephemeral_agy_subdirectories_only() {
+    fn prunes_ephemeral_agy_subdirectories_and_root_log_files_only() {
         let state = TempDir::new().expect("state");
         let app_data = state.path().join(AGY_APP_DATA_DIR_NAME);
         std::fs::create_dir_all(app_data.join("conversations").join("c1")).expect("conv");
         std::fs::create_dir_all(app_data.join("brain").join("b1")).expect("brain");
         std::fs::create_dir_all(app_data.join("log")).expect("log");
         std::fs::write(app_data.join("log").join("run.log"), "hi").expect("log file");
+        std::fs::write(app_data.join("cli.log"), "trace").expect("cli log");
+        std::fs::write(app_data.join("conversation_summaries.db"), b"sqlite").expect("db");
         std::fs::write(app_data.join(AGY_UNIFIED_SESSION_MARKER), b"").expect("marker");
 
         let pruned_future = prune_agy_ephemeral_artifacts(state.path(), Duration::from_secs(3600))
@@ -561,7 +576,9 @@ mod tests {
 
         let pruned_all =
             prune_agy_ephemeral_artifacts(state.path(), Duration::ZERO).expect("prune all");
-        assert_eq!(pruned_all, 3);
+        assert_eq!(pruned_all, 5);
+        assert!(!app_data.join("cli.log").exists());
+        assert!(!app_data.join("conversation_summaries.db").exists());
         assert!(app_data.join(AGY_UNIFIED_SESSION_MARKER).exists());
     }
 }

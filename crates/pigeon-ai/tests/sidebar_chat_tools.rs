@@ -1096,3 +1096,131 @@ async fn oversized_thread_reads_preserve_leading_user_message_on_anthropic_wire(
         "oversized tool results must be truncated to keep the user question"
     );
 }
+
+struct HugeMultibyteThreadExecutor;
+
+#[async_trait]
+impl PigeonToolExecutor for HugeMultibyteThreadExecutor {
+    async fn execute_read_tool(
+        &self,
+        call: PigeonReadToolCall,
+    ) -> Result<serde_json::Value, String> {
+        match call {
+            PigeonReadToolCall::ReadThread { thread_id, .. } => {
+                let messages: Vec<_> = (1..=12)
+                    .map(|i| {
+                        json!({
+                            "index": i,
+                            "body": format!(
+                                "[{thread_id}-{i}] {}",
+                                "한글 보고서 검토 요청드립니다. 東京会議資料確認お願いします。🚀🎉 ".repeat(110)
+                            ),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "thread_id": thread_id,
+                    "messages": messages,
+                }))
+            }
+            _ => Ok(json!({"ok": true})),
+        }
+    }
+}
+
+#[tokio::test]
+async fn comparing_two_korean_threads_keeps_user_lead_and_high_byte_budget_utilization() {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "tool_use",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_ko_1",
+                        "name": "read_thread",
+                        "input": {"thread_id": "ko-thr-1"}
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_ko_2",
+                        "name": "read_thread",
+                        "input": {"thread_id": "ko-thr-2"}
+                    }
+                ]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "두 한글 스레드의 핵심 차이를 정리했습니다."}]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let creds = Arc::new(StaticCredentialStore::new().with_credential("anthropic", "sk-ant"));
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::Anthropic {
+                base_url: server.base_url.clone(),
+                model: "claude-sonnet-5-6".to_owned(),
+                credential_key: "anthropic".to_owned(),
+            },
+            ..Default::default()
+        },
+        creds,
+    );
+    let mut session = AiChatSession::new();
+    let outcome = runtime
+        .run_chat_turn(
+            &mut session,
+            "두 12통짜리 한글 스레드를 비교해줘",
+            Arc::new(HugeMultibyteThreadExecutor),
+            None,
+        )
+        .await
+        .expect("turn succeeds");
+    assert_eq!(
+        outcome.assistant_text,
+        "두 한글 스레드의 핵심 차이를 정리했습니다."
+    );
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    let req2: serde_json::Value = serde_json::from_str(&reqs[1].body).expect("req2 json");
+    assert_eq!(req2["messages"][0]["role"], "user");
+    assert_eq!(
+        req2["messages"][0]["content"],
+        "두 12통짜리 한글 스레드를 비교해줘"
+    );
+
+    let tool_results = req2["messages"][2]["content"]
+        .as_array()
+        .expect("tool result blocks");
+    assert_eq!(tool_results.len(), 2);
+    let min_expected_bytes = (120_000 / 2) * 85 / 100;
+    for (idx, block) in tool_results.iter().enumerate() {
+        let content_str = block["content"].as_str().expect("serialized tool result");
+        let parsed: serde_json::Value =
+            serde_json::from_str(content_str).expect("tool result json");
+        assert_eq!(parsed["truncated"], json!(true));
+        let preview = parsed["preview"].as_str().expect("preview string");
+        assert!(preview.ends_with(" [truncated]"));
+        assert!(
+            content_str.len() >= min_expected_bytes,
+            "Korean tool result {idx} only preserved {} bytes (expected >= {min_expected_bytes})",
+            content_str.len()
+        );
+    }
+}

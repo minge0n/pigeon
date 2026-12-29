@@ -501,10 +501,22 @@ fn serialized_json_len(value: &serde_json::Value) -> usize {
     serde_json::to_string(value).map_or(0, |s| s.len())
 }
 
-fn truncate_tool_result_value(value: &serde_json::Value, max_chars: usize) -> serde_json::Value {
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn truncate_tool_result_value(value: &serde_json::Value, max_bytes: usize) -> serde_json::Value {
     const SUFFIX: &str = " [truncated]";
 
-    if max_chars <= 48 {
+    let base_overhead = serialized_json_len(&json!({
+        "truncated": true,
+        "preview": SUFFIX,
+    }));
+    if max_bytes <= base_overhead {
         return json!({ "truncated": true, "preview": "[truncated]" });
     }
 
@@ -512,23 +524,24 @@ fn truncate_tool_result_value(value: &serde_json::Value, max_chars: usize) -> se
         serde_json::Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
     };
-    let mut take_chars = max_chars.saturating_sub(48);
 
-    loop {
-        let prefix: String = raw.chars().take(take_chars).collect();
-        let candidate = json!({
-            "truncated": true,
-            "preview": format!("{prefix}{SUFFIX}"),
-        });
-        let encoded_len = serialized_json_len(&candidate);
-        if encoded_len <= max_chars || take_chars == 0 {
-            return candidate;
+    let prefix_budget = max_bytes - base_overhead;
+    let mut used_bytes = 0usize;
+    let mut end_byte = 0usize;
+    for (byte_idx, ch) in raw.char_indices() {
+        let escaped_len = json_escaped_char_len(ch);
+        if used_bytes.saturating_add(escaped_len) > prefix_budget {
+            break;
         }
-        let excess = encoded_len - max_chars;
-        take_chars = take_chars
-            .saturating_sub(excess.max(1))
-            .min(take_chars * 3 / 4);
+        used_bytes += escaped_len;
+        end_byte = byte_idx + ch.len_utf8();
     }
+
+    let prefix = &raw[..end_byte];
+    json!({
+        "truncated": true,
+        "preview": format!("{prefix}{SUFFIX}"),
+    })
 }
 
 fn estimate_message_chars(msg: &ChatTranscriptMessage) -> usize {
@@ -721,6 +734,163 @@ mod tests {
                 text: format!("Answer {i}"),
                 tool_calls: Vec::new(),
             });
+        }
+    }
+
+    #[test]
+    fn multibyte_korean_japanese_emoji_tool_results_preserve_allocated_byte_budget() {
+        let korean_msgs: Vec<_> = (1..=20)
+            .map(|i| {
+                json!({
+                    "id": format!("ko-{i}"),
+                    "body": format!("한글 스레드 메시지 {i}: {}", "가나다라마바사아자차카타파하 ".repeat(280)),
+                })
+            })
+            .collect();
+        let japanese_msgs: Vec<_> = (1..=20)
+            .map(|i| {
+                json!({
+                    "id": format!("ja-{i}"),
+                    "body": format!("日本語スレッド {i}: {}", "東京大阪京都名古屋札幌福岡 ".repeat(280)),
+                })
+            })
+            .collect();
+        let emoji_msgs: Vec<_> = (1..=20)
+            .map(|i| {
+                json!({
+                    "id": format!("em-{i}"),
+                    "body": format!("🚀🎉🔥✨ {i}: {}", "📬🗓️🔔💬".repeat(500)),
+                })
+            })
+            .collect();
+
+        for (label, payload) in [
+            ("korean", json!({ "messages": korean_msgs })),
+            ("japanese", json!({ "messages": japanese_msgs })),
+            ("emoji", json!({ "messages": emoji_msgs })),
+        ] {
+            let history = vec![
+                ChatTranscriptMessage::User {
+                    content: format!("Summarize this {label} thread"),
+                },
+                ChatTranscriptMessage::Assistant {
+                    text: String::new(),
+                    tool_calls: vec![ToolCallRequest {
+                        call_id: "c1".to_owned(),
+                        name: "read_thread".to_owned(),
+                        arguments: json!({"thread_id": label}),
+                        thought_signature: None,
+                    }],
+                },
+                ChatTranscriptMessage::ToolResult(ToolResultMessage {
+                    call_id: "c1".to_owned(),
+                    tool_name: "read_thread".to_owned(),
+                    content: payload,
+                    is_error: false,
+                }),
+            ];
+
+            let budget = 120_000;
+            let bounded = bounded_history_for_provider(&history, budget);
+            assert!(matches!(
+                &bounded[0],
+                ChatTranscriptMessage::User { content } if content == &format!("Summarize this {label} thread")
+            ));
+            let total_chars: usize = bounded.iter().map(estimate_message_chars).sum();
+            assert!(
+                total_chars <= budget,
+                "{label}: total_chars {total_chars} exceeded {budget}"
+            );
+            let ChatTranscriptMessage::ToolResult(res) = &bounded[2] else {
+                panic!("expected tool result for {label}");
+            };
+            assert_eq!(res.content["truncated"], json!(true));
+            let preview = res.content["preview"].as_str().expect("preview string");
+            assert!(preview.ends_with(" [truncated]"));
+            let encoded_len = serde_json::to_string(&res.content)
+                .expect("serialize")
+                .len();
+            assert!(
+                encoded_len >= (budget * 85) / 100,
+                "{label}: truncated preview only used {encoded_len} of {budget} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn comparing_two_twelve_message_korean_threads_splits_budget_and_starts_with_user() {
+        let make_thread = |tag: &str| {
+            let messages: Vec<_> = (1..=12)
+                .map(|i| {
+                    json!({
+                        "index": i,
+                        "body": format!("[{tag}-{i}] {}", "계약서 검토 및 일정 조율 안내드립니다. ".repeat(220)),
+                    })
+                })
+                .collect();
+            json!({ "thread_id": tag, "messages": messages })
+        };
+
+        let history = vec![
+            ChatTranscriptMessage::User {
+                content: "두 개의 12통짜리 한글 스레드를 비교해줘".to_owned(),
+            },
+            ChatTranscriptMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![
+                    ToolCallRequest {
+                        call_id: "c1".to_owned(),
+                        name: "read_thread".to_owned(),
+                        arguments: json!({"thread_id": "ko-1"}),
+                        thought_signature: None,
+                    },
+                    ToolCallRequest {
+                        call_id: "c2".to_owned(),
+                        name: "read_thread".to_owned(),
+                        arguments: json!({"thread_id": "ko-2"}),
+                        thought_signature: None,
+                    },
+                ],
+            },
+            ChatTranscriptMessage::ToolResult(ToolResultMessage {
+                call_id: "c1".to_owned(),
+                tool_name: "read_thread".to_owned(),
+                content: make_thread("ko-1"),
+                is_error: false,
+            }),
+            ChatTranscriptMessage::ToolResult(ToolResultMessage {
+                call_id: "c2".to_owned(),
+                tool_name: "read_thread".to_owned(),
+                content: make_thread("ko-2"),
+                is_error: false,
+            }),
+        ];
+
+        let budget = 120_000;
+        let bounded = bounded_history_for_provider(&history, budget);
+        assert_eq!(bounded.len(), 4);
+        assert!(matches!(
+            &bounded[0],
+            ChatTranscriptMessage::User { content } if content == "두 개의 12통짜리 한글 스레드를 비교해줘"
+        ));
+        let total_chars: usize = bounded.iter().map(estimate_message_chars).sum();
+        assert!(total_chars <= budget, "total_chars was {total_chars}");
+
+        let per_tool_expected_min = (budget / 2) * 85 / 100;
+        for idx in [2, 3] {
+            let ChatTranscriptMessage::ToolResult(res) = &bounded[idx] else {
+                panic!("expected tool result at {idx}");
+            };
+            assert_eq!(res.content["truncated"], json!(true));
+            let preview = res.content["preview"].as_str().expect("preview string");
+            assert!(preview.ends_with(" [truncated]"));
+            let encoded_len = serde_json::to_string(&res.content)
+                .expect("serialize")
+                .len();
+            assert!(
+                encoded_len >= per_tool_expected_min,
+                "tool result {idx} only used {encoded_len} bytes (expected >= {per_tool_expected_min})"
+            );
         }
     }
 

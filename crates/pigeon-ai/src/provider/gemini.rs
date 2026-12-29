@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
@@ -452,6 +454,8 @@ fn extract_gemini_candidate(parsed: &GeminiResponse) -> (String, Option<String>)
     (text, reason)
 }
 
+static GEMINI_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn extract_gemini_tool_candidate(
     parsed: &GeminiResponse,
 ) -> (String, Vec<ToolCallRequest>, Option<String>) {
@@ -460,14 +464,17 @@ fn extract_gemini_tool_candidate(
     };
     let mut text = String::new();
     let mut calls = Vec::new();
+    let mut turn_seq = None;
     if let Some(content) = &candidate.content {
         for (idx, part) in content.parts.iter().enumerate() {
             if let Some(segment) = &part.text {
                 text.push_str(segment);
             }
             if let Some(fc) = &part.function_call {
+                let seq = *turn_seq
+                    .get_or_insert_with(|| GEMINI_CALL_SEQ.fetch_add(1, Ordering::Relaxed));
                 calls.push(ToolCallRequest {
-                    call_id: format!("gemini_call_{}", idx + 1),
+                    call_id: format!("gemini_call_{seq}_{}", idx + 1),
                     name: fc.name.clone(),
                     arguments: fc.args.clone().unwrap_or_else(|| json!({})),
                     thought_signature: part.thought_signature.clone(),

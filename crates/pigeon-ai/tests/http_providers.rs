@@ -859,6 +859,11 @@ async fn gemini_preserves_and_echoes_thought_signature_on_tool_calls() {
         .await
         .expect("turn 1 succeeds");
     assert_eq!(turn1.tool_calls.len(), 1);
+    let first_call_id = turn1.tool_calls[0].call_id.clone();
+    assert!(
+        first_call_id.starts_with("gemini_call_"),
+        "unexpected synthetic call_id: {first_call_id}"
+    );
     assert_eq!(
         turn1.tool_calls[0].thought_signature.as_deref(),
         Some("SIG_ABC")
@@ -876,7 +881,7 @@ async fn gemini_preserves_and_echoes_thought_signature_on_tool_calls() {
                 tool_calls: turn1.tool_calls,
             },
             pigeon_ai::ChatTranscriptMessage::ToolResult(pigeon_ai::ToolResultMessage {
-                call_id: "gemini_call_1".to_owned(),
+                call_id: first_call_id,
                 tool_name: "search_mail".to_owned(),
                 content: serde_json::json!({"threads": []}),
                 is_error: false,
@@ -898,5 +903,59 @@ async fn gemini_preserves_and_echoes_thought_signature_on_tool_calls() {
     assert_eq!(
         req2_body["contents"][1]["parts"][0]["thoughtSignature"],
         "SIG_ABC"
+    );
+}
+
+#[tokio::test]
+async fn gemini_consecutive_tool_turns_emit_distinct_synthetic_call_ids() {
+    let make_response = || MockResponse::Json {
+        status: 200,
+        headers: vec![],
+        body: serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "name": "search_mail",
+                            "args": {"query": "invoice"}
+                        }
+                    }]
+                },
+                "finishReason": "STOP"
+            }]
+        })
+        .to_string(),
+    };
+    let server = MockHttpServer::start(vec![make_response(), make_response()]).await;
+    let provider = GeminiProvider::new(
+        format!("{}/v1beta", server.base_url),
+        "gemini-3-flash-preview",
+        SecretString::new("AIza-test"),
+    )
+    .expect("gemini provider");
+
+    let req = pigeon_ai::ProviderToolTurnRequest {
+        capability: AiCapability::SidebarChat,
+        system_prompt: None,
+        messages: vec![pigeon_ai::ChatTranscriptMessage::User {
+            content: "Search".to_owned(),
+        }],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        timeout_ms: None,
+    };
+    let first = provider
+        .complete_tool_turn(&req)
+        .await
+        .expect("first turn succeeds");
+    let second = provider
+        .complete_tool_turn(&req)
+        .await
+        .expect("second turn succeeds");
+    assert_ne!(
+        first.tool_calls[0].call_id, second.tool_calls[0].call_id,
+        "synthetic Gemini call IDs must be globally unique across turns"
     );
 }

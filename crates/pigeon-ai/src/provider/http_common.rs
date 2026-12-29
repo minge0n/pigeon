@@ -7,7 +7,7 @@ use url::Url;
 use crate::error::AiError;
 use crate::settings::AiProviderKind;
 
-pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_HTTP_TIMEOUT_MS: u64 = 120_000;
 const CONNECT_TIMEOUT_SECS: u64 = 15;
 
 pub fn build_http_client(provider: AiProviderKind) -> Result<Client, AiError> {

@@ -86,9 +86,15 @@ fn toast_options(place: usize, cx: &App) -> WindowOptions {
     }
 }
 
-/// Shows a notification in the corner of the screen for a few seconds.
+/// Shows a notification in the corner of the screen for a few seconds. One that is there already,
+/// such as a second reminder of the same meeting, is renewed.
 pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mut App) {
     cx.defer(move |cx| {
+        if let Some(toast) = toast_tagged(notification.tag(), cx) {
+            toast.update(cx, |toast, cx| toast.renew(notification, cx));
+            return;
+        }
+
         let toast = cx.new(|cx| NotificationToast::new(notification, cx));
         let stack = cx.default_global::<ToastStack>();
         if stack.toasts.len() == MAX_TOASTS {
@@ -108,6 +114,12 @@ pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mu
         })
         .detach();
     });
+}
+
+fn toast_tagged(tag: &str, cx: &App) -> Option<Entity<NotificationToast>> {
+    let stack = cx.try_global::<ToastStack>()?;
+    let mut toasts = stack.toasts.iter().filter_map(WeakEntity::upgrade);
+    toasts.find(|toast| toast.read(cx).notification.tag() == tag)
 }
 
 /// Does nothing when newer toasts already took the place of this one.
@@ -230,6 +242,15 @@ impl NotificationToast {
 
     pub fn notification(&self) -> &DesktopNotification {
         &self.notification
+    }
+
+    fn renew(&mut self, notification: DesktopNotification, cx: &mut Context<Self>) {
+        self.notification = notification;
+        self.remaining = LIFETIME;
+        if self.countdown.is_some() {
+            self.count_down(cx);
+        }
+        cx.notify();
     }
 
     fn count_down(&mut self, cx: &mut Context<Self>) {
@@ -449,6 +470,24 @@ mod tests {
         assert_eq!(stacked(cx), ["4", "5", "6"]);
         notify(&["7"], cx);
         assert_eq!(stacked(cx), ["5", "6", "7"]);
+    }
+
+    #[gpui::test]
+    fn a_repeated_notification_renews_its_toast_in_place(cx: &mut TestAppContext) {
+        start(cx);
+        let repeat = |subject: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| show_notification_toast(mail("standup", subject), cx));
+        };
+        repeat("In 10 minutes", cx);
+        repeat("In 9 minutes", cx);
+        notify(&["Mail"], cx);
+        assert_eq!(stacked(cx), ["In 9 minutes", "Mail"]);
+
+        cx.executor().advance_clock(LIFETIME / 2);
+        repeat("In 5 minutes", cx);
+        assert_eq!(stacked(cx), ["In 5 minutes", "Mail"]);
+        cx.executor().advance_clock(LIFETIME / 2);
+        assert_eq!(stacked(cx), ["In 5 minutes"], "it stays for a full turn");
     }
 
     #[gpui::test]

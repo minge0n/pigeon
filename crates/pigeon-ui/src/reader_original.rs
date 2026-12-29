@@ -9,7 +9,8 @@ use gpui::{
     Task, Window, div, prelude::*, px, relative,
 };
 use noon::{
-    FontWeight, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner, ToastTone,
+    AvatarSize, FontWeight, Icon, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner,
+    ToastTone, TypeScale, tabular_nums,
 };
 use pigeon_core::email_ast::OriginalHtml;
 use pigeon_core::model::MessageId;
@@ -33,10 +34,16 @@ use crate::webview::{
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
 const HEADER_MAX_SHARE: f32 = 0.6;
+/// The list of all messages may take more, because the user asked for it.
+const HEADER_WITH_ALL_MESSAGES_MAX_SHARE: f32 = 0.7;
 const VIEW_ICON_SIZE: f32 = 15.0;
 const MESSAGE_ROW_HEIGHT: f32 = 36.0;
+const MESSAGE_ROW_INSET: f32 = 10.0;
+const MESSAGE_ROW_GAP: f32 = 10.0;
+const MESSAGE_LIST_TOGGLE_HEIGHT: f32 = 28.0;
 /// Half of the last row shows, so that a longer list looks like one that scrolls.
-const MESSAGE_LIST_MAX_HEIGHT: f32 = MESSAGE_ROW_HEIGHT * 3.5;
+const LISTED_ROWS: f32 = 3.5;
+const LISTED_ROWS_OF_ALL_MESSAGES: f32 = 12.5;
 /// Inline images can still be on the server. The text does not wait longer than this for them.
 const INLINE_IMAGE_PATIENCE: Duration = Duration::from_millis(300);
 
@@ -347,12 +354,26 @@ impl PigeonWorkspace {
         .flatten()
         .chain(attachments)
         .collect();
-        let message_header = (!expands_all).then(|| {
-            div()
-                .children(self.render_message_list(detail, first.message.id, cx))
-                .child(self.render_message_header(first, HeaderState::Alone, cx))
+        let inset = || div().flex_shrink_0().min_w_0().px(px(READER_INSET_PX));
+        let message_list = (!expands_all)
+            .then(|| self.render_message_list(detail, first.message.id, cx))
+            .flatten();
+        let message_header = (!expands_all)
+            .then(|| inset().child(self.render_message_header(first, HeaderState::Alone, cx)));
+        let extras = (!extras.is_empty()).then(|| {
+            inset()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .when(expands_all, |el| el.pt(px(12.0)))
+                .children(extras)
         });
-        let has_extras = !extras.is_empty();
+        let ends_with_message = message_header.is_some() && extras.is_none();
+        let max_share = if self.reader.lists_all_messages && !expands_all {
+            HEADER_WITH_ALL_MESSAGES_MAX_SHARE
+        } else {
+            HEADER_MAX_SHARE
+        };
         let header = div()
             .id(SharedString::from(format!(
                 "reader-page-header-{}",
@@ -360,32 +381,21 @@ impl PigeonWorkspace {
             )))
             .debug_selector(|| "reader-page-header".to_string())
             .flex_shrink_0()
-            .max_h(relative(HEADER_MAX_SHARE))
+            .max_h(relative(max_share))
             .overflow_y_scroll()
+            .flex()
+            .flex_col()
             .border_b_1()
             .border_color(colors.border)
-            .child(self.render_conversation_header(detail, cx))
+            .when(!ends_with_message, |el| el.pb(px(12.0)))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .px(px(READER_INSET_PX))
-                    .when(expands_all, |el| el.pb(px(12.0)))
-                    .children(message_header)
-                    .when(has_extras, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .gap(px(10.0))
-                                .when(expands_all, |el| el.pt(px(12.0)))
-                                .when(!expands_all, |el| el.pb(px(12.0)))
-                                .children(extras),
-                        )
-                    }),
-            );
+                    .flex_shrink_0()
+                    .child(self.render_conversation_header(detail, cx)),
+            )
+            .children(message_list)
+            .children(message_header)
+            .children(extras);
 
         div()
             .flex_1()
@@ -407,10 +417,13 @@ impl PigeonWorkspace {
     ) -> Option<AnyElement> {
         let colors = cx.noon().colors;
         let messages = self.shown_messages(detail, cx);
-        if messages.len() < 2 {
+        let count = messages.len();
+        if count < 2 {
             return None;
         }
-        let last = messages.len() - 1;
+        let toggle =
+            (count as f32 > LISTED_ROWS).then(|| self.render_message_list_toggle(count, cx));
+        let last = count - 1;
         let corner = px(Radius::MD - 1.0);
         // The list clips what is outside of a row, and the ring with it.
         let focus_ring = BoxShadow::new(px(0.0), px(0.0), colors.ring_color)
@@ -443,10 +456,12 @@ impl PigeonWorkspace {
                     .flex()
                     .items_center()
                     .min_w_0()
-                    .px(px(10.0))
+                    .px(px(MESSAGE_ROW_INSET))
                     .cursor_pointer()
                     .when(index == 0, |row| row.rounded_t(corner))
-                    .when(index == last, |row| row.rounded_b(corner))
+                    .when(index == last && toggle.is_none(), |row| {
+                        row.rounded_b(corner)
+                    })
                     .when(index > 0, |row| {
                         row.border_t_1().border_color(colors.border)
                     })
@@ -487,27 +502,98 @@ impl PigeonWorkspace {
                         )
                     })
             });
+        let max_rows = if self.reader.lists_all_messages {
+            LISTED_ROWS_OF_ALL_MESSAGES
+        } else {
+            LISTED_ROWS
+        };
+        let toggle_height = toggle.as_ref().map_or(0.0, |_| MESSAGE_LIST_TOGGLE_HEIGHT);
+        let min_height = LISTED_ROWS.min(count as f32) * MESSAGE_ROW_HEIGHT + toggle_height + 2.0;
         // The border is not part of what scrolls, or the last row would not scroll into view.
         Some(
             div()
                 .debug_selector(|| "reader-message-list".to_string())
+                .min_h(px(min_height))
                 .mt(px(10.0))
+                .mx(px(READER_INSET_PX))
                 .rounded(px(Radius::MD))
                 .border_1()
                 .border_color(colors.border)
                 .overflow_hidden()
+                .flex()
+                .flex_col()
                 .child(
                     div()
                         .id("reader-message-list")
-                        .max_h(px(MESSAGE_LIST_MAX_HEIGHT))
+                        .max_h(px(max_rows * MESSAGE_ROW_HEIGHT))
                         .overflow_y_scroll()
                         .track_scroll(&self.reader.message_list)
                         .flex()
                         .flex_col()
                         .children(rows),
                 )
+                .children(toggle)
                 .into_any_element(),
         )
+    }
+
+    /// Goes below the rows and lines up with their pictures and names.
+    fn render_message_list_toggle(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let lists_all = self.reader.lists_all_messages;
+        let (icon, label) = if lists_all {
+            (IconName::ChevronUp, "Show fewer".to_string())
+        } else {
+            (IconName::ChevronDown, format!("Show all {count} messages"))
+        };
+        let focus_ring = BoxShadow::new(px(0.0), px(0.0), colors.ring_color)
+            .spread_radius(px(2.0))
+            .inset();
+        div()
+            .id("toggle-message-list")
+            .debug_selector(|| "toggle-message-list".to_string())
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(lists_all)
+            .tab_index(0)
+            .focus_visible(move |style| style.shadow(vec![focus_ring]))
+            .h(px(MESSAGE_LIST_TOGGLE_HEIGHT))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(MESSAGE_ROW_GAP))
+            .px(px(MESSAGE_ROW_INSET))
+            .rounded_b(px(Radius::MD - 1.0))
+            .border_t_1()
+            .border_color(colors.border)
+            .text_size(px(TypeScale::XS))
+            .font_weight(FontWeight::MEDIUM)
+            .font_features(tabular_nums())
+            .text_color(colors.text_2)
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.tint).text_color(colors.text_1))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_message_list(cx)))
+            // Enter and Space mean something else in the rest of the window.
+            .on_action(cx.listener(|this, _: &OpenThread, _, cx| this.toggle_message_list(cx)))
+            .on_action(
+                cx.listener(|this, _: &QuickLookAttachment, _, cx| this.toggle_message_list(cx)),
+            )
+            .child(
+                div()
+                    .w(px(AvatarSize::Sm.size_px()))
+                    .flex()
+                    .justify_center()
+                    .child(Icon::new(icon).size(14.0).color(colors.text_3)),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    fn toggle_message_list(&mut self, cx: &mut Context<Self>) {
+        self.reader.lists_all_messages = !self.reader.lists_all_messages;
+        // Its row can be outside of the new height, and comes back into view.
+        self.reader.listed_message = None;
+        cx.notify();
     }
 
     pub(crate) fn show_focused_message_row(&self, window: &Window) {

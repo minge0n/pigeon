@@ -62,6 +62,8 @@ pub struct ReaderState {
     pub(crate) shows_light_page: bool,
     /// Whether every message of the conversation is open, one below the other.
     pub(crate) expands_all: bool,
+    /// Whether the list above the page has room for all messages and not only for a few.
+    pub(crate) lists_all_messages: bool,
     pub(crate) message_list: ScrollHandle,
     /// The rows of the list, which Tab goes through. They keep the keyboard when one is opened.
     pub(crate) message_rows: Vec<(MessageId, FocusHandle)>,
@@ -1298,6 +1300,7 @@ impl PigeonWorkspace {
         self.reader.images.clear(cx);
         self.reader.shows_light_page = false;
         self.reader.expands_all = false;
+        self.reader.lists_all_messages = false;
         self.reader.original = OriginalView::default();
         self.reader.html_view = Preferences::global(cx).message_view == MessageView::OriginalHtml;
         cx.notify();

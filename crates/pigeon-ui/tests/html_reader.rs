@@ -126,6 +126,107 @@ fn the_list_has_every_message_and_marks_the_open_one(cx: &mut TestAppContext) {
     assert_eq!(on_the_page(cx), Some(all[5]), "and there is a way back");
 }
 
+/// How many whole rows of the list above the page are in view.
+fn rows_in_view(count: usize, cx: &mut VisualTestContext) -> usize {
+    assert!(shows(cx, "reader-message-list"));
+    let list = cx.debug_bounds("reader-message-list").expect("the list");
+    let toggle = cx.debug_bounds("toggle-message-list");
+    let end = toggle.map_or(list.bottom(), |toggle| toggle.top());
+    let selectors = (0..count).map(|index| format!("message-row-{index}").leak() as &'static str);
+    selectors
+        .filter_map(|selector| cx.debug_bounds(selector))
+        .filter(|row| row.top() >= list.top() && row.bottom() <= end)
+        .count()
+}
+
+/// The list, the header of the open message and the page follow each other without an overlap.
+fn assert_parts_are_stacked(cx: &mut VisualTestContext) {
+    let mut place = |part: &'static str| cx.debug_bounds(part).expect(part);
+    let (list, message) = (place("reader-message-list"), place("message-header"));
+    let (header, page) = (place("reader-page-header"), place("sandboxed-webview-slot"));
+    let bar = place("conversation-bar");
+    assert!(list.bottom() <= message.top(), "{list:?} {message:?}");
+    assert!(
+        message.bottom() <= header.bottom(),
+        "{message:?} {header:?}"
+    );
+    assert_eq!(page.top(), header.bottom());
+    assert_eq!(page.bottom(), bar.top());
+}
+
+#[gpui::test]
+fn a_long_list_opens_to_every_message_and_closes_again(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let short = mailbox.deliver_conversation(vec![
+        letter("<p>One</p>", 90),
+        letter("<p>Two</p>", 85),
+        letter("<p>Three</p>", 80),
+    ]);
+    long_conversation(&mailbox);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    cx.simulate_resize(size(px(1200.0), px(900.0)));
+    let long = workspace.read_with(cx, |it, _| it.selected_thread_id().expect("open"));
+    assert!(shows(cx, "open-message-row-6"));
+    assert_eq!(rows_in_view(7, cx), 3);
+    assert_parts_are_stacked(cx);
+    let page = cx.debug_bounds("sandboxed-webview-slot").expect("a page");
+
+    click(cx, "toggle-message-list");
+    assert_eq!(rows_in_view(7, cx), 7);
+    assert_parts_are_stacked(cx);
+    click(cx, "message-row-0");
+    assert_eq!(rows_in_view(7, cx), 7, "it stays open for the next message");
+
+    click(cx, "toggle-message-list");
+    assert_eq!(rows_in_view(7, cx), 3);
+    assert_eq!(cx.debug_bounds("sandboxed-webview-slot"), Some(page));
+    let list = cx.debug_bounds("reader-message-list").expect("the list");
+    let row = cx.debug_bounds("message-row-0").expect("a row");
+    assert!(row.top() >= list.top(), "the open message is in view");
+
+    cx.simulate_keystrokes("escape tab tab tab tab tab tab tab tab enter");
+    assert_eq!(rows_in_view(7, cx), 7, "with the keyboard");
+    cx.simulate_keystrokes("space");
+    assert_eq!(rows_in_view(7, cx), 3);
+    click(cx, "toggle-message-list");
+
+    click(cx, &format!("thread-row-{short}"));
+    assert!(shows(cx, "message-row-2"));
+    assert!(!shows(cx, "toggle-message-list"), "all three are there");
+    click(cx, &format!("thread-row-{long}"));
+    assert_eq!(
+        rows_in_view(7, cx),
+        3,
+        "a conversation opens with a short list"
+    );
+}
+
+#[gpui::test]
+fn a_list_of_forty_messages_leaves_room_for_the_open_one(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let letters = (0..40).map(|index| letter("<p>Reply</p>", 100 - index));
+    mailbox.deliver_conversation(letters.collect());
+    let backend = mailbox.backend(cx);
+    let (_, cx) = open_workspace(backend, cx);
+    for (height, fewest, room_for_page) in
+        [(1400.0, 12, 600.0), (900.0, 9, 200.0), (640.0, 4, 140.0)]
+    {
+        cx.simulate_resize(size(px(1200.0), px(height)));
+        assert_eq!(rows_in_view(40, cx), 3, "{height}");
+        click(cx, "toggle-message-list");
+        let rows = rows_in_view(40, cx);
+        assert!(rows >= fewest && rows <= 12, "{height}: {rows}");
+        assert_parts_are_stacked(cx);
+        let page = cx.debug_bounds("sandboxed-webview-slot").expect("a page");
+        assert!(page.size.height >= px(room_for_page), "{height}: {page:?}");
+        let list = cx.debug_bounds("reader-message-list").expect("the list");
+        let open = cx.debug_bounds("message-row-39").expect("a row");
+        assert!(list.contains(&open.center()), "the open message is in view");
+        click(cx, "toggle-message-list");
+    }
+}
+
 #[gpui::test]
 fn the_keyboard_goes_through_the_list_and_stays_there(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();

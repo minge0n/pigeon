@@ -39,6 +39,10 @@ pub struct UpdateArtifact {
     pub sha256: String,
     pub size_bytes: u64,
     pub ed25519_signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_schema_version: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_schema_signature: Option<String>,
 }
 
 impl UpdateManifest {
@@ -56,6 +60,20 @@ pub fn signing_payload(
     size_bytes: u64,
 ) -> String {
     format!("pigeon-update-v1\n{version}\n{target}\n{sha256}\n{size_bytes}")
+}
+
+/// Binds an artifact's supported mailbox schema to its version, target, hash, and size so
+/// compressed AppImage updates can verify schema compatibility without unsigned trust.
+pub fn schema_signing_payload(
+    version: &Version,
+    target: UpdateTarget,
+    sha256: Sha256Digest,
+    size_bytes: u64,
+    max_schema_version: i32,
+) -> String {
+    format!(
+        "pigeon-update-schema-v1\n{version}\n{target}\n{sha256}\n{size_bytes}\n{max_schema_version}"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

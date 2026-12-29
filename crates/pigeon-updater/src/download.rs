@@ -35,6 +35,7 @@ pub(crate) struct SignedArchive {
     pub url: Url,
     pub sha256: Sha256Digest,
     pub size_bytes: u64,
+    pub signed_max_schema_version: Option<i32>,
 }
 
 impl SignedArchive {

@@ -12,7 +12,7 @@ use chrono::{SubsecRound, Utc};
 use clap::{Args, Parser, Subcommand};
 use pigeon_updater::{
     MacOsVersion, ReleaseSigningKey, Sha256Digest, UNMARKED_MAX_SCHEMA_VERSION, UpdateArtifact,
-    UpdateManifest, UpdatePublicKey, UpdateTarget, signing_payload,
+    UpdateManifest, UpdatePublicKey, UpdateTarget, schema_signing_payload, signing_payload,
 };
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -252,6 +252,21 @@ fn sign(args: SignArgs) -> Result<(), Box<dyn Error>> {
     if let Some(max_schema_version) = args.max_schema_version {
         manifest.max_schema_version = max_schema_version;
     }
+    let (artifact_max_schema_version, max_schema_signature) =
+        if let Some(max_schema_version) = args.max_schema_version {
+            let schema_payload = schema_signing_payload(
+                &args.version,
+                args.target,
+                sha256,
+                size_bytes,
+                max_schema_version,
+            );
+            let signature = key.sign(&schema_payload);
+            public_key.verify(&schema_payload, &signature)?;
+            (Some(max_schema_version), Some(signature))
+        } else {
+            (None, None)
+        };
     manifest.artifacts.insert(
         args.target.to_string(),
         UpdateArtifact {
@@ -259,6 +274,8 @@ fn sign(args: SignArgs) -> Result<(), Box<dyn Error>> {
             sha256: sha256.to_string(),
             size_bytes,
             ed25519_signature,
+            max_schema_version: artifact_max_schema_version,
+            max_schema_signature,
         },
     );
 

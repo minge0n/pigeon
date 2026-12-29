@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use pigeon_updater::{
     COMPILED_APP_VERSION, EmbeddedReleaseMetadata, ReleaseSigningKey, Sha256Digest, UpdateTarget,
     format_embedded_release_metadata, read_embedded_release_metadata, resolve_current_version,
-    signing_payload,
+    schema_signing_payload, signing_payload,
 };
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -88,6 +88,20 @@ fn signing_payload_covers_every_platform_target_without_unknown_fallback() {
         let payload = signing_payload(&version, target, sha, archive.len() as u64);
         let sig = key.sign(&payload);
         pubkey.verify(&payload, &sig).expect("valid signature");
+
+        let schema_payload = schema_signing_payload(&version, target, sha, archive.len() as u64, 5);
+        let schema_sig = key.sign(&schema_payload);
+        pubkey
+            .verify(&schema_payload, &schema_sig)
+            .expect("valid schema signature");
+        let tampered_schema_payload =
+            schema_signing_payload(&version, target, sha, archive.len() as u64, 6);
+        assert!(
+            pubkey
+                .verify(&tampered_schema_payload, &schema_sig)
+                .is_err(),
+            "tampered max_schema_version must fail verification"
+        );
     }
 
     assert_eq!(UpdateTarget::for_platform("linux", "riscv64"), None);
@@ -224,4 +238,132 @@ async fn portable_updater_verifies_sha256_on_stage_and_rechecks_on_install() {
         .expect("stage clean");
     staged.install().expect("install");
     assert_eq!(fs::read(&installed_path).expect("updated"), next_binary);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_appimage_self_update_verifies_signed_schema_and_rejects_tampering() {
+    let dir = TempDir::new().expect("dir");
+    let installed_path = dir.path().join("app/Pigeon.AppImage");
+    fs::create_dir_all(installed_path.parent().expect("parent")).expect("app dir");
+
+    let mut initial = vec![0u8; 64];
+    initial[0..4].copy_from_slice(b"\x7fELF");
+    initial[4..8].copy_from_slice(&[2, 1, 1, 0]);
+    initial[8..11].copy_from_slice(b"AI\x02");
+    initial.extend_from_slice(b"hsqsold-squashfs-image");
+    fs::write(&installed_path, &initial).expect("write initial appimage");
+
+    let mut next_appimage = vec![0u8; 64];
+    next_appimage[0..4].copy_from_slice(b"\x7fELF");
+    next_appimage[4..8].copy_from_slice(&[2, 1, 1, 0]);
+    next_appimage[8..11].copy_from_slice(b"AI\x02");
+    next_appimage.extend_from_slice(b"hsqsnew-compressed-squashfs-image");
+
+    let bundle = AppBundle::containing(&installed_path).expect("bundle");
+    let server = MockServer::start().await;
+    let key = ReleaseSigningKey::generate().expect("key");
+    let target = UpdateTarget::for_this_build()[0];
+    let next_sha = digest(&next_appimage);
+    let next_version = Version::parse("1.1.0").expect("version");
+    let payload = signing_payload(&next_version, target, next_sha, next_appimage.len() as u64);
+    let schema_payload = schema_signing_payload(
+        &next_version,
+        target,
+        next_sha,
+        next_appimage.len() as u64,
+        5,
+    );
+    let schema_sig = key.sign(&schema_payload);
+
+    let tampered_manifest = json!({
+        "version": "1.1.0",
+        "pub_date": "2026-12-24T09:00:00Z",
+        "max_schema_version": 6,
+        "artifacts": {
+            target.name(): {
+                "url": format!("{}/Pigeon.AppImage", server.uri()),
+                "sha256": next_sha.to_string(),
+                "size_bytes": next_appimage.len() as u64,
+                "ed25519_signature": key.sign(&payload),
+                "max_schema_version": 6,
+                "max_schema_signature": schema_sig,
+            }
+        }
+    });
+    Mock::given(path("/tampered.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&tampered_manifest))
+        .mount(&server)
+        .await;
+
+    let valid_manifest = json!({
+        "version": "1.1.0",
+        "pub_date": "2026-12-24T09:00:00Z",
+        "max_schema_version": 5,
+        "artifacts": {
+            target.name(): {
+                "url": format!("{}/Pigeon.AppImage", server.uri()),
+                "sha256": next_sha.to_string(),
+                "size_bytes": next_appimage.len() as u64,
+                "ed25519_signature": key.sign(&payload),
+                "max_schema_version": 5,
+                "max_schema_signature": key.sign(&schema_payload),
+            }
+        }
+    });
+    Mock::given(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&valid_manifest))
+        .mount(&server)
+        .await;
+    Mock::given(path("/Pigeon.AppImage"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(next_appimage.clone()))
+        .mount(&server)
+        .await;
+
+    let tampered_updater = Updater::new(
+        UpdaterConfig {
+            stable_feed_url: format!("{}/tampered.json", server.uri()),
+            alpha_feed_url: format!("{}/alpha/latest.json", server.uri()),
+            public_key: key.public_key().expect("pubkey"),
+            current_version: Version::parse("1.0.0").expect("current"),
+            mailbox_schema_version: 5,
+            trusted_bundle_ids: TRUSTED_BUNDLE_IDS.iter().map(ToString::to_string).collect(),
+            pinned_team_ids: Vec::new(),
+            codesign: PathBuf::from("/usr/bin/codesign"),
+            allow_http_loopback: true,
+        },
+        bundle.clone(),
+    )
+    .expect("tampered updater");
+    let err = tampered_updater
+        .check(UpdateChannel::Stable)
+        .await
+        .expect_err("tampered artifact max_schema_version must fail signature verification");
+    assert!(matches!(err, UpdateError::SignatureMismatch), "{err}");
+
+    let updater = Updater::new(
+        UpdaterConfig {
+            stable_feed_url: format!("{}/latest.json", server.uri()),
+            alpha_feed_url: format!("{}/alpha/latest.json", server.uri()),
+            public_key: key.public_key().expect("pubkey"),
+            current_version: Version::parse("1.0.0").expect("current"),
+            mailbox_schema_version: 5,
+            trusted_bundle_ids: TRUSTED_BUNDLE_IDS.iter().map(ToString::to_string).collect(),
+            pinned_team_ids: Vec::new(),
+            codesign: PathBuf::from("/usr/bin/codesign"),
+            allow_http_loopback: true,
+        },
+        bundle,
+    )
+    .expect("updater");
+    let UpdateCheck::Available(update) = updater.check(UpdateChannel::Stable).await.expect("check")
+    else {
+        panic!("expected AppImage update to be available");
+    };
+    let staged = updater
+        .download_and_stage(&update, |_| {})
+        .await
+        .expect("stage AppImage");
+    staged.install().expect("install AppImage");
+    assert_eq!(fs::read(&installed_path).expect("updated"), next_appimage);
 }

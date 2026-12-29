@@ -20,7 +20,8 @@ pub use install::{
 };
 pub use manifest::{
     MacOsVersion, Sha256Digest, UNMARKED_MAX_SCHEMA_VERSION, UpdateArtifact, UpdateManifest,
-    UpdateTarget, parse_linux_os_release, parse_windows_ver_output, signing_payload,
+    UpdateTarget, parse_linux_os_release, parse_windows_ver_output, schema_signing_payload,
+    signing_payload,
 };
 pub use relaunch::relaunch_installed_app;
 pub use signature::{ReleaseSigningKey, UpdatePublicKey};

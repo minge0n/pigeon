@@ -22,7 +22,9 @@ use crate::install::{StagedUpdate, create_staging_dir};
 use crate::manifest::parse_linux_os_release;
 #[cfg(target_os = "windows")]
 use crate::manifest::parse_windows_ver_output;
-use crate::manifest::{MacOsVersion, UpdateManifest, UpdateTarget, signing_payload};
+use crate::manifest::{
+    MacOsVersion, UpdateManifest, UpdateTarget, schema_signing_payload, signing_payload,
+};
 use crate::signature::UpdatePublicKey;
 
 pub const DEFAULT_FEED_URL: &str =
@@ -357,10 +359,29 @@ impl Updater {
         self.config
             .public_key
             .verify(&payload, &artifact.ed25519_signature)?;
+        let signed_max_schema_version = match (
+            artifact.max_schema_version,
+            artifact.max_schema_signature.as_deref(),
+        ) {
+            (Some(max_schema), Some(signature)) => {
+                let schema_payload = schema_signing_payload(
+                    &manifest.version,
+                    target,
+                    sha256,
+                    artifact.size_bytes,
+                    max_schema,
+                );
+                self.config.public_key.verify(&schema_payload, signature)?;
+                Some(max_schema)
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(UpdateError::SignatureMismatch),
+            (None, None) => None,
+        };
         Ok(SignedArchive {
             url: parse_update_url(&artifact.url, self.config.allow_http_loopback)?,
             sha256,
             size_bytes: artifact.size_bytes,
+            signed_max_schema_version,
         })
     }
 
@@ -385,6 +406,7 @@ impl Updater {
         let current_version = self.config.current_version.clone();
         let is_channel_switch = update.is_channel_switch;
         let expected_archive_sha256 = update.archive.sha256;
+        let signed_max_schema_version = update.archive.signed_max_schema_version;
         let mailbox_schema_version = self.config.mailbox_schema_version;
         let installed = self.installed.clone();
         let codesign = self.config.codesign.clone();
@@ -401,6 +423,7 @@ impl Updater {
             StagedUpdate::unpack(
                 &archive,
                 expected_archive_sha256,
+                signed_max_schema_version,
                 staging_dir,
                 &version,
                 &current_version,

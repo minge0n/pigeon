@@ -148,14 +148,26 @@ async fn a_signed_manifest_is_offered_by_the_updater() {
 fn signer_merges_macos_windows_and_linux_targets_into_one_manifest() {
     let release = Release::new();
     for target in ["macos-aarch64", "windows-x86_64", "linux-x86_64"] {
-        succeed(release.sign("0.3.0", target, &["--public-key", &release.public_key]));
+        succeed(release.sign(
+            "0.3.0",
+            target,
+            &[
+                "--max-schema-version",
+                "5",
+                "--public-key",
+                &release.public_key,
+            ],
+        ));
     }
     let manifest = release.manifest();
     assert_eq!(manifest.version.to_string(), "0.3.0");
+    assert_eq!(manifest.max_schema_version, 5);
     assert_eq!(manifest.artifacts.len(), 3);
-    assert!(manifest.artifacts.contains_key("macos-aarch64"));
-    assert!(manifest.artifacts.contains_key("windows-x86_64"));
-    assert!(manifest.artifacts.contains_key("linux-x86_64"));
+    for target in ["macos-aarch64", "windows-x86_64", "linux-x86_64"] {
+        let artifact = manifest.artifacts.get(target).expect(target);
+        assert_eq!(artifact.max_schema_version, Some(5));
+        assert!(artifact.max_schema_signature.is_some());
+    }
 }
 
 /// The fixture was signed once with the production key. Version 0.0.0 is older than every release,

@@ -20,6 +20,8 @@ use crate::relaunch::strip_windows_verbatim_prefix;
 
 pub const EMBEDDED_RELEASE_META_PREFIX: &[u8] = b"PIGEON_RELEASE_META_V1\0";
 const MAX_EMBEDDED_META_BYTES: usize = 256;
+const EMBEDDED_META_OVERLAP: usize = EMBEDDED_RELEASE_META_PREFIX.len() + MAX_EMBEDDED_META_BYTES;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddedReleaseMetadata {
@@ -36,7 +38,7 @@ pub fn read_embedded_release_metadata(
     binary: &Path,
 ) -> Result<Option<EmbeddedReleaseMetadata>, UpdateError> {
     let mut file = fs::File::open(binary).while_doing("could not inspect the staged binary")?;
-    let mut buffer = vec![0u8; 64 * 1024 + MAX_EMBEDDED_META_BYTES];
+    let mut buffer = vec![0u8; READ_CHUNK_BYTES + EMBEDDED_META_OVERLAP];
     let mut carry = 0usize;
     loop {
         let read = file
@@ -49,7 +51,7 @@ pub fn read_embedded_release_metadata(
         if let Some(meta) = find_embedded_release_metadata(&buffer[..valid_len]) {
             return Ok(Some(meta));
         }
-        let keep = valid_len.min(MAX_EMBEDDED_META_BYTES);
+        let keep = valid_len.min(EMBEDDED_META_OVERLAP);
         buffer.copy_within(valid_len - keep..valid_len, 0);
         carry = keep;
     }
@@ -65,16 +67,23 @@ fn find_embedded_release_metadata(bytes: &[u8]) -> Option<EmbeddedReleaseMetadat
         let body_start = offset + pos + prefix.len();
         let body_end = (body_start + MAX_EMBEDDED_META_BYTES).min(bytes.len());
         let body = &bytes[body_start..body_end];
-        let mut fields = body.split(|&b| b == 0);
-        let version_field = fields.next().and_then(|s| std::str::from_utf8(s).ok());
-        let schema_field = fields.next().and_then(|s| std::str::from_utf8(s).ok());
-        if let (Some(ver_raw), Some(schema_raw)) = (version_field, schema_field)
-            && let (Some(ver_str), Some(schema_str)) = (
-                ver_raw.strip_prefix("version="),
-                schema_raw.strip_prefix("max_schema_version="),
-            )
-            && let (Ok(version), Ok(max_schema_version)) =
-                (Version::parse(ver_str), schema_str.parse::<i32>())
+        let Some(first_nul) = body.iter().position(|&b| b == 0) else {
+            offset = body_start;
+            continue;
+        };
+        let after_version = &body[first_nul + 1..];
+        let Some(second_nul) = after_version.iter().position(|&b| b == 0) else {
+            offset = body_start;
+            continue;
+        };
+        if let (Ok(ver_raw), Ok(schema_raw)) = (
+            std::str::from_utf8(&body[..first_nul]),
+            std::str::from_utf8(&after_version[..second_nul]),
+        ) && let (Some(ver_str), Some(schema_str)) = (
+            ver_raw.strip_prefix("version="),
+            schema_raw.strip_prefix("max_schema_version="),
+        ) && let (Ok(version), Ok(max_schema_version)) =
+            (Version::parse(ver_str), schema_str.parse::<i32>())
         {
             return Some(EmbeddedReleaseMetadata {
                 version,
@@ -84,6 +93,23 @@ fn find_embedded_release_metadata(bytes: &[u8]) -> Option<EmbeddedReleaseMetadat
         offset = body_start;
     }
     None
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn is_appimage_header(header: &[u8]) -> bool {
+    header.len() >= 11
+        && &header[0..4] == b"\x7fELF"
+        && (&header[8..11] == b"AI\x02" || &header[8..11] == b"AI\x01")
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn is_appimage_binary(path: &Path) -> Result<bool, UpdateError> {
+    let mut file = fs::File::open(path).while_doing("could not inspect the staged binary")?;
+    let mut header = [0u8; 16];
+    let read = file
+        .read(&mut header)
+        .while_doing("could not inspect the staged binary")?;
+    Ok(is_appimage_header(&header[..read]))
 }
 
 #[cfg(target_os = "macos")]
@@ -142,6 +168,7 @@ impl StagedUpdate {
     pub(crate) fn unpack(
         archive: &Path,
         expected_archive_sha256: Sha256Digest,
+        signed_max_schema_version: Option<i32>,
         staging_dir: TempDir,
         version: &Version,
         current_version: &Version,
@@ -152,7 +179,12 @@ impl StagedUpdate {
     ) -> Result<Self, UpdateError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = (expected_archive_sha256, current_version, is_channel_switch);
+            let _ = (
+                expected_archive_sha256,
+                signed_max_schema_version,
+                current_version,
+                is_channel_switch,
+            );
             let unpacked = staging_dir.path().join("unpacked");
             let output = Command::new(DITTO)
                 .args(["-x", "-k"])
@@ -200,6 +232,7 @@ impl StagedUpdate {
                 current_version,
                 is_channel_switch,
                 mailbox_schema_version,
+                signed_max_schema_version,
             )?;
             trust.verify(&staged)?;
             Ok(Self {
@@ -368,6 +401,7 @@ pub(crate) fn verify_portable_release(
     current: &Version,
     is_channel_switch: bool,
     mailbox_schema_version: i32,
+    signed_max_schema_version: Option<i32>,
 ) -> Result<(), UpdateError> {
     if !is_channel_switch && !expected.cmp_precedence(current).is_gt() {
         return Err(UpdateError::InvalidBundle(format!(
@@ -382,9 +416,18 @@ pub(crate) fn verify_portable_release(
                     meta.version
                 )));
             }
-            meta.max_schema_version
+            match signed_max_schema_version {
+                Some(signed) => meta.max_schema_version.min(signed),
+                None => meta.max_schema_version,
+            }
         }
-        None => UNMARKED_MAX_SCHEMA_VERSION,
+        None => match (
+            is_appimage_binary(staged_binary)?,
+            signed_max_schema_version,
+        ) {
+            (true, Some(signed)) => signed,
+            _ => UNMARKED_MAX_SCHEMA_VERSION,
+        },
     };
     if max_schema_version < mailbox_schema_version {
         return Err(IncompatibleMailbox {
@@ -581,23 +624,23 @@ mod tests {
         payload.extend_from_slice(b"trailing");
         fs::write(&marked, &payload).expect("write marked");
 
-        verify_portable_release(&marked, &v1_1, &v1_0, false, 5).expect("valid upgrade");
+        verify_portable_release(&marked, &v1_1, &v1_0, false, 5, None).expect("valid upgrade");
 
-        let non_monotonic = verify_portable_release(&marked, &v1_0, &v1_1, false, 5)
+        let non_monotonic = verify_portable_release(&marked, &v1_0, &v1_1, false, 5, None)
             .expect_err("downgrade without channel switch must fail");
         assert!(
             matches!(non_monotonic, UpdateError::InvalidBundle(_)),
             "{non_monotonic}"
         );
 
-        let wrong_version = verify_portable_release(&marked, &v1_1_alpha, &v1_0, false, 5)
+        let wrong_version = verify_portable_release(&marked, &v1_1_alpha, &v1_0, false, 5, None)
             .expect_err("embedded version mismatch must fail");
         assert!(
             matches!(wrong_version, UpdateError::InvalidBundle(_)),
             "{wrong_version}"
         );
 
-        let incompatible = verify_portable_release(&marked, &v1_1, &v1_0, false, 6)
+        let incompatible = verify_portable_release(&marked, &v1_1, &v1_0, false, 6, None)
             .expect_err("schema 5 binary cannot open schema 6 mailbox");
         assert!(
             matches!(incompatible, UpdateError::IncompatibleMailbox(_)),
@@ -606,19 +649,108 @@ mod tests {
 
         let unmarked = folder.path().join("pigeon-unmarked");
         fs::write(&unmarked, b"\x7fELFplain-old-binary").expect("write unmarked");
-        verify_portable_release(&unmarked, &v1_1, &v1_0, false, UNMARKED_MAX_SCHEMA_VERSION)
-            .expect("unmarked binary opens schema 3");
+        verify_portable_release(
+            &unmarked,
+            &v1_1,
+            &v1_0,
+            false,
+            UNMARKED_MAX_SCHEMA_VERSION,
+            None,
+        )
+        .expect("unmarked binary opens schema 3");
         let unmarked_err = verify_portable_release(
             &unmarked,
             &v1_1,
             &v1_0,
             false,
             UNMARKED_MAX_SCHEMA_VERSION + 1,
+            Some(5),
         )
-        .expect_err("unmarked binary cannot open schema > 3");
+        .expect_err("unmarked non-AppImage binary must not bypass embedded metadata check");
         assert!(
             matches!(unmarked_err, UpdateError::IncompatibleMailbox(_)),
             "{unmarked_err}"
+        );
+    }
+
+    #[test]
+    fn embedded_release_metadata_waits_for_closing_nul_across_chunk_boundary() {
+        let folder = TempDir::new().expect("folder");
+        let bin = folder.path().join("pigeon-split-digits");
+        let version = Version::parse("1.2.0").expect("v1.2.0");
+        let record = format_embedded_release_metadata(&version, 12);
+        let first_read_len = READ_CHUNK_BYTES + EMBEDDED_META_OVERLAP;
+        // Position the record so the first read stops right after "...max_schema_version=1"
+        // and before "2\0".
+        let prefix_len = record.len() - 2;
+        let pad_len = first_read_len - prefix_len;
+
+        let mut payload = vec![0x90u8; pad_len];
+        payload.extend_from_slice(&record);
+        payload.extend_from_slice(b"trailing");
+        fs::write(&bin, &payload).expect("write split-digit binary");
+
+        assert_eq!(
+            read_embedded_release_metadata(&bin).expect("read metadata"),
+            Some(EmbeddedReleaseMetadata {
+                version,
+                max_schema_version: 12,
+            })
+        );
+    }
+
+    #[test]
+    fn verify_portable_release_accepts_signed_schema_for_compressed_appimage_and_rejects_downgrades()
+     {
+        let folder = TempDir::new().expect("folder");
+        let v1_0 = Version::parse("1.0.0").expect("v1.0");
+        let v1_1 = Version::parse("1.1.0").expect("v1.1");
+
+        // Mock AppImage Type 2 ELF header (AI\x02 at offset 8) followed by a SquashFS magic header
+        // (`hsqs`) whose compressed payload hides PIGEON_RELEASE_META_V1 from raw byte scans.
+        let appimage = folder.path().join("Pigeon-1.1.0-x86_64.AppImage");
+        let mut payload = vec![0u8; 64];
+        payload[0..4].copy_from_slice(b"\x7fELF");
+        payload[4..8].copy_from_slice(&[2, 1, 1, 0]);
+        payload[8..11].copy_from_slice(b"AI\x02");
+        payload.extend_from_slice(b"hsqscompressed-squashfs-image-bytes");
+        fs::write(&appimage, &payload).expect("write mock appimage");
+
+        assert!(is_appimage_binary(&appimage).expect("detect appimage"));
+        assert_eq!(
+            read_embedded_release_metadata(&appimage).expect("scan appimage"),
+            None
+        );
+
+        verify_portable_release(&appimage, &v1_1, &v1_0, false, 5, Some(5))
+            .expect("AppImage with Ed25519-signed max_schema_version=5 must pass");
+
+        let downgrade = verify_portable_release(&appimage, &v1_1, &v1_0, false, 5, Some(3))
+            .expect_err("AppImage with signed max_schema_version=3 must reject schema 5 mailbox");
+        assert!(
+            matches!(
+                downgrade,
+                UpdateError::IncompatibleMailbox(IncompatibleMailbox {
+                    supported: 3,
+                    found: 5,
+                    ..
+                })
+            ),
+            "{downgrade}"
+        );
+
+        let unsigned = verify_portable_release(&appimage, &v1_1, &v1_0, false, 5, None)
+            .expect_err("AppImage without signed max_schema_version must fall back to schema 3");
+        assert!(
+            matches!(
+                unsigned,
+                UpdateError::IncompatibleMailbox(IncompatibleMailbox {
+                    supported: UNMARKED_MAX_SCHEMA_VERSION,
+                    found: 5,
+                    ..
+                })
+            ),
+            "{unsigned}"
         );
     }
 }

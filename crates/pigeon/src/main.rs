@@ -17,7 +17,6 @@ use gpui_platform::application;
 use noon::ThemePreference;
 use pigeon_connector::coordinator::CoordinatorConfig;
 use pigeon_core::app_identity::ACTIVE_BUNDLE_ID;
-use pigeon_core::ical::resolve_display_timezone;
 use pigeon_core::model::SyncState;
 use pigeon_store::schema::{DATABASE_FILE_NAME, SCHEMA_VERSION};
 use pigeon_store::{
@@ -26,10 +25,11 @@ use pigeon_store::{
 };
 use pigeon_ui::actions::ShowAbout;
 use pigeon_ui::alert_window::{show_keychain_failure, show_store_failure};
-use pigeon_ui::env_file::DOTENV_FILE_NAME;
+use pigeon_ui::env_file::{DOTENV_FILE_NAME, EnvValueSource};
 use pigeon_ui::external_urls::receive_external_urls;
 use pigeon_ui::lifecycle::{PowerChange, guard_quit, on_power_change, track_power_focus};
 use pigeon_ui::notifications::{NotificationHost, NotificationManager};
+use pigeon_ui::sqlite_backend::{GoogleServices, MicrosoftServices};
 use pigeon_ui::updater_ui::{running_version, start_updater};
 use pigeon_ui::webview::WindowWebViewRegistry;
 use pigeon_ui::{
@@ -111,12 +111,13 @@ fn init_tracing(env: &PigeonEnv) {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
-/// Finder-launched apps never see shell exports, so `./.env` and `$PIGEON_DATA_DIR/.env` fill in
+/// Finder-launched apps never see shell exports, so `./.env` and managed `.env` files fill in
 /// any key the process environment lacks.
 fn load_pigeon_env() -> PigeonEnv {
     let mut env = PigeonEnv::from_process();
     let working_dir_env = Path::new(DOTENV_FILE_NAME);
-    if let Err(err) = env.merge_file(working_dir_env) {
+    if let Err(err) = env.merge_file_with_source(working_dir_env, EnvValueSource::WorkingDirDotEnv)
+    {
         eprintln!(
             "pigeon: could not read {}: {err}",
             working_dir_env.display()
@@ -128,12 +129,15 @@ fn load_pigeon_env() -> PigeonEnv {
             env.data_dir().display()
         );
     }
-    let data_dir_env = env.data_dir_env_path();
-    if let Err(err) = env.merge_file(&data_dir_env) {
-        eprintln!("pigeon: could not read {}: {err}", data_dir_env.display());
+    if let Err(err) = env.merge_managed_files() {
+        eprintln!(
+            "pigeon: could not read managed {}: {err}",
+            env.data_dir_env_path().display()
+        );
     }
     let config_dir_env = env.config_dir_env_path();
-    if config_dir_env != data_dir_env
+    if config_dir_env != env.data_dir_env_path()
+        && config_dir_env != env.default_data_dir_env_path()
         && let Err(err) = env.merge_file(&config_dir_env)
     {
         eprintln!("pigeon: could not read {}: {err}", config_dir_env.display());
@@ -193,10 +197,15 @@ impl LiveMailbox {
             .and_then(|cals| cals.into_iter().find(|c| c.is_primary))
             .map(|c| c.timezone_iana);
         let coordinator_config = CoordinatorConfig {
-            display_tz: resolve_display_timezone(primary_cal_tz.as_deref()),
+            display_tz: env.display_timezone(primary_cal_tz.as_deref()),
             ..CoordinatorConfig::default()
         };
-        let backend = SqliteMailUiBackend::new(store, tokio_handle);
+        let mut backend = SqliteMailUiBackend::new(store, tokio_handle)
+            .with_google_services(GoogleServices::from_env(env))
+            .with_microsoft_services(MicrosoftServices::from_env(env));
+        if let Some(tz) = env.configured_timezone() {
+            backend = backend.with_display_timezone(tz);
+        }
 
         let hook_backend = backend.clone();
         let hook_config = coordinator_config.clone();
@@ -287,12 +296,54 @@ fn parse_flags(args: &[String]) -> (LaunchOptions, PreferenceFlags) {
             "--onboarding" => options.force_onboarding = true,
             "--open-composer" => options.open_composer = true,
             "--open-palette" => options.open_palette = true,
-            "--open-settings" => {
-                options.open_settings = Some(match inline_value {
-                    Some("accounts") => SettingsTab::Accounts,
-                    Some("shortcuts") => SettingsTab::Shortcuts,
-                    _ => SettingsTab::General,
-                });
+            "--settings" | "--open-settings" => {
+                options.force_settings_on_startup_failure = true;
+                match inline_value.map(str::to_ascii_lowercase).as_deref() {
+                    Some("advanced") => {
+                        options.open_settings = Some(SettingsTab::General);
+                        options.open_settings_advanced = true;
+                    }
+                    Some("accounts") => {
+                        options.open_settings = Some(SettingsTab::Accounts);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("mail") => {
+                        options.open_settings = Some(SettingsTab::Mail);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("calendar") => {
+                        options.open_settings = Some(SettingsTab::Calendar);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("notifications") => {
+                        options.open_settings = Some(SettingsTab::Notifications);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("signatures") => {
+                        options.open_settings = Some(SettingsTab::Signatures);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("privacy") => {
+                        options.open_settings = Some(SettingsTab::Privacy);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("shortcuts") => {
+                        options.open_settings = Some(SettingsTab::Shortcuts);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("developer") => {
+                        options.open_settings = Some(SettingsTab::Developer);
+                        options.open_settings_advanced = false;
+                    }
+                    Some("ai") => {
+                        options.open_settings = Some(SettingsTab::Ai);
+                        options.open_settings_advanced = false;
+                    }
+                    _ => {
+                        options.open_settings = Some(SettingsTab::General);
+                        options.open_settings_advanced = false;
+                    }
+                }
             }
             "--open-account-modal" => options.open_settings = Some(SettingsTab::Accounts),
             "--open-my-day" => options.open_my_day = true,
@@ -513,6 +564,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use pigeon_ui::SettingsTab;
+
     use super::*;
 
     #[test]
@@ -521,5 +574,42 @@ mod tests {
             "PIGEON_RELEASE_META_V1\0version={COMPILED_VERSION}\0max_schema_version={SCHEMA_VERSION}\0"
         );
         assert!(EMBEDDED_RELEASE_METADATA.starts_with(expected.as_bytes()));
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_flags_supports_settings_aliases_advanced_and_startup_failure_recovery_flag() {
+        let (default_opts, _) = parse_flags(&args(&["pigeon"]));
+        assert_eq!(default_opts.open_settings, None);
+        assert!(!default_opts.open_settings_advanced);
+        assert!(!default_opts.force_settings_on_startup_failure);
+
+        let (bare, _) = parse_flags(&args(&["pigeon", "--settings"]));
+        assert_eq!(bare.open_settings, Some(SettingsTab::General));
+        assert!(!bare.open_settings_advanced);
+        assert!(bare.force_settings_on_startup_failure);
+
+        let (advanced, _) = parse_flags(&args(&["pigeon", "--settings=advanced"]));
+        assert_eq!(advanced.open_settings, Some(SettingsTab::General));
+        assert!(advanced.open_settings_advanced);
+        assert!(advanced.force_settings_on_startup_failure);
+
+        let (open_advanced, _) = parse_flags(&args(&["pigeon", "--open-settings=ADVANCED"]));
+        assert_eq!(open_advanced.open_settings, Some(SettingsTab::General));
+        assert!(open_advanced.open_settings_advanced);
+        assert!(open_advanced.force_settings_on_startup_failure);
+
+        let (accounts, _) = parse_flags(&args(&["pigeon", "--settings=accounts"]));
+        assert_eq!(accounts.open_settings, Some(SettingsTab::Accounts));
+        assert!(!accounts.open_settings_advanced);
+        assert!(accounts.force_settings_on_startup_failure);
+
+        let (ai, _) = parse_flags(&args(&["pigeon", "--open-settings=ai"]));
+        assert_eq!(ai.open_settings, Some(SettingsTab::Ai));
+        assert!(!ai.open_settings_advanced);
+        assert!(ai.force_settings_on_startup_failure);
     }
 }

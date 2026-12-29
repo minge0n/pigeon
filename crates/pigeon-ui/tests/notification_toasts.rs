@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use gpui::{Entity, TestAppContext, VisualTestContext, px};
+use gpui::{Entity, TestAppContext, VisualTestContext, WindowHandle, px};
 use pigeon_core::model::ThreadId;
 use pigeon_ui::notifications::DesktopNotification;
 use pigeon_ui::{
@@ -95,6 +95,35 @@ fn new_mail_opens_a_toast_that_leads_to_the_conversation(cx: &mut TestAppContext
     let (workspace, _) = only_window::<PigeonWorkspace>(cx);
     let shown = workspace.read_with(cx, |it, _| it.selected_thread_id());
     assert_eq!(shown, Some(second));
+}
+
+#[gpui::test]
+fn a_click_in_a_stack_opens_that_conversation_and_keeps_the_other_toasts(cx: &mut TestAppContext) {
+    let app = start(Mailbox::open(), cx);
+    let subjects = ["First", "Second", "Third"];
+    let threads = subjects.map(|subject| app.receive(subject));
+    let toasts = eventually(cx, "three toasts", |cx| {
+        Some(windows_of::<NotificationToast>(cx)).filter(|toasts| toasts.len() == 3)
+    });
+    let subject_of = |toast: &WindowHandle<NotificationToast>, cx: &mut TestAppContext| {
+        let read = toast.read_with(cx, |it, _| it.notification().subtitle().to_string());
+        read.expect("an open toast")
+    };
+    let second = toasts
+        .iter()
+        .find(|toast| subject_of(toast, cx) == "Second")
+        .expect("a toast for the second mail");
+    let mut window = VisualTestContext::from_window((*second).into(), cx);
+    click(&mut window, "notification-toast");
+
+    let (viewer, _) = only_window::<ThreadViewerWindow>(cx);
+    assert_eq!(viewer.read_with(cx, |it, _| it.thread_id()), threads[1]);
+    let mut left: Vec<_> = windows_of::<NotificationToast>(cx)
+        .iter()
+        .map(|toast| subject_of(toast, cx))
+        .collect();
+    left.sort();
+    assert_eq!(left, ["First", "Third"]);
 }
 
 #[gpui::test]

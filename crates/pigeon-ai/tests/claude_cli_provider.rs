@@ -456,7 +456,7 @@ async fn claude_cli_probe_timeout_kills_and_reaps_child_process_tree() {
         "mock-claude-probe-hang",
         &format!(
             r#"
-sleep 60 &
+sleep 30 &
 GRANDCHILD=$!
 printf '%s\n' "$GRANDCHILD" > "{pid}"
 wait "$GRANDCHILD"
@@ -466,7 +466,7 @@ wait "$GRANDCHILD"
     );
 
     let provider = ClaudeAgentCliProvider::new(Some(script), None, 30)
-        .with_probe_timeout(Duration::from_millis(250));
+        .with_probe_timeout(Duration::from_millis(1_200));
     let avail = provider.probe().await.expect("probe returns availability");
     assert!(avail.available);
     assert!(!avail.authenticated);

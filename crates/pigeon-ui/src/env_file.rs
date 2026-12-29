@@ -165,14 +165,14 @@ impl ManagedEnvKey {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::DataDir => "Data folder",
-            Self::MemoryVault => "In-memory credential vault",
-            Self::GoogleClientId => "Google OAuth Client ID",
-            Self::GoogleClientSecret => "Google OAuth Client Secret",
-            Self::GoogleCalendarClientId => "Google Calendar OAuth Client ID (legacy)",
-            Self::GoogleCalendarClientSecret => "Google Calendar OAuth Client Secret (legacy)",
-            Self::MicrosoftClientId => "Microsoft OAuth Client ID",
-            Self::MicrosoftClientSecret => "Microsoft OAuth Client Secret",
+            Self::DataDir => "Custom data folder",
+            Self::MemoryVault => "Keep passwords in memory only",
+            Self::GoogleClientId => "Google client ID",
+            Self::GoogleClientSecret => "Google client secret",
+            Self::GoogleCalendarClientId => "Google Calendar client ID (legacy)",
+            Self::GoogleCalendarClientSecret => "Google Calendar client secret (legacy)",
+            Self::MicrosoftClientId => "Microsoft client ID",
+            Self::MicrosoftClientSecret => "Microsoft client secret",
             Self::UpdateFeedUrl => "Stable update feed URL",
             Self::AlphaUpdateFeedUrl => "Alpha update feed URL",
             Self::RustLog => "Log filter",
@@ -182,24 +182,24 @@ impl ManagedEnvKey {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::DataDir => "Custom folder for the local mail database and attachments.",
+            Self::DataDir => {
+                "Where Pigeon keeps mail and attachments. A new folder is used the next time Pigeon opens."
+            }
             Self::MemoryVault => {
-                "Keep secrets in memory only. Use this to recover when the system Keychain is unavailable."
+                "Pigeon forgets passwords and sign-ins when it quits. Turn this on only while the system Keychain is locked or unavailable."
             }
-            Self::GoogleClientId => {
-                "Desktop OAuth client ID for Gmail and Google Calendar sign-in."
+            Self::GoogleClientId => "For signing in to Gmail and Google Calendar",
+            Self::GoogleClientSecret => "Belongs to the Google client ID",
+            Self::GoogleCalendarClientId => "Used only while there is no Google client ID",
+            Self::GoogleCalendarClientSecret => "Belongs to the legacy client ID",
+            Self::MicrosoftClientId => "For signing in to Outlook and Microsoft 365",
+            Self::MicrosoftClientSecret => {
+                "Optional — not needed for standard PKCE public desktop clients"
             }
-            Self::GoogleClientSecret => "Desktop OAuth client secret for Google sign-in.",
-            Self::GoogleCalendarClientId => "Optional legacy override for Google Calendar OAuth.",
-            Self::GoogleCalendarClientSecret => {
-                "Optional legacy secret override for Google Calendar OAuth."
-            }
-            Self::MicrosoftClientId => "OAuth client ID for Outlook and Microsoft 365 sign-in.",
-            Self::MicrosoftClientSecret => "Optional OAuth client secret for Microsoft sign-in.",
-            Self::UpdateFeedUrl => "HTTPS manifest URL for stable update checks.",
-            Self::AlphaUpdateFeedUrl => "HTTPS manifest URL for alpha update checks.",
-            Self::RustLog => "Tracing filter directives such as info or debug.",
-            Self::TimeZone => "IANA time zone identifier such as Asia/Seoul or UTC.",
+            Self::UpdateFeedUrl => "Where Pigeon looks for stable versions",
+            Self::AlphaUpdateFeedUrl => "Where Pigeon looks for alpha versions",
+            Self::RustLog => "How much Pigeon writes to its log, such as pigeon_connector=debug",
+            Self::TimeZone => "Shows dates and times in this zone instead of the one of your Mac",
         }
     }
 
@@ -209,10 +209,10 @@ impl ManagedEnvKey {
             Self::MemoryVault => "0 or 1",
             Self::GoogleClientId => "1234567890-example",
             Self::GoogleClientSecret => "Paste the client secret",
-            Self::GoogleCalendarClientId => "Optional legacy Google Calendar client ID",
-            Self::GoogleCalendarClientSecret => "Optional legacy Google Calendar client secret",
+            Self::GoogleCalendarClientId => "1234567890-example",
+            Self::GoogleCalendarClientSecret => "Paste the client secret",
             Self::MicrosoftClientId => "00000000-0000-0000-0000-000000000000",
-            Self::MicrosoftClientSecret => "Optional Microsoft client secret",
+            Self::MicrosoftClientSecret => "Optional",
             Self::UpdateFeedUrl => "https://example.com/pigeon/releases.json",
             Self::AlphaUpdateFeedUrl => "https://example.com/pigeon/alpha.json",
             Self::RustLog => "info",
@@ -291,7 +291,16 @@ impl ManagedEnvKey {
                 }
                 Ok(Some(trimmed.to_string()))
             }
-            ManagedEnvValueKind::Path | ManagedEnvValueKind::Text | ManagedEnvValueKind::Secret => {
+            ManagedEnvValueKind::Path => {
+                if !Path::new(trimmed).is_absolute() {
+                    return Err(ManagedEnvError::InvalidValue {
+                        key: self,
+                        reason: "must be an absolute path".to_string(),
+                    });
+                }
+                Ok(Some(trimmed.to_string()))
+            }
+            ManagedEnvValueKind::Text | ManagedEnvValueKind::Secret => {
                 Ok(Some(trimmed.to_string()))
             }
         }
@@ -523,8 +532,7 @@ impl PigeonEnv {
     }
 
     fn is_on(&self, keys: &[&str]) -> bool {
-        self.first_of(keys)
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        self.first_of(keys).is_some_and(is_switched_on)
     }
 
     pub fn keeps_secrets_in_memory(&self) -> bool {
@@ -568,6 +576,17 @@ impl PigeonEnv {
         {
             Some(rest) => format!("~/{}", rest.display()),
             None => path.display().to_string(),
+        }
+    }
+
+    /// Undoes [`Self::display_path`], because only a shell knows what `~` means.
+    pub fn expand_home(&self, path: &str) -> String {
+        let rest = path
+            .strip_prefix('~')
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+        match (self.get("HOME"), rest) {
+            (Some(home), Some(rest)) => format!("{}{rest}", home.trim_end_matches('/')),
+            _ => path.to_string(),
         }
     }
 
@@ -625,6 +644,25 @@ impl PigeonEnv {
         }
     }
 
+    /// A folder that was chosen outside of the managed files has a `.env` of its own, and the
+    /// bootstrap one is not read.
+    fn reads_bootstrap_env(&self) -> bool {
+        !self
+            .source_of(ManagedEnvKey::DataDir)
+            .is_externally_overridden()
+    }
+
+    /// Where the data folder is once `updates` are saved.
+    fn data_dir_after(&self, updates: &[(ManagedEnvKey, Option<String>)]) -> PathBuf {
+        let mut updates = updates.iter().rev();
+        match updates.find(|(key, _)| *key == ManagedEnvKey::DataDir) {
+            Some((_, chosen)) if self.reads_bootstrap_env() => chosen
+                .as_ref()
+                .map_or_else(|| self.default_data_dir(), PathBuf::from),
+            _ => self.data_dir(),
+        }
+    }
+
     pub fn managed_entries(&self) -> Vec<ManagedEnvEntry> {
         let bootstrap_path = self.default_data_dir_env_path();
         let active_path = self.data_dir_env_path();
@@ -646,8 +684,10 @@ impl PigeonEnv {
                 let managed_file_value = if key.is_bootstrap_only() {
                     lookup_in_dotenv_map(&bootstrap_map, key)
                 } else {
-                    lookup_in_dotenv_map(&active_map, key)
-                        .or_else(|| lookup_in_dotenv_map(&bootstrap_map, key))
+                    lookup_in_dotenv_map(&active_map, key).or_else(|| {
+                        let inherited = lookup_in_dotenv_map(&bootstrap_map, key);
+                        inherited.filter(|_| self.reads_bootstrap_env())
+                    })
                 };
                 ManagedEnvEntry {
                     key,
@@ -674,26 +714,28 @@ impl PigeonEnv {
         }
 
         let bootstrap_path = self.default_data_dir_env_path();
-        let active_path = self.data_dir_env_path();
+        let active_path = self.data_dir_after(&validated).join(DOTENV_FILE_NAME);
 
         if bootstrap_path == active_path {
             update_managed_dotenv_file(&active_path, &validated)?;
         } else {
-            let bootstrap_updates: Vec<_> = validated
-                .iter()
-                .filter(|(key, _)| key.is_bootstrap_only())
-                .cloned()
-                .collect();
-            let active_updates: Vec<_> = validated
-                .iter()
-                .filter(|(key, _)| !key.is_bootstrap_only())
-                .cloned()
-                .collect();
-            if !bootstrap_updates.is_empty() {
-                update_managed_dotenv_file(&bootstrap_path, &bootstrap_updates)?;
-            }
+            let inherited = match self.reads_bootstrap_env() {
+                true => read_dotenv_map(&bootstrap_path),
+                false => HashMap::new(),
+            };
+            let (mut bootstrap_updates, active_updates): (Vec<_>, Vec<_>) = validated
+                .into_iter()
+                .partition(|(key, _)| key.is_bootstrap_only());
+            let cleared = active_updates.iter().filter(|(key, value)| {
+                value.is_none() && lookup_in_dotenv_map(&inherited, *key).is_some()
+            });
+            bootstrap_updates.extend(cleared.cloned());
+            // The bootstrap file goes last: it points to the other one.
             if !active_updates.is_empty() {
                 update_managed_dotenv_file(&active_path, &active_updates)?;
+            }
+            if !bootstrap_updates.is_empty() {
+                update_managed_dotenv_file(&bootstrap_path, &bootstrap_updates)?;
             }
         }
 
@@ -756,7 +798,10 @@ pub fn update_managed_dotenv_file(
     let mut emitted = HashSet::new();
     let mut output_lines = Vec::new();
     for line in existing.lines() {
-        if let Some(key_name) = extract_dotenv_line_key(line)
+        let key_name = extract_dotenv_line_key(line)
+            .and_then(ManagedEnvKey::from_env_name)
+            .map(ManagedEnvKey::env_name);
+        if let Some(key_name) = key_name
             && let Some(target_value) = desired.get(key_name)
         {
             if let Some(val) = target_value
@@ -786,6 +831,10 @@ pub fn update_managed_dotenv_file(
         path: path.to_path_buf(),
         source,
     })
+}
+
+pub(crate) fn is_switched_on(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
 }
 
 fn format_dotenv_assignment(key: &str, value: &str) -> String {

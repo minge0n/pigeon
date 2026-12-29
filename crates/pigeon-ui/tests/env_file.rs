@@ -334,3 +334,101 @@ fn bootstrap_redirect_precedence_and_oauth_tz_resolution_from_data_dir_dotenv() 
         EnvValueSource::WorkingDirDotEnv
     );
 }
+
+/// Values belong to the folder that the next launch reads, not to the one that is being left.
+#[test]
+fn a_new_data_folder_takes_what_is_saved_with_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let home = folder("home");
+    let env = PigeonEnv::from_pairs([("HOME", home.as_str())]);
+    let (first, second) = (folder("first"), folder("second"));
+
+    let env = env
+        .save_managed_updates(&[(ManagedEnvKey::DataDir, Some(first))])
+        .expect("choose the first folder");
+    let env = env
+        .save_managed_updates(&[
+            (ManagedEnvKey::MemoryVault, Some("1".to_string())),
+            (ManagedEnvKey::DataDir, Some(second.clone())),
+        ])
+        .expect("choose the second folder");
+    assert_eq!(env.data_dir(), PathBuf::from(&second));
+    assert!(env.keeps_secrets_in_memory());
+
+    let env = env
+        .save_managed_updates(&[(ManagedEnvKey::DataDir, None)])
+        .expect("go back to the default folder");
+    assert_eq!(env.data_dir(), env.default_data_dir());
+    assert!(!env.keeps_secrets_in_memory());
+}
+
+#[test]
+fn a_cleared_value_does_not_come_back_from_another_file_or_name() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home").to_string_lossy().into_owned();
+    let chosen = dir.path().join("chosen").to_string_lossy().into_owned();
+    let env = PigeonEnv::from_pairs([("HOME", home.as_str())]);
+    let bootstrap = env.default_data_dir_env_path();
+    std::fs::create_dir_all(bootstrap.parent().expect("a folder")).expect("mkdir");
+    std::fs::write(
+        &bootstrap,
+        format!("GPUI_MAIL_DATA_DIR={chosen}\nGPUI_MAIL_MEMORY_VAULT=1\nTZ=UTC\n"),
+    )
+    .expect("an old file");
+    let env = env.reloaded().expect("read");
+    assert_eq!(env.data_dir(), PathBuf::from(&chosen));
+    assert!(env.keeps_secrets_in_memory());
+
+    let env = env
+        .save_managed_updates(&[
+            (ManagedEnvKey::MemoryVault, None),
+            (ManagedEnvKey::TimeZone, None),
+        ])
+        .expect("clear");
+    assert!(!env.keeps_secrets_in_memory());
+    assert_eq!(
+        env.source_of(ManagedEnvKey::TimeZone),
+        EnvValueSource::Unset
+    );
+    let env = env
+        .save_managed_updates(&[(ManagedEnvKey::DataDir, None)])
+        .expect("clear the folder");
+    assert_eq!(env.data_dir(), env.default_data_dir());
+}
+
+/// The bootstrap file of another profile is neither shown nor changed.
+#[test]
+fn a_folder_from_the_shell_keeps_to_its_own_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home").to_string_lossy().into_owned();
+    let chosen = dir.path().join("chosen").to_string_lossy().into_owned();
+    let env = PigeonEnv::from_pairs([
+        ("HOME", home.as_str()),
+        ("PIGEON_DATA_DIR", chosen.as_str()),
+    ]);
+    let bootstrap = env.default_data_dir_env_path();
+    update_managed_dotenv_file(
+        &bootstrap,
+        &[(ManagedEnvKey::TimeZone, Some("UTC".to_string()))],
+    )
+    .expect("another profile");
+    let shown = env.managed_entries().into_iter();
+    assert!(shown.into_iter().all(|it| it.managed_file_value.is_none()));
+
+    env.save_managed_updates(&[(ManagedEnvKey::TimeZone, None)])
+        .expect("clear");
+    let untouched = std::fs::read_to_string(&bootstrap).expect("read");
+    assert_eq!(untouched, "TZ=\"UTC\"\n");
+}
+
+#[test]
+fn a_data_folder_is_an_absolute_path() {
+    let env = PigeonEnv::from_pairs([("HOME", "/home/me")]);
+    assert_eq!(env.expand_home("~/Mail"), "/home/me/Mail");
+    assert_eq!(env.expand_home("~other/Mail"), "~other/Mail");
+    assert!(matches!(
+        ManagedEnvKey::DataDir.validate_value("Mail"),
+        Err(ManagedEnvError::InvalidValue { .. })
+    ));
+}

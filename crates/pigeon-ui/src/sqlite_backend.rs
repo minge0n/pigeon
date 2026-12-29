@@ -270,8 +270,16 @@ pub struct GoogleServices {
 
 impl GoogleServices {
     pub fn live() -> Self {
+        Self::with_client(resolve_google_oauth_client(None))
+    }
+
+    pub fn from_env(env: &crate::env_file::PigeonEnv) -> Self {
+        Self::with_client(env.google_oauth_client())
+    }
+
+    fn with_client(client: Option<GoogleOAuthClientConfig>) -> Self {
         Self {
-            client: resolve_google_oauth_client(None),
+            client,
             userinfo_endpoint: GOOGLE_OAUTH_USERINFO_ENDPOINT.to_string(),
             verifier: Arc::new(|check| Box::pin(verify_google_account(check))),
         }
@@ -335,7 +343,14 @@ pub struct MicrosoftServices {
 
 impl MicrosoftServices {
     pub fn live() -> Self {
-        let client = resolve_microsoft_oauth_client(None);
+        Self::with_client(resolve_microsoft_oauth_client(None))
+    }
+
+    pub fn from_env(env: &crate::env_file::PigeonEnv) -> Self {
+        Self::with_client(env.microsoft_oauth_client())
+    }
+
+    fn with_client(client: Option<MicrosoftOAuthClientConfig>) -> Self {
         let graph_base_url = client
             .as_ref()
             .map(|cfg| cfg.graph_base_url.clone())

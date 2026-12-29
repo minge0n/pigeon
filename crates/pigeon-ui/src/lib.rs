@@ -141,7 +141,10 @@ pub use bridge::{
 };
 pub use calendar_series::{CalendarEventRef, CalendarUndoReceipt};
 pub use composer_window::ComposerWindow;
-pub use env_file::PigeonEnv;
+pub use env_file::{
+    EnvValueSource, ManagedEnvEntry, ManagedEnvError, ManagedEnvKey, ManagedEnvValueKind,
+    PigeonEnv, update_managed_dotenv_file,
+};
 pub use event_details::EventDetails;
 pub use event_editor_window::EventEditorWindow;
 pub use event_reminders::{EventReminders, ReminderChoice};
@@ -183,6 +186,8 @@ pub struct LaunchOptions {
     pub initial_mode: WorkspaceMode,
     pub force_onboarding: bool,
     pub open_settings: Option<SettingsTab>,
+    pub open_settings_advanced: bool,
+    pub force_settings_on_startup_failure: bool,
     pub open_composer: bool,
     pub open_palette: bool,
     pub open_my_day: bool,

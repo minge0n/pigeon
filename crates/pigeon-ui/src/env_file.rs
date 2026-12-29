@@ -1,18 +1,369 @@
-use std::collections::HashMap;
-use std::io;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::Global;
+use pigeon_connector::google_cal_oauth::{
+    GoogleOAuthClientConfig, resolve_google_oauth_client_from_lookup,
+};
+use pigeon_connector::microsoft_graph::{
+    MicrosoftOAuthClientConfig, resolve_microsoft_oauth_client_from_lookup,
+};
 use pigeon_core::app_identity::{
     ACTIVE_BUNDLE_ID, PlatformEnv, locate_config_dir_from_env, locate_data_dir_from_env,
     resolve_and_migrate_data_dir_from_env,
 };
+use pigeon_core::dotenv::{
+    DATA_DIR_KEYS as CORE_DATA_DIR_KEYS, DOTENV_FILE_NAME as CORE_DOTENV_FILE_NAME,
+    extract_dotenv_line_key, read_dotenv_file,
+};
+use pigeon_core::ical::{Tz, resolve_display_timezone_with_override, resolve_timezone};
+use url::Url;
 
-pub const DATA_DIR_KEYS: [&str; 2] = ["PIGEON_DATA_DIR", "GPUI_MAIL_DATA_DIR"];
+pub use pigeon_core::dotenv::parse_dotenv;
+
+pub const DATA_DIR_KEYS: [&str; 2] = CORE_DATA_DIR_KEYS;
 pub const MEMORY_VAULT_KEYS: [&str; 2] = ["PIGEON_MEMORY_VAULT", "GPUI_MAIL_MEMORY_VAULT"];
 pub const QA_BACKGROUND_KEY: &str = "PIGEON_QA_BACKGROUND";
 pub const QA_SCREENSHOT_KEY: &str = "PIGEON_QA_SCREENSHOT";
-pub const DOTENV_FILE_NAME: &str = ".env";
+pub const DOTENV_FILE_NAME: &str = CORE_DOTENV_FILE_NAME;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ManagedEnvKey {
+    DataDir,
+    MemoryVault,
+    GoogleClientId,
+    GoogleClientSecret,
+    GoogleCalendarClientId,
+    GoogleCalendarClientSecret,
+    MicrosoftClientId,
+    MicrosoftClientSecret,
+    UpdateFeedUrl,
+    AlphaUpdateFeedUrl,
+    RustLog,
+    TimeZone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedEnvValueKind {
+    Path,
+    Bool,
+    Text,
+    Secret,
+    HttpsUrl,
+    Timezone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvValueSource {
+    ProcessEnv,
+    WorkingDirDotEnv,
+    ManagedEnvFile,
+    CompiledDefault,
+    Unset,
+}
+
+impl EnvValueSource {
+    pub const fn is_externally_overridden(self) -> bool {
+        matches!(self, Self::ProcessEnv | Self::WorkingDirDotEnv)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ProcessEnv => "Environment variable",
+            Self::WorkingDirDotEnv => "Working directory .env",
+            Self::ManagedEnvFile => "Managed .env",
+            Self::CompiledDefault => "Build default",
+            Self::Unset => "Default",
+        }
+    }
+}
+
+impl ManagedEnvKey {
+    pub const ALL: [Self; 12] = [
+        Self::DataDir,
+        Self::MemoryVault,
+        Self::GoogleClientId,
+        Self::GoogleClientSecret,
+        Self::GoogleCalendarClientId,
+        Self::GoogleCalendarClientSecret,
+        Self::MicrosoftClientId,
+        Self::MicrosoftClientSecret,
+        Self::UpdateFeedUrl,
+        Self::AlphaUpdateFeedUrl,
+        Self::RustLog,
+        Self::TimeZone,
+    ];
+
+    pub const fn env_name(self) -> &'static str {
+        match self {
+            Self::DataDir => "PIGEON_DATA_DIR",
+            Self::MemoryVault => "PIGEON_MEMORY_VAULT",
+            Self::GoogleClientId => "PIGEON_GOOGLE_CLIENT_ID",
+            Self::GoogleClientSecret => "PIGEON_GOOGLE_CLIENT_SECRET",
+            Self::GoogleCalendarClientId => "PIGEON_GOOGLE_CALENDAR_CLIENT_ID",
+            Self::GoogleCalendarClientSecret => "PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET",
+            Self::MicrosoftClientId => "PIGEON_MICROSOFT_CLIENT_ID",
+            Self::MicrosoftClientSecret => "PIGEON_MICROSOFT_CLIENT_SECRET",
+            Self::UpdateFeedUrl => "PIGEON_UPDATE_FEED_URL",
+            Self::AlphaUpdateFeedUrl => "PIGEON_ALPHA_UPDATE_FEED_URL",
+            Self::RustLog => "RUST_LOG",
+            Self::TimeZone => "TZ",
+        }
+    }
+
+    pub const fn legacy_env_names(self) -> &'static [&'static str] {
+        match self {
+            Self::DataDir => &["GPUI_MAIL_DATA_DIR"],
+            Self::MemoryVault => &["GPUI_MAIL_MEMORY_VAULT"],
+            _ => &[],
+        }
+    }
+
+    pub const fn kind(self) -> ManagedEnvValueKind {
+        match self {
+            Self::DataDir => ManagedEnvValueKind::Path,
+            Self::MemoryVault => ManagedEnvValueKind::Bool,
+            Self::GoogleClientId
+            | Self::GoogleCalendarClientId
+            | Self::MicrosoftClientId
+            | Self::RustLog => ManagedEnvValueKind::Text,
+            Self::GoogleClientSecret
+            | Self::GoogleCalendarClientSecret
+            | Self::MicrosoftClientSecret => ManagedEnvValueKind::Secret,
+            Self::UpdateFeedUrl | Self::AlphaUpdateFeedUrl => ManagedEnvValueKind::HttpsUrl,
+            Self::TimeZone => ManagedEnvValueKind::Timezone,
+        }
+    }
+
+    pub const fn is_secret(self) -> bool {
+        matches!(self.kind(), ManagedEnvValueKind::Secret)
+    }
+
+    pub const fn is_bootstrap_only(self) -> bool {
+        matches!(self, Self::DataDir)
+    }
+
+    pub const fn requires_restart(self) -> bool {
+        matches!(
+            self,
+            Self::DataDir
+                | Self::MemoryVault
+                | Self::UpdateFeedUrl
+                | Self::AlphaUpdateFeedUrl
+                | Self::RustLog
+                | Self::TimeZone
+        )
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DataDir => "Data folder",
+            Self::MemoryVault => "In-memory credential vault",
+            Self::GoogleClientId => "Google OAuth Client ID",
+            Self::GoogleClientSecret => "Google OAuth Client Secret",
+            Self::GoogleCalendarClientId => "Google Calendar OAuth Client ID (legacy)",
+            Self::GoogleCalendarClientSecret => "Google Calendar OAuth Client Secret (legacy)",
+            Self::MicrosoftClientId => "Microsoft OAuth Client ID",
+            Self::MicrosoftClientSecret => "Microsoft OAuth Client Secret",
+            Self::UpdateFeedUrl => "Stable update feed URL",
+            Self::AlphaUpdateFeedUrl => "Alpha update feed URL",
+            Self::RustLog => "Log filter",
+            Self::TimeZone => "Display time zone",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::DataDir => "Custom folder for the local mail database and attachments.",
+            Self::MemoryVault => {
+                "Keep secrets in memory only. Use this to recover when the system Keychain is unavailable."
+            }
+            Self::GoogleClientId => {
+                "Desktop OAuth client ID for Gmail and Google Calendar sign-in."
+            }
+            Self::GoogleClientSecret => "Desktop OAuth client secret for Google sign-in.",
+            Self::GoogleCalendarClientId => "Optional legacy override for Google Calendar OAuth.",
+            Self::GoogleCalendarClientSecret => {
+                "Optional legacy secret override for Google Calendar OAuth."
+            }
+            Self::MicrosoftClientId => "OAuth client ID for Outlook and Microsoft 365 sign-in.",
+            Self::MicrosoftClientSecret => "Optional OAuth client secret for Microsoft sign-in.",
+            Self::UpdateFeedUrl => "HTTPS manifest URL for stable update checks.",
+            Self::AlphaUpdateFeedUrl => "HTTPS manifest URL for alpha update checks.",
+            Self::RustLog => "Tracing filter directives such as info or debug.",
+            Self::TimeZone => "IANA time zone identifier such as Asia/Seoul or UTC.",
+        }
+    }
+
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::DataDir => "~/Library/Application Support/me.mingeon.pigeon",
+            Self::MemoryVault => "0 or 1",
+            Self::GoogleClientId => "1234567890-example",
+            Self::GoogleClientSecret => "Paste the client secret",
+            Self::GoogleCalendarClientId => "Optional legacy Google Calendar client ID",
+            Self::GoogleCalendarClientSecret => "Optional legacy Google Calendar client secret",
+            Self::MicrosoftClientId => "00000000-0000-0000-0000-000000000000",
+            Self::MicrosoftClientSecret => "Optional Microsoft client secret",
+            Self::UpdateFeedUrl => "https://example.com/pigeon/releases.json",
+            Self::AlphaUpdateFeedUrl => "https://example.com/pigeon/alpha.json",
+            Self::RustLog => "info",
+            Self::TimeZone => "Asia/Seoul",
+        }
+    }
+
+    pub fn from_env_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|key| key.env_name() == name || key.legacy_env_names().contains(&name))
+    }
+
+    pub fn compiled_default(self) -> Option<&'static str> {
+        let raw = match self {
+            Self::GoogleClientId => option_env!("PIGEON_GOOGLE_CLIENT_ID"),
+            Self::GoogleClientSecret => option_env!("PIGEON_GOOGLE_CLIENT_SECRET"),
+            Self::GoogleCalendarClientId => option_env!("PIGEON_GOOGLE_CALENDAR_CLIENT_ID"),
+            Self::GoogleCalendarClientSecret => option_env!("PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET"),
+            Self::MicrosoftClientId => option_env!("PIGEON_MICROSOFT_CLIENT_ID"),
+            Self::MicrosoftClientSecret => option_env!("PIGEON_MICROSOFT_CLIENT_SECRET"),
+            _ => None,
+        };
+        raw.map(str::trim).filter(|value| !value.is_empty())
+    }
+
+    pub fn validate_value(self, raw: &str) -> Result<Option<String>, ManagedEnvError> {
+        if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
+            return Err(ManagedEnvError::InvalidControlChars { key: self });
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        match self.kind() {
+            ManagedEnvValueKind::Bool => {
+                if trimmed == "1"
+                    || trimmed.eq_ignore_ascii_case("true")
+                    || trimmed.eq_ignore_ascii_case("yes")
+                    || trimmed.eq_ignore_ascii_case("on")
+                {
+                    Ok(Some("1".to_string()))
+                } else if trimmed == "0"
+                    || trimmed.eq_ignore_ascii_case("false")
+                    || trimmed.eq_ignore_ascii_case("no")
+                    || trimmed.eq_ignore_ascii_case("off")
+                {
+                    Ok(Some("0".to_string()))
+                } else {
+                    Err(ManagedEnvError::InvalidValue {
+                        key: self,
+                        reason: "must be 0 or 1".to_string(),
+                    })
+                }
+            }
+            ManagedEnvValueKind::HttpsUrl => {
+                let parsed = Url::parse(trimmed).map_err(|err| ManagedEnvError::InvalidValue {
+                    key: self,
+                    reason: format!("invalid URL: {err}"),
+                })?;
+                if parsed.scheme() != "https" || parsed.host_str().is_none() {
+                    return Err(ManagedEnvError::InvalidValue {
+                        key: self,
+                        reason: "must be an https:// URL".to_string(),
+                    });
+                }
+                Ok(Some(trimmed.to_string()))
+            }
+            ManagedEnvValueKind::Timezone => {
+                let candidate = trimmed.trim_start_matches(':');
+                if resolve_timezone(candidate).is_none() {
+                    return Err(ManagedEnvError::InvalidValue {
+                        key: self,
+                        reason: format!("unknown IANA time zone '{trimmed}'"),
+                    });
+                }
+                Ok(Some(trimmed.to_string()))
+            }
+            ManagedEnvValueKind::Path | ManagedEnvValueKind::Text | ManagedEnvValueKind::Secret => {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManagedEnvEntry {
+    pub key: ManagedEnvKey,
+    pub effective_value: Option<String>,
+    pub source: EnvValueSource,
+    pub managed_file_value: Option<String>,
+    pub target_path: PathBuf,
+}
+
+impl fmt::Debug for ManagedEnvEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn display_value(is_secret: bool, value: &Option<String>) -> Option<&str> {
+            if is_secret {
+                value.as_ref().map(|_| "[REDACTED]")
+            } else {
+                value.as_deref()
+            }
+        }
+        let is_secret = self.key.is_secret();
+        f.debug_struct("ManagedEnvEntry")
+            .field("key", &self.key)
+            .field(
+                "effective_value",
+                &display_value(is_secret, &self.effective_value),
+            )
+            .field("source", &self.source)
+            .field(
+                "managed_file_value",
+                &display_value(is_secret, &self.managed_file_value),
+            )
+            .field("target_path", &self.target_path)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum ManagedEnvError {
+    InvalidControlChars { key: ManagedEnvKey },
+    InvalidValue { key: ManagedEnvKey, reason: String },
+    Io { path: PathBuf, source: io::Error },
+}
+
+impl fmt::Display for ManagedEnvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidControlChars { key } => write!(
+                f,
+                "{} cannot contain line breaks or NUL characters",
+                key.env_name()
+            ),
+            Self::InvalidValue { key, reason } => write!(f, "{} {reason}", key.env_name()),
+            Self::Io { path, source } => {
+                write!(f, "could not update {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ManagedEnvError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 /// Launch configuration merged from the process environment and `.env` files.
 ///
@@ -21,41 +372,112 @@ pub const DOTENV_FILE_NAME: &str = ".env";
 /// process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PigeonEnv {
+    process_values: HashMap<String, String>,
     values: HashMap<String, String>,
+    sources: HashMap<String, EnvValueSource>,
+    working_dir_env_path: Option<PathBuf>,
 }
 
 impl Global for PigeonEnv {}
 
 impl PigeonEnv {
     pub fn from_process() -> Self {
-        Self {
-            values: std::env::vars().collect(),
-        }
+        Self::from_owned_process_map(std::env::vars().collect())
     }
 
     pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let map = pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        Self::from_owned_process_map(map)
+    }
+
+    fn from_owned_process_map(process_values: HashMap<String, String>) -> Self {
+        let mut sources = HashMap::new();
+        for (key, value) in &process_values {
+            if !value.trim().is_empty() {
+                sources.insert(key.clone(), EnvValueSource::ProcessEnv);
+            }
+        }
         Self {
-            values: pairs
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
+            values: process_values.clone(),
+            process_values,
+            sources,
+            working_dir_env_path: None,
         }
     }
 
     /// Adds keys from the `.env` file at `path` that are unset or blank.
     /// Returns `Ok(false)` when the file does not exist.
     pub fn merge_file(&mut self, path: &Path) -> io::Result<bool> {
-        let contents = match std::fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err),
+        self.merge_file_with_source(path, EnvValueSource::ManagedEnvFile)
+    }
+
+    pub fn merge_file_with_source(
+        &mut self,
+        path: &Path,
+        source: EnvValueSource,
+    ) -> io::Result<bool> {
+        if source == EnvValueSource::WorkingDirDotEnv {
+            self.working_dir_env_path = Some(path.to_path_buf());
+        }
+        let Some(pairs) = read_dotenv_file(path)? else {
+            return Ok(false);
         };
-        for (key, value) in parse_dotenv(&contents) {
-            if self.get(&key).is_none() {
-                self.values.insert(key, value);
+        self.merge_pairs(pairs, source);
+        Ok(true)
+    }
+
+    fn merge_pairs(&mut self, pairs: Vec<(String, String)>, source: EnvValueSource) {
+        for (key, value) in pairs {
+            if self.get(&key).is_none() && !value.trim().is_empty() {
+                self.values.insert(key.clone(), value);
+                self.sources.insert(key, source);
             }
         }
-        Ok(true)
+    }
+
+    /// Merges the bootstrap `<default_data_dir>/.env` and, when `PIGEON_DATA_DIR` redirects to
+    /// another directory, also merges `<custom_data_dir>/.env`.
+    pub fn merge_managed_files(&mut self) -> io::Result<()> {
+        let bootstrap_env = self.default_data_dir_env_path();
+        if self.chosen_data_dir().is_some() {
+            let active_env = self.data_dir_env_path();
+            self.merge_file_with_source(&active_env, EnvValueSource::ManagedEnvFile)?;
+            return Ok(());
+        }
+
+        let bootstrap_pairs = read_dotenv_file(&bootstrap_env)?;
+        if let Some(pairs) = bootstrap_pairs {
+            for data_dir_key in DATA_DIR_KEYS {
+                if let Some((_, value)) = pairs
+                    .iter()
+                    .find(|(k, v)| k == data_dir_key && !v.trim().is_empty())
+                {
+                    self.values.insert(data_dir_key.to_string(), value.clone());
+                    self.sources
+                        .insert(data_dir_key.to_string(), EnvValueSource::ManagedEnvFile);
+                    break;
+                }
+            }
+
+            let active_env = self.data_dir_env_path();
+            if active_env != bootstrap_env {
+                self.merge_file_with_source(&active_env, EnvValueSource::ManagedEnvFile)?;
+            }
+            self.merge_pairs(pairs, EnvValueSource::ManagedEnvFile);
+        }
+        Ok(())
+    }
+
+    pub fn reloaded(&self) -> io::Result<Self> {
+        let mut next = Self::from_owned_process_map(self.process_values.clone());
+        if let Some(working_dir_env) = &self.working_dir_env_path {
+            next.merge_file_with_source(working_dir_env, EnvValueSource::WorkingDirDotEnv)?;
+        }
+        next.merge_managed_files()?;
+        Ok(next)
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -63,6 +485,37 @@ impl PigeonEnv {
             .get(key)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty())
+    }
+
+    pub fn source_of(&self, key: ManagedEnvKey) -> EnvValueSource {
+        if self.get(key.env_name()).is_some() {
+            return self
+                .sources
+                .get(key.env_name())
+                .copied()
+                .unwrap_or(EnvValueSource::ProcessEnv);
+        }
+        for legacy in key.legacy_env_names() {
+            if self.get(legacy).is_some() {
+                return self
+                    .sources
+                    .get(*legacy)
+                    .copied()
+                    .unwrap_or(EnvValueSource::ProcessEnv);
+            }
+        }
+        if key.compiled_default().is_some() {
+            EnvValueSource::CompiledDefault
+        } else {
+            EnvValueSource::Unset
+        }
+    }
+
+    pub fn effective_value(&self, key: ManagedEnvKey) -> Option<String> {
+        self.get(key.env_name())
+            .or_else(|| self.first_of(key.legacy_env_names()))
+            .map(str::to_owned)
+            .or_else(|| key.compiled_default().map(str::to_owned))
     }
 
     fn first_of(&self, keys: &[&str]) -> Option<&str> {
@@ -122,12 +575,20 @@ impl PigeonEnv {
         self.first_of(&DATA_DIR_KEYS).map(PathBuf::from)
     }
 
+    pub fn default_data_dir(&self) -> PathBuf {
+        locate_data_dir_from_env(self.platform_env(), ACTIVE_BUNDLE_ID)
+            .unwrap_or_else(|| PathBuf::from(".pigeon-data"))
+    }
+
+    pub fn default_data_dir_env_path(&self) -> PathBuf {
+        self.default_data_dir().join(DOTENV_FILE_NAME)
+    }
+
     pub fn data_dir(&self) -> PathBuf {
         if let Some(dir) = self.chosen_data_dir() {
             return dir;
         }
-        locate_data_dir_from_env(self.platform_env(), ACTIVE_BUNDLE_ID)
-            .unwrap_or_else(|| PathBuf::from(".pigeon-data"))
+        self.default_data_dir()
     }
 
     pub fn config_dir(&self) -> PathBuf {
@@ -155,74 +616,254 @@ impl PigeonEnv {
     pub fn config_dir_env_path(&self) -> PathBuf {
         self.config_dir().join(DOTENV_FILE_NAME)
     }
-}
 
-pub fn parse_dotenv(contents: &str) -> Vec<(String, String)> {
-    contents.lines().filter_map(parse_dotenv_line).collect()
-}
-
-fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return None;
-    }
-    let line = line.strip_prefix("export ").unwrap_or(line);
-    let (key, raw_value) = line.split_once('=')?;
-    let key = key.trim();
-    let is_valid_key = !key.is_empty()
-        && key
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-    if !is_valid_key {
-        return None;
-    }
-    Some((key.to_string(), parse_dotenv_value(raw_value.trim())))
-}
-
-fn parse_dotenv_value(raw: &str) -> String {
-    if let Some(inner) = raw.strip_prefix('"')
-        && let Some(end) = find_closing_double_quote(inner)
-    {
-        return unescape_double_quoted(&inner[..end]);
-    }
-    if let Some(inner) = raw.strip_prefix('\'')
-        && let Some(end) = inner.find('\'')
-    {
-        return inner[..end].to_string();
-    }
-    let without_comment = match raw.find(" #") {
-        Some(pos) => &raw[..pos],
-        None => raw,
-    };
-    without_comment.trim().to_string()
-}
-
-fn find_closing_double_quote(inner: &str) -> Option<usize> {
-    let mut escaped = false;
-    for (idx, ch) in inner.char_indices() {
-        match ch {
-            '\\' if !escaped => escaped = true,
-            '"' if !escaped => return Some(idx),
-            _ => escaped = false,
+    pub fn target_env_path_for(&self, key: ManagedEnvKey) -> PathBuf {
+        if key.is_bootstrap_only() {
+            self.default_data_dir_env_path()
+        } else {
+            self.data_dir_env_path()
         }
     }
-    None
+
+    pub fn managed_entries(&self) -> Vec<ManagedEnvEntry> {
+        let bootstrap_path = self.default_data_dir_env_path();
+        let active_path = self.data_dir_env_path();
+        let bootstrap_map = read_dotenv_map(&bootstrap_path);
+        let active_map = if active_path == bootstrap_path {
+            bootstrap_map.clone()
+        } else {
+            read_dotenv_map(&active_path)
+        };
+
+        ManagedEnvKey::ALL
+            .into_iter()
+            .map(|key| {
+                let target_path = if key.is_bootstrap_only() {
+                    bootstrap_path.clone()
+                } else {
+                    active_path.clone()
+                };
+                let managed_file_value = if key.is_bootstrap_only() {
+                    lookup_in_dotenv_map(&bootstrap_map, key)
+                } else {
+                    lookup_in_dotenv_map(&active_map, key)
+                        .or_else(|| lookup_in_dotenv_map(&bootstrap_map, key))
+                };
+                ManagedEnvEntry {
+                    key,
+                    effective_value: self.effective_value(key),
+                    source: self.source_of(key),
+                    managed_file_value,
+                    target_path,
+                }
+            })
+            .collect()
+    }
+
+    pub fn save_managed_updates(
+        &self,
+        updates: &[(ManagedEnvKey, Option<String>)],
+    ) -> Result<Self, ManagedEnvError> {
+        let mut validated = Vec::with_capacity(updates.len());
+        for (key, raw_value) in updates {
+            let normalized = match raw_value {
+                Some(raw) => key.validate_value(raw)?,
+                None => None,
+            };
+            validated.push((*key, normalized));
+        }
+
+        let bootstrap_path = self.default_data_dir_env_path();
+        let active_path = self.data_dir_env_path();
+
+        if bootstrap_path == active_path {
+            update_managed_dotenv_file(&active_path, &validated)?;
+        } else {
+            let bootstrap_updates: Vec<_> = validated
+                .iter()
+                .filter(|(key, _)| key.is_bootstrap_only())
+                .cloned()
+                .collect();
+            let active_updates: Vec<_> = validated
+                .iter()
+                .filter(|(key, _)| !key.is_bootstrap_only())
+                .cloned()
+                .collect();
+            if !bootstrap_updates.is_empty() {
+                update_managed_dotenv_file(&bootstrap_path, &bootstrap_updates)?;
+            }
+            if !active_updates.is_empty() {
+                update_managed_dotenv_file(&active_path, &active_updates)?;
+            }
+        }
+
+        self.reloaded().map_err(|source| ManagedEnvError::Io {
+            path: active_path,
+            source,
+        })
+    }
+
+    pub fn google_oauth_client(&self) -> Option<GoogleOAuthClientConfig> {
+        resolve_google_oauth_client_from_lookup(None, |key| self.get(key).map(str::to_owned))
+    }
+
+    pub fn microsoft_oauth_client(&self) -> Option<MicrosoftOAuthClientConfig> {
+        resolve_microsoft_oauth_client_from_lookup(None, |key| self.get(key).map(str::to_owned))
+    }
+
+    pub fn display_timezone(&self, primary_calendar_tz: Option<&str>) -> Tz {
+        resolve_display_timezone_with_override(self.get("TZ"), primary_calendar_tz)
+    }
+
+    pub fn configured_timezone(&self) -> Option<Tz> {
+        self.get("TZ")
+            .map(|raw| raw.trim().trim_start_matches(':'))
+            .and_then(resolve_timezone)
+    }
 }
 
-fn unescape_double_quoted(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
+/// Atomically updates managed keys in a `.env` file while preserving comments, blank lines, and
+/// unknown keys. Enforces `0600` file permissions on Unix and requires no database or Keychain.
+pub fn update_managed_dotenv_file(
+    path: &Path,
+    updates: &[(ManagedEnvKey, Option<String>)],
+) -> Result<(), ManagedEnvError> {
+    let mut normalized_order = Vec::with_capacity(updates.len());
+    let mut desired: HashMap<&'static str, Option<String>> = HashMap::new();
+    for (key, raw_value) in updates {
+        let normalized = match raw_value {
+            Some(raw) => key.validate_value(raw)?,
+            None => None,
+        };
+        let env_name = key.env_name();
+        if !desired.contains_key(env_name) {
+            normalized_order.push(env_name);
+        }
+        desired.insert(env_name, normalized);
+    }
+
+    let existing = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(source) => {
+            return Err(ManagedEnvError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut emitted = HashSet::new();
+    let mut output_lines = Vec::new();
+    for line in existing.lines() {
+        if let Some(key_name) = extract_dotenv_line_key(line)
+            && let Some(target_value) = desired.get(key_name)
+        {
+            if let Some(val) = target_value
+                && emitted.insert(key_name)
+            {
+                output_lines.push(format_dotenv_assignment(key_name, val));
+            }
             continue;
         }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
+        output_lines.push(line.to_string());
+    }
+
+    for env_name in normalized_order {
+        if let Some(Some(val)) = desired.get(env_name)
+            && emitted.insert(env_name)
+        {
+            output_lines.push(format_dotenv_assignment(env_name, val));
         }
     }
-    out
+
+    let mut rendered = output_lines.join("\n");
+    if !rendered.is_empty() {
+        rendered.push('\n');
+    }
+
+    write_atomic_private_file(path, rendered.as_bytes()).map_err(|source| ManagedEnvError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn format_dotenv_assignment(key: &str, value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    format!("{key}={escaped}")
+}
+
+fn write_atomic_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(DOTENV_FILE_NAME);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+
+    let mut file = options.open(&tmp_path)?;
+    let write_result = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn read_dotenv_map(path: &Path) -> HashMap<String, String> {
+    let Ok(Some(pairs)) = read_dotenv_file(path) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for (key, value) in pairs {
+        if !value.trim().is_empty() {
+            map.insert(key, value);
+        }
+    }
+    map
+}
+
+fn lookup_in_dotenv_map(map: &HashMap<String, String>, key: ManagedEnvKey) -> Option<String> {
+    map.get(key.env_name()).cloned().or_else(|| {
+        key.legacy_env_names()
+            .iter()
+            .find_map(|legacy| map.get(*legacy).cloned())
+    })
 }

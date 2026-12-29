@@ -984,16 +984,26 @@ fn fast_forward_rrule_start(
             rrule::Frequency::Daily | rrule::Frequency::Hourly
         )
         && seek_after > local_start;
-    if can_fast_forward
-        && let Some(target_date) = seek_after
-            .date_naive()
-            .checked_sub_days(chrono::Days::new(2))
-        && target_date > local_start.date_naive()
-    {
-        let candidate = resolve_local_datetime(target_date.and_time(local_start.time()), iana_tz)
-            .with_timezone(&local_start.timezone());
-        if candidate > local_start && rule.get_until().is_none_or(|until| candidate <= *until) {
-            return Some(candidate);
+    if can_fast_forward {
+        for back_days in 2..=8 {
+            let Some(target_date) = seek_after
+                .date_naive()
+                .checked_sub_days(chrono::Days::new(back_days))
+            else {
+                break;
+            };
+            if target_date <= local_start.date_naive() {
+                break;
+            }
+            let candidate =
+                resolve_local_datetime(target_date.and_time(local_start.time()), iana_tz)
+                    .with_timezone(&local_start.timezone());
+            if candidate.time() == local_start.time()
+                && candidate > local_start
+                && rule.get_until().is_none_or(|until| candidate <= *until)
+            {
+                return Some(candidate);
+            }
         }
     }
     Some(local_start)

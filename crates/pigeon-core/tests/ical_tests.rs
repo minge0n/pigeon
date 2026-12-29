@@ -1259,6 +1259,62 @@ fn meeting_url_sanitizer_rejects_non_http_schemes_and_unc_paths() {
     }
 }
 
+#[test]
+fn daily_rrule_fast_forward_across_spring_forward_dst_gap_preserves_local_time() {
+    use chrono::Timelike;
+
+    let ny = Tz::America__New_York;
+    let start_local = ny.with_ymd_and_hms(2015, 1, 1, 2, 30, 0).single().unwrap();
+    let ev = CalendarEvent {
+        id: EventId::new_v7(),
+        calendar_id: CalendarId::new_v7(),
+        account_id: AccountId::new_v7(),
+        remote_id_or_href: String::new(),
+        remote_etag: None,
+        ical_uid: "daily-0230-ny@test".to_string(),
+        recurrence_id_utc: None,
+        sequence: 0,
+        summary: "02:30 NY Daily".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start_local.with_timezone(&Utc),
+        end_utc: (start_local + Duration::minutes(30)).with_timezone(&Utc),
+        timezone_iana: "America/New_York".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: Some("FREQ=DAILY".to_string()),
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        organizer_dtstamp_utc: None,
+        self_rsvp: None,
+        raw_ics_relpath: None,
+    };
+
+    for start_day in 8..=13 {
+        let win_start = Utc.with_ymd_and_hms(2026, 3, start_day, 0, 0, 0).unwrap();
+        let win_end = win_start + Duration::days(5);
+        let occs = expand_calendar_series(&ev, &[], win_start, win_end, ny)
+            .expect("expand across DST transition");
+        assert!(!occs.is_empty(), "start_day={start_day}");
+        for occ in occs {
+            let local = occ.occurrence_start.with_timezone(&ny);
+            if local.date_naive() != chrono::NaiveDate::from_ymd_opt(2026, 3, 8).unwrap() {
+                assert_eq!(
+                    (local.hour(), local.minute()),
+                    (2, 30),
+                    "start_day={start_day}, date={} shifted to {}",
+                    local.date_naive(),
+                    local.time()
+                );
+            }
+        }
+    }
+}
+
 proptest! {
     #[test]
     fn proptest_sweep_line_overlapping_events_never_share_column(

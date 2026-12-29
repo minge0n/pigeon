@@ -306,13 +306,16 @@ impl<V> ChunkedCredentialVault<V> {
 }
 
 impl<V: CredentialVault> ChunkedCredentialVault<V> {
-    fn existing_slot_and_count(&self, account_key: &str) -> Option<(ChunkSlot, usize)> {
-        let Ok(Some(existing)) = self.inner.get_secret(account_key) else {
-            return None;
+    fn existing_slot_and_count(
+        &self,
+        account_key: &str,
+    ) -> StoreResult<Option<(ChunkSlot, usize)>> {
+        let Some(existing) = self.inner.get_secret(account_key)? else {
+            return Ok(None);
         };
         match parse_chunk_sentinel(&existing) {
-            Some(Ok(parsed)) => Some((parsed.slot, parsed.count)),
-            _ => None,
+            Some(Ok(parsed)) => Ok(Some((parsed.slot, parsed.count))),
+            _ => Ok(None),
         }
     }
 
@@ -346,12 +349,6 @@ impl<V: CredentialVault> ChunkedCredentialVault<V> {
         start: usize,
         known_end: usize,
     ) {
-        for index in start..known_end {
-            let key = slot.chunk_key(account_key, index);
-            if let Err(err) = self.inner.delete_secret(&key) {
-                tracing::warn!(error = %err, "failed cleaning up stale credential chunk");
-            }
-        }
         let mut index = known_end.max(start);
         while index < MAX_CHUNKS {
             let key = slot.chunk_key(account_key, index);
@@ -366,21 +363,31 @@ impl<V: CredentialVault> ChunkedCredentialVault<V> {
             }
             index += 1;
         }
+        for index in (start..known_end).rev() {
+            let key = slot.chunk_key(account_key, index);
+            if let Err(err) = self.inner.delete_secret(&key) {
+                tracing::warn!(error = %err, "failed cleaning up stale credential chunk");
+            }
+        }
     }
 
     fn delete_key_and_chunks(&self, account_key: &str) -> StoreResult<()> {
-        let existing = self.existing_slot_and_count(account_key);
+        let existing = self.existing_slot_and_count(account_key)?;
         self.inner.delete_secret(account_key)?;
+        let active_count = existing.map_or(0, |(_, count)| count);
         for slot in [
             ChunkSlot::Legacy,
             ChunkSlot::Generation(0),
             ChunkSlot::Generation(1),
         ] {
-            let known_end = match existing {
-                Some((active_slot, count)) if active_slot == slot => count,
-                _ => 0,
-            };
-            self.delete_slot_chunks_from(account_key, slot, 0, known_end)?;
+            match existing {
+                Some((active_slot, count)) if active_slot == slot => {
+                    self.delete_slot_chunks_from(account_key, slot, 0, count)?;
+                }
+                _ => {
+                    self.delete_slot_chunks_best_effort(account_key, slot, 0, active_count);
+                }
+            }
         }
         Ok(())
     }
@@ -397,7 +404,7 @@ impl<V: CredentialVault> CredentialVault for ChunkedCredentialVault<V> {
             .lock
             .write()
             .map_err(|_| StoreError::Keychain("chunked vault lock poisoned".to_string()))?;
-        let previous = self.existing_slot_and_count(account_key);
+        let previous = self.existing_slot_and_count(account_key)?;
 
         if secret.len() <= CHUNK_SIZE_BYTES && !is_chunk_sentinel_prefix(secret) {
             self.inner.set_secret(account_key, secret)?;

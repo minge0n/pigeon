@@ -466,6 +466,7 @@ fn chunked_credential_vault_detects_tampering_missing_chunks_and_literal_prefix(
 struct FaultInjectingVault {
     inner: MemoryCredentialVault,
     fail_on_key: Mutex<Option<String>>,
+    fail_get_on_key: Mutex<Option<String>>,
 }
 
 impl FaultInjectingVault {
@@ -473,11 +474,16 @@ impl FaultInjectingVault {
         Self {
             inner: MemoryCredentialVault::new(),
             fail_on_key: Mutex::new(None),
+            fail_get_on_key: Mutex::new(None),
         }
     }
 
     fn set_fail_on_key(&self, key: Option<String>) {
         *self.fail_on_key.lock().expect("lock") = key;
+    }
+
+    fn set_fail_get_on_key(&self, key: Option<String>) {
+        *self.fail_get_on_key.lock().expect("lock") = key;
     }
 }
 
@@ -492,6 +498,11 @@ impl CredentialVault for FaultInjectingVault {
     }
 
     fn get_secret(&self, account_key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
+        if self.fail_get_on_key.lock().expect("lock").as_deref() == Some(account_key) {
+            return Err(StoreError::Keychain(format!(
+                "simulated read failure on {account_key}"
+            )));
+        }
         self.inner.get_secret(account_key)
     }
 
@@ -554,6 +565,69 @@ fn chunked_credential_vault_preserves_prior_secret_on_mid_rotation_failure() {
                 .expect("probe rolled-back chunk after header failure"),
             None
         );
+    }
+}
+
+#[test]
+fn chunked_credential_vault_propagates_header_read_error_and_cleans_both_generations_on_delete() {
+    let vault = ChunkedCredentialVault::new(FaultInjectingVault::new());
+    let key = "acc:read-fault-and-delete";
+    let initial: Vec<u8> = (0..5_000).map(|i| b'A' + (i % 26) as u8).collect();
+    let replacement: Vec<u8> = (0..4_500).map(|i| b'a' + (i % 26) as u8).collect();
+
+    vault
+        .set_secret(key, &initial)
+        .expect("store initial in g0");
+    vault.inner().set_fail_get_on_key(Some(key.to_string()));
+    let err = vault
+        .set_secret(key, &replacement)
+        .expect_err("header read failure must propagate instead of overwriting g0");
+    assert!(err.to_string().contains("simulated read failure"), "{err}");
+
+    vault.inner().set_fail_get_on_key(None);
+    assert_eq!(
+        vault
+            .get_secret(key)
+            .expect("initial secret must stay intact")
+            .as_deref(),
+        Some(&initial)
+    );
+
+    vault
+        .set_secret(key, &replacement)
+        .expect("rotate active chunks to g1");
+    vault
+        .inner()
+        .set_secret(&format!("{key}#g0#chunk:0"), b"stale-0")
+        .expect("seed stale g0 chunk 0");
+    vault
+        .inner()
+        .set_secret(&format!("{key}#g0#chunk:1"), b"stale-1")
+        .expect("seed stale g0 chunk 1");
+    vault
+        .inner()
+        .set_secret(&format!("{key}#g0#chunk:2"), b"stale-2")
+        .expect("seed stale g0 chunk 2");
+    vault
+        .inner()
+        .set_secret(&format!("{key}#g0#chunk:3"), b"stale-3")
+        .expect("seed stale g0 chunk 3");
+
+    vault
+        .delete_secret(key)
+        .expect("delete must sweep both g0 and g1");
+    assert_eq!(vault.get_secret(key).expect("deleted"), None);
+    for generation in [0u8, 1u8] {
+        for idx in 0..4 {
+            assert_eq!(
+                vault
+                    .inner()
+                    .get_secret(&format!("{key}#g{generation}#chunk:{idx}"))
+                    .expect("probe deleted chunk"),
+                None,
+                "stale chunk g{generation}#{idx} must be deleted"
+            );
+        }
     }
 }
 

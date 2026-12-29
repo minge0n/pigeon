@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext, px, size};
-use pigeon_ai::AiError;
+use pigeon_ai::{AiError, AiSettings};
 use pigeon_core::model::{CollectionId, SystemRole, ThreadId};
 use pigeon_ui::ai_chat::AiChat;
 use pigeon_ui::{
@@ -549,6 +549,35 @@ fn a_small_window_keeps_its_reader(cx: &mut TestAppContext) {
     assert!(has_sidebar(&chat), "the user gets it anyway");
     chat.cx.simulate_keystrokes("cmd-\\ cmd-j");
     assert!(!has_sidebar(&chat), "and decides from then on");
+}
+
+/// My Day leaves the sidebar alone in every window, the way it did before there was AI.
+#[gpui::test]
+fn my_day_never_closes_the_sidebar(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_resize(size(px(1040.0), px(600.0)));
+    settle(&mut chat.cx);
+    let panels = |chat: &Chat| {
+        chat.workspace.read_with(&chat.cx, |it, _| {
+            (it.is_sidebar_open(), it.is_my_day_open())
+        })
+    };
+    chat.cx.simulate_keystrokes("cmd-shift-d");
+    assert_eq!(panels(&chat), (true, true));
+    chat.cx.simulate_keystrokes("cmd-j");
+    assert_eq!(panels(&chat), (false, false), "AI Chat needs the room");
+    chat.cx.simulate_keystrokes("cmd-shift-d");
+    assert_eq!(panels(&chat), (true, true));
+
+    chat.cx.simulate_keystrokes("cmd-shift-d");
+    let backend = chat.backend.clone();
+    chat.cx
+        .update(|_, cx| pigeon_ui::ai::change_settings(backend.as_ref(), AiSettings::default(), cx))
+        .expect("save");
+    chat.cx.run_until_parked();
+    chat.cx.simulate_keystrokes("cmd-shift-d");
+    assert_eq!(panels(&chat), (true, true), "and so without AI");
 }
 
 /// Nothing in the mailbox moves while the assistant only talks.

@@ -93,7 +93,7 @@ impl PigeonWorkspace {
         self.rail.generation += 1;
         self.rail.leaving = self.rail.open.filter(|_| content.is_none());
         self.rail.open = content;
-        self.make_room_for_reader(window);
+        self.make_room_for_chat(window);
         self.rail.closing = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MotionDuration::PANEL).await;
             this.update(cx, |this, cx| {
@@ -107,10 +107,10 @@ impl PigeonWorkspace {
         cx.notify();
     }
 
-    /// A window too small for both side panels shows only the rail, until it closes again. This is
-    /// not a choice of the user, so it is not saved.
-    fn make_room_for_reader(&mut self, window: &Window) {
-        if !self.rail.is_open() {
+    /// A window too small for the sidebar and AI Chat shows only the chat, until it goes again.
+    /// This is not a choice of the user, so it is not saved. My Day takes no room from the sidebar.
+    fn make_room_for_chat(&mut self, window: &Window) {
+        if !self.rail.shows(RailContent::AiChat) {
             if std::mem::take(&mut self.rail.displaced_sidebar) {
                 self.sidebar.set_open(true);
             }
@@ -122,8 +122,13 @@ impl PigeonWorkspace {
 
     pub(crate) fn toggle_my_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_closing = self.rail.shows(RailContent::MyDay);
+        let replaces_chat = self.rail.shows(RailContent::AiChat);
         self.show_in_rail((!is_closing).then_some(RailContent::MyDay), window, cx);
-        self.ensure_valid_focus(window, cx);
+        if replaces_chat {
+            self.focus_primary(window, cx);
+        } else {
+            self.ensure_valid_focus(window, cx);
+        }
     }
 
     /// Forgets the chat and stops its answer.

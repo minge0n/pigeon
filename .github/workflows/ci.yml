@@ -93,11 +93,15 @@ jobs:
           cache-workspace-crates: false
           cache-on-failure: true
 
+      # Scoped to Track-2A ported crates; Track 2B expands to --workspace --all-targets
+      # once pigeon-ui and pigeon integration tests are ported.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --all-targets --locked -- -D warnings
+          cargo clippy -p pigeon --bins --locked -- -D warnings
 
-      - name: Core, store, and updater tests
-        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-updater --locked
+      - name: Core, store, connector, and updater tests
+        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --locked
 
   check-windows:
     runs-on: windows-latest
@@ -130,10 +134,14 @@ jobs:
           cache-workspace-crates: false
           cache-on-failure: true
 
+      # Scoped to Track-2A ported crates; Track 2B expands to --workspace --all-targets
+      # once pigeon-ui and pigeon integration tests are ported.
       - name: Clippy
         shell: bash
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --all-targets --locked -- -D warnings
+          cargo clippy -p pigeon --bins --locked -- -D warnings
 
-      - name: Core, store, and updater tests
+      - name: Core, store, connector, and updater tests
         shell: bash
-        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-updater --locked
+        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --locked

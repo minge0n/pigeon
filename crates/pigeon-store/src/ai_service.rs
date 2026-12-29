@@ -232,6 +232,7 @@ impl PimAiService {
         if !next.enabled {
             self.credentials.set_enabled(false);
             self.credentials.bump_epoch();
+            self.runtime.bump_auth_epoch();
             self.abort_active_tasks();
             self.runtime.update_settings(next.clone());
         }
@@ -286,6 +287,7 @@ impl PimAiService {
         let settings = self.settings();
         self.credentials.set_enabled(false);
         self.credentials.bump_epoch();
+        self.runtime.bump_auth_epoch();
         self.abort_active_tasks();
         let mut first_err = self.update_settings(&AiSettings::default()).err();
         let slots = AI_CREDENTIAL_SLOTS.into_iter();
@@ -407,6 +409,7 @@ impl PimAiService {
 
     pub fn sign_out_chatgpt(&self) -> Result<(), AiError> {
         self.credentials.bump_epoch();
+        self.runtime.bump_auth_epoch();
         self.abort_active_tasks();
         let slot = self.active_chatgpt_slot();
         self.credentials

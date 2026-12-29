@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -492,6 +493,7 @@ pub struct ChatGptOAuthProvider {
     credentials: RwLock<ChatGptOAuthCredentials>,
     refresh_lock: Arc<AsyncMutex<()>>,
     credential_persistence: Option<(Arc<dyn CredentialStore>, String)>,
+    auth_epoch_guard: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl fmt::Debug for ChatGptOAuthProvider {
@@ -537,6 +539,7 @@ impl ChatGptOAuthProvider {
             credentials: RwLock::new(credentials),
             refresh_lock: Arc::new(AsyncMutex::new(())),
             credential_persistence: None,
+            auth_epoch_guard: None,
         })
     }
 
@@ -554,6 +557,23 @@ impl ChatGptOAuthProvider {
         self
     }
 
+    pub fn with_auth_epoch(mut self, epoch: Arc<AtomicU64>, captured_epoch: u64) -> Self {
+        self.auth_epoch_guard = Some((epoch, captured_epoch));
+        self
+    }
+
+    fn auth_epoch_is_current(&self) -> bool {
+        let provider_epoch_ok = self
+            .auth_epoch_guard
+            .as_ref()
+            .is_none_or(|(epoch, expected)| epoch.load(Ordering::Acquire) == *expected);
+        let store_epoch_ok = self
+            .credential_persistence
+            .as_ref()
+            .is_none_or(|(store, _)| store.is_epoch_current());
+        provider_epoch_ok && store_epoch_ok
+    }
+
     pub fn credentials(&self) -> ChatGptOAuthCredentials {
         self.credentials
             .read()
@@ -562,8 +582,14 @@ impl ChatGptOAuthProvider {
     }
 
     pub async fn refresh_tokens(&self) -> Result<ChatGptOAuthCredentials, AiError> {
+        if !self.auth_epoch_is_current() {
+            return Err(AiError::Cancelled);
+        }
         let initial_access = self.credentials().access_token;
         let _guard = self.refresh_lock.lock().await;
+        if !self.auth_epoch_is_current() {
+            return Err(AiError::Cancelled);
+        }
 
         let current = self.credentials();
         if current.access_token != initial_access {
@@ -642,17 +668,21 @@ impl ChatGptOAuthProvider {
             account_email: next_email,
         };
 
+        if !self.auth_epoch_is_current() {
+            return Err(AiError::Cancelled);
+        }
+
+        if let Some((store, key)) = &self.credential_persistence {
+            let encoded = next_creds.to_secret_json()?;
+            store.store(key, encoded).await?;
+        }
+
         {
             let mut writer = self
                 .credentials
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *writer = next_creds.clone();
-        }
-
-        if let Some((store, key)) = &self.credential_persistence {
-            let encoded = next_creds.to_secret_json()?;
-            store.store(key, encoded).await?;
         }
 
         Ok(next_creds)

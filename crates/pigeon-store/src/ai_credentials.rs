@@ -301,6 +301,10 @@ impl CredentialStore for EpochGuardedCredentialStore {
         }
         self.inner.delete(key).await
     }
+
+    fn is_epoch_current(&self) -> bool {
+        self.inner.is_enabled() && self.inner.current_epoch() == self.captured_epoch
+    }
 }
 
 #[cfg(test)]

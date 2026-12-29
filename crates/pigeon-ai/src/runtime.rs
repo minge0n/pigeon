@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -37,6 +38,10 @@ pub trait CredentialStore: Send + Sync {
 
     fn scoped_for_request(&self) -> Option<Arc<dyn CredentialStore>> {
         None
+    }
+
+    fn is_epoch_current(&self) -> bool {
+        true
     }
 }
 
@@ -235,6 +240,7 @@ pub struct AiRuntime {
     settings: RwLock<AiSettings>,
     credentials: Arc<dyn CredentialStore>,
     factory: Arc<dyn ProviderFactory>,
+    auth_epoch: Arc<AtomicU64>,
 }
 
 impl AiRuntime {
@@ -255,7 +261,18 @@ impl AiRuntime {
             settings: RwLock::new(settings),
             credentials,
             factory,
+            auth_epoch: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn auth_epoch(&self) -> u64 {
+        self.auth_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_auth_epoch(&self) -> u64 {
+        self.auth_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
     }
 
     pub fn settings(&self) -> AiSettings {
@@ -266,6 +283,9 @@ impl AiRuntime {
     }
 
     pub fn update_settings(&self, next: AiSettings) {
+        if !next.enabled {
+            self.bump_auth_epoch();
+        }
         let mut guard = self
             .settings
             .write()
@@ -351,15 +371,56 @@ impl AiRuntime {
         &self,
         config: &AiProviderConfig,
     ) -> Result<Arc<dyn AiProvider>, AiError> {
-        let scoped_credentials = self
+        let captured_epoch = self.auth_epoch();
+        let inner_scoped = self
             .credentials
             .scoped_for_request()
             .unwrap_or_else(|| Arc::clone(&self.credentials));
+        let scoped_credentials: Arc<dyn CredentialStore> = Arc::new(RuntimeEpochCredentialStore {
+            inner: inner_scoped,
+            auth_epoch: Arc::clone(&self.auth_epoch),
+            captured_epoch,
+        });
         let api_key = match config.credential_key() {
             Some(key) => scoped_credentials.resolve(key).await?,
             None => None,
         };
         self.factory
             .build_with_store(config, api_key, &scoped_credentials)
+    }
+}
+
+struct RuntimeEpochCredentialStore {
+    inner: Arc<dyn CredentialStore>,
+    auth_epoch: Arc<AtomicU64>,
+    captured_epoch: u64,
+}
+
+#[async_trait]
+impl CredentialStore for RuntimeEpochCredentialStore {
+    async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError> {
+        if !self.is_epoch_current() {
+            return Err(AiError::Cancelled);
+        }
+        self.inner.resolve(key).await
+    }
+
+    async fn store(&self, key: &str, secret: SecretString) -> Result<(), AiError> {
+        if !self.is_epoch_current() {
+            return Err(AiError::Cancelled);
+        }
+        self.inner.store(key, secret).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), AiError> {
+        if !self.is_epoch_current() {
+            return Err(AiError::Cancelled);
+        }
+        self.inner.delete(key).await
+    }
+
+    fn is_epoch_current(&self) -> bool {
+        self.auth_epoch.load(Ordering::Acquire) == self.captured_epoch
+            && self.inner.is_epoch_current()
     }
 }

@@ -1261,3 +1261,119 @@ async fn chatgpt_oauth_rejects_truncated_sse_and_malformed_function_call_argumen
         AiError::StructuredOutputInvalid { .. }
     ));
 }
+
+#[tokio::test]
+async fn in_flight_oauth_refresh_does_not_persist_after_runtime_disable_or_sign_out() {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use pigeon_ai::CredentialStore;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    struct RecordingStore {
+        entries: Mutex<std::collections::HashMap<String, SecretString>>,
+        store_calls: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl CredentialStore for RecordingStore {
+        async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError> {
+            Ok(self.entries.lock().expect("lock").get(key).cloned())
+        }
+
+        async fn store(&self, key: &str, secret: SecretString) -> Result<(), AiError> {
+            *self.store_calls.lock().expect("lock") += 1;
+            self.entries
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), secret);
+            Ok(())
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let request_arrived = Arc::new(Notify::new());
+    let release_response = Arc::new(Notify::new());
+    let arrived_srv = Arc::clone(&request_arrived);
+    let release_srv = Arc::clone(&release_response);
+
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        arrived_srv.notify_one();
+        release_srv.notified().await;
+        let body = r#"{"access_token":"fresh-leaked-access-token","refresh_token":"fresh-leaked-refresh-token","expires_in":3600}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    });
+
+    let expired_creds = ChatGptOAuthCredentials {
+        access_token: SecretString::new("expired-access"),
+        refresh_token: Some(SecretString::new("old-refresh")),
+        client_id: "oaiapp_testclient123".to_owned(),
+        expires_at: Some(chrono::Utc::now() - chrono::Duration::minutes(5)),
+        account_email: Some("user@example.com".to_owned()),
+    };
+    let mut initial_map = std::collections::HashMap::new();
+    initial_map.insert(
+        "chatgpt_oauth".to_owned(),
+        expired_creds.to_secret_json().expect("encode"),
+    );
+    let store = Arc::new(RecordingStore {
+        entries: Mutex::new(initial_map),
+        store_calls: Mutex::new(0),
+    });
+
+    let base_url = format!("http://{addr}");
+    let mut settings = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::ChatGptOAuth {
+            auth_base_url: base_url.clone(),
+            api_base_url: base_url,
+            model: "gpt-5.4-mini".to_owned(),
+            credential_key: "chatgpt_oauth".to_owned(),
+        },
+        ..AiSettings::default()
+    };
+    let runtime = Arc::new(AiRuntime::new(settings.clone(), store.clone()));
+
+    let runtime_req = Arc::clone(&runtime);
+    let req_handle = tokio::spawn(async move {
+        runtime_req
+            .complete(&AiRequest::new(
+                AiCapability::ThreadSummary,
+                vec![AiMessage::user("hello")],
+            ))
+            .await
+    });
+
+    // Deterministically wait until the OAuth refresh HTTP request is in flight, then disable & wipe.
+    request_arrived.notified().await;
+    settings.enabled = false;
+    runtime.update_settings(settings);
+    store.entries.lock().expect("lock").clear();
+    release_response.notify_one();
+
+    let result = req_handle.await.expect("join");
+    let _ = server_task.await;
+    assert!(
+        matches!(result, Err(AiError::Cancelled)),
+        "in-flight refresh completing after disable/reset must return Cancelled, got {result:?}"
+    );
+    assert_eq!(
+        *store.store_calls.lock().expect("lock"),
+        0,
+        "refreshed token must never be persisted after runtime auth epoch changed"
+    );
+    assert!(
+        store.entries.lock().expect("lock").is_empty(),
+        "credential store must stay wiped"
+    );
+}

@@ -1,19 +1,24 @@
 # Pigeon
 
-Pigeon is a native macOS mail and calendar client written in Rust. It renders its interface at 120 Hz on Metal with [GPUI](https://crates.io/crates/gpui) and stores local data in SQLite with WAL mode and FTS5 full-text search (including Hangul character-pair indexing).
+Pigeon is a native mail and calendar client written in Rust for macOS, Windows, and Linux. It renders its interface with [GPUI](https://crates.io/crates/gpui) (120 Hz Metal on macOS, DirectX on Windows, and Wayland/Vulkan on Linux) and stores local data in SQLite with WAL mode and FTS5 full-text search (including Hangul character-pair indexing).
 
-Pigeon runs on Apple Silicon (`aarch64`) Macs with macOS 14 or later. It connects directly from your Mac to your mail and calendar providers with no relay server in between. Each conversation is either Active or Done, where Done moves the conversation to your server's Archive folder so every mail client stays in sync.
+Pigeon runs on Apple Silicon (`aarch64`) Macs with macOS 14 or later, Windows (`x86_64`), and Linux (`x86_64`, Wayland). It connects directly from your device to your mail and calendar providers with no relay server in between. Each conversation is either Active or Done, where Done moves the conversation to your server's Archive folder so every mail client stays in sync.
 
 Pigeon is open source under the [MIT License](LICENSE). [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) lists the projects it builds on. Visit [pigeon.mingeon.me](https://pigeon.mingeon.me), download builds from [GitHub Releases](https://github.com/minge0n/pigeon/releases), or write to [pigeon@mingeon.me](mailto:pigeon@mingeon.me).
 
 ## Install
 
-Download `Pigeon-<version>-macos-aarch64.dmg` from [GitHub Releases](https://github.com/minge0n/pigeon/releases), open the disk image, and drag `Pigeon.app` into `/Applications`.
+Download the package for your platform from [GitHub Releases](https://github.com/minge0n/pigeon/releases):
 
-- Releases target Apple Silicon (`aarch64`) on macOS 14 or later. There is no Intel build.
-- Stable releases publish under `v*` tags (`releases/latest`) with a notarized `.dmg`, a `.zip` update archive, and `latest.json`.
+| Platform | Target | Artifact | Notes |
+|---|---|---|---|
+| macOS (Apple Silicon, macOS 14+) | `macos-aarch64` | `Pigeon-<version>-macos-aarch64.dmg` | Notarized disk image; open and drag `Pigeon.app` into `/Applications`. Auto-updates via `Pigeon-<version>-macos-aarch64.zip`. There is no Intel build. |
+| Windows (`x86_64`) | `windows-x86_64` | `Pigeon-<version>-windows-x86_64.zip` | Extract `pigeon.exe` into a writable folder and launch it. Auto-updates in place from the signed `.zip`. |
+| Linux (`x86_64`, Wayland) | `linux-x86_64` | `Pigeon-<version>-linux-x86_64.tar.gz` | Extract `pigeon` (plus optional `Pigeon.desktop` and `pigeon.svg`) into a writable folder (for example `~/.local/bin/`). Auto-updates in place from the signed `.tar.gz`. |
+
+- Stable releases publish under `v*` tags (`releases/latest`) with all platform packages and one unified Ed25519-signed `latest.json`.
 - Alpha releases publish every verified commit on `main` as a permanent `alpha-<version>` prerelease behind the rolling [`alpha`](https://github.com/minge0n/pigeon/releases/tag/alpha) feed pointer.
-- After installation, Pigeon updates itself from GitHub Releases.
+- After installation, Pigeon updates itself from GitHub Releases on macOS, Windows, and Linux.
 
 ## Providers and sign-in
 
@@ -60,11 +65,11 @@ Each account runs an isolated background `AccountCoordinator`. Actions such as M
 - Two-tier mail sync: Pigeon downloads full bodies offline for the newest `N` messages per account. Older messages sync headers and snippets first, and Pigeon downloads the rest when you open them.
 - On-demand attachments: Attachments download when you preview or save them and cache as zstd-compressed files in `blobs/` indexed by SHA-256.
 - MIME charset decoding: Full `encoding_rs` decoding handles `UTF-8`, `EUC-KR`/`CP949`, other CJK charsets, and `Windows-1252` across headers and bodies.
-- Local storage and Keychain: Data lives in `~/Library/Application Support/me.mingeon.pigeon/` (`pim.sqlite3` in WAL mode, `blobs/`, `preferences.json`, `updates.json`, and optional `.env`). Passwords and OAuth tokens stay in the macOS Keychain under `me.mingeon.pigeon.credentials`.
+- Local storage and credential vaults: Data lives in `~/Library/Application Support/me.mingeon.pigeon/` on macOS, `%LOCALAPPDATA%\me.mingeon.pigeon\` on Windows, and `~/.local/share/me.mingeon.pigeon/` (`$XDG_DATA_HOME/me.mingeon.pigeon`) on Linux (`pim.sqlite3` in WAL mode, `blobs/`, `preferences.json`, `updates.json`, and optional `.env`). Passwords and OAuth tokens stay in the OS credential store (macOS Keychain, Windows Credential Manager, or Linux Secret Service) under `me.mingeon.pigeon.credentials`.
 
 ## Mail reader, privacy, and themes
 
-HTML mail opens in a sandboxed `WKWebView` by default. JavaScript stays disabled, a strict Content Security Policy blocks active content and navigation, and no web storage persists between messages. Inline `<svg>` illustrations remain intact while scripts, forms, and tracking pixels are stripped.
+HTML mail opens in a sandboxed `WKWebView` by default on macOS. JavaScript stays disabled, a strict Content Security Policy blocks active content and navigation, and no web storage persists between messages. Inline `<svg>` illustrations remain intact while scripts, forms, and tracking pixels are stripped. On Windows and Linux, messages render natively in GPUI from `EmailAst` because GPUI only embeds a platform web view on macOS.
 
 Remote images (`src`, `srcset`, and CSS `url(...)`) stay blocked until you click Load Images for one message or Always Load for a sender. Pigeon fetches allowed images through its own proxy without cookies or a referrer and blocks private-network targets. Clickable links strip `utm_*` and analytics tracking parameters automatically.
 
@@ -78,7 +83,9 @@ Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black`
 
 Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail Conversation Viewer, Calendar Event Viewer, and Software Update so you can reference conversations, events, and release notes side by side. `New Mail` (`Cmd+N`) and `New Event` (`Cmd+Shift+N`) sit at the top of the sidebar above the `Mail / Calendar` switcher.
 
-- Settings uses a two-pane layout with a left sidebar (`General`, `Accounts`, `Mail`, `Calendar`, `Notifications`, `Signatures`, `Privacy`, `Shortcuts`, plus `Developer` on alpha builds).
+- Settings uses a two-pane layout with a left sidebar (`General`, `Accounts`, `Mail`, `Calendar`, `Notifications`, `Signatures`, `AI`, `Privacy`, `Shortcuts`, `Advanced`, plus `Developer` on alpha builds).
+- **Optional AI assistant (`Settings -> AI`)**: Disabled by default. Turning on the master AI toggle in `Settings -> AI` unlocks optional thread summaries, natural-language search, and an in-app AI chat panel that requires explicit confirmation before performing any state-changing mail or calendar action. Pigeon supports Sign in with ChatGPT, Claude Code CLI, Google Antigravity (`agy` CLI), Anthropic API keys, OpenAI-compatible APIs (including local Ollama and LM Studio), and Google Gemini API keys. When AI is turned off, Pigeon makes zero AI network requests or CLI calls.
+- **Settings -> Advanced & startup recovery**: `Settings -> Advanced` lets you view, edit, and clear Pigeon's managed `.env` overrides (`PIGEON_DATA_DIR`, OAuth client credentials, `TZ`, `RUST_LOG`, update feed URLs, and `PIGEON_MEMORY_VAULT`) directly in the app without opening a text editor. If startup fails because of a bad data path or a locked credential vault, launch `pigeon --settings` or `pigeon --settings=advanced` (or `pigeon --open-settings=advanced`) to open Settings directly in recovery mode without needing the mailbox or credential store.
 - Command Palette (`Cmd+K`) matches English, Korean, and Hangul Choseong queries (such as `ㅋㄹㄷ`).
 - My Day (`Cmd+Shift+D`) opens an agenda drawer next to your inbox.
 - Desktop notifications appear as non-focusing bottom-right toasts and integrate with macOS Notification Center and the Dock unread badge.
@@ -158,16 +165,17 @@ Single-key shortcuts stay active only when no text input, modal, palette, or com
 
 ## Workspace layout
 
-Pigeon is a seven-crate Cargo workspace built against published `gpui 0.3.0`. Five crates forbid `unsafe` code completely. `pigeon-ui` and `pigeon` allow `unsafe` only for macOS Objective-C FFI with `// SAFETY:` proofs on every block.
+Pigeon is an eight-crate Cargo workspace built against published `gpui 0.3.0`. Six crates forbid `unsafe` code completely. `pigeon-ui` and `pigeon` allow `unsafe` only for macOS Objective-C FFI with `// SAFETY:` proofs on every block.
 
 | Crate | Responsibility | `unsafe` policy |
 |---|---|---|
 | [`crates/pigeon`](crates/pigeon) | `pigeon` binary, startup bootstrap, menus, windows, Quick Look, notifications, power events | `deny` (`// SAFETY:`) |
 | [`crates/pigeon-core`](crates/pigeon-core) | Pure domain models, MIME and `encoding_rs` decoding, HTML sanitization, `EmailAst`, iCal/iTIP, recurrence, JWZ threading | `forbid` |
-| [`crates/pigeon-store`](crates/pigeon-store) | SQLite WAL store, FTS5 Hangul search, mail and calendar outboxes, zstd blob store, macOS Keychain vault | `forbid` |
+| [`crates/pigeon-store`](crates/pigeon-store) | SQLite WAL store, FTS5 Hangul search, mail and calendar outboxes, zstd blob store, native OS credential vaults | `forbid` |
 | [`crates/pigeon-connector`](crates/pigeon-connector) | Gmail REST API v1, Google Calendar API v3, Microsoft Graph v1.0, IMAP/SMTP/CalDAV, IMAP `IDLE` push, autodiscovery, image proxy, `AccountCoordinator` | `forbid` |
-| [`crates/pigeon-ui`](crates/pigeon-ui) | Mail, Calendar, Composer, Settings, and viewer GPUI views, `WKWebView` sandbox, keyboard shortcuts | `deny` (`// SAFETY:`) |
-| [`crates/pigeon-updater`](crates/pigeon-updater) | Ed25519 signed update verification, staged app replacement, `pigeon-release-signer` CLI | `forbid` |
+| [`crates/pigeon-ai`](crates/pigeon-ai) | Opt-in AI provider adapters (ChatGPT OAuth, Claude Code CLI, Antigravity CLI, Anthropic, OpenAI-compatible, Gemini), prompt-injection framing, and confirmed tool actions | `forbid` |
+| [`crates/pigeon-ui`](crates/pigeon-ui) | Mail, Calendar, Composer, Settings (including AI and Advanced), and viewer GPUI views, `WKWebView` sandbox, keyboard shortcuts | `deny` (`// SAFETY:`) |
+| [`crates/pigeon-updater`](crates/pigeon-updater) | Ed25519 signed multi-OS update verification, staged app/binary replacement, `pigeon-release-signer` CLI | `forbid` |
 | [`crates/noon`](crates/noon) | Design tokens, GPUI component library, SVG icons, House-Rules UI linter, `storybook` example | `forbid` |
 
 [`docs/02-connector-and-architecture.md`](docs/02-connector-and-architecture.md) covers internal data flow and storage details.
@@ -176,13 +184,18 @@ Pigeon is a seven-crate Cargo workspace built against published `gpui 0.3.0`. Fi
 
 ### Build from source
 
-You need macOS 14 or later, Xcode Command Line Tools, and [rustup](https://rustup.rs). [`rust-toolchain.toml`](rust-toolchain.toml) pins `rustc 1.100.1`. You do not need the Metal toolchain because GPUI compiles shaders at launch.
+[`rust-toolchain.toml`](rust-toolchain.toml) pins `rustc 1.100.1` via [rustup](https://rustup.rs).
+
+- **macOS**: macOS 14 or later and Xcode Command Line Tools (no Metal toolchain required because GPUI compiles shaders at launch).
+- **Windows**: Visual Studio Build Tools (MSVC) and Windows SDK.
+- **Linux (Wayland)**: `pkg-config`, `cmake`, `libxcb1-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libfontconfig1-dev`, `libdbus-1-dev`, and `libvulkan-dev`.
 
 ```bash
 git clone https://github.com/minge0n/pigeon.git
 cd pigeon
-cargo run --bin pigeon            # run with your own accounts
-cargo run --bin pigeon -- --demo  # run with local sample data and no network
+cargo run --bin pigeon                    # run with your own accounts
+cargo run --bin pigeon -- --demo          # run with local sample data and no network
+cargo run --bin pigeon -- --settings      # open Settings directly (add =advanced for .env recovery)
 ```
 
 ### Verification and git hooks
@@ -198,15 +211,22 @@ cargo run --example storybook -p noon
 
 [`ci.yml`](.github/workflows/ci.yml) runs `./scripts/check.sh` on every pull request and push to `main` with read-only permissions and no secrets. [`AGENTS.md`](AGENTS.md) documents workflow and verification rules for contributors and agents.
 
-### Package `Pigeon.app` and `.dmg`
+### Package releases
 
 ```bash
+# macOS (.app bundle + styled UDZO .dmg)
 ./scripts/package-macos-app.sh
 ./scripts/package-macos-dmg.sh
 open target/release/bundle/Pigeon.app
+
+# Linux (Pigeon-<version>-linux-x86_64.tar.gz with Pigeon.desktop and pigeon.svg)
+./scripts/package-linux-release.sh
+
+# Windows (Pigeon-<version>-windows-x86_64.zip with pigeon.exe)
+./scripts/package-windows-release.sh
 ```
 
-`package-macos-app.sh` builds the release binary, assembles the app bundle from [`bundle/Info.plist`](bundle/Info.plist), signs it (`PIGEON_CODESIGN_IDENTITY`, a `Developer ID Application` certificate, an `Apple Development` certificate, or ad-hoc when `PIGEON_ALLOW_ADHOC_SIGN=1`), verifies the signature, and checks startup. `package-macos-dmg.sh` builds the styled headless UDZO disk image installer.
+`package-macos-app.sh` builds the release binary, assembles the app bundle from [`bundle/Info.plist`](bundle/Info.plist), signs it (`PIGEON_CODESIGN_IDENTITY`, a `Developer ID Application` certificate, an `Apple Development` certificate, or ad-hoc when `PIGEON_ALLOW_ADHOC_SIGN=1`), verifies the signature, and checks startup. `package-macos-dmg.sh` builds the styled headless UDZO disk image installer. `package-linux-release.sh` and `package-windows-release.sh` build stripped binaries with path-prefix remapping, verify embedded `PIGEON_RELEASE_META_V1` version and schema metadata, and create the archives consumed by the built-in updater.
 
 ### Release channels and auto-updater
 
@@ -214,21 +234,21 @@ Pigeon checks [GitHub Releases](https://github.com/minge0n/pigeon/releases) 15 s
 
 | Channel | Trigger and version format | Feed and asset storage |
 |---|---|---|
-| Stable | `v*` git tag (for example `v0.2.3` for Stable version `0.2.3`) | `releases/latest/download/latest.json` |
-| Alpha | Every verified push to `main` (for example `0.2.4-alpha.270`) | Rolling `alpha` prerelease hosts `latest.json` pointing to permanent `alpha-<version>` prereleases that keep `.dmg` and `.zip` assets forever |
+| Stable | `v*` git tag (for example `v0.3.0` for Stable version `0.3.0`) | `releases/latest/download/latest.json` with `macos-aarch64` (`.dmg` + `.zip`), `linux-x86_64` (`.tar.gz`), and `windows-x86_64` (`.zip`) |
+| Alpha | Every verified push to `main` (for example `0.3.1-alpha.380`) | Rolling `alpha` prerelease hosts `latest.json` pointing to permanent `alpha-<version>` prereleases that keep all platform assets forever |
 
 An update installs only after every check passes:
 
 1. The version is strictly newer than the running build (except when switching from Alpha back to Stable in Settings).
 2. The Ed25519 signature in `latest.json` matches the embedded public key (`DEFAULT_UPDATER_PUBLIC_KEY` in [`crates/pigeon-updater/src/updater.rs`](crates/pigeon-updater/src/updater.rs)).
-3. The downloaded `.zip` matches the signed byte size and SHA-256 hash.
-4. `codesign --verify --deep --strict` accepts the extracted app and its bundle identifier is trusted.
-5. When the running app carries an Apple certificate signature, the replacement carries an Apple-issued certificate too.
-6. The replacement supports the SQLite schema version on disk (`PigeonMaxSchemaVersion`).
+3. The downloaded archive (`.zip` on macOS/Windows, `.tar.gz` or `.AppImage` on Linux) matches the signed byte size and SHA-256 hash.
+4. On macOS, `codesign --verify --deep --strict` accepts the extracted app, its bundle identifier is trusted, and when the running app carries an Apple certificate signature, the replacement carries an Apple-issued certificate too.
+5. On Windows and Linux, the staged binary's SHA-256 is pinned before install and re-verified immediately before swapping, symlinks are rejected, and embedded `PIGEON_RELEASE_META_V1` metadata matches the signed release version.
+6. The replacement supports the SQLite schema version on disk (`PigeonMaxSchemaVersion` in `Info.plist` on macOS; embedded `PIGEON_RELEASE_META_V1` and Ed25519-signed `max_schema_signature` on Windows and Linux).
 
-[`release.yml`](.github/workflows/release.yml) runs a `verify` job without secrets first, then enters the protected `release` environment to build, sign with `Developer ID Application`, notarize with Apple `notarytool` (App Store Connect API Key), generate full-range categorized Conventional Commits release notes (`scripts/generate-release-notes.sh`), and publish.
+[`release.yml`](.github/workflows/release.yml) runs zero-secret `verify`, `verify-linux`, and `verify-windows` jobs first, builds macOS, Linux, and Windows release artifacts in isolated read-only jobs without signing secrets, then enters the `release` job to sign macOS with `Developer ID Application`, notarize with Apple `notarytool` (App Store Connect API Key), merge and Ed25519-sign all three platform artifacts into one unified `latest.json`, generate full-range categorized Conventional Commits release notes (`scripts/generate-release-notes.sh`), and publish.
 
-To run the full release packaging pipeline locally, run `./scripts/package-update-release.sh` (set `PIGEON_RELEASE_CHANNEL=alpha` for an alpha build).
+To run the full release packaging pipeline locally on macOS, run `./scripts/package-update-release.sh` (set `PIGEON_RELEASE_CHANNEL=alpha` for an alpha build, and optionally `PIGEON_EXTRA_ARTIFACTS` to include prebuilt Linux/Windows archives in `latest.json`).
 
 ### Ship a fork
 

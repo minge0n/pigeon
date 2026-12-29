@@ -5,6 +5,14 @@ use std::sync::{Arc, Mutex, RwLock};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use gpui::SharedString;
+use pigeon_ai::tasks::{
+    CompiledMailSearch, ComposeDraft, ExtractedCalendarDraft, RewriteTransform, RewrittenText,
+    ThreadCatchUpBrief,
+};
+use pigeon_ai::{
+    AiChatSession, AiError, AiModelInfo, AiSettings, DefaultProviderFactory, ProviderAvailability,
+    ProviderFactory, SecretString,
+};
 use pigeon_connector::caldav::{CalDavConfig, CalDavConnector};
 use pigeon_connector::coordinator::{
     AccountCoordinator, CoordinatorCalendar, CoordinatorConfig, CoordinatorConnection,
@@ -58,9 +66,10 @@ use pigeon_core::model::{
 };
 use pigeon_core::recurrence::{EventSeries, NewEventIds, SeriesError};
 use pigeon_store::{
-    CalDavOAuthCredentials, CalendarRangeQuery, CalendarRsvpRequest, CalendarSeriesKey,
-    ConflictQuery, DraftSaveRequest, FolderScope, InviteKey, MailboxFolderCounts, OutboxPause,
-    ParsedSearchQuery, PimStore, SearchFolder, SendHoldRequest, StoreError, ThreadListPage,
+    AiWorkspaceContext, CalDavOAuthCredentials, CalendarRangeQuery, CalendarRsvpRequest,
+    CalendarSeriesKey, ChatGptAccountStatus, ChatTurnStream, ConflictQuery, DraftSaveRequest,
+    FolderScope, InviteKey, MailboxFolderCounts, OutboxPause, ParsedSearchQuery, PimAiService,
+    PimStore, SearchFolder, SendHoldRequest, StoreError, ThreadListPage,
     ThreadListQuery as StoreThreadListQuery, ThreadPageCursor, caldav_password_key, get_vault_json,
     imap_password_key, microsoft_oauth_key, parse_search_query, set_vault_json, smtp_password_key,
 };
@@ -70,15 +79,16 @@ use zeroize::Zeroizing;
 
 use crate::bridge::{
     AbortOnDrop, AccountServers, AccountSyncDetails, AccountTransportDiagnostic,
-    AccountVerificationError, BackendError, CACHE_HAS_PENDING_CHANGES, CalendarConflictVm,
-    CalendarEventCardVm, CalendarEventUpsertRequest, CalendarRsvpAction, ComposerDraftPayload,
-    ConnectionProbe, ConnectionVerifier, CorrelatedInviteVm, DeveloperDiagnostics,
-    DraftSavedReceipt, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
-    GoogleCalendarOAuthSession, ImapCalDavAccountRequest, ImapCalDavRegistrationHook,
-    InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail, MessageSummary,
-    MicrosoftOAuthOutcome, MicrosoftOAuthRequest, MicrosoftOAuthSession, SearchChip,
-    SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail, ThreadListQuery, UndoAction,
-    UndoReceipt, default_is_alpha_build, reject_duplicate_account, rejected, running_app_version,
+    AccountVerificationError, AiAnswer, BackendError, CACHE_HAS_PENDING_CHANGES,
+    CalendarConflictVm, CalendarEventCardVm, CalendarEventUpsertRequest, CalendarRsvpAction,
+    ChatGptSignInSession, ComposerDraftPayload, ConnectionProbe, ConnectionVerifier,
+    CorrelatedInviteVm, DeveloperDiagnostics, DraftSavedReceipt, GoogleCalendarOAuthOutcome,
+    GoogleCalendarOAuthRequest, GoogleCalendarOAuthSession, ImapCalDavAccountRequest,
+    ImapCalDavRegistrationHook, InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail,
+    MessageSummary, MicrosoftOAuthOutcome, MicrosoftOAuthRequest, MicrosoftOAuthSession,
+    SearchChip, SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail, ThreadListQuery,
+    UndoAction, UndoReceipt, default_is_alpha_build, reject_duplicate_account, rejected,
+    running_app_version,
 };
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
@@ -107,6 +117,7 @@ const REMOTE_SEARCH_RESULTS: usize = 100;
 const REMEMBERED_SEARCHES: usize = 32;
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const ACCOUNT_ACCENT_PALETTE: [u32; 4] = [0x3b82f6, 0x10b981, 0xf59e0b, 0x8b5cf6];
+const CHATGPT_SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const SIGNATURE_TEMPLATES_FILE_NAME: &str = "signature_templates.json";
 
 fn signature_templates_path(store: &PimStore) -> std::path::PathBuf {
@@ -357,9 +368,28 @@ struct SavedAccountConnection {
     calendar: Option<SavedCalendarConnection>,
 }
 
+/// AI stays off when its settings cannot be read, and the next choice replaces them.
+fn ai_service(store: &PimStore, providers: Arc<dyn ProviderFactory>) -> PimAiService {
+    let settings = store.get_ai_settings().unwrap_or_else(|err| {
+        tracing::error!(error = %err, "could not read the AI settings");
+        AiSettings::default()
+    });
+    PimAiService::with_providers(store.clone(), store.vault().clone(), settings, providers)
+}
+
+/// Runs an AI request until it is done or the answer is dropped.
+fn answer_on<T: Send + 'static>(
+    runtime: &tokio::runtime::Handle,
+    request: impl Future<Output = Result<T, AiError>> + Send + 'static,
+) -> AiAnswer<T> {
+    let mut request = AbortOnDrop(runtime.spawn(request));
+    Box::pin(async move { (&mut request.0).await.unwrap_or(Err(AiError::Cancelled)) })
+}
+
 #[derive(Clone)]
 pub struct SqliteMailUiBackend {
     store: PimStore,
+    ai: PimAiService,
     tokio_handle: tokio::runtime::Handle,
     image_proxy: Option<RemoteImageProxy>,
     coordinators: Arc<RwLock<HashMap<AccountId, CoordinatorHandle>>>,
@@ -436,6 +466,7 @@ impl SqliteMailUiBackend {
         let image_proxy = RemoteImageProxy::new(ImageProxyConfig::default()).ok();
 
         Self {
+            ai: ai_service(&store, Arc::new(DefaultProviderFactory)),
             store,
             connection_verifier: live_connection_verifier(tokio_handle.clone()),
             domain_lookup: Arc::new(|domain| {
@@ -516,6 +547,11 @@ impl SqliteMailUiBackend {
 
     pub fn with_microsoft_services(mut self, microsoft: MicrosoftServices) -> Self {
         self.microsoft = microsoft;
+        self
+    }
+
+    pub fn with_ai_providers(mut self, providers: Arc<dyn ProviderFactory>) -> Self {
+        self.ai = ai_service(&self.store, providers);
         self
     }
 
@@ -4504,6 +4540,8 @@ impl MailUiBackend for SqliteMailUiBackend {
                     .map_err(map_store_err)?;
             }
 
+            backend.ai.reset().map_err(map_store_err)?;
+
             let removed_ids = backend.store.wipe_all_local_data().map_err(map_store_err)?;
 
             let data_dir = backend
@@ -4668,6 +4706,112 @@ impl MailUiBackend for SqliteMailUiBackend {
             pending_outbox_mutations: counts.pending_outbox_mutations,
             accounts,
         }
+    }
+
+    fn ai_settings(&self) -> AiSettings {
+        self.ai.settings()
+    }
+
+    fn save_ai_settings(&self, settings: &AiSettings) -> Result<(), BackendError> {
+        self.ai.update_settings(settings).map_err(map_store_err)
+    }
+
+    fn save_ai_key(&self, name: &str, key: SecretString) -> Result<(), BackendError> {
+        self.ai.save_api_key(name, key).map_err(map_store_err)
+    }
+
+    fn has_ai_key(&self, name: &str) -> Result<bool, BackendError> {
+        self.ai.has_credential(name).map_err(map_store_err)
+    }
+
+    fn clear_ai_key(&self, name: &str) -> Result<(), BackendError> {
+        self.ai.clear_credential(name).map_err(map_store_err)
+    }
+
+    fn chatgpt_account(&self) -> Result<ChatGptAccountStatus, AiError> {
+        self.ai.chatgpt_account_status()
+    }
+
+    fn begin_chatgpt_sign_in(&self) -> AiAnswer<ChatGptSignInSession> {
+        let ai = self.ai.clone();
+        let runtime = self.tokio_handle.clone();
+        answer_on(&self.tokio_handle, async move {
+            let sign_in = ai.begin_chatgpt_sign_in().await?;
+            Ok(ChatGptSignInSession {
+                authorize_url: sign_in.authorize_url().to_string(),
+                completion: answer_on(&runtime, sign_in.complete_async(CHATGPT_SIGN_IN_TIMEOUT)),
+            })
+        })
+    }
+
+    fn sign_out_of_chatgpt(&self) -> Result<(), AiError> {
+        self.ai.sign_out_chatgpt()
+    }
+
+    fn check_ai_provider(&self) -> AiAnswer<ProviderAvailability> {
+        let ai = self.ai.clone();
+        answer_on(&self.tokio_handle, async move {
+            ai.probe_active_provider().await
+        })
+    }
+
+    fn list_ai_models(&self) -> AiAnswer<Vec<AiModelInfo>> {
+        let ai = self.ai.clone();
+        answer_on(&self.tokio_handle, async move { ai.list_models().await })
+    }
+
+    fn ask_ai(
+        &self,
+        session: AiChatSession,
+        question: String,
+        context: AiWorkspaceContext,
+    ) -> Result<ChatTurnStream, AiError> {
+        let _runtime = self.tokio_handle.enter();
+        self.ai.run_sidebar_chat_turn(session, question, context)
+    }
+
+    fn summarize_thread(&self, thread_id: ThreadId) -> AiAnswer<ThreadCatchUpBrief> {
+        let ai = self.ai.clone();
+        answer_on(&self.tokio_handle, async move {
+            ai.summarize_thread(thread_id).await
+        })
+    }
+
+    fn extract_event(&self, message_id: MessageId) -> AiAnswer<ExtractedCalendarDraft> {
+        let ai = self.ai.clone();
+        let tz = self.display_timezone();
+        answer_on(&self.tokio_handle, async move {
+            ai.extract_calendar_event_from_message(message_id, Utc::now(), tz.name())
+                .await
+        })
+    }
+
+    fn compile_search(&self, phrase: String) -> AiAnswer<CompiledMailSearch> {
+        let ai = self.ai.clone();
+        let now = Utc::now().with_timezone(&self.display_timezone());
+        answer_on(&self.tokio_handle, async move {
+            ai.compile_natural_search(&phrase, now).await
+        })
+    }
+
+    fn draft_ai_reply(&self, thread_id: ThreadId, intent: String) -> AiAnswer<ComposeDraft> {
+        let ai = self.ai.clone();
+        answer_on(&self.tokio_handle, async move {
+            ai.draft_reply(thread_id, &intent, false, None).await
+        })
+    }
+
+    fn rewrite_text(
+        &self,
+        text: String,
+        surroundings: Option<String>,
+        transform: RewriteTransform,
+    ) -> AiAnswer<RewrittenText> {
+        let ai = self.ai.clone();
+        answer_on(&self.tokio_handle, async move {
+            ai.rewrite_selection(&text, surroundings.as_deref(), transform)
+                .await
+        })
     }
 }
 

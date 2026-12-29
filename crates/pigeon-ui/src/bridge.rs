@@ -7,6 +7,13 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use futures::future::BoxFuture;
 use gpui::{App, Global, SharedString, Task};
+use pigeon_ai::tasks::{
+    CompiledMailSearch, ComposeDraft, ExtractedCalendarDraft, RewriteTransform, RewrittenText,
+    ThreadCatchUpBrief,
+};
+use pigeon_ai::{
+    AiChatSession, AiError, AiModelInfo, AiSettings, ProviderAvailability, SecretString,
+};
 use pigeon_connector::coordinator::PowerFocusState;
 use pigeon_connector::google_cal_oauth::{GoogleOAuthClientConfig, GoogleOAuthScopes};
 use pigeon_connector::image_proxy::RemoteImageProxy;
@@ -34,8 +41,9 @@ use pigeon_core::model::{
 };
 use pigeon_core::recurrence::{EventSeries, NewEventIds, SeriesError};
 use pigeon_store::{
-    CalDavOAuthCredentials, CalendarSeriesKey, CalendarSeriesReceipt, MailboxFolderCounts,
-    OutboxPause, ThreadListPage, ThreadPageCursor,
+    AiWorkspaceContext, CalDavOAuthCredentials, CalendarSeriesKey, CalendarSeriesReceipt,
+    ChatGptAccountStatus, ChatTurnStream, MailboxFolderCounts, OutboxPause, ThreadListPage,
+    ThreadPageCursor,
 };
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Handle as TokioHandle, Runtime};
@@ -801,6 +809,26 @@ pub struct GoogleCalendarOAuthSession {
     pub authorize_url: String,
     pub cancel: CancellationToken,
     pub completion: BoxFuture<'static, Result<GoogleCalendarOAuthOutcome, BackendError>>,
+}
+
+/// What an AI feature works out. Dropping it stops the request, also at the provider.
+pub type AiAnswer<T> = BoxFuture<'static, Result<T, AiError>>;
+
+/// A sign-in to ChatGPT that goes on in the browser. Dropping `completion` gives it up.
+pub struct ChatGptSignInSession {
+    pub authorize_url: String,
+    pub completion: AiAnswer<ChatGptAccountStatus>,
+}
+
+fn ai_is_off<T>() -> AiAnswer<T>
+where
+    T: Send + 'static,
+{
+    Box::pin(std::future::ready(Err(AiError::Disabled)))
+}
+
+fn no_ai_here() -> BackendError {
+    BackendError::Failed("AI is not available here".to_string())
 }
 
 pub use pigeon_core::model::PushTransportMode;
@@ -1627,6 +1655,70 @@ pub trait MailUiBackend: Send + Sync + 'static {
             pending_outbox_mutations: 0,
             accounts,
         }
+    }
+    fn ai_settings(&self) -> AiSettings {
+        AiSettings::default()
+    }
+    /// Turning AI off takes effect even when this fails.
+    fn save_ai_settings(&self, _settings: &AiSettings) -> Result<(), BackendError> {
+        Err(no_ai_here())
+    }
+    /// Keeps an API key in the Keychain, under the name that a provider looks for.
+    fn save_ai_key(&self, _name: &str, _key: SecretString) -> Result<(), BackendError> {
+        Err(no_ai_here())
+    }
+    fn has_ai_key(&self, _name: &str) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+    fn clear_ai_key(&self, _name: &str) -> Result<(), BackendError> {
+        Err(no_ai_here())
+    }
+    fn chatgpt_account(&self) -> Result<ChatGptAccountStatus, AiError> {
+        Err(AiError::Disabled)
+    }
+    fn begin_chatgpt_sign_in(&self) -> AiAnswer<ChatGptSignInSession> {
+        ai_is_off()
+    }
+    fn sign_out_of_chatgpt(&self) -> Result<(), AiError> {
+        Err(AiError::Disabled)
+    }
+    /// Asks the chosen provider whether it is there and lets the user in.
+    fn check_ai_provider(&self) -> AiAnswer<ProviderAvailability> {
+        ai_is_off()
+    }
+    fn list_ai_models(&self) -> AiAnswer<Vec<AiModelInfo>> {
+        ai_is_off()
+    }
+    /// Runs one question of a chat. Dropping the stream stops it.
+    fn ask_ai(
+        &self,
+        _session: AiChatSession,
+        _question: String,
+        _context: AiWorkspaceContext,
+    ) -> Result<ChatTurnStream, AiError> {
+        Err(AiError::Disabled)
+    }
+    fn summarize_thread(&self, _thread_id: ThreadId) -> AiAnswer<ThreadCatchUpBrief> {
+        ai_is_off()
+    }
+    fn extract_event(&self, _message_id: MessageId) -> AiAnswer<ExtractedCalendarDraft> {
+        ai_is_off()
+    }
+    /// Turns a phrase such as "invoices from Anna last month" into a Pigeon search.
+    fn compile_search(&self, _phrase: String) -> AiAnswer<CompiledMailSearch> {
+        ai_is_off()
+    }
+    fn draft_ai_reply(&self, _thread_id: ThreadId, _intent: String) -> AiAnswer<ComposeDraft> {
+        ai_is_off()
+    }
+    /// `surroundings` is the message that `text` is a part of.
+    fn rewrite_text(
+        &self,
+        _text: String,
+        _surroundings: Option<String>,
+        _transform: RewriteTransform,
+    ) -> AiAnswer<RewrittenText> {
+        ai_is_off()
     }
 }
 

@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 noon.workspace = true
+pigeon-ai.workspace = true
 pigeon-core.workspace = true
 pigeon-store.workspace = true
 pigeon-connector.workspace = true

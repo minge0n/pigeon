@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
+use pigeon_ai::{AiSettings, SecretString};
 use pigeon_connector::PimStoreMailAdapter;
 use pigeon_connector::coordinator::{AccountCoordinator, CoordinatorConfig, CoordinatorConnection};
 use pigeon_connector::driver::ConnectorError;
@@ -264,6 +265,14 @@ async fn reset_all_local_data_wipes_db_blobs_credentials_and_prefs_with_zero_rem
         .upsert_signature_template(SignatureTemplate::new("Work", "Regards", false))
         .expect("save sig");
 
+    let ai_on = AiSettings {
+        enabled: true,
+        ..AiSettings::default()
+    };
+    backend.save_ai_settings(&ai_on).expect("turn AI on");
+    let key = SecretString::new("sk-secret");
+    backend.save_ai_key("anthropic", key).expect("save key");
+
     assert_eq!(backend.accounts().len(), 1);
     assert!(store.blobs().total_bytes() > 0);
 
@@ -294,6 +303,8 @@ async fn reset_all_local_data_wipes_db_blobs_credentials_and_prefs_with_zero_rem
             .expect("parse reset prefs");
     assert_eq!(reset_prefs, Preferences::default());
     assert!(backend.signature_templates().is_empty());
+    assert_eq!(backend.ai_settings(), AiSettings::default());
+    assert!(!backend.has_ai_key("anthropic").expect("vault"));
     assert_eq!(
         remote_delete_hits.load(Ordering::SeqCst),
         0,

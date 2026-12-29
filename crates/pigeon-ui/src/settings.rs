@@ -49,15 +49,16 @@ pub enum SettingsTab {
     Calendar,
     Notifications,
     Signatures,
-    Ai,
     Privacy,
     Shortcuts,
     /// Only for alpha testers.
     Developer,
+    Ai,
 }
 
 impl SettingsTab {
-    /// From top to bottom.
+    /// From top to bottom. The place of a tab is also its number on the keyboard, so a new one goes
+    /// last.
     const ALL: [Self; 10] = [
         Self::General,
         Self::Accounts,
@@ -65,10 +66,10 @@ impl SettingsTab {
         Self::Calendar,
         Self::Notifications,
         Self::Signatures,
-        Self::Ai,
         Self::Privacy,
         Self::Shortcuts,
         Self::Developer,
+        Self::Ai,
     ];
 
     pub(crate) fn label(self) -> &'static str {

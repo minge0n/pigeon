@@ -366,7 +366,7 @@ fn models_come_from_the_provider_or_the_keyboard(cx: &mut TestAppContext) {
     let current = tab.settings.read_with(&tab.cx, |it, _| it.tab());
     assert_eq!(
         current,
-        SettingsTab::Privacy,
+        SettingsTab::General,
         "the keyboard is back on the tabs"
     );
 }

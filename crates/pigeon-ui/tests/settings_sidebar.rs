@@ -10,6 +10,7 @@ use pigeon_ui::{InMemoryDemoBackend, MailUiBackend, SettingsTab, SettingsWindow,
 use pigeon_updater::UpdateChannel;
 use support::{click, open_demo, open_settings, prefer, shows, windows_of};
 
+/// The first nine keep the numbers that they had before there was AI.
 const EVERY_TAB: [(&str, SettingsTab); 10] = [
     ("General", SettingsTab::General),
     ("Accounts", SettingsTab::Accounts),
@@ -17,10 +18,10 @@ const EVERY_TAB: [(&str, SettingsTab); 10] = [
     ("Calendar", SettingsTab::Calendar),
     ("Notifications", SettingsTab::Notifications),
     ("Signatures", SettingsTab::Signatures),
-    ("AI", SettingsTab::Ai),
     ("Privacy", SettingsTab::Privacy),
     ("Shortcuts", SettingsTab::Shortcuts),
     ("Developer", SettingsTab::Developer),
+    ("AI", SettingsTab::Ai),
 ];
 
 fn open(cx: &mut TestAppContext) -> (Entity<SettingsWindow>, VisualTestContext) {
@@ -51,9 +52,9 @@ fn every_tab_opens_by_click_by_arrow_and_by_number(cx: &mut TestAppContext) {
         "it goes round"
     );
     cx.simulate_keystrokes("up up");
-    assert_eq!(tab(&settings, &mut cx), SettingsTab::Shortcuts);
-    for (index, (_, expected)) in EVERY_TAB.into_iter().take(9).enumerate() {
-        cx.simulate_keystrokes(&format!("cmd-{}", index + 1));
+    assert_eq!(tab(&settings, &mut cx), SettingsTab::Developer);
+    for ((_, expected), number) in EVERY_TAB.into_iter().zip(1..=9) {
+        cx.simulate_keystrokes(&format!("cmd-{number}"));
         assert_eq!(tab(&settings, &mut cx), expected);
     }
 }
@@ -120,8 +121,8 @@ fn the_content_sits_beside_the_sidebar_and_fits(cx: &mut TestAppContext) {
         assert_eq!(sidebar.left(), px(0.0));
         assert_eq!(body.left(), sidebar.right(), "{label}");
         assert_eq!(body.right(), window_size.width, "{label}");
-        let last_tab = cx.debug_bounds("tab-Developer").expect("the last tab");
+        let last_tab = cx.debug_bounds("tab-AI").expect("the last tab");
         assert!(last_tab.bottom() < sidebar.bottom());
+        assert_eq!(shows(&mut cx, "developer-tab"), label == "Developer");
     }
-    assert!(shows(&mut cx, "developer-tab"));
 }

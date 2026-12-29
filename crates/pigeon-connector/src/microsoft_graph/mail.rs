@@ -29,8 +29,9 @@ pub(crate) const IMMUTABLE_ID_HEADERS: [(&str, &str); 1] = [("Prefer", "IdType=\
 const MESSAGE_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,bodyPreview,isRead,isDraft,hasAttachments,flag";
 const MESSAGE_BASE_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,body,bodyPreview,isRead,isDraft,hasAttachments,flag";
 const MESSAGE_FULL_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,body,bodyPreview,isRead,isDraft,hasAttachments,flag,microsoft.graph.eventMessage/meetingMessageType";
-const ATTACHMENTS_EXPAND_QUERY: &str =
-    "attachments($select=id,name,contentType,size,isInline,contentId)";
+const ATTACHMENTS_BASE_EXPAND_QUERY: &str =
+    "attachments($select=id,name,contentType,size,isInline)";
+const ATTACHMENTS_EXPAND_QUERY: &str = "attachments($select=id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId)";
 
 const WELL_KNOWN_FOLDERS: [(&str, SystemRole); 6] = [
     ("inbox", SystemRole::Inbox),
@@ -638,13 +639,11 @@ pub(crate) async fn fetch_message_metadata(
     client.get_json(&path, &IMMUTABLE_ID_HEADERS).await
 }
 
-fn is_meeting_select_bad_request(err: &ConnectorError) -> bool {
-    let ConnectorError::Permanent(detail) = err else {
-        return false;
-    };
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("http 400")
-        && (lower.contains("meetingmessagetype") || lower.contains("eventmessage"))
+fn is_bad_request(err: &ConnectorError) -> bool {
+    matches!(
+        err,
+        ConnectorError::Permanent(detail) if detail.starts_with("Microsoft Graph HTTP 400")
+    )
 }
 
 pub(crate) async fn fetch_message_full(
@@ -657,9 +656,9 @@ pub(crate) async fn fetch_message_full(
     );
     match client.get_json(&path, &IMMUTABLE_ID_HEADERS).await {
         Ok(item) => Ok(item),
-        Err(err) if is_meeting_select_bad_request(&err) => {
+        Err(err) if is_bad_request(&err) => {
             let fallback_path = format!(
-                "/me/messages/{encoded}?$select={MESSAGE_BASE_SELECT_FIELDS}&$expand={ATTACHMENTS_EXPAND_QUERY}"
+                "/me/messages/{encoded}?$select={MESSAGE_BASE_SELECT_FIELDS}&$expand={ATTACHMENTS_BASE_EXPAND_QUERY}"
             );
             client.get_json(&fallback_path, &IMMUTABLE_ID_HEADERS).await
         }

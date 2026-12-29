@@ -150,11 +150,52 @@ const GRAPH_MESSAGE_BASE_SELECT_PROPERTIES: &[&str] = &[
     "flag",
 ];
 
+const GRAPH_ATTACHMENT_BASE_SELECT_PROPERTIES: &[&str] = &[
+    "id",
+    "name",
+    "contentType",
+    "size",
+    "isInline",
+    "lastModifiedDateTime",
+];
+
+fn parse_expand_attachments_select(expand_raw: &str) -> Option<&str> {
+    let inner = expand_raw
+        .trim()
+        .strip_prefix("attachments(")?
+        .strip_suffix(')')?;
+    inner
+        .split(';')
+        .map(str::trim)
+        .find_map(|clause| clause.strip_prefix("$select="))
+}
+
 struct GraphSelectValidatingResponder {
     ok_count: Option<Arc<AtomicUsize>>,
     bad_request_count: Option<Arc<AtomicUsize>>,
     allow_event_message_cast: bool,
+    allow_file_attachment_cast: bool,
+    empty_400_body: bool,
     body: serde_json::Value,
+}
+
+impl GraphSelectValidatingResponder {
+    fn reject_property(&self, field: &str, odata_type: &str) -> ResponseTemplate {
+        if let Some(bad) = &self.bad_request_count {
+            bad.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.empty_400_body {
+            return ResponseTemplate::new(400);
+        }
+        ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "code": "BadRequest",
+                "message": format!(
+                    "Could not find a property named '{field}' on type '{odata_type}'."
+                )
+            }
+        }))
+    }
 }
 
 impl Respond for GraphSelectValidatingResponder {
@@ -169,17 +210,26 @@ impl Respond for GraphSelectValidatingResponder {
                 let is_allowed_cast = self.allow_event_message_cast
                     && field == "microsoft.graph.eventMessage/meetingMessageType";
                 if !is_base && !is_allowed_cast {
-                    if let Some(bad) = &self.bad_request_count {
-                        bad.fetch_add(1, Ordering::SeqCst);
-                    }
-                    return ResponseTemplate::new(400).set_body_json(json!({
-                        "error": {
-                            "code": "BadRequest",
-                            "message": format!(
-                                "Could not find a property named '{field}' on type 'microsoft.graph.message'."
-                            )
-                        }
-                    }));
+                    return self.reject_property(field, "microsoft.graph.message");
+                }
+            }
+        }
+        if let Some((_, expand_raw)) = req.url.query_pairs().find(|(k, _)| k == "$expand")
+            && expand_raw.trim().starts_with("attachments(")
+        {
+            let Some(att_select_raw) = parse_expand_attachments_select(&expand_raw) else {
+                return self.reject_property(&expand_raw, "microsoft.graph.attachment");
+            };
+            for field in att_select_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let is_base = GRAPH_ATTACHMENT_BASE_SELECT_PROPERTIES.contains(&field);
+                let is_allowed_cast = self.allow_file_attachment_cast
+                    && field == "microsoft.graph.fileAttachment/contentId";
+                if !is_base && !is_allowed_cast {
+                    return self.reject_property(field, "microsoft.graph.attachment");
                 }
             }
         }
@@ -511,6 +561,8 @@ async fn microsoft_graph_two_tier_sync_lazy_attachments_and_on_demand_hydration(
             ok_count: None,
             bad_request_count: None,
             allow_event_message_cast: true,
+            allow_file_attachment_cast: true,
+            empty_400_body: false,
             body: json!({
                 "value": delta_items,
                 "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d1")
@@ -538,6 +590,8 @@ async fn microsoft_graph_two_tier_sync_lazy_attachments_and_on_demand_hydration(
                 ok_count: Some(Arc::clone(&full_calls)),
                 bad_request_count: None,
                 allow_event_message_cast: true,
+                allow_file_attachment_cast: true,
+                empty_400_body: false,
                 body: json!({
                     "id": id,
                     "conversationId": format!("ms-conv-{idx}"),
@@ -1579,6 +1633,8 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
             ok_count: None,
             bad_request_count: None,
             allow_event_message_cast: true,
+            allow_file_attachment_cast: true,
+            empty_400_body: false,
             body: json!({
                 "value": [
                     {
@@ -1654,6 +1710,8 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
             ok_count: None,
             bad_request_count: None,
             allow_event_message_cast: true,
+            allow_file_attachment_cast: true,
+            empty_400_body: false,
             body: json!({
                 "id": "ms-msg-ics",
                 "conversationId": "ms-conv-ics",
@@ -1698,6 +1756,8 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
             ok_count: None,
             bad_request_count: None,
             allow_event_message_cast: true,
+            allow_file_attachment_cast: true,
+            empty_400_body: false,
             body: json!({
                 "@odata.type": "#microsoft.graph.eventMessageRequest",
                 "id": "ms-msg-meeting",
@@ -1736,6 +1796,8 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
             ok_count: None,
             bad_request_count: None,
             allow_event_message_cast: true,
+            allow_file_attachment_cast: true,
+            empty_400_body: false,
             body: json!({
                 "@odata.type": "#microsoft.graph.eventMessage",
                 "id": "ms-msg-base-event",
@@ -1773,6 +1835,8 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
             ok_count: None,
             bad_request_count: None,
             allow_event_message_cast: true,
+            allow_file_attachment_cast: true,
+            empty_400_body: false,
             body: json!({
                 "@odata.type": "#microsoft.graph.eventMessageResponse",
                 "id": "ms-msg-tentative",
@@ -2009,6 +2073,8 @@ async fn microsoft_graph_falls_back_to_base_select_when_event_message_cast_retur
             ok_count: None,
             bad_request_count: None,
             allow_event_message_cast: false,
+            allow_file_attachment_cast: false,
+            empty_400_body: false,
             body: json!({
                 "value": [
                     {
@@ -2054,6 +2120,8 @@ async fn microsoft_graph_falls_back_to_base_select_when_event_message_cast_retur
             ok_count: Some(Arc::clone(&base_select_ok_calls)),
             bad_request_count: Some(Arc::clone(&cast_bad_request_calls)),
             allow_event_message_cast: false,
+            allow_file_attachment_cast: false,
+            empty_400_body: true,
             body: json!({
                 "id": "ms-fb-normal",
                 "conversationId": "ms-conv-fb-normal",
@@ -2080,7 +2148,9 @@ async fn microsoft_graph_falls_back_to_base_select_when_event_message_cast_retur
         .respond_with(GraphSelectValidatingResponder {
             ok_count: Some(Arc::clone(&base_select_ok_calls)),
             bad_request_count: Some(Arc::clone(&cast_bad_request_calls)),
-            allow_event_message_cast: false,
+            allow_event_message_cast: true,
+            allow_file_attachment_cast: false,
+            empty_400_body: false,
             body: json!({
                 "@odata.type": "#microsoft.graph.eventMessage",
                 "id": "ms-fb-meeting",
@@ -2151,16 +2221,22 @@ async fn microsoft_graph_falls_back_to_base_select_when_event_message_cast_retur
     )
     .await;
 
+    let deadline = Instant::now() + Duration::from_secs(3);
     let mut saw_idle = false;
-    while let Ok(event) = dirty_rx.try_recv() {
-        if matches!(
-            event,
-            DirtyEvent::SyncStatusChanged {
+    while !saw_idle {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, dirty_rx.recv()).await {
+            Ok(Ok(DirtyEvent::SyncStatusChanged {
                 account_id,
                 state: SyncState::Idle,
-            } if account_id == account.id
-        ) {
-            saw_idle = true;
+            })) if account_id == account.id => {
+                saw_idle = true;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
         }
     }
     assert!(

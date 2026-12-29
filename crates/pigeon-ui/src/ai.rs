@@ -4,6 +4,7 @@ use pigeon_ai::{AiCapability, AiError, AiProviderConfig, AiProviderKind, AiSetti
 use crate::actions::{offer_ai_chat_in_menus, rebind_keys};
 use crate::ai_provider_settings::Server;
 use crate::bridge::{BackendError, MailUiBackend};
+use crate::platform_text::host;
 
 const DETAIL_MAX_CHARS: usize = 160;
 
@@ -164,7 +165,10 @@ impl AiProblem {
                 let name = name_of(provider);
                 match Server::of(chosen).filter(|_| *provider == chosen.kind()) {
                     Some(Server::Ollama | Server::LmStudio) => (
-                        format!("{name} can't be reached. Open it on this Mac and try again."),
+                        format!(
+                            "{name} can't be reached. Open it on this {} and try again.",
+                            host!(computer)
+                        ),
                         false,
                     ),
                     Some(Server::Custom) => (
@@ -231,7 +235,13 @@ fn sign_in_advice(provider: AiProviderKind, name: &str) -> String {
 fn explain_refusal(detail: &str) -> (&'static str, bool) {
     if detail.starts_with("credential ") {
         return (
-            "Pigeon couldn't read the Keychain. Unlock it and try again.",
+            concat!(
+                "Pigeon couldn't read the ",
+                host!(vault),
+                ". ",
+                host!(unlock_it),
+                " and try again."
+            ),
             false,
         );
     }

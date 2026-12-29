@@ -11,6 +11,7 @@ use pigeon_store::ChatGptAccountStatus;
 use crate::account_card::render_question_text;
 use crate::ai::{self, AiProblem};
 use crate::ai_provider_settings::{PROVIDERS, provider_index};
+use crate::platform_text::host;
 use crate::select::{Select, SelectOption};
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::text_input::{TextInput, TextInputEvent};
@@ -350,7 +351,10 @@ impl SettingsWindow {
         let description = match self.ai.history {
             HistoryClearing::Done => "AI history cleared",
             HistoryClearing::Idle | HistoryClearing::Asking => {
-                "Chats and the files of command-line tools, kept on this Mac"
+                concat!(
+                    "Chats and the files of command-line tools, kept on this ",
+                    host!(computer)
+                )
             }
         };
         let clear = Button::outline("ai-history-clear", "Clear AI History…");

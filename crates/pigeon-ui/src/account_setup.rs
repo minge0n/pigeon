@@ -27,6 +27,7 @@ use crate::mail_provider::{
     AddressDomain, DomainHost, MailProvider, email_domain, needs_oauth, proton_bridge_servers,
 };
 use crate::microsoft_sign_in::{MicrosoftGoal, MicrosoftMethod, MicrosoftSignIn};
+use crate::platform_text::host;
 use crate::text_input::{TextInput, TextInputEvent};
 
 /// GPUI does not clip children to rounded corners, so the end rows round their own.
@@ -1095,10 +1096,12 @@ impl AccountSetup {
             .child(
                 Alert::new(AlertTone::Info)
                     .title("Proton Mail needs Proton Mail Bridge")
-                    .description(
-                        "Bridge runs on this Mac (127.0.0.1). Open it and set its IMAP connection \
-                         mode to SSL. Then enter the servers and password that it shows.",
-                    ),
+                    .description(concat!(
+                        "Bridge runs on this ",
+                        host!(computer),
+                        " (127.0.0.1). Open it and set its IMAP connection mode to SSL. Then \
+                             enter the servers and password that it shows."
+                    )),
             )
             .fade_in("proton-bridge-notice", MotionDuration::SETTLE)
             .into_any_element()
@@ -1527,9 +1530,9 @@ impl AccountSetup {
             None => !self.signs_in_with_browser() || self.google.goal == GoogleGoal::Reconnect,
         };
         let secret = if self.opens_browser() {
-            "Your sign-in is saved in the macOS Keychain."
+            concat!("Your sign-in is saved in the ", host!(vault_in_full), ".")
         } else {
-            "Your password is saved in the macOS Keychain."
+            concat!("Your password is saved in the ", host!(vault_in_full), ".")
         };
         let can_skip_calendars = self
             .problem

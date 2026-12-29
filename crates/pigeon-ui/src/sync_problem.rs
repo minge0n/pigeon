@@ -6,6 +6,8 @@ use pigeon_connector::driver::ConnectorError;
 use pigeon_connector::{ConnectionProbeError, ProbeFailure, ProbeService};
 use regex::Regex;
 
+use crate::platform_text::host;
+
 const EXPIRED_SIGN_IN: [&str; 3] = ["invalid_grant", "oauth token rejected", "refresh token is"];
 
 const PHRASES: [(&[&str], &str); 6] = [
@@ -111,13 +113,16 @@ pub(crate) fn known_problem(raw: &str) -> Option<String> {
     }
     let is_calendar = says(&["calendar", "caldav"]);
     let phrase = if says(&DISK_FULL) {
-        "This Mac's disk is full"
+        concat!("This ", host!(computer), "'s disk is full")
     } else if says(&KEYCHAIN) {
-        "Pigeon couldn't use the Keychain"
+        concat!("Pigeon couldn't use the ", host!(vault))
     } else if says(&LOCAL_STORE) && is_calendar {
-        "Pigeon couldn't save calendar changes on this Mac"
+        concat!(
+            "Pigeon couldn't save calendar changes on this ",
+            host!(computer)
+        )
     } else if says(&LOCAL_STORE) {
-        "Pigeon couldn't save new mail on this Mac"
+        concat!("Pigeon couldn't save new mail on this ", host!(computer))
     } else if says(&SLOW_DOWN) {
         "The server asked Pigeon to slow down"
     } else {
@@ -352,15 +357,18 @@ mod tests {
             ("[ALERT]", "[ALERT]"),
             (
                 "local store error: storage error: SQLite error: UNIQUE constraint failed: messages.id",
-                "Pigeon couldn't save new mail on this Mac",
+                concat!("Pigeon couldn't save new mail on this ", host!(computer)),
             ),
             (
                 "Calendar sync failed. local store error: storage error: SQLite error: database is locked",
-                "Pigeon couldn't save calendar changes on this Mac",
+                concat!(
+                    "Pigeon couldn't save calendar changes on this ",
+                    host!(computer)
+                ),
             ),
             (
                 "local store error: storage error: SQLite error: database or disk is full",
-                "This Mac's disk is full",
+                concat!("This ", host!(computer), "'s disk is full"),
             ),
             (
                 "Calendar sync failed. Google API HTTP 404 (notFound): Not Found",

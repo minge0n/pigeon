@@ -794,7 +794,7 @@ fn the_new_settings_work_from_the_keyboard(cx: &mut TestAppContext) {
     let saved = reload(cx, dir.path());
     assert!(!saved.enable_mail_notifications);
     assert!(!saved.enable_calendar_notifications);
-    assert!(!saved.show_dock_badge);
+    assert_eq!(saved.show_dock_badge, cfg!(not(target_os = "macos")));
 }
 
 #[gpui::test]

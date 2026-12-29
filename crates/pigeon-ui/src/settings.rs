@@ -30,6 +30,7 @@ use crate::developer_settings::DeveloperPanel;
 use crate::env_file::PigeonEnv;
 use crate::lifecycle::follow_activation;
 use crate::mail_settings::SenderField;
+use crate::platform_text::{HAS_BADGE_AND_SOUND, HAS_SYSTEM_NOTIFICATIONS, host};
 use crate::preferences::{NotificationClick, NotificationStyle, PreferenceStore, Preferences};
 use crate::privacy_settings::TrustedSenders;
 use crate::signature_settings::SignatureManager;
@@ -164,7 +165,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
                 ("Spam or not spam", &["!"]),
                 ("Move to Trash", &["#", "⌘⌫"]),
                 ("Delete forever", &["⌥⌘⌫"]),
-                ("Quick Look attachment", &["space"]),
+                (concat!(host!(preview_file), " attachment"), &["space"]),
                 ("Show or hide quoted text", &["X"]),
                 ("Copy selected text", &["⌘C"]),
                 ("Original or simplified view", &["⇧⌘O"]),
@@ -545,23 +546,25 @@ impl SettingsWindow {
                     preferences.play_notification_sound = !preferences.play_notification_sound
                 })
             });
-        let sources = self.render_card(
-            vec![
-                SettingRow::new("Mail notifications")
-                    .control(setting_switch(
-                        "setting-mail-notifications",
-                        preferences.enable_mail_notifications,
-                        |preferences, is_on| preferences.enable_mail_notifications = is_on,
-                    ))
-                    .into_any_element(),
-                SettingRow::new("Calendar reminders")
-                    .control(setting_switch(
-                        "setting-calendar-reminders",
-                        has_reminders,
-                        |preferences, is_on| preferences.enable_calendar_notifications = is_on,
-                    ))
-                    .hairline_top(true)
-                    .into_any_element(),
+        let mut sources = vec![
+            SettingRow::new("Mail notifications")
+                .control(setting_switch(
+                    "setting-mail-notifications",
+                    preferences.enable_mail_notifications,
+                    |preferences, is_on| preferences.enable_mail_notifications = is_on,
+                ))
+                .into_any_element(),
+            SettingRow::new("Calendar reminders")
+                .control(setting_switch(
+                    "setting-calendar-reminders",
+                    has_reminders,
+                    |preferences, is_on| preferences.enable_calendar_notifications = is_on,
+                ))
+                .hairline_top(true)
+                .into_any_element(),
+        ];
+        if HAS_BADGE_AND_SOUND {
+            sources.push(
                 SettingRow::new("Show unread count in Dock")
                     .control(setting_switch(
                         "setting-dock-badge",
@@ -570,42 +573,52 @@ impl SettingsWindow {
                     ))
                     .hairline_top(true)
                     .into_any_element(),
-            ],
-            cx,
-        );
-        let delivery = self.render_card(
-            vec![
+            );
+        }
+        let sources = self.render_card(sources, cx);
+        let mut delivery = Vec::new();
+        if HAS_SYSTEM_NOTIFICATIONS {
+            delivery.push(
                 SettingRow::new("Show notifications in")
                     .control(choice_control(
                         "notification-style",
                         [
                             (NotificationStyle::Toast, "Pigeon"),
-                            (NotificationStyle::NotificationCenter, "Notification Center"),
+                            (
+                                NotificationStyle::NotificationCenter,
+                                host!(notification_center),
+                            ),
                             (NotificationStyle::Both, "Both"),
                         ],
                         preferences.notification_style,
                         |preferences, style| preferences.notification_style = style,
                     ))
                     .into_any_element(),
-                SettingRow::new("Notifications open in")
-                    .control(choice_control(
-                        "notification-click",
-                        [
-                            (NotificationClick::ViewerWindow, "New window"),
-                            (NotificationClick::MainWindow, "Main window"),
-                        ],
-                        preferences.notification_click,
-                        |preferences, click| preferences.notification_click = click,
-                    ))
-                    .hairline_top(true)
-                    .into_any_element(),
+            );
+        }
+        delivery.push(
+            SettingRow::new("Notifications open in")
+                .control(choice_control(
+                    "notification-click",
+                    [
+                        (NotificationClick::ViewerWindow, "New window"),
+                        (NotificationClick::MainWindow, "Main window"),
+                    ],
+                    preferences.notification_click,
+                    |preferences, click| preferences.notification_click = click,
+                ))
+                .hairline_top(HAS_SYSTEM_NOTIFICATIONS)
+                .into_any_element(),
+        );
+        if HAS_BADGE_AND_SOUND {
+            delivery.push(
                 SettingRow::new("Play sound")
                     .control(sound)
                     .hairline_top(true)
                     .into_any_element(),
-            ],
-            cx,
-        );
+            );
+        }
+        let delivery = self.render_card(delivery, cx);
         div()
             .flex()
             .flex_col()
@@ -620,7 +633,7 @@ impl SettingsWindow {
         let reveal = div()
             .debug_selector(|| "show-data-folder".to_string())
             .child(
-                Button::outline("show-data-folder", "Show in Finder")
+                Button::outline("show-data-folder", host!(reveal_file))
                     .size(ButtonSize::Xs)
                     .tab_stop(true)
                     .on_click(move |_, _, cx| reveal_in_finder(&folder, cx)),

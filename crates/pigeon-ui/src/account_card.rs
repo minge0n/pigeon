@@ -17,6 +17,7 @@ use crate::chrome::{folder_label, sync_progress_label};
 use crate::google_sign_in::{GoogleService, SWITCH_LABEL, signs_in_only_with_google};
 use crate::mail_provider::GoogleHosting;
 use crate::microsoft_sign_in::MicrosoftService;
+use crate::platform_text::host;
 use crate::settings::SettingsWindow;
 use crate::sync_problem::{is_calendar_sign_in, plain_problem};
 
@@ -649,7 +650,7 @@ impl SettingsWindow {
         let email = &account.primary_email;
         let (title, consequence, confirm) = match question {
             AccountQuestion::Remove => (
-                format!("Remove {email} from this Mac?"),
+                format!("Remove {email} from this {}?", host!(computer)),
                 "Mail and calendars on the server stay as they are.".to_string(),
                 "Remove",
             ),
@@ -910,7 +911,11 @@ mod tests {
                         .to_string(),
                 },
                 DotKind::Danger,
-                "Pigeon couldn't save new mail on this Mac. Try Sync Now.",
+                concat!(
+                    "Pigeon couldn't save new mail on this ",
+                    host!(computer),
+                    ". Try Sync Now."
+                ),
             ),
         ] {
             let status = status(state, &new);

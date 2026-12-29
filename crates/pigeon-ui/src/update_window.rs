@@ -19,6 +19,7 @@ use crate::actions::{
 use crate::bridge::MailUiBackend;
 use crate::chrome::{scroll_with_key, window_titlebar};
 use crate::lifecycle::follow_activation;
+use crate::platform_text::host;
 use crate::release_notes::{ReleaseNote, parse_release_notes, render_release_notes};
 use crate::secondary_windows::{SubjectWindow, WindowSubject, show_window, with_window_actions};
 use crate::settings::SettingsTab;
@@ -172,8 +173,8 @@ impl UpdateWindow {
                 format!("{current} is the latest version."),
             ),
             (None, UpdateStatus::NeedsNewerMacOs { version, minimum }) => (
-                format!("Pigeon {version} needs macOS {minimum}"),
-                format!("Update macOS to install it. You have {current}."),
+                format!("Pigeon {version} needs {} {minimum}", host!(os)),
+                format!("Update {} to install it. You have {current}.", host!(os)),
             ),
             (None, UpdateStatus::IncompatibleMailbox(IncompatibleMailbox { version, .. })) => (
                 format!("Pigeon {version} can't open your mailbox"),

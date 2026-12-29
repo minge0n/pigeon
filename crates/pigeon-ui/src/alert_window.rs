@@ -12,6 +12,7 @@ use pigeon_store::StoreError;
 use pigeon_updater::RELEASES_PAGE_URL;
 
 use crate::actions::{CTX_ALERT, CloseWindow, ConfirmItem, Dismiss};
+use crate::platform_text::host;
 use crate::windows::{open_alert_window, reveal_in_finder};
 
 type AlertCommand = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -228,7 +229,7 @@ pub(crate) fn technical_detail(detail: impl Into<SharedString>, cx: &App) -> Div
         .child(detail.into())
 }
 
-pub(crate) const KEYCHAIN_FAILURE_TITLE: &str = "Pigeon can't use the Keychain";
+pub(crate) const KEYCHAIN_FAILURE_TITLE: &str = concat!("Pigeon can't use the ", host!(vault));
 const OPEN_ADVANCED_SETTINGS: &str = "Open Advanced Settings…";
 
 pub(crate) fn store_failure_title(err: &StoreError) -> &'static str {
@@ -266,9 +267,13 @@ pub fn show_store_failure(
         },
         _ => AlertContent {
             title: store_failure_title(err).into(),
-            message: "The mail database on this Mac may be damaged, or the disk may be full. \
-                      Mail on your server is not affected. Check the disk, then open Pigeon again."
-                .into(),
+            message: concat!(
+                "The mail database on this ",
+                host!(computer),
+                " may be damaged, or the disk may be full. Mail on your server is not affected. \
+                 Check the disk, then open Pigeon again."
+            )
+            .into(),
             detail: Some(err.to_string().into()),
             is_busy: false,
             buttons: vec![
@@ -300,7 +305,7 @@ pub fn show_keychain_failure(
         buttons: vec![
             AlertButton::quit("Quit"),
             AlertButton::leave(OPEN_ADVANCED_SETTINGS, open_settings),
-            AlertButton::leave("Continue Without Keychain", go_on),
+            AlertButton::leave(host!(continue_without_vault), go_on),
         ],
     };
     open_alert_window(content, cx)

@@ -12,6 +12,7 @@ use crate::advanced_settings::{AdvancedSettings, AdvancedSettingsEvent, action_b
 use crate::alert_window::{KEYCHAIN_FAILURE_TITLE, store_failure_title, technical_detail};
 use crate::chrome::window_titlebar;
 use crate::env_file::PigeonEnv;
+use crate::platform_text::host;
 use crate::theme::toggle_appearance;
 
 const GUTTER: f32 = 32.0;
@@ -34,7 +35,10 @@ impl StartupFailure {
     fn advice(&self) -> &'static str {
         match self {
             Self::CredentialVault(_) => {
-                "Unlock the Keychain, or keep passwords in memory only. Then retry."
+                concat!(
+                    host!(unlock_vault),
+                    ", or keep passwords in memory only. Then retry."
+                )
             }
             Self::MailStore(err) => match err.as_ref() {
                 StoreError::UnsupportedSchemaVersion { .. } => {

@@ -15,6 +15,7 @@ use pigeon_updater::UpdateChannel;
 use serde::{Deserialize, Serialize};
 
 use crate::event_reminders::EventReminders;
+use crate::platform_text::HAS_SYSTEM_NOTIFICATIONS;
 use crate::theme::apply_theme_preference;
 use crate::thread_list::ThreadListDensity;
 use crate::windows::SavedWindowBounds;
@@ -77,7 +78,8 @@ pub enum NotificationClick {
     MainWindow,
 }
 
-/// Where notifications appear. macOS keeps its own banners in the top right corner.
+/// Where notifications appear. macOS keeps its own banners in the top right corner, and Windows only
+/// has the toasts of Pigeon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationStyle {
@@ -90,7 +92,7 @@ pub enum NotificationStyle {
 
 impl NotificationStyle {
     pub(crate) fn shows_toast(self) -> bool {
-        self != Self::NotificationCenter
+        self != Self::NotificationCenter || !HAS_SYSTEM_NOTIFICATIONS
     }
 
     pub(crate) fn uses_notification_center(self) -> bool {

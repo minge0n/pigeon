@@ -100,6 +100,7 @@ use crate::calendar_split::{
 use crate::env_file::PigeonEnv;
 use crate::folder_tree::folder_name;
 use crate::mail_provider::{AddressDomain, MailProvider};
+use crate::platform_text::host;
 use crate::reminders::OccurrenceAlarms;
 use crate::sync_problem::{
     google_connection_problem, google_sign_in_problem, microsoft_connection_problem,
@@ -734,7 +735,12 @@ impl SqliteMailUiBackend {
     ) -> Result<CoordinatorConnection, BackendError> {
         let Some(creds) = self.saved_microsoft_oauth(account.id)? else {
             return Err(BackendError::NotFound(
-                "The Keychain has no saved Microsoft sign-in for this account.".to_string(),
+                concat!(
+                    "The ",
+                    host!(vault),
+                    " has no saved Microsoft sign-in for this account."
+                )
+                .to_string(),
             ));
         };
         let mail_enabled = account.settings.mail_enabled && creds.mail_enabled;
@@ -957,7 +963,12 @@ impl SqliteMailUiBackend {
     fn saved_connection(&self, account: &Account) -> Result<SavedAccountConnection, BackendError> {
         let Some(servers) = self.saved_servers(account.id)? else {
             return Err(BackendError::NotFound(
-                "The Keychain has no saved server settings for this account.".to_string(),
+                concat!(
+                    "The ",
+                    host!(vault),
+                    " has no saved server settings for this account."
+                )
+                .to_string(),
             ));
         };
         let oauth_creds = self
@@ -997,7 +1008,12 @@ impl SqliteMailUiBackend {
             } else {
                 let Some(password) = self.saved_password(account.id)? else {
                     return Err(BackendError::NotFound(
-                        "The Keychain has no saved password for this account.".to_string(),
+                        concat!(
+                            "The ",
+                            host!(vault),
+                            " has no saved password for this account."
+                        )
+                        .to_string(),
                     ));
                 };
                 let conn = account_connection(
@@ -1027,7 +1043,12 @@ impl SqliteMailUiBackend {
 
         let Some(password) = self.saved_password(account.id)? else {
             return Err(BackendError::NotFound(
-                "The Keychain has no saved password for this account.".to_string(),
+                concat!(
+                    "The ",
+                    host!(vault),
+                    " has no saved password for this account."
+                )
+                .to_string(),
             ));
         };
         let conn = account_connection(
@@ -3446,7 +3467,12 @@ impl MailUiBackend for SqliteMailUiBackend {
                 Ok(None) => {
                     return Box::pin(std::future::ready(Err(AccountVerificationError::Backend(
                         BackendError::NotFound(
-                            "The Keychain has no saved password for this account. Enter an app password.".to_string(),
+                            concat!(
+                                "The ",
+                                host!(vault),
+                                " has no saved password for this account. Enter an app password."
+                            )
+                            .to_string(),
                         ),
                     ))));
                 }

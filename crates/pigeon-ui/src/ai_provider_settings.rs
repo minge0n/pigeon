@@ -19,6 +19,7 @@ use url::{Host, Url};
 
 use crate::ai::{self, AiProblem, provider_name};
 use crate::ai_settings::{ConnectionCheck, Credential};
+use crate::platform_text::host;
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::settings::SettingsWindow;
 use crate::text_input::TextInput;
@@ -328,8 +329,14 @@ impl SettingsWindow {
                     None => {
                         this.ai.credential = Credential::Missing;
                         this.ai.problem = Some(
-                            "Pigeon couldn't read the Keychain. Unlock it and open this tab again."
-                                .into(),
+                            concat!(
+                                "Pigeon couldn't read the ",
+                                host!(vault),
+                                ". ",
+                                host!(unlock_it),
+                                " and open this tab again."
+                            )
+                            .into(),
                         );
                     }
                 }
@@ -479,8 +486,16 @@ impl SettingsWindow {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "an AI key was not saved");
-                self.ai.problem =
-                    Some("Couldn't save the key in the Keychain. Unlock it and try again.".into());
+                self.ai.problem = Some(
+                    concat!(
+                        "Couldn't save the key in the ",
+                        host!(vault),
+                        ". ",
+                        host!(unlock_it),
+                        " and try again."
+                    )
+                    .into(),
+                );
             }
         }
         cx.notify();
@@ -500,8 +515,14 @@ impl SettingsWindow {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "an AI key was not deleted");
-                self.ai.problem =
-                    Some("Couldn't delete the key. Unlock the Keychain and try again.".into());
+                self.ai.problem = Some(
+                    concat!(
+                        "Couldn't delete the key. ",
+                        host!(unlock_vault),
+                        " and try again."
+                    )
+                    .into(),
+                );
             }
         }
         cx.notify();
@@ -559,8 +580,14 @@ impl SettingsWindow {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not sign out of ChatGPT");
-                self.ai.problem =
-                    Some("Couldn't sign out. Unlock the Keychain and try again.".into());
+                self.ai.problem = Some(
+                    concat!(
+                        "Couldn't sign out. ",
+                        host!(unlock_vault),
+                        " and try again."
+                    )
+                    .into(),
+                );
             }
         }
         cx.notify();
@@ -670,8 +697,12 @@ impl SettingsWindow {
 
     fn render_key_row(&self, is_optional: bool, cx: &mut Context<Self>) -> SettingRow {
         let row = SettingRow::new("API key").description(match is_optional {
-            true => "Only if the server asks for one. Kept in your Keychain.",
-            false => "Kept in your Keychain",
+            true => concat!(
+                "Only if the server asks for one. Kept in your ",
+                host!(vault),
+                "."
+            ),
+            false => concat!("Kept in your ", host!(vault)),
         });
         match &self.ai.credential {
             Credential::Unknown => row,

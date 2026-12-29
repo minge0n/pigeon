@@ -12,6 +12,7 @@ use pigeon_core::model::{AttachmentId, AttachmentMeta};
 
 use crate::attachment_files::human_size;
 use crate::bridge::{BackendError, StagedAttachmentPreview};
+use crate::platform_text::host;
 use crate::workspace::PigeonWorkspace;
 
 const CHIP_HEIGHT: f32 = 34.0;
@@ -48,7 +49,7 @@ impl Availability {
         match self {
             Self::OnServer => "Download and open",
             Self::Downloading => "Downloading…",
-            Self::OnThisMac => "Quick Look",
+            Self::OnThisMac => host!(preview_file),
         }
     }
 
@@ -57,7 +58,7 @@ impl Availability {
         match self {
             Self::OnServer => "not downloaded",
             Self::Downloading => "downloading",
-            Self::OnThisMac => "on this Mac",
+            Self::OnThisMac => concat!("on this ", host!(computer)),
         }
     }
 }

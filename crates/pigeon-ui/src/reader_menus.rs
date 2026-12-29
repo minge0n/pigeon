@@ -8,6 +8,7 @@ use crate::ai;
 use crate::bridge::MessageDetail;
 use crate::composer::{ComposeRequest, blocks_to_plain_text};
 use crate::link_tracking::open_message_link;
+use crate::platform_text::host;
 use crate::reader::{has_html_message, newest_message_id, previewable_attachments};
 use crate::reader_body::{MessageBodyHost, QuoteKey, outer_quote_keys};
 use crate::reader_images::sender_of;
@@ -186,9 +187,11 @@ impl PigeonWorkspace {
             .cloned()
             .collect();
         let mut entries = vec![
-            MenuSpec::item("Quick Look", IconName::Eye, move |this, window, cx| {
-                this.preview_attachment(attachment_id, window, cx)
-            }),
+            MenuSpec::item(
+                host!(preview_file),
+                IconName::Eye,
+                move |this, window, cx| this.preview_attachment(attachment_id, window, cx),
+            ),
             MenuSpec::item(
                 "Save Attachment As…",
                 IconName::Download,

@@ -16,6 +16,7 @@ use pigeon_ui::{
 use serde_json::{Value, json};
 use support::ai::{FakeAi, Script, ai_on, answers, says};
 use support::keys;
+use support::names::{UNLOCK_IT, VAULT};
 use support::{
     Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer,
     prefer_simplified_text, press, shows, windows_of,
@@ -299,7 +300,7 @@ fn a_locked_keychain_is_explained_in_plain_words(cx: &mut TestAppContext) {
     app.click("extract-event");
     assert_eq!(
         app.wait_for_toast(),
-        "Pigeon couldn't read the Keychain. Unlock it and try again."
+        format!("Pigeon couldn't read the {VAULT}. {UNLOCK_IT} and try again.")
     );
 }
 

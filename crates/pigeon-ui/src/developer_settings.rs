@@ -14,17 +14,23 @@ use crate::actions::CTX_POPOVER;
 use crate::ai;
 use crate::attachment_files::human_size;
 use crate::bridge::{AccountTransportDiagnostic, DeveloperDiagnostics, TokioBridge};
+use crate::platform_text::host;
 use crate::preferences::Preferences;
 use crate::secondary_windows::update_readers;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::windows::restart_from_onboarding;
 
-const RESET_WARNING: &str = "This removes every account, saved password, downloaded message, and \
-                             setting from this Mac. Nothing is deleted on your servers. You can't \
-                             undo this.";
+const RESET_WARNING: &str = concat!(
+    "This removes every account, saved password, downloaded message, and setting from this ",
+    host!(computer),
+    ". Nothing is deleted on your servers. You can't undo this."
+);
 
-const CLEAR_CACHE_WARNING: &str = "Deletes downloaded mail, unsent messages, and snoozes from \
-                                   this Mac, then syncs again.";
+const CLEAR_CACHE_WARNING: &str = concat!(
+    "Deletes downloaded mail, unsent messages, and snoozes from this ",
+    host!(computer),
+    ", then syncs again."
+);
 
 /// What the Developer tab asks before it deletes something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

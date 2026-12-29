@@ -32,6 +32,7 @@ use pigeon_ui::{
 };
 use servers::imap_server::MailServer;
 use servers::{auth, imap_config, quiet_config};
+use support::names::{CONTINUE_WITHOUT_VAULT, VAULT};
 use support::{Mailbox, eventually, wait_until};
 use tempfile::TempDir;
 
@@ -581,14 +582,10 @@ fn passwords_stay_in_memory_only_after_the_user_agrees(cx: &mut TestAppContext) 
     };
     show(cx);
     let (title, buttons) = alert(cx).expect("an alert");
-    assert_eq!(title, "Pigeon can't use the Keychain");
+    assert_eq!(title, format!("Pigeon can't use the {VAULT}"));
     assert_eq!(
         buttons,
-        [
-            "Quit",
-            "Open Advanced Settings…",
-            "Continue Without Keychain"
-        ]
+        ["Quit", "Open Advanced Settings…", CONTINUE_WITHOUT_VAULT]
     );
     assert_buttons_fit(cx);
     press_in_alert("escape", cx);

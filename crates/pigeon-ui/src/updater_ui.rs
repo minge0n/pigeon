@@ -27,6 +27,7 @@ use crate::actions::CheckForUpdates;
 use crate::bridge::{BridgeError, MailUiBackend, TokioBridge};
 use crate::env_file::PigeonEnv;
 use crate::lifecycle::request_quit;
+use crate::platform_text::host;
 use crate::preferences::{PreferenceStore, Preferences};
 use crate::update_window::{offer_update, show_update_window};
 
@@ -626,7 +627,7 @@ impl UpdaterController {
                 last_checked_label(self.settings.last_checked_at)
             ),
             UpdateStatus::NeedsNewerMacOs { version, minimum } => {
-                format!("Pigeon {version} needs macOS {minimum} or later.")
+                format!("Pigeon {version} needs {} {minimum} or later.", host!(os))
             }
             UpdateStatus::IncompatibleMailbox(IncompatibleMailbox { version, .. }) => format!(
                 "Pigeon {version} can't open your mailbox because this version already upgraded \
@@ -694,7 +695,11 @@ fn failure_message(err: &UpdateError) -> &'static str {
         | UpdateError::ArchiveWithdrawn
         | UpdateError::InvalidManifest(_)
         | UpdateError::RedirectBlocked(_) => "The update server had a problem. Try again later.",
-        UpdateError::NoArtifact(_) => "The new version has no download for this Mac yet.",
+        UpdateError::NoArtifact(_) => concat!(
+            "The new version has no download for this ",
+            host!(computer),
+            " yet."
+        ),
         UpdateError::SignatureMismatch
         | UpdateError::InsecureUrl(_)
         | UpdateError::SizeMismatch { .. }
@@ -707,12 +712,16 @@ fn failure_message(err: &UpdateError) -> &'static str {
         UpdateError::IncompatibleMailbox(_) => {
             "The update is older than your mailbox and can't open it."
         }
-        UpdateError::Blocked(_) => "Move Pigeon to the Applications folder, then try again.",
+        UpdateError::Blocked(_) => concat!(host!(make_room_for_update), ", then try again."),
         UpdateError::RollbackFailed { .. } => {
             "The update stopped halfway. Download Pigeon again before you quit."
         }
         UpdateError::NotConfigured(_) | UpdateError::InvalidKey(_) | UpdateError::Io { .. } => {
-            "Something on your Mac stopped the update. Try again, or download the new version."
+            concat!(
+                "Something on your ",
+                host!(computer),
+                " stopped the update. Try again, or download the new version."
+            )
         }
     }
 }

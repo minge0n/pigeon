@@ -15,6 +15,7 @@ use crate::composer::UnsavedEdits;
 use crate::composer_window::HeldDrafts;
 use crate::folder_picker::{FolderPicker, FolderPickerEvent, takes_mail};
 use crate::folder_tree::folder_name;
+use crate::platform_text::host;
 use crate::thread_list::MailFolder;
 use crate::thread_list_triage::conversations;
 use crate::workspace::{Overlay, PigeonWorkspace, UndoEntry, WorkspaceMode};
@@ -567,8 +568,9 @@ impl PigeonWorkspace {
         let prompt = ConfirmPrompt {
             title: format!("Empty {name}?").into(),
             message: format!(
-                "{what} in {name}{place} will be deleted from this Mac and the server. You can't \
-                 undo this."
+                "{what} in {name}{place} will be deleted from this {} and the server. You can't \
+                 undo this.",
+                host!(computer)
             )
             .into(),
             confirm_label: format!("Empty {name}").into(),

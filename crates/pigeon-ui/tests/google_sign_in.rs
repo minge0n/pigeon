@@ -25,6 +25,7 @@ use pigeon_ui::{
     SqliteMailUiBackend, TokioRuntime, WorkspaceMode, open_launch_window, show_settings,
 };
 use servers::imap_server::MailServer;
+use support::names::COMPUTER;
 use support::{eventually, wait_until};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
@@ -885,7 +886,7 @@ fn an_account_card_says_who_runs_it_and_what_went_wrong(cx: &mut TestAppContext)
         "local store error: storage error: SQLite error: UNIQUE constraint failed: messages.id",
     );
     cx.run_until_parked();
-    let problem = "Pigeon couldn't save new mail on this Mac";
+    let problem = format!("Pigeon couldn't save new mail on this {COMPUTER}").leak();
     wait_to_see(settings, problem, cx);
     assert!(shows(settings, "account-sign-in-0", cx));
 }

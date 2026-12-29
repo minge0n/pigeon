@@ -25,6 +25,8 @@ use pigeon_core::dotenv::{
 use pigeon_core::ical::{Tz, resolve_display_timezone_with_override, resolve_timezone};
 use url::Url;
 
+use crate::platform_text::host;
+
 pub use pigeon_core::dotenv::parse_dotenv;
 
 pub const DATA_DIR_KEYS: [&str; 2] = CORE_DATA_DIR_KEYS;
@@ -186,7 +188,11 @@ impl ManagedEnvKey {
                 "Where Pigeon keeps mail and attachments, starting with the next launch"
             }
             Self::MemoryVault => {
-                "Pigeon forgets passwords and sign-ins when it quits. Turn this on only while the system Keychain is locked or unavailable."
+                concat!(
+                    "Pigeon forgets passwords and sign-ins when it quits. Turn this on only while the ",
+                    host!(system_vault),
+                    " is locked or unavailable."
+                )
             }
             Self::GoogleClientId => "For signing in to Gmail and Google Calendar",
             Self::GoogleClientSecret => "Belongs to the Google client ID",
@@ -199,13 +205,16 @@ impl ManagedEnvKey {
             Self::UpdateFeedUrl => "Where Pigeon looks for stable versions",
             Self::AlphaUpdateFeedUrl => "Where Pigeon looks for alpha versions",
             Self::RustLog => "How much Pigeon writes to its log, such as pigeon_connector=debug",
-            Self::TimeZone => "Shows dates and times in this zone instead of the one of your Mac",
+            Self::TimeZone => concat!(
+                "Shows dates and times in this zone instead of the one of your ",
+                host!(computer)
+            ),
         }
     }
 
     pub const fn placeholder(self) -> &'static str {
         match self {
-            Self::DataDir => "~/Library/Application Support/me.mingeon.pigeon",
+            Self::DataDir => host!(data_folder_example),
             Self::MemoryVault => "0 or 1",
             Self::GoogleClientId => "1234567890-example",
             Self::GoogleClientSecret => "Paste the client secret",

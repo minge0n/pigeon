@@ -3,7 +3,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui::Global;
-use pigeon_core::app_identity::{ACTIVE_BUNDLE_ID, locate_data_dir, resolve_and_migrate_data_dir};
+use pigeon_core::app_identity::{
+    ACTIVE_BUNDLE_ID, PlatformEnv, locate_config_dir_from_env, locate_data_dir_from_env,
+    resolve_and_migrate_data_dir_from_env,
+};
 
 pub const DATA_DIR_KEYS: [&str; 2] = ["PIGEON_DATA_DIR", "GPUI_MAIL_DATA_DIR"];
 pub const MEMORY_VAULT_KEYS: [&str; 2] = ["PIGEON_MEMORY_VAULT", "GPUI_MAIL_MEMORY_VAULT"];
@@ -85,10 +88,31 @@ impl PigeonEnv {
         self.is_on(&[QA_SCREENSHOT_KEY])
     }
 
+    pub fn home_dir(&self) -> Option<&Path> {
+        #[cfg(windows)]
+        let keys: &[&str] = &["USERPROFILE", "HOME"];
+        #[cfg(not(windows))]
+        let keys: &[&str] = &["HOME"];
+        self.first_of(keys).map(Path::new)
+    }
+
+    fn platform_env(&self) -> PlatformEnv<'_> {
+        PlatformEnv {
+            home: self.get("HOME"),
+            user_profile: self.get("USERPROFILE"),
+            local_app_data: self.get("LOCALAPPDATA"),
+            app_data: self.get("APPDATA"),
+            xdg_data_home: self.get("XDG_DATA_HOME"),
+            xdg_config_home: self.get("XDG_CONFIG_HOME"),
+        }
+    }
+
     /// Shortens paths under the home folder to `~`.
     pub fn display_path(&self, path: &Path) -> String {
-        let home = self.get("HOME").map(Path::new);
-        match home.and_then(|home| path.strip_prefix(home).ok()) {
+        match self
+            .home_dir()
+            .and_then(|home| path.strip_prefix(home).ok())
+        {
             Some(rest) => format!("~/{}", rest.display()),
             None => path.display().to_string(),
         }
@@ -98,31 +122,38 @@ impl PigeonEnv {
         self.first_of(&DATA_DIR_KEYS).map(PathBuf::from)
     }
 
-    /// `$PIGEON_DATA_DIR`, else `~/Library/Application Support/me.mingeon.pigeon`.
     pub fn data_dir(&self) -> PathBuf {
         if let Some(dir) = self.chosen_data_dir() {
             return dir;
         }
-        match self.get("HOME") {
-            Some(home) => locate_data_dir(Path::new(home), ACTIVE_BUNDLE_ID),
-            None => PathBuf::from(".pigeon-data"),
+        locate_data_dir_from_env(self.platform_env(), ACTIVE_BUNDLE_ID)
+            .unwrap_or_else(|| PathBuf::from(".pigeon-data"))
+    }
+
+    pub fn config_dir(&self) -> PathBuf {
+        if let Some(dir) = self.chosen_data_dir() {
+            return dir;
         }
+        locate_config_dir_from_env(self.platform_env(), ACTIVE_BUNDLE_ID)
+            .unwrap_or_else(|| self.data_dir())
     }
 
     /// Brings data saved under an earlier bundle identifier into the current folder. After a
     /// failure, [`Self::data_dir`] keeps returning the old folder. A folder chosen with
     /// `$PIGEON_DATA_DIR` never moves.
     pub fn migrate_data_dir(&self) -> io::Result<()> {
-        match self.get("HOME") {
-            Some(home) if self.first_of(&DATA_DIR_KEYS).is_none() => {
-                resolve_and_migrate_data_dir(Path::new(home)).map(|_| ())
-            }
-            _ => Ok(()),
+        if self.chosen_data_dir().is_some() {
+            return Ok(());
         }
+        resolve_and_migrate_data_dir_from_env(self.platform_env()).map(|_| ())
     }
 
     pub fn data_dir_env_path(&self) -> PathBuf {
         self.data_dir().join(DOTENV_FILE_NAME)
+    }
+
+    pub fn config_dir_env_path(&self) -> PathBuf {
+        self.config_dir().join(DOTENV_FILE_NAME)
     }
 }
 

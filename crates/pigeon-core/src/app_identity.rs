@@ -33,37 +33,122 @@ pub fn legacy_bundle_ids_of(bundle_id: &str) -> impl Iterator<Item = &'static st
         .filter(move |legacy| *legacy != bundle_id)
 }
 
-fn data_dir_for(home_dir: &Path, bundle_id: &str) -> PathBuf {
-    home_dir
-        .join("Library")
-        .join("Application Support")
-        .join(bundle_id)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataDirPlatform {
+    MacOs,
+    Windows,
+    Linux,
 }
 
-fn unmigrated_data_dir(home_dir: &Path, bundle_id: &str) -> Option<PathBuf> {
-    if data_dir_for(home_dir, bundle_id).exists() {
+impl DataDirPlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlatformEnv<'a> {
+    pub home: Option<&'a str>,
+    pub user_profile: Option<&'a str>,
+    pub local_app_data: Option<&'a str>,
+    pub app_data: Option<&'a str>,
+    pub xdg_data_home: Option<&'a str>,
+    pub xdg_config_home: Option<&'a str>,
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn data_root_for_home(platform: DataDirPlatform, home_dir: &Path) -> PathBuf {
+    match platform {
+        DataDirPlatform::MacOs => home_dir.join("Library").join("Application Support"),
+        DataDirPlatform::Windows => home_dir.join("AppData").join("Local"),
+        DataDirPlatform::Linux => home_dir.join(".local").join("share"),
+    }
+}
+
+pub fn app_data_root_for_platform(
+    platform: DataDirPlatform,
+    env: PlatformEnv<'_>,
+) -> Option<PathBuf> {
+    match platform {
+        DataDirPlatform::MacOs => {
+            non_empty(env.home).map(|home| data_root_for_home(platform, Path::new(home)))
+        }
+        DataDirPlatform::Windows => {
+            non_empty(env.local_app_data)
+                .map(PathBuf::from)
+                .or_else(|| {
+                    non_empty(env.user_profile)
+                        .or_else(|| non_empty(env.home))
+                        .map(|home| data_root_for_home(platform, Path::new(home)))
+                })
+        }
+        DataDirPlatform::Linux => non_empty(env.xdg_data_home).map(PathBuf::from).or_else(|| {
+            non_empty(env.home).map(|home| data_root_for_home(platform, Path::new(home)))
+        }),
+    }
+}
+
+pub fn app_config_dir_for_platform(
+    platform: DataDirPlatform,
+    env: PlatformEnv<'_>,
+    bundle_id: &str,
+) -> Option<PathBuf> {
+    let root = match platform {
+        DataDirPlatform::MacOs => app_data_root_for_platform(platform, env)?,
+        DataDirPlatform::Windows => non_empty(env.app_data)
+            .or_else(|| non_empty(env.local_app_data))
+            .map(PathBuf::from)
+            .or_else(|| {
+                non_empty(env.user_profile)
+                    .or_else(|| non_empty(env.home))
+                    .map(|home| Path::new(home).join("AppData").join("Roaming"))
+            })?,
+        DataDirPlatform::Linux => non_empty(env.xdg_config_home)
+            .map(PathBuf::from)
+            .or_else(|| non_empty(env.home).map(|home| Path::new(home).join(".config")))?,
+    };
+    Some(root.join(bundle_id))
+}
+
+fn unmigrated_data_dir_in_root(data_root: &Path, bundle_id: &str) -> Option<PathBuf> {
+    if data_root.join(bundle_id).exists() {
         return None;
     }
     legacy_bundle_ids_of(bundle_id)
-        .map(|legacy| data_dir_for(home_dir, legacy))
+        .map(|legacy| data_root.join(legacy))
         .find(|dir| dir.is_dir())
 }
 
-/// The folder that holds the user's data now. It stays the legacy folder until a migration
-/// succeeds, so a failed copy never looks like an empty mailbox.
-pub fn locate_data_dir(home_dir: &Path, bundle_id: &str) -> PathBuf {
-    unmigrated_data_dir(home_dir, bundle_id).unwrap_or_else(|| data_dir_for(home_dir, bundle_id))
+pub fn locate_data_dir_in_root(data_root: &Path, bundle_id: &str) -> PathBuf {
+    unmigrated_data_dir_in_root(data_root, bundle_id).unwrap_or_else(|| data_root.join(bundle_id))
 }
 
-/// Copies the legacy data folder to the one for [`ACTIVE_BUNDLE_ID`], unless that already exists.
-/// The legacy folder stays as a backup. Call this before anything opens the data folder.
-pub fn resolve_and_migrate_data_dir(home_dir: &Path) -> io::Result<PathBuf> {
-    migrate_data_dir(home_dir, ACTIVE_BUNDLE_ID)
+pub fn locate_data_dir_from_env(env: PlatformEnv<'_>, bundle_id: &str) -> Option<PathBuf> {
+    let root = app_data_root_for_platform(DataDirPlatform::current(), env)?;
+    Some(locate_data_dir_in_root(&root, bundle_id))
 }
 
-pub fn migrate_data_dir(home_dir: &Path, bundle_id: &str) -> io::Result<PathBuf> {
-    let active = data_dir_for(home_dir, bundle_id);
-    let Some(legacy) = unmigrated_data_dir(home_dir, bundle_id) else {
+pub fn locate_config_dir_from_env(env: PlatformEnv<'_>, bundle_id: &str) -> Option<PathBuf> {
+    app_config_dir_for_platform(DataDirPlatform::current(), env, bundle_id)
+}
+
+pub fn migrate_data_dir_in_root(data_root: &Path, bundle_id: &str) -> io::Result<PathBuf> {
+    let active = data_root.join(bundle_id);
+    let Some(legacy) = unmigrated_data_dir_in_root(data_root, bundle_id) else {
         return Ok(active);
     };
 
@@ -78,6 +163,31 @@ pub fn migrate_data_dir(home_dir: &Path, bundle_id: &str) -> io::Result<PathBuf>
         return Err(err);
     }
     Ok(active)
+}
+
+pub fn resolve_and_migrate_data_dir_from_env(env: PlatformEnv<'_>) -> io::Result<Option<PathBuf>> {
+    let Some(root) = app_data_root_for_platform(DataDirPlatform::current(), env) else {
+        return Ok(None);
+    };
+    migrate_data_dir_in_root(&root, ACTIVE_BUNDLE_ID).map(Some)
+}
+
+/// The folder that holds the user's data now. It stays the legacy folder until a migration
+/// succeeds, so a failed copy never looks like an empty mailbox.
+pub fn locate_data_dir(home_dir: &Path, bundle_id: &str) -> PathBuf {
+    let root = data_root_for_home(DataDirPlatform::current(), home_dir);
+    locate_data_dir_in_root(&root, bundle_id)
+}
+
+/// Copies the legacy data folder to the one for [`ACTIVE_BUNDLE_ID`], unless that already exists.
+/// The legacy folder stays as a backup. Call this before anything opens the data folder.
+pub fn resolve_and_migrate_data_dir(home_dir: &Path) -> io::Result<PathBuf> {
+    migrate_data_dir(home_dir, ACTIVE_BUNDLE_ID)
+}
+
+pub fn migrate_data_dir(home_dir: &Path, bundle_id: &str) -> io::Result<PathBuf> {
+    let root = data_root_for_home(DataDirPlatform::current(), home_dir);
+    migrate_data_dir_in_root(&root, bundle_id)
 }
 
 /// Copies again when another running copy of Pigeon wrote to the database in the meantime, because
@@ -121,10 +231,181 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
         if kind.is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else if kind.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(entry.path())?, target)?;
+            copy_symlink(&entry.path(), &target)?;
         } else if kind.is_file() {
             fs::copy(entry.path(), target)?;
         }
     }
     fs::set_permissions(to, fs::metadata(from)?.permissions())
+}
+
+fn copy_symlink(source: &Path, target: &Path) -> io::Result<()> {
+    let link_target = fs::read_link(source)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(link_target, target)
+    }
+    #[cfg(windows)]
+    {
+        let points_to_dir = fs::metadata(source).is_ok_and(|meta| meta.is_dir());
+        let created = if points_to_dir {
+            std::os::windows::fs::symlink_dir(&link_target, target)
+        } else {
+            std::os::windows::fs::symlink_file(&link_target, target)
+        };
+        match created {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && !points_to_dir => {
+                fs::copy(source, target).map(|_| ())
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_data_and_config_dirs_use_library_application_support() {
+        let env = PlatformEnv {
+            home: Some("/home/alice"),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_data_root_for_platform(DataDirPlatform::MacOs, env),
+            Some(PathBuf::from("/home/alice/Library/Application Support"))
+        );
+        assert_eq!(
+            app_config_dir_for_platform(DataDirPlatform::MacOs, env, DEFAULT_BUNDLE_ID),
+            Some(PathBuf::from(
+                "/home/alice/Library/Application Support/me.mingeon.pigeon"
+            ))
+        );
+    }
+
+    #[test]
+    fn windows_data_dir_prefers_local_app_data_then_userprofile_fallback() {
+        let with_local = PlatformEnv {
+            local_app_data: Some(r"C:\Data\Local"),
+            user_profile: Some(r"C:\Profiles\alice"),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_data_root_for_platform(DataDirPlatform::Windows, with_local),
+            Some(PathBuf::from(r"C:\Data\Local"))
+        );
+
+        let fallback = PlatformEnv {
+            local_app_data: Some("   "),
+            user_profile: Some(r"C:\Profiles\alice"),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_data_root_for_platform(DataDirPlatform::Windows, fallback),
+            Some(
+                PathBuf::from(r"C:\Profiles\alice")
+                    .join("AppData")
+                    .join("Local")
+            )
+        );
+    }
+
+    #[test]
+    fn windows_config_dir_prefers_appdata_then_local_app_data_then_userprofile() {
+        let with_roaming = PlatformEnv {
+            app_data: Some(r"C:\Data\Roaming"),
+            local_app_data: Some(r"C:\Data\Local"),
+            user_profile: Some(r"C:\Profiles\alice"),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_config_dir_for_platform(DataDirPlatform::Windows, with_roaming, DEFAULT_BUNDLE_ID),
+            Some(PathBuf::from(r"C:\Data\Roaming").join(DEFAULT_BUNDLE_ID))
+        );
+
+        let only_local = PlatformEnv {
+            local_app_data: Some(r"C:\Data\Local"),
+            user_profile: Some(r"C:\Profiles\alice"),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_config_dir_for_platform(DataDirPlatform::Windows, only_local, DEFAULT_BUNDLE_ID),
+            Some(PathBuf::from(r"C:\Data\Local").join(DEFAULT_BUNDLE_ID))
+        );
+
+        let only_profile = PlatformEnv {
+            user_profile: Some(r"C:\Profiles\alice"),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_config_dir_for_platform(DataDirPlatform::Windows, only_profile, DEFAULT_BUNDLE_ID),
+            Some(
+                PathBuf::from(r"C:\Profiles\alice")
+                    .join("AppData")
+                    .join("Roaming")
+                    .join(DEFAULT_BUNDLE_ID)
+            )
+        );
+    }
+
+    #[test]
+    fn linux_data_and_config_dirs_prefer_xdg_then_home_defaults() {
+        let xdg = PlatformEnv {
+            home: Some("/home/alice"),
+            xdg_data_home: Some("/srv/xdg/data"),
+            xdg_config_home: Some("/srv/xdg/config"),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_data_root_for_platform(DataDirPlatform::Linux, xdg),
+            Some(PathBuf::from("/srv/xdg/data"))
+        );
+        assert_eq!(
+            app_config_dir_for_platform(DataDirPlatform::Linux, xdg, DEFAULT_BUNDLE_ID),
+            Some(PathBuf::from("/srv/xdg/config").join(DEFAULT_BUNDLE_ID))
+        );
+
+        let fallback = PlatformEnv {
+            home: Some("/home/alice"),
+            xdg_data_home: Some(""),
+            xdg_config_home: Some("  "),
+            ..PlatformEnv::default()
+        };
+        assert_eq!(
+            app_data_root_for_platform(DataDirPlatform::Linux, fallback),
+            Some(PathBuf::from("/home/alice/.local/share"))
+        );
+        assert_eq!(
+            app_config_dir_for_platform(DataDirPlatform::Linux, fallback, DEFAULT_BUNDLE_ID),
+            Some(PathBuf::from("/home/alice/.config").join(DEFAULT_BUNDLE_ID))
+        );
+    }
+
+    #[test]
+    fn migrate_data_dir_in_root_copies_files_and_symlinks() {
+        let root =
+            std::env::temp_dir().join(format!("pigeon-app-identity-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let legacy = root.join(LEGACY_BUNDLE_IDS[0]);
+        fs::create_dir_all(&legacy).expect("legacy dir");
+        fs::write(legacy.join("prefs.json"), "{}").expect("prefs");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("prefs.json", legacy.join("prefs-link.json")).expect("symlink");
+
+        let migrated = migrate_data_dir_in_root(&root, DEFAULT_BUNDLE_ID).expect("migrate");
+        assert_eq!(migrated, root.join(DEFAULT_BUNDLE_ID));
+        assert_eq!(
+            fs::read_to_string(migrated.join("prefs.json")).expect("copied prefs"),
+            "{}"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(migrated.join("prefs-link.json")).expect("copied symlink"),
+            PathBuf::from("prefs.json")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

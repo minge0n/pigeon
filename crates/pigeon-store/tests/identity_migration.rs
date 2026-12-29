@@ -1,6 +1,8 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::Arc;
 
@@ -54,19 +56,22 @@ fn a_default_build_uses_the_new_identifier_and_still_knows_the_old_one() {
         "me.mingeon.pigeon.credentials"
     );
 
-    let plist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundle/Info.plist");
-    let packaged_id = Command::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
-        .arg(plist)
-        .output()
-        .expect("run plutil");
-    assert_eq!(String::from_utf8_lossy(&packaged_id.stdout).trim(), NEW_ID);
+    #[cfg(target_os = "macos")]
+    {
+        let plist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bundle/Info.plist");
+        let packaged_id = Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+            .arg(plist)
+            .output()
+            .expect("run plutil");
+        assert_eq!(String::from_utf8_lossy(&packaged_id.stdout).trim(), NEW_ID);
+    }
 }
 
 #[test]
 fn a_new_bundle_id_takes_over_mail_settings_and_env_and_keeps_the_old_folder() {
     let home = tempdir().expect("home");
-    let old_dir = home.path().join("Library/Application Support").join(OLD_ID);
+    let old_dir = locate_data_dir(home.path(), OLD_ID);
     fs::create_dir_all(&old_dir).expect("old data folder");
     let old_store = open_store(&old_dir);
     let account = account();
@@ -77,6 +82,7 @@ fn a_new_bundle_id_takes_over_mail_settings_and_env_and_keeps_the_old_folder() {
         .expect("save mail");
     fs::write(old_dir.join("preferences.json"), "{\"density\":1}").expect("save preferences");
     fs::write(old_dir.join(".env"), "RUST_LOG=debug").expect("save .env");
+    #[cfg(unix)]
     fs::set_permissions(old_dir.join(".env"), fs::Permissions::from_mode(0o600)).expect("chmod");
     let log_bytes = fs::metadata(old_dir.join("pim.sqlite3-wal")).expect("write-ahead log");
     assert!(log_bytes.len() > 0, "the account is only in the log so far");
@@ -101,10 +107,13 @@ fn a_new_bundle_id_takes_over_mail_settings_and_env_and_keeps_the_old_folder() {
         fs::read_to_string(new_dir.join("preferences.json")).expect("preferences"),
         "{\"density\":1}"
     );
-    let env_mode = fs::metadata(new_dir.join(".env"))
-        .expect(".env")
-        .permissions();
-    assert_eq!(env_mode.mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let env_mode = fs::metadata(new_dir.join(".env"))
+            .expect(".env")
+            .permissions();
+        assert_eq!(env_mode.mode() & 0o777, 0o600);
+    }
     assert_eq!(old_store.list_accounts().expect("old accounts"), [account]);
 
     fs::write(new_dir.join("preferences.json"), "{\"density\":2}").expect("change preferences");
@@ -116,11 +125,12 @@ fn a_new_bundle_id_takes_over_mail_settings_and_env_and_keeps_the_old_folder() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_failed_migration_stays_on_the_old_folder_and_can_run_again() {
     let home = tempdir().expect("home");
-    let support_dir = home.path().join("Library/Application Support");
-    let old_dir = support_dir.join(OLD_ID);
+    let old_dir = locate_data_dir(home.path(), OLD_ID);
+    let support_dir = old_dir.parent().expect("data root").to_path_buf();
     fs::create_dir_all(old_dir.join("blobs")).expect("old data folder");
     fs::write(old_dir.join("pim.sqlite3"), "mail").expect("database");
     fs::write(old_dir.join("blobs/locked"), "body").expect("blob");

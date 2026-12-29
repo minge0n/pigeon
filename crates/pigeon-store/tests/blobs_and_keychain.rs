@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pigeon_core::email_ast::{EmailAst, EmailBlock, InlineSpan, InlineStyle};
 use pigeon_core::model::{AccountId, MessageId};
@@ -8,7 +9,7 @@ use pigeon_store::keychain::{
     MacOsKeychainVault, MemoryCredentialVault, caldav_oauth_key, caldav_password_key,
     imap_password_key, microsoft_oauth_key,
 };
-use pigeon_store::{PimStore, StoreConfig, StoreError, StoreResult};
+use pigeon_store::{StoreError, StoreResult};
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 use zeroize::Zeroizing;
@@ -253,7 +254,7 @@ fn chunked_credential_vault_handles_small_and_large_oauth_secrets_within_windows
     assert_eq!(
         vault
             .inner()
-            .get_secret(&format!("{key}#chunk:0"))
+            .get_secret(&format!("{key}#g0#chunk:0"))
             .expect("probe"),
         None
     );
@@ -270,7 +271,7 @@ fn chunked_credential_vault_handles_small_and_large_oauth_secrets_within_windows
     assert!(
         vault
             .inner()
-            .get_secret(&format!("{key}#chunk:2"))
+            .get_secret(&format!("{key}#g0#chunk:2"))
             .expect("chunk 2")
             .is_some()
     );
@@ -286,18 +287,20 @@ fn chunked_credential_vault_handles_small_and_large_oauth_secrets_within_windows
             .as_deref(),
         Some(&small)
     );
-    for idx in 0..3 {
-        assert_eq!(
-            vault
-                .inner()
-                .get_secret(&format!("{key}#chunk:{idx}"))
-                .expect("stale chunk probe"),
-            None,
-            "stale chunk {idx} must be deleted"
-        );
+    for generation in [0u8, 1u8] {
+        for idx in 0..3 {
+            assert_eq!(
+                vault
+                    .inner()
+                    .get_secret(&format!("{key}#g{generation}#chunk:{idx}"))
+                    .expect("stale chunk probe"),
+                None,
+                "stale chunk g{generation}#{idx} must be deleted"
+            );
+        }
     }
 
-    // Overwriting a 4-chunk secret with a 2-chunk secret deletes trailing stale chunks.
+    // Overwriting a 4-chunk secret with a 2-chunk secret rotates generation and deletes old chunks.
     let extra_large = vec![b'x'; 6_500];
     let medium = vec![b'y'; 2_500];
     vault
@@ -308,32 +311,43 @@ fn chunked_credential_vault_handles_small_and_large_oauth_secrets_within_windows
         vault.get_secret(&key).expect("read medium").as_deref(),
         Some(&medium)
     );
-    assert_eq!(
-        vault
-            .inner()
-            .get_secret(&format!("{key}#chunk:2"))
-            .expect("chunk 2 gone"),
-        None
-    );
-    assert_eq!(
-        vault
-            .inner()
-            .get_secret(&format!("{key}#chunk:3"))
-            .expect("chunk 3 gone"),
-        None
-    );
-
-    // Deleting removes both the sentinel and all chunks.
-    vault.delete_secret(&key).expect("delete chunked");
-    assert_eq!(vault.get_secret(&key).expect("deleted"), None);
     for idx in 0..4 {
         assert_eq!(
             vault
                 .inner()
-                .get_secret(&format!("{key}#chunk:{idx}"))
-                .expect("chunk gone after delete"),
+                .get_secret(&format!("{key}#g0#chunk:{idx}"))
+                .expect("old generation chunk gone"),
             None
         );
+    }
+    assert!(
+        vault
+            .inner()
+            .get_secret(&format!("{key}#g1#chunk:1"))
+            .expect("active generation chunk 1 present")
+            .is_some()
+    );
+    assert_eq!(
+        vault
+            .inner()
+            .get_secret(&format!("{key}#g1#chunk:2"))
+            .expect("chunk 2 gone"),
+        None
+    );
+
+    // Deleting removes both the sentinel and all chunks across generations.
+    vault.delete_secret(&key).expect("delete chunked");
+    assert_eq!(vault.get_secret(&key).expect("deleted"), None);
+    for generation in [0u8, 1u8] {
+        for idx in 0..4 {
+            assert_eq!(
+                vault
+                    .inner()
+                    .get_secret(&format!("{key}#g{generation}#chunk:{idx}"))
+                    .expect("chunk gone after delete"),
+                None
+            );
+        }
     }
 }
 
@@ -342,30 +356,35 @@ fn chunked_credential_vault_detects_tampering_missing_chunks_and_literal_prefix(
     let vault = ChunkedCredentialVault::new(CappedMemoryVault::new(2_560));
     let key = "imap:integrity-test";
 
-    let sentinel_like = b"__pigeon_chunked_v1__:1:literal-password".to_vec();
-    vault
-        .set_secret(key, &sentinel_like)
-        .expect("store literal sentinel-like secret");
-    assert_eq!(
+    for literal in [
+        b"__pigeon_chunked_v1__:1:literal-password".to_vec(),
+        b"__pigeon_chunked_v2__:0:1:literal-password".to_vec(),
+    ] {
         vault
-            .get_secret(key)
-            .expect("read sentinel-like")
-            .as_deref(),
-        Some(&sentinel_like)
-    );
+            .set_secret(key, &literal)
+            .expect("store literal sentinel-like secret");
+        assert_eq!(
+            vault
+                .get_secret(key)
+                .expect("read sentinel-like")
+                .as_deref(),
+            Some(&literal)
+        );
+    }
 
+    vault.delete_secret(key).expect("reset key");
     let payload = vec![b'z'; 4_500];
     vault.set_secret(key, &payload).expect("store payload");
     vault
         .inner()
-        .set_secret(&format!("{key}#chunk:1"), &vec![b'q'; 2_000])
+        .set_secret(&format!("{key}#g0#chunk:1"), &vec![b'q'; 2_000])
         .expect("tamper chunk 1");
     let err = vault.get_secret(key).expect_err("tampered chunk must fail");
     assert!(err.to_string().contains("checksum"), "{err}");
 
     vault
         .inner()
-        .delete_secret(&format!("{key}#chunk:1"))
+        .delete_secret(&format!("{key}#g0#chunk:1"))
         .expect("delete chunk 1");
     let err = vault.get_secret(key).expect_err("missing chunk must fail");
     assert!(
@@ -377,10 +396,209 @@ fn chunked_credential_vault_detects_tampering_missing_chunks_and_literal_prefix(
     assert!(vault.set_secret(key, &too_large).is_err());
 }
 
+#[derive(Debug)]
+struct FaultInjectingVault {
+    inner: MemoryCredentialVault,
+    fail_on_key: Mutex<Option<String>>,
+}
+
+impl FaultInjectingVault {
+    fn new() -> Self {
+        Self {
+            inner: MemoryCredentialVault::new(),
+            fail_on_key: Mutex::new(None),
+        }
+    }
+
+    fn set_fail_on_key(&self, key: Option<String>) {
+        *self.fail_on_key.lock().expect("lock") = key;
+    }
+}
+
+impl CredentialVault for FaultInjectingVault {
+    fn set_secret(&self, account_key: &str, secret: &[u8]) -> StoreResult<()> {
+        if self.fail_on_key.lock().expect("lock").as_deref() == Some(account_key) {
+            return Err(StoreError::Keychain(format!(
+                "simulated write failure on {account_key}"
+            )));
+        }
+        self.inner.set_secret(account_key, secret)
+    }
+
+    fn get_secret(&self, account_key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
+        self.inner.get_secret(account_key)
+    }
+
+    fn delete_secret(&self, account_key: &str) -> StoreResult<()> {
+        self.inner.delete_secret(account_key)
+    }
+}
+
+#[test]
+fn chunked_credential_vault_preserves_prior_secret_on_mid_rotation_failure() {
+    let vault = ChunkedCredentialVault::new(FaultInjectingVault::new());
+    let key = "acc:microsoft-oauth";
+    let initial: Vec<u8> = (0..5_000).map(|i| b'A' + (i % 26) as u8).collect();
+    let replacement: Vec<u8> = (0..6_500).map(|i| b'a' + (i % 26) as u8).collect();
+
+    vault.set_secret(key, &initial).expect("store initial");
+    vault
+        .inner()
+        .set_fail_on_key(Some(format!("{key}#g1#chunk:2")));
+    let err = vault
+        .set_secret(key, &replacement)
+        .expect_err("mid-rotation failure must return error");
+    assert!(err.to_string().contains("simulated write failure"), "{err}");
+
+    assert_eq!(
+        vault
+            .get_secret(key)
+            .expect("prior secret must remain readable")
+            .as_deref(),
+        Some(&initial)
+    );
+    for idx in 0..4 {
+        assert_eq!(
+            vault
+                .inner()
+                .get_secret(&format!("{key}#g1#chunk:{idx}"))
+                .expect("probe rolled-back chunk"),
+            None,
+            "partial next-generation chunk {idx} must be cleaned up"
+        );
+    }
+
+    vault.inner().set_fail_on_key(Some(key.to_string()));
+    let err = vault
+        .set_secret(key, &replacement)
+        .expect_err("header commit failure must return error");
+    assert!(err.to_string().contains("simulated write failure"), "{err}");
+    assert_eq!(
+        vault
+            .get_secret(key)
+            .expect("prior secret must survive header commit failure")
+            .as_deref(),
+        Some(&initial)
+    );
+    for idx in 0..4 {
+        assert_eq!(
+            vault
+                .inner()
+                .get_secret(&format!("{key}#g1#chunk:{idx}"))
+                .expect("probe rolled-back chunk after header failure"),
+            None
+        );
+    }
+}
+
+#[test]
+fn chunked_credential_vault_reads_and_upgrades_legacy_v1_entries() {
+    let vault = ChunkedCredentialVault::new(MemoryCredentialVault::new());
+    let key = "acc:legacy-oauth";
+    let legacy_secret: Vec<u8> = (0..4_500).map(|i| b'0' + (i % 10) as u8).collect();
+
+    // Hand-seeded v1 header with SHA-256 of 4500 repeating ASCII digits "0123456789" * 450.
+    let expected_chunks: Vec<&[u8]> = legacy_secret.chunks(2_000).collect();
+    assert_eq!(expected_chunks.len(), 3);
+    for (idx, chunk) in expected_chunks.iter().enumerate() {
+        vault
+            .inner()
+            .set_secret(&format!("{key}#chunk:{idx}"), chunk)
+            .expect("seed legacy chunk");
+    }
+    let blobs_dir = tempdir().expect("tempdir");
+    let blobs = BlobStore::new(blobs_dir.path().join("blobs")).expect("blobs");
+    let hash = blobs
+        .write_attachment(AccountId::new_v7(), "hash.bin", &legacy_secret)
+        .expect("compute independent sha256")
+        .sha256_hex;
+    vault
+        .inner()
+        .set_secret(key, format!("__pigeon_chunked_v1__:3:{hash}").as_bytes())
+        .expect("seed legacy header");
+
+    assert_eq!(
+        vault
+            .get_secret(key)
+            .expect("read legacy v1 secret")
+            .as_deref(),
+        Some(&legacy_secret)
+    );
+
+    let rotated: Vec<u8> = (0..4_200).map(|i| b'K' + (i % 12) as u8).collect();
+    vault.set_secret(key, &rotated).expect("upgrade to v2");
+    assert_eq!(
+        vault.get_secret(key).expect("read upgraded").as_deref(),
+        Some(&rotated)
+    );
+    for idx in 0..3 {
+        assert_eq!(
+            vault
+                .inner()
+                .get_secret(&format!("{key}#chunk:{idx}"))
+                .expect("legacy chunk cleaned"),
+            None,
+            "legacy chunk {idx} must be deleted on upgrade"
+        );
+    }
+}
+
+#[test]
+fn chunked_credential_vault_concurrent_reads_and_rotations_never_observe_torn_state() {
+    let vault = Arc::new(ChunkedCredentialVault::new(MemoryCredentialVault::new()));
+    let key = "acc:concurrent-oauth";
+    let secret_a: Vec<u8> = (0..5_100).map(|i| b'A' + (i % 26) as u8).collect();
+    let secret_b: Vec<u8> = (0..6_300).map(|i| b'a' + (i % 26) as u8).collect();
+    vault.set_secret(key, &secret_a).expect("seed secret_a");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reads_completed = Arc::new(AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let vault = Arc::clone(&vault);
+        let done = Arc::clone(&done);
+        let reads_completed = Arc::clone(&reads_completed);
+        let expected_a = secret_a.clone();
+        let expected_b = secret_b.clone();
+        readers.push(std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) || reads_completed.load(Ordering::Relaxed) < 6_000 {
+                let value = vault
+                    .get_secret(key)
+                    .expect("concurrent read must never return checksum or missing-chunk error")
+                    .expect("secret must remain present");
+                assert!(
+                    value.as_slice() == expected_a.as_slice()
+                        || value.as_slice() == expected_b.as_slice(),
+                    "reader observed torn secret of {} bytes",
+                    value.len()
+                );
+                reads_completed.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    for iteration in 0..200 {
+        let next = if iteration % 2 == 0 {
+            &secret_b
+        } else {
+            &secret_a
+        };
+        vault.set_secret(key, next).expect("rotate secret");
+    }
+    done.store(true, Ordering::Release);
+
+    for handle in readers {
+        handle.join().expect("reader thread clean");
+    }
+    assert!(reads_completed.load(Ordering::Relaxed) >= 6_000);
+}
+
 #[cfg(unix)]
 #[test]
 fn unix_store_and_blob_files_enforce_owner_only_permissions() {
     use std::os::unix::fs::PermissionsExt;
+
+    use pigeon_store::{PimStore, StoreConfig};
 
     let root = tempdir().expect("tempdir");
     let data_dir = root.path().join("pigeon-data");

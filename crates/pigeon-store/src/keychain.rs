@@ -165,13 +165,43 @@ pub struct KeyringCredentialVault {
 pub const CHUNK_SIZE_BYTES: usize = 2_000;
 pub const MAX_CHUNKED_SECRET_BYTES: usize = 64 * 1024;
 const MAX_CHUNKS: usize = MAX_CHUNKED_SECRET_BYTES.div_ceil(CHUNK_SIZE_BYTES);
-const CHUNK_SENTINEL_PREFIX: &[u8] = b"__pigeon_chunked_v1__:";
+const CHUNK_SENTINEL_V1_PREFIX: &[u8] = b"__pigeon_chunked_v1__:";
+const CHUNK_SENTINEL_V2_PREFIX: &[u8] = b"__pigeon_chunked_v2__:";
+const CHUNK_SENTINEL_V2_PREFIX_STR: &str = "__pigeon_chunked_v2__:";
 
 pub type MacOsKeychainVault = KeyringCredentialVault;
 pub type WindowsCredentialVault = ChunkedCredentialVault<KeyringCredentialVault>;
 
-fn chunk_key(account_key: &str, index: usize) -> String {
-    format!("{account_key}#chunk:{index}")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkSlot {
+    Legacy,
+    Generation(u8),
+}
+
+impl ChunkSlot {
+    fn chunk_key(self, account_key: &str, index: usize) -> String {
+        match self {
+            Self::Legacy => format!("{account_key}#chunk:{index}"),
+            Self::Generation(generation) => format!("{account_key}#g{generation}#chunk:{index}"),
+        }
+    }
+
+    fn next_generation(self) -> u8 {
+        match self {
+            Self::Generation(0) => 1,
+            Self::Generation(_) | Self::Legacy => 0,
+        }
+    }
+}
+
+struct ParsedChunkSentinel<'a> {
+    slot: ChunkSlot,
+    count: usize,
+    hash: &'a str,
+}
+
+fn is_chunk_sentinel_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(CHUNK_SENTINEL_V1_PREFIX) || bytes.starts_with(CHUNK_SENTINEL_V2_PREFIX)
 }
 
 fn secret_sha256_hex(bytes: &[u8]) -> String {
@@ -183,40 +213,91 @@ fn secret_sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn parse_chunk_sentinel(raw: &[u8]) -> Option<StoreResult<(usize, &str)>> {
-    let rest = raw.strip_prefix(CHUNK_SENTINEL_PREFIX)?;
+fn parse_count_and_hash(text: &str) -> StoreResult<(usize, &str)> {
+    let Some((count_text, hash)) = text.split_once(':') else {
+        return Err(StoreError::Keychain(
+            "malformed chunked credential header".to_string(),
+        ));
+    };
+    let Ok(count) = count_text.parse::<usize>() else {
+        return Err(StoreError::Keychain(
+            "invalid chunk count in credential header".to_string(),
+        ));
+    };
+    let hash_valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    if count == 0 || count > MAX_CHUNKS || !hash_valid {
+        return Err(StoreError::Keychain(
+            "out-of-range chunked credential header".to_string(),
+        ));
+    }
+    Ok((count, hash))
+}
+
+fn parse_chunk_sentinel(raw: &[u8]) -> Option<StoreResult<ParsedChunkSentinel<'_>>> {
+    if let Some(rest) = raw.strip_prefix(CHUNK_SENTINEL_V2_PREFIX) {
+        let Ok(text) = std::str::from_utf8(rest) else {
+            return Some(Err(StoreError::Keychain(
+                "corrupt chunked credential header".to_string(),
+            )));
+        };
+        let Some((gen_text, count_and_hash)) = text.split_once(':') else {
+            return Some(Err(StoreError::Keychain(
+                "malformed chunked credential header".to_string(),
+            )));
+        };
+        let Ok(generation) = gen_text.parse::<u8>() else {
+            return Some(Err(StoreError::Keychain(
+                "invalid generation in credential header".to_string(),
+            )));
+        };
+        if generation > 1 {
+            return Some(Err(StoreError::Keychain(
+                "out-of-range generation in credential header".to_string(),
+            )));
+        }
+        return Some(parse_count_and_hash(count_and_hash).map(|(count, hash)| {
+            ParsedChunkSentinel {
+                slot: ChunkSlot::Generation(generation),
+                count,
+                hash,
+            }
+        }));
+    }
+
+    let rest = raw.strip_prefix(CHUNK_SENTINEL_V1_PREFIX)?;
     let Ok(text) = std::str::from_utf8(rest) else {
         return Some(Err(StoreError::Keychain(
             "corrupt chunked credential header".to_string(),
         )));
     };
-    let Some((count_text, hash)) = text.split_once(':') else {
-        return Some(Err(StoreError::Keychain(
-            "malformed chunked credential header".to_string(),
-        )));
-    };
-    let Ok(count) = count_text.parse::<usize>() else {
-        return Some(Err(StoreError::Keychain(
-            "invalid chunk count in credential header".to_string(),
-        )));
-    };
-    let hash_valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
-    if count == 0 || count > MAX_CHUNKS || !hash_valid {
-        return Some(Err(StoreError::Keychain(
-            "out-of-range chunked credential header".to_string(),
-        )));
-    }
-    Some(Ok((count, hash)))
+    Some(
+        parse_count_and_hash(text).map(|(count, hash)| ParsedChunkSentinel {
+            slot: ChunkSlot::Legacy,
+            count,
+            hash,
+        }),
+    )
 }
 
-#[derive(Debug)]
 pub struct ChunkedCredentialVault<V> {
     inner: V,
+    lock: RwLock<()>,
+}
+
+impl<V: fmt::Debug> fmt::Debug for ChunkedCredentialVault<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChunkedCredentialVault")
+            .field("inner", &self.inner)
+            .finish()
+    }
 }
 
 impl<V> ChunkedCredentialVault<V> {
     pub fn new(inner: V) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            lock: RwLock::new(()),
+        }
     }
 
     pub fn inner(&self) -> &V {
@@ -225,28 +306,30 @@ impl<V> ChunkedCredentialVault<V> {
 }
 
 impl<V: CredentialVault> ChunkedCredentialVault<V> {
-    fn existing_chunk_count(&self, account_key: &str) -> usize {
+    fn existing_slot_and_count(&self, account_key: &str) -> Option<(ChunkSlot, usize)> {
         let Ok(Some(existing)) = self.inner.get_secret(account_key) else {
-            return 0;
+            return None;
         };
         match parse_chunk_sentinel(&existing) {
-            Some(Ok((count, _))) => count,
-            _ => 0,
+            Some(Ok(parsed)) => Some((parsed.slot, parsed.count)),
+            _ => None,
         }
     }
 
-    fn delete_chunks_from(
+    fn delete_slot_chunks_from(
         &self,
         account_key: &str,
+        slot: ChunkSlot,
         start: usize,
         known_end: usize,
     ) -> StoreResult<()> {
         for index in start..known_end {
-            self.inner.delete_secret(&chunk_key(account_key, index))?;
+            self.inner
+                .delete_secret(&slot.chunk_key(account_key, index))?;
         }
         let mut index = known_end.max(start);
         while index < MAX_CHUNKS {
-            let key = chunk_key(account_key, index);
+            let key = slot.chunk_key(account_key, index);
             if self.inner.get_secret(&key)?.is_none() {
                 break;
             }
@@ -256,10 +339,50 @@ impl<V: CredentialVault> ChunkedCredentialVault<V> {
         Ok(())
     }
 
+    fn delete_slot_chunks_best_effort(
+        &self,
+        account_key: &str,
+        slot: ChunkSlot,
+        start: usize,
+        known_end: usize,
+    ) {
+        for index in start..known_end {
+            let key = slot.chunk_key(account_key, index);
+            if let Err(err) = self.inner.delete_secret(&key) {
+                tracing::warn!(error = %err, "failed cleaning up stale credential chunk");
+            }
+        }
+        let mut index = known_end.max(start);
+        while index < MAX_CHUNKS {
+            let key = slot.chunk_key(account_key, index);
+            match self.inner.get_secret(&key) {
+                Ok(Some(_)) => {
+                    if let Err(err) = self.inner.delete_secret(&key) {
+                        tracing::warn!(error = %err, "failed cleaning up trailing credential chunk");
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+            index += 1;
+        }
+    }
+
     fn delete_key_and_chunks(&self, account_key: &str) -> StoreResult<()> {
-        let known_chunks = self.existing_chunk_count(account_key);
+        let existing = self.existing_slot_and_count(account_key);
         self.inner.delete_secret(account_key)?;
-        self.delete_chunks_from(account_key, 0, known_chunks)
+        for slot in [
+            ChunkSlot::Legacy,
+            ChunkSlot::Generation(0),
+            ChunkSlot::Generation(1),
+        ] {
+            let known_end = match existing {
+                Some((active_slot, count)) if active_slot == slot => count,
+                _ => 0,
+            };
+            self.delete_slot_chunks_from(account_key, slot, 0, known_end)?;
+        }
+        Ok(())
     }
 }
 
@@ -270,40 +393,79 @@ impl<V: CredentialVault> CredentialVault for ChunkedCredentialVault<V> {
                 "credential exceeds maximum size of {MAX_CHUNKED_SECRET_BYTES} bytes"
             )));
         }
-        let previous_chunks = self.existing_chunk_count(account_key);
-        if secret.len() <= CHUNK_SIZE_BYTES && !secret.starts_with(CHUNK_SENTINEL_PREFIX) {
+        let _guard = self
+            .lock
+            .write()
+            .map_err(|_| StoreError::Keychain("chunked vault lock poisoned".to_string()))?;
+        let previous = self.existing_slot_and_count(account_key);
+
+        if secret.len() <= CHUNK_SIZE_BYTES && !is_chunk_sentinel_prefix(secret) {
             self.inner.set_secret(account_key, secret)?;
-            self.delete_chunks_from(account_key, 0, previous_chunks)?;
+            for slot in [
+                ChunkSlot::Legacy,
+                ChunkSlot::Generation(0),
+                ChunkSlot::Generation(1),
+            ] {
+                let known_end = match previous {
+                    Some((prev_slot, count)) if prev_slot == slot => count,
+                    _ => 0,
+                };
+                self.delete_slot_chunks_best_effort(account_key, slot, 0, known_end);
+            }
             return Ok(());
         }
 
+        let next_gen = previous.map_or(0, |(slot, _)| slot.next_generation());
+        let next_slot = ChunkSlot::Generation(next_gen);
         let chunks: Vec<&[u8]> = secret.chunks(CHUNK_SIZE_BYTES).collect();
         for (index, chunk) in chunks.iter().enumerate() {
-            self.inner
-                .set_secret(&chunk_key(account_key, index), chunk)?;
+            if let Err(err) = self
+                .inner
+                .set_secret(&next_slot.chunk_key(account_key, index), chunk)
+            {
+                self.delete_slot_chunks_best_effort(account_key, next_slot, 0, index);
+                return Err(err);
+            }
         }
         let digest = secret_sha256_hex(secret);
         let sentinel = format!(
-            "{}{}:{digest}",
-            std::str::from_utf8(CHUNK_SENTINEL_PREFIX).unwrap_or("__pigeon_chunked_v1__:"),
+            "{CHUNK_SENTINEL_V2_PREFIX_STR}{next_gen}:{}:{digest}",
             chunks.len()
         );
-        self.inner.set_secret(account_key, sentinel.as_bytes())?;
-        self.delete_chunks_from(account_key, chunks.len(), previous_chunks)?;
+        if let Err(err) = self.inner.set_secret(account_key, sentinel.as_bytes()) {
+            self.delete_slot_chunks_best_effort(account_key, next_slot, 0, chunks.len());
+            return Err(err);
+        }
+
+        self.delete_slot_chunks_best_effort(account_key, next_slot, chunks.len(), chunks.len());
+        if let Some((prev_slot, prev_count)) = previous {
+            self.delete_slot_chunks_best_effort(account_key, prev_slot, 0, prev_count);
+        }
+        if !matches!(previous, Some((ChunkSlot::Legacy, _))) {
+            self.delete_slot_chunks_best_effort(account_key, ChunkSlot::Legacy, 0, 0);
+        }
         Ok(())
     }
 
     fn get_secret(&self, account_key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
+        let _guard = self
+            .lock
+            .read()
+            .map_err(|_| StoreError::Keychain("chunked vault lock poisoned".to_string()))?;
         let Some(raw) = self.inner.get_secret(account_key)? else {
             return Ok(None);
         };
         let Some(parsed) = parse_chunk_sentinel(&raw) else {
             return Ok(Some(raw));
         };
-        let (chunk_count, expected_hash) = parsed?;
+        let ParsedChunkSentinel {
+            slot,
+            count: chunk_count,
+            hash: expected_hash,
+        } = parsed?;
         let mut assembled = Zeroizing::new(Vec::with_capacity(chunk_count * CHUNK_SIZE_BYTES));
         for index in 0..chunk_count {
-            let Some(chunk) = self.inner.get_secret(&chunk_key(account_key, index))? else {
+            let Some(chunk) = self.inner.get_secret(&slot.chunk_key(account_key, index))? else {
                 return Err(StoreError::Keychain(format!(
                     "missing credential chunk {index} of {chunk_count}"
                 )));
@@ -324,6 +486,10 @@ impl<V: CredentialVault> CredentialVault for ChunkedCredentialVault<V> {
     }
 
     fn delete_secret(&self, account_key: &str) -> StoreResult<()> {
+        let _guard = self
+            .lock
+            .write()
+            .map_err(|_| StoreError::Keychain("chunked vault lock poisoned".to_string()))?;
         self.delete_key_and_chunks(account_key)?;
         if !account_key.contains(':') {
             self.delete_key_and_chunks(&format!("{account_key}:caldav-oauth"))?;

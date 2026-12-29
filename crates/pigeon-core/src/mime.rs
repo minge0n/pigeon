@@ -486,11 +486,15 @@ pub fn parse_mime_message(raw: &[u8]) -> Result<ParsedMimeMessage, PimCoreError>
         let disposition =
             PartDisposition::from_header(part.content_disposition().map(|d| d.ctype()));
         let has_explicit_filename = raw_filename.is_some();
-        let is_explicit_attachment = part.is_attachment()
-            || disposition == PartDisposition::Attachment
-            || (has_explicit_filename
-                && !part.is_content_type("text", "plain")
-                && !part.is_content_type("text", "html"));
+        let is_explicit_attachment = if is_calendar {
+            disposition == PartDisposition::Attachment || has_explicit_filename
+        } else {
+            part.is_attachment()
+                || disposition == PartDisposition::Attachment
+                || (has_explicit_filename
+                    && !part.is_content_type("text", "plain")
+                    && !part.is_content_type("text", "html"))
+        };
 
         if is_explicit_attachment {
             let bytes = part.decoded().into_owned();

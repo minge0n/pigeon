@@ -251,19 +251,35 @@ impl PimAiService {
     /// Forgets every AI secret and choice, for a factory reset.
     pub fn reset(&self) -> StoreResult<()> {
         let settings = self.settings();
-        self.update_settings(&AiSettings::default())?;
+        let mut first_err = self.update_settings(&AiSettings::default()).err();
         let slots = AI_CREDENTIAL_SLOTS.into_iter();
         for slot in slots.chain(settings.provider.credential_key()) {
-            self.credentials.delete_secret(slot)?;
+            if let Err(err) = self.credentials.delete_secret(slot)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
         for key in [
             AI_SIWC_CLIENT_ID_META_KEY,
             AI_SIWC_HOST_ID_META_KEY,
             AI_CUSTOM_SERVER_ORIGIN_META_KEY,
         ] {
-            self.store.set_meta(key, "")?;
+            if let Err(err) = self.store.set_meta(key, "")
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        self.sessions.wipe_all()
+        if let Err(err) = self.sessions.wipe_all()
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn save_api_key(&self, slot: &str, secret: SecretString) -> StoreResult<()> {

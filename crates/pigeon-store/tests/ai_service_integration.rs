@@ -2106,3 +2106,51 @@ fn disabling_ai_still_applies_and_persists_when_custom_server_key_cleanup_fails(
         "persisted settings must also reflect enabled = false"
     );
 }
+
+#[test]
+fn reset_attempts_keychain_and_session_wipe_even_when_settings_save_errors() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("pim.sqlite3");
+    let vault = Arc::new(MemoryCredentialVault::new());
+    let config = StoreConfig::new(db_path.clone(), dir.path().join("blobs"));
+    let store = PimStore::open(config, vault.clone()).expect("open store");
+    let service = PimAiService::new(store).expect("service");
+
+    service
+        .save_api_key("openai", SecretString::new("sk-secret-to-wipe"))
+        .expect("save api key");
+    let persisted = AiChatSession::new().to_persisted("sess-wipe", "Secret Chat", 10, 20);
+    service
+        .save_chat_session(&persisted)
+        .expect("save chat session");
+    let sessions_root = dir.path().join("ai-sessions");
+    assert!(sessions_root.exists());
+
+    // Force store.set_ai_settings / set_meta to fail by replacing `meta` with an unwritable view.
+    let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS meta; CREATE VIEW meta AS SELECT '' AS key, '' AS value;",
+    )
+    .expect("replace meta table with read-only view");
+    drop(conn);
+
+    let err = service
+        .reset()
+        .expect_err("reset returns the settings persistence error");
+    assert!(
+        !err.to_string().is_empty(),
+        "reset must surface the first error"
+    );
+    assert!(
+        !service.settings().enabled,
+        "in-memory runtime must still be disabled"
+    );
+    assert!(
+        !service.has_credential("openai").expect("check credential"),
+        "Keychain secrets must still be deleted when settings save fails"
+    );
+    assert!(
+        !sessions_root.exists(),
+        "ai-sessions must still be wiped when settings save fails"
+    );
+}

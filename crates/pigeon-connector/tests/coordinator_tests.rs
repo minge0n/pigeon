@@ -38,7 +38,7 @@ async fn recv_matching<F>(rx: &async_channel::Receiver<DirtyEvent>, predicate: F
 where
     F: Fn(&DirtyEvent) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(

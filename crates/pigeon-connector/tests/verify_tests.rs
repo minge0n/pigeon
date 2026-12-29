@@ -8,7 +8,7 @@ use pigeon_connector::{
     AccountConnection, ConnectionProbeError, ProbeFailure, ProbeService, ProbeTimeouts,
     verify_imap_smtp_caldav_connection,
 };
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,8 +26,11 @@ struct LoopbackTls {
 }
 
 fn loopback_tls() -> LoopbackTls {
-    let mut ca_params = CertificateParams::default();
+    let mut ca_params = CertificateParams::new(Vec::new()).expect("CA params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Loopback test CA");
     let ca_key = KeyPair::generate().expect("CA key");
     let ca_der = ca_params
         .self_signed(&ca_key)
@@ -35,8 +38,17 @@ fn loopback_tls() -> LoopbackTls {
         .der()
         .to_vec();
     let server_key = KeyPair::generate().expect("server key");
-    let server_cert = CertificateParams::new(vec!["localhost".to_string()])
-        .expect("server params")
+    let mut server_params =
+        CertificateParams::new(vec!["localhost".to_string()]).expect("server params");
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let today = chrono::Utc::now().date_naive();
+    let day = |date: chrono::NaiveDate| {
+        use chrono::Datelike;
+        rcgen::date_time_ymd(date.year(), date.month() as u8, date.day() as u8)
+    };
+    server_params.not_before = day(today - chrono::Days::new(2));
+    server_params.not_after = day(today + chrono::Days::new(300));
+    let server_cert = server_params
         .signed_by(&server_key, &Issuer::from_params(&ca_params, &ca_key))
         .expect("server certificate");
     let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(

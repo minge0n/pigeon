@@ -29,6 +29,7 @@ use crate::secondary_windows::{
 };
 use crate::settings::SettingsTab;
 use crate::visit::close_window;
+use crate::window_frame::window_frame;
 use crate::windows::{secondary_window_options, show_settings};
 use noon::ToastTone;
 
@@ -296,7 +297,7 @@ impl Render for EventViewerWindow {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 show_settings(this.backend.clone(), SettingsTab::General, cx)
             }));
-        with_window_actions(root)
+        let root = with_window_actions(root)
             .child(window_titlebar(
                 "event-viewer-titlebar",
                 summary,
@@ -315,6 +316,7 @@ impl Render for EventViewerWindow {
                     .child(self.details.clone()),
             )
             .child(footer)
-            .children(scope)
+            .children(scope);
+        window_frame(root, window, cx)
     }
 }

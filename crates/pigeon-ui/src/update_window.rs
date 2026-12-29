@@ -25,6 +25,7 @@ use crate::secondary_windows::{SubjectWindow, WindowSubject, show_window, with_w
 use crate::settings::SettingsTab;
 use crate::updater_ui::{UpdateStatus, UpdaterController, megabytes, percent};
 use crate::visit::close_window;
+use crate::window_frame::window_frame;
 use crate::windows::{find_window, show_settings, window_options};
 
 const WINDOW_SIZE: Size<Pixels> = size(px(540.0), px(460.0));
@@ -618,10 +619,11 @@ impl Render for UpdateWindow {
                 show_settings(this.backend.clone(), SettingsTab::General, cx)
             }))
             .on_key_down(cx.listener(|this, event, _, cx| this.scroll_with_key(event, cx)));
-        with_window_actions(root)
+        let root = with_window_actions(root)
             .child(window_titlebar("update-titlebar", "Software Update", window, cx).border_b_0())
             .child(body)
-            .child(footer)
+            .child(footer);
+        window_frame(root, window, cx)
     }
 }
 

@@ -2,16 +2,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{App, Context, Global, Task, Window, WindowHandle};
+use gpui::{App, Context, Global, QuitMode, Task, Window, WindowHandle};
 use pigeon_connector::coordinator::PowerFocusState;
 
 use crate::alert_window::{AlertButton, AlertContent, AlertWindow};
 use crate::bridge::MailUiBackend;
 use crate::visit;
-use crate::windows::{bring_forward, open_alert_window};
+use crate::windows::{bring_forward, open_alert_window, show_main_window};
 
 /// A send that takes no longer than this ends without a word.
 const QUIT_NOTICE_DELAY: Duration = Duration::from_millis(700);
+/// How long a window that replaces the last one may take to open.
+const REPLACEMENT_TIME: Duration = Duration::from_millis(300);
 
 /// Tells the accounts how eagerly to sync: fast while Pigeon is in front, slow behind other apps,
 /// and least on a Mac that saves power or sleeps.
@@ -143,6 +145,44 @@ fn messages(count: usize) -> String {
     }
 }
 
+/// Hides Pigeon when its main window closes on macOS, where the Dock brings it back. Returns whether
+/// it did. Nothing brings a hidden app back on other systems, so the window has to close there.
+pub(crate) fn hide_instead_of_closing(cx: &App) -> bool {
+    let has_dock = cx.platform_info().is_mac();
+    if has_dock {
+        cx.hide();
+    }
+    has_dock
+}
+
+/// Runs the Close Window command of the main window.
+pub(crate) fn close_main_window(window: &mut Window, cx: &App) {
+    if !hide_instead_of_closing(cx) {
+        window.remove_window();
+    }
+}
+
+/// Quits where nothing brings an app without windows back. GPUI does that too soon by itself: a
+/// window that replaces the last one is not there yet when that one closes.
+pub(crate) fn quit_after_last_window(cx: &mut App) {
+    if cx.platform_info().is_mac() {
+        return;
+    }
+    cx.set_quit_mode(QuitMode::Explicit);
+    cx.on_window_closed(|cx, _| {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(REPLACEMENT_TIME).await;
+            cx.update(|cx| {
+                if cx.windows().is_empty() {
+                    request_quit(cx);
+                }
+            });
+        })
+        .detach();
+    })
+    .detach();
+}
+
 /// Quits once no message is on its way. Asks when mail has to wait for its server, because it is
 /// then only sent the next time the app opens.
 pub fn request_quit(cx: &mut App) {
@@ -243,6 +283,9 @@ fn stay_button() -> AlertButton {
         let gate = cx.global_mut::<QuitGate>();
         gate.waiting = None;
         gate.notice = None;
+        if !cx.platform_info().is_mac() && cx.windows().len() == 1 {
+            show_main_window(cx);
+        }
         window.remove_window();
     })
 }

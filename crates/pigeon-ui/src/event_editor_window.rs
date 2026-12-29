@@ -33,6 +33,7 @@ use crate::secondary_windows::{
 };
 use crate::settings::SettingsTab;
 use crate::visit::close_window;
+use crate::window_frame::window_frame;
 use crate::windows::{bring_forward, secondary_window_options, show_settings};
 
 const WINDOW_SIZE: Size<Pixels> = size(px(540.0), px(620.0));
@@ -345,7 +346,7 @@ impl SubjectWindow for EventEditorWindow {
 }
 
 impl Render for EventEditorWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.noon().colors;
         let scope = self.scope.as_ref().map(|(picker, _)| {
             ModalOverlay::new("event-editor-scope")
@@ -378,8 +379,9 @@ impl Render for EventEditorWindow {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 show_settings(this.backend.clone(), SettingsTab::General, cx)
             }));
-        with_window_actions(root)
+        let root = with_window_actions(root)
             .child(self.editor.clone())
-            .children(scope)
+            .children(scope);
+        window_frame(root, window, cx)
     }
 }

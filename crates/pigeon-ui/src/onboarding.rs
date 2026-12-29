@@ -12,11 +12,10 @@ use crate::actions::{
     CTX_ONBOARDING, CloseWindow, Dismiss, MinimizeWindow, SelectNextItem, ToggleTheme,
 };
 use crate::bridge::MailUiBackend;
-use crate::chrome::{
-    TRAFFIC_LIGHT_SAFE_ZONE, appearance_switch, toolbar, toolbar_button, toolbar_group,
-};
-use crate::lifecycle::follow_activation;
+use crate::chrome::{appearance_switch, leading_inset, toolbar, toolbar_button, toolbar_group};
+use crate::lifecycle::{close_main_window, follow_activation, hide_instead_of_closing};
 use crate::theme::toggle_appearance;
+use crate::window_frame::window_frame;
 use crate::windows::open_main_window_replacing;
 
 const GUTTER: f32 = 48.0;
@@ -45,10 +44,7 @@ impl OnboardingWindow {
         ];
         setup.focus_handle(cx).focus(window, cx);
         follow_activation(window, cx);
-        window.on_window_should_close(cx, |_, cx| {
-            cx.hide();
-            false
-        });
+        window.on_window_should_close(cx, |_, cx| !hide_instead_of_closing(cx));
         Self {
             backend,
             options,
@@ -86,7 +82,7 @@ impl OnboardingWindow {
         }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
         let title = self.setup.read(cx).title(cx);
         let (theme_icon, theme_hint) = appearance_switch(cx);
@@ -96,7 +92,7 @@ impl OnboardingWindow {
             } else {
                 gpui::transparent_black()
             })
-            .pl(px(TRAFFIC_LIGHT_SAFE_ZONE))
+            .pl(px(leading_inset(window, 8.0)))
             .pr(px(8.0))
             .relative()
             .children(title.clone().map(|title| {
@@ -187,7 +183,7 @@ impl Render for OnboardingWindow {
                 }
             });
         }
-        div()
+        let root = div()
             .id("onboarding-root")
             .key_context(CTX_ONBOARDING)
             .track_focus(&self.root_focus)
@@ -205,8 +201,8 @@ impl Render for OnboardingWindow {
             }))
             .on_action(|_: &ToggleTheme, _, cx| toggle_appearance(cx))
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
-            .on_action(|_: &CloseWindow, _, cx| cx.hide())
-            .child(self.render_toolbar(cx))
+            .on_action(|_: &CloseWindow, window, cx| close_main_window(window, cx))
+            .child(self.render_toolbar(window, cx))
             .child(
                 div()
                     .id("onboarding-body")
@@ -218,6 +214,7 @@ impl Render for OnboardingWindow {
                             .child(self.render_welcome(cx))
                     })
                     .child(self.setup.clone()),
-            )
+            );
+        window_frame(root, window, cx)
     }
 }

@@ -38,6 +38,10 @@ const ALERT_WINDOW_SIZE: Size<Pixels> = size(px(560.0), px(268.0));
 const CASCADE_STEP: f32 = 24.0;
 const CASCADE_LENGTH: usize = 8;
 const MIN_REACHABLE_TOOLBAR_WIDTH: f32 = 160.0;
+/// On macOS the toolbars take the place of the title bar.
+const DRAWS_INTO_TITLE_BAR: bool = cfg!(target_os = "macos");
+/// The name of the desktop entry, which gives the windows their icon on Linux.
+const LINUX_APP_ID: &str = "pigeon";
 
 /// Where a window was. The position is relative to its display.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -158,10 +162,11 @@ pub(crate) fn window_options(
         ))),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
-            appears_transparent: true,
-            traffic_light_position: Some(traffic_light_position()),
+            appears_transparent: DRAWS_INTO_TITLE_BAR,
+            traffic_light_position: DRAWS_INTO_TITLE_BAR.then(traffic_light_position),
         }),
         is_resizable,
+        app_id: Some(LINUX_APP_ID.to_string()),
         ..WindowOptions::default()
     }
 }

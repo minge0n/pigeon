@@ -444,6 +444,35 @@ fn quit_sends_held_mail_first_and_says_nothing_when_that_is_quick(cx: &mut TestA
     assert_eq!(alert(cx), None);
 }
 
+/// The main window is gone by the time Pigeon asks, so staying has to open it again.
+#[gpui::test]
+fn staying_open_brings_the_main_window_back_on_linux(cx: &mut TestAppContext) {
+    cx.set_platform_info(gpui::PlatformInfo {
+        os: gpui::OperatingSystem::Linux,
+        target: gpui::PlatformTarget::Native,
+    });
+    // Takes the connection and never says a word.
+    let silent = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = silent.local_addr().expect("address").port();
+    let app = ServedApp::start(|imap| imap.smtp_port = port, quiet_config(), cx);
+    app.send(0);
+    launch(app.backend.clone(), cx);
+    let main = main_window(cx);
+    VisualTestContext::from_window(main.into(), cx).simulate_keystrokes("ctrl-w");
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    let (title, _) = alert(cx).expect("the mail is still on its way");
+    assert_eq!(title, "Sending your mail…");
+
+    press_in_alert("escape", cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(alert(cx), None);
+    assert!(window::<PigeonWorkspace>(cx).is_some());
+    assert_eq!(exits(cx), 0);
+}
+
 #[gpui::test]
 fn quit_waits_for_a_slow_send_until_the_user_decides(cx: &mut TestAppContext) {
     // Takes the connection and never says a word.

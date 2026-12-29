@@ -233,7 +233,15 @@ async fn collapsed_sidebar_moves_its_controls_past_the_window_buttons(cx: &mut T
     let controls = cx
         .debug_bounds("collapsed-toolbar-controls")
         .expect("controls move to the content toolbar");
-    assert!(controls.left() >= px(84.0), "clear of the window buttons");
+    let window_buttons = if cfg!(target_os = "macos") {
+        84.0
+    } else {
+        12.0
+    };
+    assert!(
+        controls.left() >= px(window_buttons),
+        "clear of the window buttons"
+    );
     assert!(controls.bottom() <= px(44.0));
     let list = cx.debug_bounds("thread-list-pane").expect("list rendered");
     assert_eq!(list.left(), px(0.0));

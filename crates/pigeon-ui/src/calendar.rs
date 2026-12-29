@@ -29,6 +29,7 @@ use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::event_editor_window::{close_event_editors, next_slot, open_event_editor};
 use crate::event_viewer::open_event_viewer;
 use crate::preferences::{Preferences, WeekStart};
+use crate::window_frame::content_size;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
 pub(crate) const HOUR_HEIGHT: f32 = 52.0;
@@ -446,8 +447,7 @@ impl PigeonWorkspace {
                 day_minute(event.start_utc, date, tz)
             })
             .min();
-        let grid_height =
-            window.viewport_size().height - px(TOOLBAR_HEIGHT) - px(DAY_HEADER_HEIGHT);
+        let grid_height = content_size(window).height - px(TOOLBAR_HEIGHT) - px(DAY_HEADER_HEIGHT);
         let visible_minutes = (grid_height / px(HOUR_HEIGHT) * 60.0) as i64;
         let schedule = self.calendar.work_schedule;
         let minute = opening_minute(&schedule, now, first_event, visible_minutes);

@@ -117,6 +117,7 @@ pub mod update_window;
 pub mod updater_ui;
 mod visit;
 pub mod webview;
+mod window_frame;
 pub mod windows;
 mod work_schedule_settings;
 pub mod workspace;
@@ -207,5 +208,6 @@ pub fn register_ui(cx: &mut App) -> Result<(), BridgeError> {
     bind_keys(cx);
     register_app_actions(cx);
     register_app_menus(cx);
+    lifecycle::quit_after_last_window(cx);
     Ok(())
 }

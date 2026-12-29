@@ -40,6 +40,7 @@ use crate::thread_list::{ThreadListDensity, inbox_filter_label};
 use crate::updater_ui::render_software_update_section;
 use crate::visit::close_window;
 use crate::webview::supports_embedded_webview;
+use crate::window_frame::window_frame;
 use crate::windows::reveal_in_finder;
 use crate::work_schedule_settings::WorkHourFields;
 
@@ -793,7 +794,7 @@ impl Render for SettingsWindow {
             .flatten();
         let developer_question = self.render_developer_question(cx);
 
-        div()
+        let root = div()
             .id("settings-root")
             .key_context(CTX_SETTINGS)
             .track_focus(&self.root_focus)
@@ -862,6 +863,7 @@ impl Render for SettingsWindow {
                     .children(actions),
             )
             .children(self.render_account_menu_scrim(cx))
-            .children(developer_question)
+            .children(developer_question);
+        window_frame(root, window, cx)
     }
 }

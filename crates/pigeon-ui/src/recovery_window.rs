@@ -14,6 +14,7 @@ use crate::chrome::window_titlebar;
 use crate::env_file::PigeonEnv;
 use crate::platform_text::host;
 use crate::theme::toggle_appearance;
+use crate::window_frame::window_frame;
 
 const GUTTER: f32 = 32.0;
 
@@ -188,7 +189,7 @@ impl Focusable for RecoveryWindow {
 impl Render for RecoveryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.noon().colors;
-        div()
+        let root = div()
             .id("recovery-root")
             .key_context(CTX_RECOVERY)
             .track_focus(&self.focus)
@@ -219,6 +220,7 @@ impl Render for RecoveryWindow {
                     .py(px(20.0))
                     .child(self.editor.clone()),
             )
-            .child(self.render_actions(cx))
+            .child(self.render_actions(cx));
+        window_frame(root, window, cx)
     }
 }

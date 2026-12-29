@@ -38,7 +38,7 @@ use crate::conversation_attachments::AttachmentPanel;
 use crate::event_popover::EventPopover;
 use crate::folder_actions::ConfirmPrompt;
 use crate::folder_picker::FolderPicker;
-use crate::lifecycle::follow_activation;
+use crate::lifecycle::{close_main_window, follow_activation, hide_instead_of_closing};
 use crate::mail_settings::apply_recent_body_count;
 use crate::notifications::NotificationTarget;
 use crate::outbox_status::{OUTBOX_STRIP_HEIGHT, OutboxWatch};
@@ -55,6 +55,7 @@ use crate::theme::{ThemeMode, toggle_appearance};
 use crate::thread_list::{MailFolder, MailState, ThreadListDensity};
 use crate::updater_ui::UpdaterController;
 use crate::webview::{WebViewBridgeEvent, WindowWebViewRegistry, supports_embedded_webview};
+use crate::window_frame::window_frame;
 use crate::windows::{
     AccountChange, SavedWindowBounds, is_background_qa, open_onboarding_replacing,
     show_account_editor, show_add_account, show_google_reconnect, show_microsoft_reconnect,
@@ -254,10 +255,7 @@ impl PigeonWorkspace {
         } else {
             options.initial_mode
         };
-        window.on_window_should_close(cx, |_, cx| {
-            cx.hide();
-            false
-        });
+        window.on_window_should_close(cx, |_, cx| !hide_instead_of_closing(cx));
         let mut workspace = Self::with_state(backend, mode, None, window, cx);
         if options.open_my_day {
             workspace.rail = RightRail::new(Some(RailContent::MyDay));
@@ -1136,7 +1134,7 @@ impl PigeonWorkspace {
         .on_action(|_: &ToggleTheme, _, cx| toggle_appearance(cx))
         .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
         .on_action(cx.listener(|_, _: &MinimizeWindow, window, _| window.minimize_window()))
-        .on_action(cx.listener(|_, _: &CloseWindow, _, cx| cx.hide()))
+        .on_action(cx.listener(|_, _: &CloseWindow, window, cx| close_main_window(window, cx)))
         .on_action(cx.listener(|_, _: &ZoomWindow, window, _| window.zoom_window()))
         .on_action(cx.listener(|this, _: &NextThread, window, cx| this.select_next(1, window, cx)))
         .on_action(cx.listener(|this, _: &PrevThread, window, cx| this.select_next(-1, window, cx)))
@@ -1508,7 +1506,8 @@ impl Render for PigeonWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.name_menu_commands(window, cx);
         if self.viewed_thread.is_some() {
-            return self.render_viewer(window, cx).into_any_element();
+            let viewer = self.render_viewer(window, cx);
+            return window_frame(viewer, window, cx);
         }
         let colors = cx.noon().colors;
         let body = self.has_accounts().then(|| self.render_main(window, cx));
@@ -1532,7 +1531,7 @@ impl Render for PigeonWorkspace {
             .children(overlay)
             .child(toasts);
         let root = self.register_actions(root, cx);
-        self.register_message_actions(root, window, cx)
-            .into_any_element()
+        let root = self.register_message_actions(root, window, cx);
+        window_frame(root, window, cx)
     }
 }

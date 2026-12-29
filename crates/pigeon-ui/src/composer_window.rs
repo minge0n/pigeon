@@ -20,6 +20,7 @@ use crate::secondary_windows::{
 };
 use crate::settings::SettingsTab;
 use crate::visit::close_window;
+use crate::window_frame::window_frame;
 use crate::windows::{secondary_window_options, show_settings};
 
 const WINDOW_SIZE: Size<Pixels> = size(px(680.0), px(560.0));
@@ -192,7 +193,7 @@ impl SubjectWindow for ComposerWindow {
 }
 
 impl Render for ComposerWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.noon().colors;
         let root = div()
             .id("composer-window")
@@ -213,6 +214,7 @@ impl Render for ComposerWindow {
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 show_settings(this.backend.clone(), SettingsTab::General, cx)
             }));
-        with_window_actions(root).child(self.composer.clone())
+        let root = with_window_actions(root).child(self.composer.clone());
+        window_frame(root, window, cx)
     }
 }

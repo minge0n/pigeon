@@ -19,7 +19,7 @@ use crate::actions::{
 };
 use crate::ai;
 use crate::attachment_files::human_size;
-use crate::chrome::{TRAFFIC_LIGHT_SAFE_ZONE, toolbar, toolbar_group};
+use crate::chrome::{leading_inset, toolbar, toolbar_group};
 use crate::composer::{
     Composer, ComposerPane, DraftStatus, MIN_BODY_HEIGHT, invalid_recipient_message,
 };
@@ -159,14 +159,8 @@ impl Composer {
                 "Preview",
                 ComposerPane::Preview,
             ));
-        let safe_zone = if window.is_fullscreen() {
-            SIDE_PADDING
-        } else {
-            TRAFFIC_LIGHT_SAFE_ZONE
-        };
-
         toolbar("composer-titlebar", colors)
-            .pl(px(safe_zone))
+            .pl(px(leading_inset(window, SIDE_PADDING)))
             .pr(px(12.0))
             .child(Icon::new(icon).size(14.0).color(colors.text_2))
             .child(

@@ -13,7 +13,15 @@ use pigeon_updater::RELEASES_PAGE_URL;
 
 use crate::actions::{CTX_ALERT, CloseWindow, ConfirmItem, Dismiss};
 use crate::platform_text::host;
+use crate::window_frame::window_frame;
 use crate::windows::{open_alert_window, reveal_in_finder};
+
+/// Clears the window buttons that macOS draws over the content.
+const TOP_PADDING: f32 = if cfg!(target_os = "macos") {
+    44.0
+} else {
+    24.0
+};
 
 type AlertCommand = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -141,7 +149,7 @@ impl Focusable for AlertWindow {
 }
 
 impl Render for AlertWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.noon().colors;
         let content = &self.content;
         let icon = if content.is_busy {
@@ -154,7 +162,7 @@ impl Render for AlertWindow {
         };
         let buttons = self.render_buttons(cx);
 
-        div()
+        let root = div()
             .id("alert-root")
             .key_context(CTX_ALERT)
             .track_focus(&self.focus)
@@ -163,7 +171,7 @@ impl Render for AlertWindow {
             .flex_col()
             .justify_between()
             .gap(px(16.0))
-            .pt(px(44.0))
+            .pt(px(TOP_PADDING))
             .px(px(24.0))
             .pb(px(20.0))
             .bg(colors.bg)
@@ -211,7 +219,15 @@ impl Render for AlertWindow {
                             ),
                     ),
             )
-            .child(div().flex().justify_end().gap(px(8.0)).children(buttons))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .children(buttons),
+            );
+        window_frame(root, window, cx)
     }
 }
 

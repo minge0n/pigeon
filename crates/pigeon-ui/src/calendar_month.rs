@@ -12,6 +12,7 @@ use crate::calendar_event_row::{
 };
 use crate::calendar_lanes::{Stretch, fit_lanes, pack_lanes};
 use crate::chrome::TOOLBAR_HEIGHT;
+use crate::window_frame::content_size;
 use crate::workspace::PigeonWorkspace;
 
 const WEEKDAY_ROW_HEIGHT: f32 = 28.0;
@@ -25,7 +26,7 @@ impl PigeonWorkspace {
         let colors = cx.noon().colors;
         let dates = self.calendar.dates();
         let grid_height =
-            window.viewport_size().height / px(1.0) - TOOLBAR_HEIGHT - WEEKDAY_ROW_HEIGHT;
+            content_size(window).height / px(1.0) - TOOLBAR_HEIGHT - WEEKDAY_ROW_HEIGHT;
         let room = grid_height / WEEKS as f32 - DATE_ROW_HEIGHT;
         let capacity = (room / EVENT_ROW_PITCH).floor().max(1.0) as usize;
 

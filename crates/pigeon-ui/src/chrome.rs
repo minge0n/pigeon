@@ -20,7 +20,8 @@ use crate::workspace::{PigeonWorkspace, SIDEBAR_WIDTH, WorkspaceMode};
 
 /// Every pane starts with a toolbar of this height, so one hairline runs across the window.
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
-pub const TRAFFIC_LIGHT_SAFE_ZONE: f32 = 84.0;
+/// Room for the window buttons that macOS draws into a toolbar. Other systems have a title bar.
+pub const TRAFFIC_LIGHT_SAFE_ZONE: f32 = if cfg!(target_os = "macos") { 84.0 } else { 0.0 };
 pub const TOOLBAR_BUTTON_SIZE: f32 = 28.0;
 const TRAFFIC_LIGHT_DIAMETER: f32 = 14.0;
 const TRAFFIC_LIGHT_X: f32 = 16.0;
@@ -35,6 +36,16 @@ pub fn traffic_light_position() -> Point<Pixels> {
         px(TRAFFIC_LIGHT_X),
         px((TOOLBAR_HEIGHT - TRAFFIC_LIGHT_DIAMETER) / 2.0),
     )
+}
+
+/// Where the content of a toolbar starts at the left edge of a window. `margin` is what it keeps
+/// where there are no window buttons.
+pub(crate) fn leading_inset(window: &Window, margin: f32) -> f32 {
+    if window.is_fullscreen() {
+        margin
+    } else {
+        TRAFFIC_LIGHT_SAFE_ZONE.max(margin)
+    }
 }
 
 /// A pane toolbar. Empty space moves the window, and a double-click runs the titlebar action.
@@ -67,14 +78,9 @@ pub(crate) fn window_titlebar(
     window: &Window,
     cx: &App,
 ) -> Stateful<Div> {
-    let safe_zone = if window.is_fullscreen() {
-        0.0
-    } else {
-        TRAFFIC_LIGHT_SAFE_ZONE
-    };
     toolbar(id, cx.noon().colors)
         .justify_center()
-        .px(px(safe_zone))
+        .px(px(leading_inset(window, 0.0)))
         .child(
             div()
                 .min_w_0()
@@ -280,14 +286,6 @@ impl PigeonWorkspace {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.create(window, cx)))
     }
 
-    fn safe_zone(&self, window: &Window) -> f32 {
-        if window.is_fullscreen() {
-            12.0
-        } else {
-            TRAFFIC_LIGHT_SAFE_ZONE
-        }
-    }
-
     /// Goes first in the leftmost content toolbar. While the sidebar is collapsed it clears the
     /// window buttons and carries the sidebar's controls.
     pub(crate) fn render_leading_toolbar(
@@ -296,7 +294,7 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let generation = self.sidebar.generation;
-        let safe_zone = self.safe_zone(window);
+        let safe_zone = leading_inset(window, 12.0);
         let target = if self.sidebar.open { 0.0 } else { safe_zone };
         let from = if generation == 0 {
             target
@@ -513,7 +511,7 @@ impl PigeonWorkspace {
             .flex_col()
             .child(
                 toolbar("sidebar-toolbar", colors)
-                    .pl(px(self.safe_zone(window)))
+                    .pl(px(leading_inset(window, 12.0)))
                     .pr(px(8.0))
                     .justify_end()
                     .child(controls),

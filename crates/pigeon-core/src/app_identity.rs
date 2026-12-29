@@ -71,6 +71,13 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+// Per XDG Base Directory Specification, relative paths must be ignored.
+fn absolute_xdg_dir(value: Option<&str>) -> Option<PathBuf> {
+    non_empty(value)
+        .filter(|path| path.starts_with('/'))
+        .map(PathBuf::from)
+}
+
 fn data_root_for_home(platform: DataDirPlatform, home_dir: &Path) -> PathBuf {
     match platform {
         DataDirPlatform::MacOs => home_dir.join("Library").join("Application Support"),
@@ -96,7 +103,7 @@ pub fn app_data_root_for_platform(
                         .map(|home| data_root_for_home(platform, Path::new(home)))
                 })
         }
-        DataDirPlatform::Linux => non_empty(env.xdg_data_home).map(PathBuf::from).or_else(|| {
+        DataDirPlatform::Linux => absolute_xdg_dir(env.xdg_data_home).or_else(|| {
             non_empty(env.home).map(|home| data_root_for_home(platform, Path::new(home)))
         }),
     }
@@ -117,8 +124,7 @@ pub fn app_config_dir_for_platform(
                     .or_else(|| non_empty(env.home))
                     .map(|home| Path::new(home).join("AppData").join("Roaming"))
             })?,
-        DataDirPlatform::Linux => non_empty(env.xdg_config_home)
-            .map(PathBuf::from)
+        DataDirPlatform::Linux => absolute_xdg_dir(env.xdg_config_home)
             .or_else(|| non_empty(env.home).map(|home| Path::new(home).join(".config")))?,
     };
     Some(root.join(bundle_id))
@@ -377,8 +383,18 @@ mod tests {
             app_data_root_for_platform(DataDirPlatform::Linux, fallback),
             Some(PathBuf::from("/home/alice/.local/share"))
         );
+        let relative_xdg = PlatformEnv {
+            home: Some("/home/alice"),
+            xdg_data_home: Some("relative/share"),
+            xdg_config_home: Some("./config"),
+            ..PlatformEnv::default()
+        };
         assert_eq!(
-            app_config_dir_for_platform(DataDirPlatform::Linux, fallback, DEFAULT_BUNDLE_ID),
+            app_data_root_for_platform(DataDirPlatform::Linux, relative_xdg),
+            Some(PathBuf::from("/home/alice/.local/share"))
+        );
+        assert_eq!(
+            app_config_dir_for_platform(DataDirPlatform::Linux, relative_xdg, DEFAULT_BUNDLE_ID),
             Some(PathBuf::from("/home/alice/.config").join(DEFAULT_BUNDLE_ID))
         );
     }

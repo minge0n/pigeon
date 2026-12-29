@@ -11,6 +11,7 @@ use pigeon_updater::UpdateChannel;
 use semver::Version;
 
 use crate::actions::CTX_POPOVER;
+use crate::ai;
 use crate::attachment_files::human_size;
 use crate::bridge::{AccountTransportDiagnostic, DeveloperDiagnostics, TokioBridge};
 use crate::preferences::Preferences;
@@ -257,6 +258,7 @@ impl SettingsWindow {
             let Some(failure) = failure else {
                 cx.update(|cx| {
                     Preferences::reset(cx);
+                    ai::prepare(backend.as_ref(), cx);
                     restart_from_onboarding(backend, cx);
                 });
                 return;

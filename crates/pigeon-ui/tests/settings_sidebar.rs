@@ -10,13 +10,14 @@ use pigeon_ui::{InMemoryDemoBackend, MailUiBackend, SettingsTab, SettingsWindow,
 use pigeon_updater::UpdateChannel;
 use support::{click, open_demo, open_settings, prefer, shows, windows_of};
 
-const EVERY_TAB: [(&str, SettingsTab); 9] = [
+const EVERY_TAB: [(&str, SettingsTab); 10] = [
     ("General", SettingsTab::General),
     ("Accounts", SettingsTab::Accounts),
     ("Mail", SettingsTab::Mail),
     ("Calendar", SettingsTab::Calendar),
     ("Notifications", SettingsTab::Notifications),
     ("Signatures", SettingsTab::Signatures),
+    ("AI", SettingsTab::Ai),
     ("Privacy", SettingsTab::Privacy),
     ("Shortcuts", SettingsTab::Shortcuts),
     ("Developer", SettingsTab::Developer),
@@ -51,7 +52,7 @@ fn every_tab_opens_by_click_by_arrow_and_by_number(cx: &mut TestAppContext) {
     );
     cx.simulate_keystrokes("up up");
     assert_eq!(tab(&settings, &mut cx), SettingsTab::Shortcuts);
-    for (index, (_, expected)) in EVERY_TAB.into_iter().enumerate() {
+    for (index, (_, expected)) in EVERY_TAB.into_iter().take(9).enumerate() {
         cx.simulate_keystrokes(&format!("cmd-{}", index + 1));
         assert_eq!(tab(&settings, &mut cx), expected);
     }

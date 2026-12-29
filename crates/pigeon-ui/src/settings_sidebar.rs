@@ -16,6 +16,7 @@ fn icon(tab: SettingsTab) -> IconName {
         SettingsTab::Calendar => IconName::Calendar,
         SettingsTab::Notifications => IconName::Bell,
         SettingsTab::Signatures => IconName::SquarePen,
+        SettingsTab::Ai => IconName::Chat,
         SettingsTab::Privacy => IconName::Shield,
         SettingsTab::Shortcuts => IconName::Keyboard,
         SettingsTab::Developer => IconName::Code,

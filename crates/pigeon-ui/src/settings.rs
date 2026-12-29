@@ -20,6 +20,8 @@ use crate::actions::{
     AddAccount, CTX_SETTINGS, CloseWindow, Dismiss, NextControl, NextSettingsTab, OpenSettings,
     PrevControl, PrevSettingsTab, ShowSettingsTab, SyncNow, ToggleTheme,
 };
+use crate::ai::{self, AiFeatures};
+use crate::ai_settings::AiPanel;
 use crate::bridge::{AccountSyncDetails, MailUiBackend};
 use crate::calendar_settings::CalendarField;
 use crate::developer_settings::DeveloperPanel;
@@ -46,6 +48,7 @@ pub enum SettingsTab {
     Calendar,
     Notifications,
     Signatures,
+    Ai,
     Privacy,
     Shortcuts,
     /// Only for alpha testers.
@@ -54,13 +57,14 @@ pub enum SettingsTab {
 
 impl SettingsTab {
     /// From top to bottom.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::General,
         Self::Accounts,
         Self::Mail,
         Self::Calendar,
         Self::Notifications,
         Self::Signatures,
+        Self::Ai,
         Self::Privacy,
         Self::Shortcuts,
         Self::Developer,
@@ -75,6 +79,7 @@ impl SettingsTab {
             Self::Privacy => "Privacy",
             Self::Accounts => "Accounts",
             Self::Signatures => "Signatures",
+            Self::Ai => "AI",
             Self::Shortcuts => "Shortcuts",
             Self::Developer => "Developer",
         }
@@ -186,11 +191,13 @@ pub struct SettingsWindow {
     pub(crate) sender: SenderField,
     pub(crate) new_event_calendar: CalendarField,
     pub(crate) trusted_senders: TrustedSenders,
+    pub(crate) ai: AiPanel,
     pub(crate) developer: DeveloperPanel,
     pub(crate) confirming: Option<(AccountId, AccountQuestion)>,
     pub(crate) account_menu: Option<AccountMenu>,
     pub(crate) error: Option<SharedString>,
     _preferences: Subscription,
+    _ai_features: Subscription,
     _tasks: [Task<()>; 2],
 }
 
@@ -202,6 +209,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         signatures::prepare(backend.as_ref(), cx);
+        ai::prepare(backend.as_ref(), cx);
         let dirty = backend.subscribe_dirty();
         follow_activation(window, cx);
         let watch_changes = cx.spawn_in(window, async move |this, cx| {
@@ -239,6 +247,7 @@ impl SettingsWindow {
             sender: SenderField::new(window, cx),
             new_event_calendar: CalendarField::new(window, cx),
             trusted_senders: TrustedSenders::new(window, cx),
+            ai: AiPanel::new(window, cx),
             developer: DeveloperPanel::new(cx),
             confirming: None,
             account_menu: None,
@@ -250,10 +259,12 @@ impl SettingsWindow {
                 this.leave_hidden_tab(window, cx);
                 cx.notify();
             }),
+            _ai_features: cx.observe_global_in::<AiFeatures>(window, Self::refresh_ai_tab),
             _tasks: [watch_changes, watch_clock],
         };
         settings.reload(window, cx);
         settings.refresh_diagnostics(window, cx);
+        settings.refresh_ai_tab(window, cx);
         settings.focus_tab(window, cx);
         settings
     }
@@ -274,6 +285,7 @@ impl SettingsWindow {
         if tab == SettingsTab::Developer {
             self.refresh_diagnostics(window, cx);
         }
+        self.refresh_ai_tab(window, cx);
         self.focus_tab(window, cx);
         cx.notify();
     }
@@ -641,6 +653,7 @@ impl Render for SettingsWindow {
             SettingsTab::Privacy => self.render_privacy(cx),
             SettingsTab::Accounts => self.render_accounts(cx),
             SettingsTab::Signatures => self.render_signatures(window, cx),
+            SettingsTab::Ai => self.render_ai(cx),
             SettingsTab::Shortcuts => self.render_shortcuts(cx),
             SettingsTab::Developer => self.render_developer(cx),
         };

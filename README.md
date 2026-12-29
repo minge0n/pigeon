@@ -68,7 +68,9 @@ HTML mail opens in a sandboxed `WKWebView` by default. JavaScript stays disabled
 
 Remote images (`src`, `srcset`, and CSS `url(...)`) stay blocked until you click Load Images for one message or Always Load for a sender. Pigeon fetches allowed images through its own proxy without cookies or a referrer and blocks private-network targets. Clickable links strip `utm_*` and analytics tracking parameters automatically.
 
-Plain-text messages and the optional Simplified view (`Cmd+Shift+O`) render natively in GPUI from `EmailAst`. Each message header includes an expandable envelope view (`From`, `Reply-To`, `To`, `Cc`, `Bcc`, and full `Date`): the native reader header provides complete email addresses with per-address copy and compose menus, while full-page HTML conversation headers display selectable full `<email>` addresses. Multi-message conversations scroll smoothly from top to bottom and include Expand All and Collapse All controls. Expand All shows every message on one page.
+Plain-text messages and the optional Simplified view (`Cmd+Shift+O`) render natively in GPUI from `EmailAst`. Each message header includes an expandable envelope view (`From`, `Reply-To`, `To`, `Cc`, `Bcc`, and full `Date`): the native reader header provides complete email addresses with per-address copy and compose menus, while full-page HTML conversation headers display selectable full `<email>` addresses. Multi-message conversations scroll smoothly from top to bottom and include Expand All and Collapse All controls. Expand All shows every message on one page. In the original view, a list above the page holds the messages of the conversation and opens to its full length with Show all messages.
+
+In the conversation list, a click on the message count of a conversation shows its messages in place, with sender, time, and preview text. Selecting one opens that message in the reader.
 
 Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black` (`#000000`), and `System`. In `Dark` and `True Black`, messages with native dark CSS use their own styles. Pigeon recolors light-only mail for dark mode, automatically inverting dark monochrome transparent logos and icons to light ink while leaving photos, colored brand logos, and QR codes untouched. The `Original colors` toggle in the toolbar restores the untouched email in place without shifting layout.
 
@@ -113,7 +115,8 @@ Single-key shortcuts stay active only when no text input, modal, palette, or com
 
 | Shortcut | Action |
 |---|---|
-| `j` / `Down`, `k` / `Up` | Next or previous conversation |
+| `j` / `Down`, `k` / `Up` | Next or previous conversation, or message of an expanded one |
+| `Right` / `Left` | Expand or collapse a conversation in the list, and step into or out of its messages |
 | `Shift+j` / `Shift+k`, `Cmd+Click`, `Shift+Click`, `Cmd+A` | Extend or toggle multi-conversation selection |
 | `Enter` | Focus conversation list or resume selected draft |
 | `e` or `Cmd+Shift+E` | Mark Done (archive) or reopen |

@@ -63,3 +63,7 @@ harness = false
 [[test]]
 name = "attachment_names"
 harness = false
+
+[[test]]
+name = "hidden_app_toast"
+harness = false

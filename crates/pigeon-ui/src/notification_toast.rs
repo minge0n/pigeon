@@ -70,13 +70,15 @@ fn toast_bounds(place: usize, cx: &App) -> Bounds<Pixels> {
     Bounds::new(origin, TOAST_SIZE)
 }
 
+/// The window opens hidden, because AppKit brings a hidden app back when GPUI shows a window of it.
+/// [`float_above_apps`] shows it without that.
 fn toast_options(place: usize, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(toast_bounds(place, cx))),
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: false,
-        show: !is_background_qa(cx),
+        show: false,
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -181,7 +183,8 @@ fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
     view.window()
 }
 
-/// Lets the toast show while Pigeon is hidden or another app is in front, still without the focus.
+/// Shows the toast, also while Pigeon is hidden or another app is in front, still without the focus.
+/// Pigeon stays hidden only when the toast is exempt from hiding before it shows.
 #[cfg(target_os = "macos")]
 fn float_above_apps(window: &Window) {
     if let Some(panel) = native_window(window) {
@@ -373,7 +376,7 @@ impl Render for NotificationToast {
 mod tests {
     use std::cmp::Reverse;
 
-    use gpui::{DisplayId, TestAppContext};
+    use gpui::TestAppContext;
     use pigeon_core::model::{MessageId, ThreadId};
 
     use super::*;
@@ -500,14 +503,8 @@ mod tests {
             assert_eq!(screen.bottom() - bounds.bottom(), px(SCREEN_INSET));
             let above = toast_bounds(1, cx);
             assert_eq!(bounds.top() - above.bottom(), px(TOAST_GAP));
-            assert!(options.show && !options.focus);
+            assert!(!options.focus);
             assert!(matches!(options.kind, WindowKind::PopUp));
-        });
-        cx.simulate_display_added(DisplayId::new(2), None);
-        cx.update(|cx| {
-            cx.set_global(BackgroundQa);
-            let hidden = toast_options(0, cx);
-            assert!(!hidden.show && !hidden.focus);
         });
     }
 }

@@ -271,6 +271,34 @@ pub struct MessageDetail {
     pub ast: EmailAst,
 }
 
+/// What the conversation list says about one message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageSummary {
+    pub id: MessageId,
+    pub from: Vec<EmailAddress>,
+    pub snippet: String,
+    pub sent_at: DateTime<Utc>,
+    pub is_unread: bool,
+    pub has_attachments: bool,
+    pub has_invite: bool,
+}
+
+impl MessageSummary {
+    /// `attachments` are those of the whole thread.
+    pub(crate) fn of(message: &Message, attachments: &[AttachmentMeta], has_invite: bool) -> Self {
+        let mut files = attachments.iter().filter(|file| !file.is_inline);
+        Self {
+            id: message.id,
+            from: message.from.clone(),
+            snippet: message.novel_snippet.clone(),
+            sent_at: message.sent_at,
+            is_unread: message.is_unread,
+            has_attachments: files.any(|file| file.message_id == message.id),
+            has_invite,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadDetail {
     pub summary: ThreadSummary,
@@ -920,6 +948,19 @@ pub trait MailUiBackend: Send + Sync + 'static {
     /// A message that only has its headers here is downloaded in the background. The thread then
     /// changes, as [`Self::subscribe_dirty`] tells.
     fn load_thread_detail(&self, thread_id: ThreadId) -> Option<ThreadDetail>;
+    /// The messages of a thread, the oldest first. It downloads what is missing like
+    /// [`Self::load_thread_detail`], but does not read the bodies, so it is quick enough to follow
+    /// every change.
+    fn thread_messages(&self, thread_id: ThreadId) -> Vec<MessageSummary> {
+        let Some(detail) = self.load_thread_detail(thread_id) else {
+            return Vec::new();
+        };
+        let messages = detail.messages.iter().map(|it| {
+            let has_invite = it.ast.calendar_banner.is_some();
+            MessageSummary::of(&it.message, &detail.attachments, has_invite)
+        });
+        messages.collect()
+    }
     fn image_proxy(&self) -> Option<RemoteImageProxy> {
         None
     }

@@ -120,11 +120,11 @@ pub use bridge::{
     ConnectionVerifier, CorrelatedInviteVm, DeveloperDiagnostics, DraftSavedReceipt,
     GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest, GoogleCalendarOAuthSession,
     ImapCalDavAccountRequest, ImapCalDavRegistrationHook, InMemoryDemoBackend, InviteRsvpAction,
-    MailUiBackend, MailboxScope, MessageDetail, MicrosoftOAuthOutcome, MicrosoftOAuthRequest,
-    MicrosoftOAuthSession, OAuthProviderKind, QuickLookHost, QuickLookPresenter, SearchChip,
-    SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail, ThreadListQuery, TokioBridge,
-    TokioRuntime, UndoAction, UndoReceipt, default_is_alpha_build, simulate_sign_in,
-    spawn_dirty_event_listener,
+    MailUiBackend, MailboxScope, MessageDetail, MessageSummary, MicrosoftOAuthOutcome,
+    MicrosoftOAuthRequest, MicrosoftOAuthSession, OAuthProviderKind, QuickLookHost,
+    QuickLookPresenter, SearchChip, SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail,
+    ThreadListQuery, TokioBridge, TokioRuntime, UndoAction, UndoReceipt, default_is_alpha_build,
+    simulate_sign_in, spawn_dirty_event_listener,
 };
 pub use calendar_series::{CalendarEventRef, CalendarUndoReceipt};
 pub use composer_window::ComposerWindow;

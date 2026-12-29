@@ -75,10 +75,10 @@ use crate::bridge::{
     ConnectionProbe, ConnectionVerifier, CorrelatedInviteVm, DeveloperDiagnostics,
     DraftSavedReceipt, GoogleCalendarOAuthOutcome, GoogleCalendarOAuthRequest,
     GoogleCalendarOAuthSession, ImapCalDavAccountRequest, ImapCalDavRegistrationHook,
-    InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail, MicrosoftOAuthOutcome,
-    MicrosoftOAuthRequest, MicrosoftOAuthSession, SearchChip, SendQueuedReceipt,
-    StagedAttachmentPreview, ThreadDetail, ThreadListQuery, UndoAction, UndoReceipt,
-    default_is_alpha_build, reject_duplicate_account, rejected, running_app_version,
+    InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail, MessageSummary,
+    MicrosoftOAuthOutcome, MicrosoftOAuthRequest, MicrosoftOAuthSession, SearchChip,
+    SendQueuedReceipt, StagedAttachmentPreview, ThreadDetail, ThreadListQuery, UndoAction,
+    UndoReceipt, default_is_alpha_build, reject_duplicate_account, rejected, running_app_version,
 };
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
@@ -1707,6 +1707,33 @@ impl SqliteMailUiBackend {
         });
     }
 
+    /// A thread as it is on this Mac. What is missing of it is downloaded in the background.
+    fn stored_thread(&self, thread_id: ThreadId) -> Option<pigeon_store::ThreadDetail> {
+        let stored = self.store.get_thread_detail(thread_id).ok().flatten()?;
+        let invite_message_ids: HashSet<MessageId> = stored
+            .invite_links
+            .iter()
+            .map(|link| link.message_id)
+            .collect();
+        let calendar_attachment_messages: HashSet<MessageId> = stored
+            .attachments
+            .iter()
+            .filter(|att| att.is_calendar_invite)
+            .map(|att| att.message_id)
+            .collect();
+        for message in &stored.messages {
+            if message.body_cache_state != BodyCacheState::BodyCached {
+                self.download_in_background(message.account_id, message.id);
+            } else if !message.is_draft
+                && !invite_message_ids.contains(&message.id)
+                && calendar_attachment_messages.contains(&message.id)
+            {
+                self.rehydrate_in_background(message.account_id, message.id);
+            }
+        }
+        Some(stored)
+    }
+
     fn download_in_background(&self, account_id: AccountId, message_id: MessageId) {
         self.hydrate_in_background(account_id, message_id, false);
     }
@@ -2447,29 +2474,20 @@ impl MailUiBackend for SqliteMailUiBackend {
         self.store.home_collection(thread_id).ok().flatten()
     }
 
+    fn thread_messages(&self, thread_id: ThreadId) -> Vec<MessageSummary> {
+        let Some(stored) = self.stored_thread(thread_id) else {
+            return Vec::new();
+        };
+        let messages = stored.messages.iter().map(|message| {
+            let mut invites = stored.invite_links.iter();
+            let has_invite = invites.any(|invite| invite.message_id == message.id);
+            MessageSummary::of(message, &stored.attachments, has_invite)
+        });
+        messages.collect()
+    }
+
     fn load_thread_detail(&self, thread_id: ThreadId) -> Option<ThreadDetail> {
-        let stored = self.store.get_thread_detail(thread_id).ok().flatten()?;
-        let invite_message_ids: HashSet<MessageId> = stored
-            .invite_links
-            .iter()
-            .map(|link| link.message_id)
-            .collect();
-        let calendar_attachment_messages: HashSet<MessageId> = stored
-            .attachments
-            .iter()
-            .filter(|att| att.is_calendar_invite)
-            .map(|att| att.message_id)
-            .collect();
-        for message in &stored.messages {
-            if message.body_cache_state != BodyCacheState::BodyCached {
-                self.download_in_background(message.account_id, message.id);
-            } else if !message.is_draft
-                && !invite_message_ids.contains(&message.id)
-                && calendar_attachment_messages.contains(&message.id)
-            {
-                self.rehydrate_in_background(message.account_id, message.id);
-            }
-        }
+        let stored = self.stored_thread(thread_id)?;
         let invite_by_msg: HashMap<MessageId, &InviteLink> = stored
             .invite_links
             .iter()

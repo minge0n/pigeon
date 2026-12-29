@@ -11,6 +11,7 @@ use crate::bridge::{
     BackendError, ComposerDraftPayload, MailUiBackend, MessageDetail, ThreadDetail,
 };
 use crate::preferences::Preferences;
+use crate::reader_body::{MAX_READER_NESTING_DEPTH, all_blocks, holds_blocks};
 use crate::recipient_field::parse_recipient;
 use crate::signatures::plain_form_at_end;
 use crate::webview::MailtoTarget;
@@ -27,8 +28,19 @@ fn spans_text(spans: &[InlineSpan]) -> String {
 }
 
 pub fn blocks_to_plain_text(blocks: &[EmailBlock]) -> String {
-    let paragraphs: Vec<String> = blocks
-        .iter()
+    plain_text_at_depth(blocks, 0)
+}
+
+fn plain_text_at_depth(blocks: &[EmailBlock], depth: usize) -> String {
+    let shown: Vec<&EmailBlock> = if depth < MAX_READER_NESTING_DEPTH {
+        blocks.iter().collect()
+    } else {
+        all_blocks(blocks)
+            .filter(|block| !holds_blocks(block))
+            .collect()
+    };
+    let paragraphs: Vec<String> = shown
+        .into_iter()
         .map(|block| match block {
             EmailBlock::Heading { spans, .. } | EmailBlock::Paragraph { spans } => {
                 spans_text(spans)
@@ -42,16 +54,16 @@ pub fn blocks_to_plain_text(blocks: &[EmailBlock]) -> String {
                     } else {
                         "-".to_string()
                     };
-                    format!("{marker} {}", blocks_to_plain_text(item))
+                    format!("{marker} {}", plain_text_at_depth(item, depth + 1))
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-            EmailBlock::Blockquote { blocks } => blocks_to_plain_text(blocks)
+            EmailBlock::Blockquote { blocks } => plain_text_at_depth(blocks, depth + 1)
                 .lines()
                 .map(|line| format!("> {line}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            EmailBlock::Signature { blocks } => blocks_to_plain_text(blocks),
+            EmailBlock::Signature { blocks } => plain_text_at_depth(blocks, depth + 1),
             EmailBlock::CodeBlock { language, code } => format!(
                 "```{}\n{}\n```",
                 language.as_deref().unwrap_or_default(),

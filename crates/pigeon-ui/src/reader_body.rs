@@ -31,6 +31,9 @@ const DETAIL_LABEL_WIDTH: f32 = 112.0;
 const CELL_PADDING_X: f32 = 12.0;
 /// The room a letter of [`TypeScale::SM`] takes, with some to spare for wide ones.
 const CELL_LETTER_WIDTH: f32 = 8.0;
+/// Quotes and lists further inside are laid out flat, because GPUI goes into every level with a
+/// few calls, and a sender can nest hundreds.
+pub(crate) const MAX_READER_NESTING_DEPTH: usize = 32;
 
 /// The view a message body is drawn in. It owns what clicks inside the body do.
 pub(crate) trait MessageBodyHost: Sized + 'static {
@@ -131,45 +134,59 @@ fn button_row(blocks: &[EmailBlock]) -> (usize, Vec<(&str, &str)>) {
     (length, buttons)
 }
 
+/// The blocks inside a block, from top to bottom.
+fn nested_blocks(block: &EmailBlock) -> Vec<&EmailBlock> {
+    match block {
+        EmailBlock::List { items, .. } => items.iter().flatten().collect(),
+        EmailBlock::Blockquote { blocks }
+        | EmailBlock::Signature { blocks }
+        | EmailBlock::CollapsedQuote { blocks, .. } => blocks.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn holds_blocks(block: &EmailBlock) -> bool {
+    matches!(
+        block,
+        EmailBlock::List { .. }
+            | EmailBlock::Blockquote { .. }
+            | EmailBlock::Signature { .. }
+            | EmailBlock::CollapsedQuote { .. }
+    )
+}
+
+/// Every block at any depth, and each one before what is inside it. Does not recurse.
+pub(crate) fn all_blocks(blocks: &[EmailBlock]) -> impl Iterator<Item = &EmailBlock> {
+    let mut rest: Vec<&EmailBlock> = blocks.iter().rev().collect();
+    std::iter::from_fn(move || {
+        let block = rest.pop()?;
+        rest.extend(nested_blocks(block).into_iter().rev());
+        Some(block)
+    })
+}
+
 /// The keys of the quotes a reader sees first, not the ones nested inside them. The numbering
 /// matches the order [`BodyRenderer`] walks the blocks in.
 pub(crate) fn outer_quote_keys(message_id: MessageId, blocks: &[EmailBlock]) -> Vec<QuoteKey> {
-    fn collect(blocks: &[EmailBlock], next: &mut usize, found: &mut Vec<usize>) {
-        for block in blocks {
-            match block {
-                EmailBlock::CollapsedQuote { blocks, .. } => {
-                    found.push(*next);
-                    *next += 1 + count_quotes(blocks);
-                }
-                EmailBlock::Blockquote { blocks } | EmailBlock::Signature { blocks } => {
-                    collect(blocks, next, found)
-                }
-                EmailBlock::List { items, .. } => {
-                    for item in items {
-                        collect(item, next, found);
-                    }
-                }
-                _ => {}
-            }
+    let mut keys = Vec::new();
+    let mut next_outer = 0;
+    let quotes = all_blocks(blocks).filter_map(|block| match block {
+        EmailBlock::CollapsedQuote { blocks, .. } => Some(blocks),
+        _ => None,
+    });
+    for (index, quoted) in quotes.enumerate() {
+        if index == next_outer {
+            keys.push((message_id, index));
+            next_outer += 1 + count_quotes(quoted);
         }
     }
-    let mut found = Vec::new();
-    collect(blocks, &mut 0, &mut found);
-    found.into_iter().map(|index| (message_id, index)).collect()
+    keys
 }
 
 fn count_quotes(blocks: &[EmailBlock]) -> usize {
-    blocks
-        .iter()
-        .map(|block| match block {
-            EmailBlock::CollapsedQuote { blocks, .. } => 1 + count_quotes(blocks),
-            EmailBlock::Blockquote { blocks } | EmailBlock::Signature { blocks } => {
-                count_quotes(blocks)
-            }
-            EmailBlock::List { items, .. } => items.iter().map(|item| count_quotes(item)).sum(),
-            _ => 0,
-        })
-        .sum()
+    all_blocks(blocks)
+        .filter(|block| matches!(block, EmailBlock::CollapsedQuote { .. }))
+        .count()
 }
 
 struct InlineText {
@@ -281,6 +298,7 @@ pub(crate) struct BodyRenderer<'a> {
     text_count: usize,
     next_quote: usize,
     next_element: usize,
+    depth: usize,
 }
 
 impl<'a> BodyRenderer<'a> {
@@ -300,6 +318,7 @@ impl<'a> BodyRenderer<'a> {
             text_count: 0,
             next_quote: 0,
             next_element: 0,
+            depth: 0,
         }
     }
 
@@ -625,12 +644,40 @@ impl<'a> BodyRenderer<'a> {
         blocks: &[EmailBlock],
         cx: &mut Context<H>,
     ) -> gpui::Div {
+        let content = if self.depth == MAX_READER_NESTING_DEPTH {
+            self.flat_blocks(blocks, cx)
+        } else {
+            self.depth += 1;
+            let content = self.blocks(blocks, cx);
+            self.depth -= 1;
+            content
+        };
         div()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .min_w_0()
-            .children(self.blocks(blocks, cx))
+            .children(content)
+    }
+
+    /// Lays out what the blocks and everything inside them say, one below the other.
+    fn flat_blocks<H: MessageBodyHost>(
+        &mut self,
+        blocks: &[EmailBlock],
+        cx: &mut Context<H>,
+    ) -> Vec<AnyElement> {
+        let mut elements = Vec::new();
+        for block in all_blocks(blocks) {
+            elements.extend(match block {
+                EmailBlock::CollapsedQuote { attribution, .. } => {
+                    self.next_quote += 1;
+                    attribution.as_deref().and_then(|text| self.plain(text, cx))
+                }
+                block if holds_blocks(block) => None,
+                block => self.block(block, cx),
+            });
+        }
+        elements
     }
 
     fn block<H: MessageBodyHost>(
@@ -985,5 +1032,109 @@ mod tests {
             assert_eq!(telling_alt(Some(nothing)), None, "{nothing:?}");
         }
         assert_eq!(telling_alt(None), None);
+    }
+
+    fn paragraph(text: String) -> EmailBlock {
+        let style = InlineStyle::default();
+        EmailBlock::Paragraph {
+            spans: vec![InlineSpan::Text { text, style }],
+        }
+    }
+
+    /// `depth` blocks inside each other, and a line of text in each.
+    fn nested(depth: usize, wrap: fn(Vec<EmailBlock>) -> EmailBlock) -> Vec<EmailBlock> {
+        (0..depth).rev().fold(Vec::new(), |inner, level| {
+            let text = paragraph(format!("Level {level}"));
+            vec![wrap([vec![text], inner].concat())]
+        })
+    }
+
+    fn list(content: Vec<EmailBlock>) -> EmailBlock {
+        EmailBlock::List {
+            ordered: false,
+            items: vec![content],
+        }
+    }
+
+    fn collapsed(blocks: Vec<EmailBlock>) -> EmailBlock {
+        EmailBlock::CollapsedQuote {
+            attribution: None,
+            blocks,
+        }
+    }
+
+    struct Letter {
+        id: MessageId,
+        blocks: Vec<EmailBlock>,
+        open_quotes: HashSet<QuoteKey>,
+        drawn_texts: usize,
+    }
+
+    impl MessageBodyHost for Letter {
+        fn toggle_quote(&mut self, _: QuoteKey, _: &mut Context<Self>) {}
+        fn open_link(&mut self, _: &str, _: &mut Window, _: &mut Context<Self>) {}
+    }
+
+    impl gpui::Render for Letter {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let colors = cx.noon().colors;
+            let image_for = |_: &ImageSource| BodyImage::Blocked;
+            let mut renderer = BodyRenderer::new(self.id, colors, &self.open_quotes, &image_for);
+            let content = renderer.blocks(&self.blocks, cx);
+            self.drawn_texts = renderer.text_count;
+            div().children(content)
+        }
+    }
+
+    /// Draws a letter the way the reader does, and returns how many texts it shows.
+    fn drawn_texts(blocks: Vec<EmailBlock>) -> usize {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| crate::register_ui(cx).expect("register UI"));
+        let id = MessageId::new_v7();
+        let quotes = count_quotes(&blocks);
+        let letter = Letter {
+            id,
+            blocks,
+            open_quotes: (0..quotes).map(|quote| (id, quote)).collect(),
+            drawn_texts: 0,
+        };
+        let (letter, window) = cx.add_window_view(|_, _| letter);
+        window.run_until_parked();
+        let count = letter.read_with(window, |letter, _| letter.drawn_texts);
+        cx.quit();
+        count
+    }
+
+    #[test]
+    fn deep_nesting_fits_a_small_stack_and_loses_no_text() {
+        const STACK_BYTES: usize = 1024 * 1024;
+        let blockquote = |blocks| EmailBlock::Blockquote { blocks };
+        let letters = [
+            nested(120, list),
+            nested(250, blockquote),
+            nested(250, collapsed),
+        ];
+        for blocks in letters {
+            let depth = all_blocks(&blocks).count() / 2;
+            let drawing = std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn(move || {
+                    let copied = crate::composer::blocks_to_plain_text(&blocks);
+                    let page = crate::conversation_page::html_from_blocks(&blocks);
+                    (copied, page, drawn_texts(blocks))
+                });
+            let (copied, page, drawn) = drawing.expect("a thread").join().expect("no overflow");
+            assert_eq!(drawn, depth);
+            let last = format!("Level {}", depth - 1);
+            assert!(page.contains(&last), "{page}");
+            assert!(copied.is_empty() || copied.contains(&last), "{copied}");
+        }
+    }
+
+    #[test]
+    fn a_quote_after_deep_ones_keeps_its_number() {
+        let id = MessageId::new_v7();
+        let blocks = [nested(40, collapsed), nested(1, collapsed)].concat();
+        assert_eq!(outer_quote_keys(id, &blocks), [(id, 0), (id, 40)]);
     }
 }

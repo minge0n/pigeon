@@ -6,6 +6,7 @@ use pigeon_core::model::{EmailAddress, MessageId};
 
 use crate::composer_draft::blocks_to_plain_text;
 use crate::reader::envelope::{HIDE_DETAILS, MessageEnvelope, SHOW_DETAILS, distinct_name};
+use crate::reader_body::{MAX_READER_NESTING_DEPTH, all_blocks, holds_blocks};
 use crate::remote_sources::{PictureOrigin, through_image_proxy};
 use crate::theme::ThemeMode;
 use crate::webview::{InlineCidResource, MessageCanvas, escape_html_text, page_html};
@@ -192,10 +193,23 @@ fn person_html(address: &EmailAddress, has_next: bool) -> String {
 
 /// A message that came without HTML, for a page that shows messages of both kinds.
 pub(crate) fn html_from_blocks(blocks: &[EmailBlock]) -> String {
-    blocks.iter().map(block_html).collect()
+    html_at_depth(blocks, 0)
 }
 
-fn block_html(block: &EmailBlock) -> String {
+fn html_at_depth(blocks: &[EmailBlock], depth: usize) -> String {
+    if depth < MAX_READER_NESTING_DEPTH {
+        return blocks
+            .iter()
+            .map(|block| block_html(block, depth))
+            .collect();
+    }
+    all_blocks(blocks)
+        .filter(|block| !holds_blocks(block))
+        .map(|block| block_html(block, depth))
+        .collect()
+}
+
+fn block_html(block: &EmailBlock, depth: usize) -> String {
     match block {
         EmailBlock::Heading { spans, .. } | EmailBlock::Paragraph { spans } => paragraph(
             &spans
@@ -213,9 +227,12 @@ fn block_html(block: &EmailBlock) -> String {
                 .collect::<String>(),
         ),
         EmailBlock::Blockquote { blocks } | EmailBlock::CollapsedQuote { blocks, .. } => {
-            format!("<blockquote>{}</blockquote>", html_from_blocks(blocks))
+            format!(
+                "<blockquote>{}</blockquote>",
+                html_at_depth(blocks, depth + 1)
+            )
         }
-        EmailBlock::Signature { blocks } => html_from_blocks(blocks),
+        EmailBlock::Signature { blocks } => html_at_depth(blocks, depth + 1),
         other => {
             let text = blocks_to_plain_text(std::slice::from_ref(other));
             paragraph(&escape_html_text(&text))

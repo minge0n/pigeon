@@ -2,14 +2,15 @@ schema = 1
 id = "API-178"
 type = "interface"
 title = "AI Chat Panel and Action Proposals"
-description = "ai_chat.rs runs turns and keeps the transcript, ai_chat_view.rs draws it, and ai_proposals.rs turns a PendingChatAction into a checked proposal that the workspace carries out."
+description = "ai_chat.rs runs turns and keeps the transcript, ai_chat_history.rs saves it after each finished turn and deletes it for good, ai_chat_view.rs draws it, and ai_proposals.rs turns a PendingChatAction into a checked proposal that the workspace carries out."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T19:21:00+09:00
+updated_at = 2026-12-29T23:30:00+09:00
 
 [metadata]
 paths = [
   "crates/pigeon-ui/src/ai_chat.rs",
+  "crates/pigeon-ui/src/ai_chat_history.rs",
   "crates/pigeon-ui/src/ai_chat_view.rs",
   "crates/pigeon-ui/src/ai_proposals.rs",
   "crates/pigeon-ui/src/event_prefill.rs",

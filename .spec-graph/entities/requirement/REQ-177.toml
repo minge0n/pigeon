@@ -2,10 +2,10 @@ schema = 1
 id = "REQ-177"
 type = "requirement"
 title = "AI Provider Settings for Six Provider Modes"
-description = "Settings has an AI tab with a master switch. While AI is on it configures Sign in with ChatGPT, Claude Code CLI, Google Antigravity CLI, Anthropic, OpenAI or a compatible server (OpenAI, Ollama, LM Studio, custom), or Google Gemini, stores secrets only in the Keychain, reports connection status on request, and offers a switch for each AI feature. A factory reset also removes the AI settings and secrets."
+description = "Settings has an AI tab with a master switch. While AI is on it configures Sign in with ChatGPT, Claude Code CLI, Google Antigravity CLI, Anthropic, OpenAI or a compatible server (OpenAI, Ollama, LM Studio, custom), or Google Gemini, stores secrets only in the Keychain, reports connection status on request, and offers a switch for each AI feature. Clear AI History deletes saved chats and the files of command-line tools and keeps every setting and key. A factory reset also removes the AI settings and secrets."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T19:21:00+09:00
+updated_at = 2026-12-29T23:30:00+09:00
 
 [metadata]
 source = "0.3.x product brief, Settings AI tab"

@@ -2,10 +2,10 @@ schema = 1
 id = "TST-178"
 type = "test"
 title = "AI Chat Tests"
-description = "GPUI tests that drive the panel through the real tool loop: steps, answers, stop, context, new chat, every kind of action card, and switching the rail with My Day."
+description = "GPUI tests that drive the panel through the real tool loop: steps, answers, stop, context, new chat, every kind of action card, a chat that survives a restart until it is deleted, and switching the rail with My Day."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T19:21:00+09:00
+updated_at = 2026-12-29T23:30:00+09:00
 
 [metadata]
 command = "cargo test -p pigeon-ui --test ai_chat --locked"

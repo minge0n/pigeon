@@ -2,10 +2,10 @@ schema = 1
 id = "TST-179"
 type = "test"
 title = "In-Context AI Tests"
-description = "GPUI tests of the summary card and its sources, event extraction into the editor, search compilation, and composer writing help with undo."
+description = "GPUI tests of the summary card and its sources, event extraction into the editor, search compilation, composer writing help with undo, the time zone and the correspondent that a request is about, and problems in plain words."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T19:21:00+09:00
+updated_at = 2026-12-29T23:30:00+09:00
 
 [metadata]
 command = "cargo test -p pigeon-ui --test ai_in_context --locked"

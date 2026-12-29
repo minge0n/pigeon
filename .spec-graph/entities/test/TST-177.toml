@@ -2,15 +2,16 @@ schema = 1
 id = "TST-177"
 type = "test"
 title = "AI Settings and Engine Tests"
-description = "GPUI tests of the AI tab with a scripted provider and a loopback sign-in server, plus the hermetic pigeon-ai and PimAiService suites."
+description = "GPUI tests of the AI tab with a scripted provider and a loopback sign-in server, the order and numbers of the tabs, clearing the AI history, plus the hermetic pigeon-ai and PimAiService suites."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T19:21:00+09:00
+updated_at = 2026-12-29T23:30:00+09:00
 
 [metadata]
 command = "cargo test -p pigeon-ui --test ai_settings --locked"
 paths = [
   "crates/pigeon-ui/tests/ai_settings.rs",
+  "crates/pigeon-ui/tests/settings_sidebar.rs",
   "crates/pigeon-ui/tests/developer_backend_actions.rs",
   "crates/pigeon-ai/tests",
   "crates/pigeon-store/tests/ai_service_integration.rs",

@@ -120,10 +120,11 @@ pub enum IconName {
     ListOrdered,
     Quote,
     Google,
+    Chat,
 }
 
 impl IconName {
-    pub const ALL: [Self; 112] = [
+    pub const ALL: [Self; 113] = [
         Self::Inbox,
         Self::Sun,
         Self::Calendar,
@@ -236,6 +237,7 @@ impl IconName {
         Self::ListOrdered,
         Self::Quote,
         Self::Google,
+        Self::Chat,
     ];
 
     pub const fn index(self) -> usize {
@@ -352,6 +354,7 @@ impl IconName {
             Self::ListOrdered => 109,
             Self::Quote => 110,
             Self::Google => 111,
+            Self::Chat => 112,
         }
     }
 
@@ -469,6 +472,7 @@ impl IconName {
             Self::ListOrdered => "list-ordered",
             Self::Quote => "quote",
             Self::Google => "google",
+            Self::Chat => "chat",
         }
     }
 
@@ -586,6 +590,7 @@ impl IconName {
             Self::ListOrdered => "noon/icons/list-ordered.svg",
             Self::Quote => "noon/icons/quote.svg",
             Self::Google => "noon/icons/google.svg",
+            Self::Chat => "noon/icons/chat.svg",
         }
     }
 
@@ -796,11 +801,14 @@ impl IconName {
             }
             Self::Quote => "M4 6h13M9 12h11M9 18h11M4.5 12v6",
             Self::Google => "M18 6a8.5 8.5 0 1 0 2.5 6H12.5",
+            Self::Chat => {
+                "M6 4.5h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6.5L7 20v-3.5H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"
+            }
         }
     }
 
     pub fn svg_bytes(self) -> &'static [u8] {
-        static CACHE: OnceLock<[Vec<u8>; 112]> = OnceLock::new();
+        static CACHE: OnceLock<[Vec<u8>; 113]> = OnceLock::new();
         let table = CACHE.get_or_init(|| {
             std::array::from_fn(|idx| build_stroke_svg(Self::ALL[idx].path_data()))
         });

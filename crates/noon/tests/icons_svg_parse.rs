@@ -3,12 +3,12 @@ use noon::assets::NoonAssetSource;
 use noon::icons::{ICON_MAX_SIZE_PX, Icon, IconName, Logo, PigeonMark};
 
 #[test]
-fn all_112_icons_and_marks_resolve_valid_svg_through_asset_source() {
-    assert_eq!(IconName::ALL.len(), 112);
+fn all_113_icons_and_marks_resolve_valid_svg_through_asset_source() {
+    assert_eq!(IconName::ALL.len(), 113);
 
     let source = NoonAssetSource;
     let listed = source.list("noon/icons").expect("list noon/icons");
-    assert_eq!(listed.len(), 112);
+    assert_eq!(listed.len(), 113);
 
     for icon in IconName::ALL {
         let path = icon.asset_path();

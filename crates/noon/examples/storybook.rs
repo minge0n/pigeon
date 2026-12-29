@@ -357,7 +357,7 @@ impl StorybookView {
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(SectionHeader::new("Stroke icons (112) and brand marks"))
+            .child(SectionHeader::new("Stroke icons (113) and brand marks"))
             .child(grid)
     }
 

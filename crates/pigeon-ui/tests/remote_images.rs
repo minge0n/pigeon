@@ -16,7 +16,7 @@ use pigeon_core::model::{
 };
 use pigeon_store::{IngestMessage, MailSyncBatch, MemoryCredentialVault, PimStore, StoreConfig};
 use pigeon_ui::{LaunchOptions, MailUiBackend, PigeonWorkspace, SqliteMailUiBackend};
-use support::{Letter, Mailbox};
+use support::{Letter, Mailbox, StoredFile, open_workspace, shows};
 use wiremock::matchers::path;
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -180,6 +180,42 @@ async fn the_reader_fetches_a_remote_image_only_after_the_user_allows_it(cx: &mu
     });
     let preference = backend.sender_preference("news@example.com");
     assert!(preference.allow_remote_images, "the choice is stored");
+}
+
+/// An SVG can name files and network shares, which its renderer would open.
+#[gpui::test]
+fn a_picture_in_the_mail_is_drawn_and_an_svg_is_not(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG_BASE64)
+        .expect("test image");
+    let local_file = mailbox.dir.path().join("local.png");
+    std::fs::write(&local_file, &png).expect("write");
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="99" height="99"><image href="file://{}" width="99" height="99"/></svg>"#,
+        local_file.display()
+    );
+    let thread_id = mailbox.deliver(Letter {
+        html: r#"<p>Hello</p><img src="cid:0@example.com" width="99"><img src="cid:1@example.com" width="99">"#,
+        ..Letter::default()
+    });
+    let inline = |name, bytes| StoredFile {
+        is_inline: true,
+        ..StoredFile::downloaded(name, bytes)
+    };
+    let files = vec![
+        inline("trap.svg", svg.as_bytes()),
+        inline("photo.png", &png),
+    ];
+    mailbox.attach_to(thread_id, 0, files);
+    let backend = mailbox.backend(cx);
+    support::prefer_simplified_text(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    assert_eq!(wait_for_images(&workspace, cx), 1, "only the photo");
+    assert!(
+        shows(cx, "body-image-placeholder"),
+        "the SVG is unavailable"
+    );
 }
 
 #[gpui::test]

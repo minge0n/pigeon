@@ -79,6 +79,7 @@ pub mod reader;
 mod reader_attachments;
 mod reader_body;
 mod reader_files;
+mod reader_image_decode;
 mod reader_images;
 mod reader_menus;
 mod reader_original;

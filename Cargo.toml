@@ -52,6 +52,8 @@ pigeon-ui = { path = "crates/pigeon-ui" }
 # Upstream gpui_platform_linux 0.3.0's `x11` feature pins unpublished `zed-xim = "=0.3.0"`.
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland"] }
+# The release that GPUI draws with, because it takes decoded frames of this crate.
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 
 # Async Runtime & Bridge
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }

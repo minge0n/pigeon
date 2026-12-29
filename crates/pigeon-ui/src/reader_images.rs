@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
-use gpui::{Context, Image, ImageFormat};
+use gpui::{Context, RenderImage};
 use noon::ToastTone;
 use pigeon_core::email_ast::ImageSource;
 use pigeon_core::model::{EmailAddress, MessageId, SenderPreference};
@@ -10,7 +10,11 @@ use pigeon_core::model::{EmailAddress, MessageId, SenderPreference};
 use crate::bridge::{MessageDetail, TokioBridge};
 use crate::preferences::Preferences;
 use crate::reader_body::BodyImage;
+use crate::reader_image_decode::{decode_image, decoded_bytes};
 use crate::workspace::PigeonWorkspace;
+
+/// The pixels of all images of one conversation. Many small files can each decode to a large image.
+const MAX_CONVERSATION_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ImageKey {
@@ -21,7 +25,7 @@ enum ImageKey {
 #[derive(Debug, Clone)]
 enum ImageState {
     Loading,
-    Ready(Arc<Image>),
+    Ready(Arc<RenderImage>),
     Failed,
 }
 
@@ -43,10 +47,7 @@ impl ReaderImages {
     }
 
     pub(crate) fn loaded_count(&self) -> usize {
-        self.states
-            .values()
-            .filter(|state| matches!(state, ImageState::Ready(_)))
-            .count()
+        self.loaded().count()
     }
 
     pub(crate) fn resolve(&self, message_id: MessageId, source: &ImageSource) -> BodyImage {
@@ -70,21 +71,40 @@ impl ReaderImages {
     pub(crate) fn clear(&mut self, cx: &mut gpui::App) {
         for state in std::mem::take(&mut self.states).into_values() {
             if let ImageState::Ready(image) = state {
-                image.remove_asset(cx);
+                cx.drop_image(image, None);
             }
         }
         self.allowed_once.clear();
         self.allowed_by_sender.clear();
     }
 
-    fn finish(&mut self, key: ImageKey, mime_type: &str, bytes: Vec<u8>) {
-        let format = ImageFormat::from_mime_type(mime_type.trim());
-        let state = match format {
-            Some(format) => ImageState::Ready(Arc::new(Image::from_bytes(format, bytes))),
+    fn loaded(&self) -> impl Iterator<Item = &Arc<RenderImage>> {
+        self.states.values().filter_map(|state| match state {
+            ImageState::Ready(image) => Some(image),
+            ImageState::Loading | ImageState::Failed => None,
+        })
+    }
+
+    /// Keeps the outcome for an image, unless the conversation it belongs to was left.
+    fn finish(&mut self, key: ImageKey, image: Option<Arc<RenderImage>>) {
+        if !self.states.contains_key(&key) {
+            return;
+        }
+        let used: u64 = self.loaded().map(|image| decoded_bytes(image)).sum();
+        let fits =
+            |image: &Arc<RenderImage>| used + decoded_bytes(image) <= MAX_CONVERSATION_IMAGE_BYTES;
+        let state = match image.filter(fits) {
+            Some(image) => ImageState::Ready(image),
             None => ImageState::Failed,
         };
         self.states.insert(key, state);
     }
+}
+
+fn decode(mime_type: &str, bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    decode_image(mime_type, bytes)
+        .inspect_err(|err| tracing::debug!(error = %err, "an image was not decoded"))
+        .ok()
 }
 
 pub(crate) fn sender_of(message: &MessageDetail) -> Option<&EmailAddress> {
@@ -140,23 +160,24 @@ impl PigeonWorkspace {
             .insert(key.clone(), ImageState::Loading);
         let fetch = TokioBridge::spawn(cx, async move { proxy.fetch(&url).await });
         cx.spawn(async move |this, cx| {
-            let fetched = fetch.await;
+            let image = match fetch.await {
+                Ok(Ok(image)) => {
+                    let decoding = cx
+                        .background_executor()
+                        .spawn(async move { decode(&image.content_type, &image.bytes) });
+                    decoding.await
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "remote image did not load");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "remote image task did not run");
+                    None
+                }
+            };
             this.update(cx, |this, cx| {
-                let images = &mut this.reader.images;
-                if !images.states.contains_key(&key) {
-                    return;
-                }
-                match fetched {
-                    Ok(Ok(image)) => images.finish(key, &image.content_type, image.bytes),
-                    Ok(Err(err)) => {
-                        tracing::debug!(error = %err, "remote image did not load");
-                        images.states.insert(key, ImageState::Failed);
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "remote image task did not run");
-                        images.states.insert(key, ImageState::Failed);
-                    }
-                }
+                this.reader.images.finish(key, image);
                 cx.notify();
             })
             .ok();
@@ -190,25 +211,23 @@ impl PigeonWorkspace {
                 .background_executor()
                 .spawn(async move { backend.load_message_cid_resources(message_id) })
                 .await;
-            this.update(cx, |this, cx| {
-                let images = &mut this.reader.images;
-                for key in missing {
-                    if !images.states.contains_key(&key) {
-                        continue;
-                    }
-                    let ImageKey::Inline(_, reference) = &key else {
-                        continue;
-                    };
-                    match resources.remove(reference) {
-                        Some(resource) => images.finish(key, &resource.mime_type, resource.bytes),
-                        None => {
-                            images.states.insert(key, ImageState::Failed);
-                        }
-                    }
+            for key in missing {
+                let ImageKey::Inline(_, reference) = &key else {
+                    continue;
+                };
+                let resource = resources.remove(reference);
+                let decoding = cx.background_executor().spawn(async move {
+                    resource.and_then(|resource| decode(&resource.mime_type, &resource.bytes))
+                });
+                let image = decoding.await;
+                let shown = this.update(cx, |this, cx| {
+                    this.reader.images.finish(key, image);
+                    cx.notify();
+                });
+                if shown.is_err() {
+                    return;
                 }
-                cx.notify();
-            })
-            .ok();
+            }
         })
         .detach();
     }

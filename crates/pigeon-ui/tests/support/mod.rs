@@ -243,7 +243,12 @@ impl Mailbox {
                 thread_id,
                 remote_part_id: (index + 2).to_string(),
                 filename: file.name.to_string(),
-                mime_type: "application/pdf".to_string(),
+                mime_type: match file.name.rsplit_once('.') {
+                    Some((_, "png")) => "image/png",
+                    Some((_, "svg")) => "image/svg+xml",
+                    _ => "application/pdf",
+                }
+                .to_string(),
                 byte_size: 2048,
                 content_id: file.is_inline.then(|| format!("{index}@example.com")),
                 is_inline: file.is_inline,

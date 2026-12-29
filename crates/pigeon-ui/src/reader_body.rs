@@ -3,8 +3,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, FontStyle, HighlightStyle, Image,
-    InteractiveText, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, SharedString,
+    AnyElement, ClickEvent, ClipboardItem, Context, FontStyle, HighlightStyle, InteractiveText,
+    MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, RenderImage, SharedString,
     StrikethroughStyle, StyledText, UnderlineStyle, Window, div, img, prelude::*, px, relative,
 };
 use noon::{
@@ -59,7 +59,7 @@ pub(crate) enum BodyImage {
     Placeholder,
     Blocked,
     Loading,
-    Ready(Arc<Image>),
+    Ready(Arc<RenderImage>),
     Unavailable,
 }
 

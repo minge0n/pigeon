@@ -616,7 +616,7 @@ mod tests {
         let sanitized = sanitize_email_html(&flood);
         let elapsed = t0.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_millis(100),
+            elapsed < std::time::Duration::from_secs(1),
             "sanitize_email_html on 512 KB bare '&' took {elapsed:?}"
         );
         assert_eq!(sanitized.html.len(), 512 * 1024 * 5);

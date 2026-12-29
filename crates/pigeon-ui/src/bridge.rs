@@ -60,6 +60,7 @@ use crate::calendar_series::{
 use crate::calendar_split::{
     SplitSeries, end_series_before, occurrence_in, recurrence_id_in, split_series, starts_with,
 };
+use crate::env_file::PigeonEnv;
 use crate::folder_tree::folder_name;
 use crate::reminders::OccurrenceAlarms;
 use crate::webview::InlineCidResource;
@@ -1459,6 +1460,8 @@ pub trait MailUiBackend: Send + Sync + 'static {
             "Google sign-in is not supported here".to_string(),
         ))
     }
+    /// The next sign-in uses the OAuth clients that `env` has.
+    fn use_oauth_clients_of(&self, _env: &PigeonEnv) {}
     fn microsoft_sign_in_configured(&self) -> bool {
         false
     }

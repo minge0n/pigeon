@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::BoxFuture;
@@ -28,7 +28,7 @@ use pigeon_connector::google_api::{
 use pigeon_connector::google_cal_oauth::{
     BearerTokenProvider, GOOGLE_OAUTH_USERINFO_ENDPOINT, GoogleCalendarOAuthTokens,
     GoogleOAuthClientConfig, GoogleOAuthScopes, GoogleOAuthTokenSource, fetch_google_userinfo_from,
-    google_caldav_v2_principal_url, resolve_google_oauth_client, start_loopback_flow_with_scopes,
+    google_caldav_v2_principal_url, start_loopback_flow_with_scopes,
 };
 use pigeon_connector::image_proxy::{ImageProxyConfig, RemoteImageProxy};
 use pigeon_connector::imap_smtp::{
@@ -38,8 +38,7 @@ use pigeon_connector::microsoft_graph::{
     MICROSOFT_GRAPH_BASE_URL, MicrosoftGraphCalendarConfig, MicrosoftGraphCalendarConnector,
     MicrosoftGraphMailConfig, MicrosoftGraphMailDriver, MicrosoftOAuthClientConfig,
     MicrosoftOAuthCredentials, MicrosoftOAuthScopes, MicrosoftOAuthTokenSource,
-    MicrosoftOAuthTokens, fetch_microsoft_userinfo_from, resolve_microsoft_oauth_client,
-    start_microsoft_loopback_flow,
+    MicrosoftOAuthTokens, fetch_microsoft_userinfo_from, start_microsoft_loopback_flow,
 };
 use pigeon_connector::{
     AccountConnection, ConnectionProbeError, ConnectionProbeReport, DEFAULT_AUTODISCOVER_TIMEOUT,
@@ -98,6 +97,7 @@ use crate::calendar_series::{
 use crate::calendar_split::{
     SplitSeries, end_series_before, occurrence_in, recurrence_id_in, split_series, starts_with,
 };
+use crate::env_file::PigeonEnv;
 use crate::folder_tree::folder_name;
 use crate::mail_provider::{AddressDomain, MailProvider};
 use crate::reminders::OccurrenceAlarms;
@@ -269,11 +269,12 @@ pub struct GoogleServices {
 }
 
 impl GoogleServices {
+    /// With the OAuth client that was compiled in, whatever is set on this Mac.
     pub fn live() -> Self {
-        Self::with_client(resolve_google_oauth_client(None))
+        Self::from_env(&PigeonEnv::default())
     }
 
-    pub fn from_env(env: &crate::env_file::PigeonEnv) -> Self {
+    pub fn from_env(env: &PigeonEnv) -> Self {
         Self::with_client(env.google_oauth_client())
     }
 
@@ -342,11 +343,12 @@ pub struct MicrosoftServices {
 }
 
 impl MicrosoftServices {
+    /// With the OAuth client that was compiled in, whatever is set on this Mac.
     pub fn live() -> Self {
-        Self::with_client(resolve_microsoft_oauth_client(None))
+        Self::from_env(&PigeonEnv::default())
     }
 
-    pub fn from_env(env: &crate::env_file::PigeonEnv) -> Self {
+    pub fn from_env(env: &PigeonEnv) -> Self {
         Self::with_client(env.microsoft_oauth_client())
     }
 
@@ -413,10 +415,11 @@ pub struct SqliteMailUiBackend {
     last_synced_at: Arc<RwLock<HashMap<AccountId, DateTime<Utc>>>>,
     connection_verifier: ConnectionVerifier,
     domain_lookup: DomainLookup,
-    google: GoogleServices,
+    /// Shared by every clone, because Settings can change the OAuth client while Pigeon runs.
+    google: Arc<RwLock<GoogleServices>>,
     gmail_api_base_url: String,
     gcal_api_base_url: String,
-    microsoft: MicrosoftServices,
+    microsoft: Arc<RwLock<MicrosoftServices>>,
     power_focus: Arc<RwLock<PowerFocusState>>,
     coord_dirty_tx: async_channel::Sender<DirtyEvent>,
     imap_caldav_hook: Arc<RwLock<Option<ImapCalDavRegistrationHook>>>,
@@ -497,10 +500,10 @@ impl SqliteMailUiBackend {
                     async move { autodiscover_domain(&domain, DEFAULT_AUTODISCOVER_TIMEOUT).await },
                 )
             }),
-            google: GoogleServices::live(),
+            google: Arc::new(RwLock::new(GoogleServices::live())),
             gmail_api_base_url: DEFAULT_GMAIL_API_BASE_URL.to_string(),
             gcal_api_base_url: DEFAULT_GCAL_API_BASE_URL.to_string(),
-            microsoft: MicrosoftServices::live(),
+            microsoft: Arc::new(RwLock::new(MicrosoftServices::live())),
             tokio_handle,
             image_proxy,
             coordinators: Arc::new(RwLock::new(HashMap::new())),
@@ -554,8 +557,18 @@ impl SqliteMailUiBackend {
     }
 
     pub fn with_google_services(mut self, google: GoogleServices) -> Self {
-        self.google = google;
+        self.google = Arc::new(RwLock::new(google));
         self
+    }
+
+    fn google(&self) -> GoogleServices {
+        let google = self.google.read();
+        google.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn microsoft(&self) -> MicrosoftServices {
+        let microsoft = self.microsoft.read();
+        microsoft.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn with_google_api_endpoints(
@@ -569,7 +582,7 @@ impl SqliteMailUiBackend {
     }
 
     pub fn with_microsoft_services(mut self, microsoft: MicrosoftServices) -> Self {
-        self.microsoft = microsoft;
+        self.microsoft = Arc::new(RwLock::new(microsoft));
         self
     }
 
@@ -735,7 +748,7 @@ impl SqliteMailUiBackend {
             .graph_base_url
             .clone()
             .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| self.microsoft.graph_base_url.clone());
+            .unwrap_or_else(|| self.microsoft().graph_base_url);
         let token_source = self.microsoft_token_source_for_account(account.id, &creds)?;
         let driver = if mail_enabled {
             let mut config = MicrosoftGraphMailConfig::new(
@@ -1101,7 +1114,8 @@ impl SqliteMailUiBackend {
         tokens: GoogleCalendarOAuthTokens,
     ) -> Result<GoogleCalendarOAuthOutcome, BackendError> {
         let userinfo =
-            fetch_google_userinfo_from(&self.google.userinfo_endpoint, &tokens.access_token).await;
+            fetch_google_userinfo_from(&self.google().userinfo_endpoint, &tokens.access_token)
+                .await;
         let (signed_in_as, display_name) = match userinfo {
             Ok(info) => (Some(info.email), info.display_name),
             // The tokens of someone else must never replace the sign-in of a saved account.
@@ -1141,7 +1155,7 @@ impl SqliteMailUiBackend {
             GoogleOAuthTokenSource::from_tokens(client.clone(), &tokens)
                 .map_err(|err| google_sign_in_error(&err))?,
         );
-        let report = (self.google.verifier)(GoogleAccountCheck {
+        let report = (self.google().verifier)(GoogleAccountCheck {
             email: email.clone(),
             display_name: display_name.clone(),
             scopes,
@@ -1353,7 +1367,7 @@ impl SqliteMailUiBackend {
         let token_source = MicrosoftOAuthTokenSource::from_tokens(client.clone(), &tokens)
             .map_err(|err| microsoft_sign_in_error(&err))?
             .with_scopes(scopes);
-        let report = (self.microsoft.verifier)(MicrosoftAccountCheck {
+        let report = (self.microsoft().verifier)(MicrosoftAccountCheck {
             email: email.clone(),
             display_name: display_name.clone(),
             graph_base_url: graph_base_url.clone(),
@@ -3711,7 +3725,7 @@ impl MailUiBackend for SqliteMailUiBackend {
     }
 
     fn has_default_google_calendar_oauth_client(&self) -> bool {
-        self.google.client.is_some()
+        self.google().client.is_some()
     }
 
     fn has_google_calendar_oauth(&self, account_id: AccountId) -> bool {
@@ -3763,7 +3777,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             || account_id.and_then(|account_id| self.saved_google_client(account_id));
         let Some(client_config) = request
             .custom_client
-            .or_else(|| self.google.client.clone())
+            .or_else(|| self.google().client)
             .or_else(saved_client)
         else {
             return Box::pin(std::future::ready(Err(BackendError::Failed(
@@ -4007,8 +4021,16 @@ impl MailUiBackend for SqliteMailUiBackend {
         Ok(())
     }
 
+    fn use_oauth_clients_of(&self, env: &PigeonEnv) {
+        let mut google = self.google.write().unwrap_or_else(PoisonError::into_inner);
+        google.client = env.google_oauth_client();
+        let microsoft = self.microsoft.write();
+        let mut microsoft = microsoft.unwrap_or_else(PoisonError::into_inner);
+        microsoft.client = env.microsoft_oauth_client();
+    }
+
     fn microsoft_sign_in_configured(&self) -> bool {
-        self.microsoft.client.is_some()
+        self.microsoft().client.is_some()
     }
 
     fn has_microsoft_mail_oauth(&self, account_id: AccountId) -> bool {
@@ -4059,7 +4081,7 @@ impl MailUiBackend for SqliteMailUiBackend {
         let saved_client = || account_id.and_then(|id| self.saved_microsoft_client(id));
         let Some(mut client_config) = request
             .custom_client
-            .or_else(|| self.microsoft.client.clone())
+            .or_else(|| self.microsoft().client)
             .or_else(saved_client)
         else {
             return Box::pin(std::future::ready(Err(BackendError::Failed(
@@ -4067,7 +4089,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             ))));
         };
         if client_config.graph_base_url.trim().is_empty() {
-            client_config.graph_base_url = self.microsoft.graph_base_url.clone();
+            client_config.graph_base_url = self.microsoft().graph_base_url;
         }
         let tokio_handle = self.tokio_handle.clone();
         let backend = self.clone();
@@ -4167,7 +4189,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             .as_deref()
             .is_none_or(|url| url.trim().is_empty())
         {
-            credentials.graph_base_url = Some(self.microsoft.graph_base_url.clone());
+            credentials.graph_base_url = Some(self.microsoft().graph_base_url);
         }
 
         self.save_microsoft_oauth(account_id, &credentials)?;
@@ -4216,7 +4238,7 @@ impl MailUiBackend for SqliteMailUiBackend {
             credentials.graph_base_url = existing
                 .as_ref()
                 .and_then(|creds| creds.graph_base_url.clone())
-                .or_else(|| Some(self.microsoft.graph_base_url.clone()));
+                .or_else(|| Some(self.microsoft().graph_base_url));
         }
 
         if services.mail && !account.settings.mail_enabled {

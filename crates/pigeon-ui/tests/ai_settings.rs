@@ -408,6 +408,24 @@ fn signing_in_with_chatgpt_goes_through_the_browser(cx: &mut TestAppContext) {
     assert_eq!(tab.secret("chatgpt_oauth"), None);
 }
 
+/// The browser takes a while, and the user looks at something else meanwhile.
+#[gpui::test]
+fn a_sign_in_goes_on_while_another_tab_is_open(cx: &mut TestAppContext) {
+    let server = start_chatgpt(cx);
+    let mut tab = Tab::open(with(chatgpt_at(&server)), cx);
+    tab.wait_to_see("ai-sign-in");
+    tab.click("ai-sign-in");
+    let page = eventually(&mut tab.cx, "the browser", |cx| cx.opened_url());
+
+    tab.click("tab-General");
+    tab.click("tab-AI");
+    assert!(tab.shows("ai-sign-in-waiting"));
+    tab.click("tab-General");
+    return_from_browser(&page, &tab.backend);
+    tab.click("tab-AI");
+    tab.wait_to_see("ai-sign-out");
+}
+
 #[gpui::test]
 fn turning_ai_off_gives_up_a_sign_in(cx: &mut TestAppContext) {
     let server = start_chatgpt(cx);

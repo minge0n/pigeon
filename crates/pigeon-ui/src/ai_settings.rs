@@ -152,9 +152,9 @@ impl AiPanel {
         }
     }
 
-    /// Gives up every request and forgets what they said.
+    /// Gives up every request and forgets what they said. A sign-in goes on in the browser, and so
+    /// it does here.
     fn let_go(&mut self) {
-        self.sign_in = None;
         self.listing = None;
         self.reading_credential = Task::ready(());
         self.check = ConnectionCheck::Idle;
@@ -230,6 +230,9 @@ impl SettingsWindow {
     pub(crate) fn refresh_ai_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
         let settings = ai::settings(cx);
+        if !settings.enabled {
+            self.ai.sign_in = None;
+        }
         if !settings.enabled || self.tab() != SettingsTab::Ai {
             self.ai.let_go();
             return;

@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, Focusable, SharedString, Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Entity, Focusable, SharedString, Task, Window, div,
+    prelude::*, px,
 };
 use noon::{
     Badge, Button, ButtonSize, Dot, NoonAppExt, Segment, SegmentedControl, SegmentedSize,
@@ -242,8 +243,10 @@ impl SettingsWindow {
             (config.kind(), key, address)
         };
         self.ai.check = ConnectionCheck::Idle;
-        if previous.map(place) != Some(place(config)) {
+        if previous.is_some_and(|previous| place(previous) != place(config)) {
             self.ai.sign_in = None;
+        }
+        if previous.map(place) != Some(place(config)) {
             self.ai.listing = None;
             self.ai.listed_models.clear();
             self.ai.names_model = model_of(config).is_none() && !is_command_line(config);
@@ -519,7 +522,10 @@ impl SettingsWindow {
             this.update(cx, |this, cx| {
                 this.ai.sign_in = None;
                 match account {
-                    Ok(account) => this.ai.credential = Credential::from(account),
+                    Ok(account) => {
+                        this.ai.reading_credential = Task::ready(());
+                        this.ai.credential = Credential::from(account);
+                    }
                     Err(AiError::Timeout { .. }) => {
                         this.ai.problem = Some("The sign-in took too long. Start it again.".into());
                     }

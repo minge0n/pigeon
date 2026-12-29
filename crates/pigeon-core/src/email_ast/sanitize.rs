@@ -266,6 +266,8 @@ fn push_html_escaped_attr(out: &mut String, value: &str) {
         match ch {
             '&' => out.push_str("&amp;"),
             '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             '\u{00A0}' => out.push_str("&nbsp;"),
             _ => out.push(ch),
         }
@@ -618,5 +620,18 @@ mod tests {
             "sanitize_email_html on 512 KB bare '&' took {elapsed:?}"
         );
         assert_eq!(sanitized.html.len(), 512 * 1024 * 5);
+    }
+
+    #[test]
+    fn html_attribute_serialization_escapes_angle_brackets() {
+        let input = r#"<a href="https://example.com" title="a < b & c > d">link</a>"#;
+        let sanitized = sanitize_email_html(input);
+        assert!(
+            sanitized
+                .html
+                .contains(r#"title="a &lt; b &amp; c &gt; d""#),
+            "expected escaped angle brackets in attribute, got: {}",
+            sanitized.html
+        );
     }
 }

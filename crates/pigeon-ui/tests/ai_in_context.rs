@@ -243,6 +243,29 @@ fn an_event_from_a_message_opens_filled_in(cx: &mut TestAppContext) {
     assert_eq!(guests, ["ana@acme.dev"], "nobody invites themselves");
 }
 
+/// "Tomorrow" is a day after the message was sent, where the user is.
+#[gpui::test]
+fn an_event_is_looked_for_in_the_time_zone_of_the_user(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let sent_at = "2026-03-02T20:30:00Z".parse().expect("a time");
+    mailbox.deliver(Letter {
+        html: "<p>Lunch tomorrow at noon?</p>",
+        sent_at,
+        ..Letter::default()
+    });
+    let ai = FakeAi::default();
+    let seoul = pigeon_core::ical::Tz::Asia__Seoul;
+    let backend = ai.backend_with(&mailbox, ai_on(), |it| it.with_display_timezone(seoul), cx);
+    let (_, cx) = open_workspace(backend, cx);
+    cx.simulate_resize(size(px(1500.0), px(1000.0)));
+    ai.will([answers(json!({ "found": false }))]);
+    click(cx, "extract-event");
+    eventually(cx, "the request", |_| (ai.calls() == 1).then_some(()));
+    let prompt = ai.last_prompt();
+    assert!(prompt.contains("2026-03-03T05:30:00+09:00"), "{prompt}");
+    assert!(prompt.contains("User timezone: Asia/Seoul"), "{prompt}");
+}
+
 #[gpui::test]
 fn a_message_without_an_event_opens_nothing(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
@@ -399,6 +422,46 @@ fn notes_become_a_reply_and_undo_brings_them_back(cx: &mut TestAppContext) {
     assert_eq!(writing.body(), "yes, bring slides");
 }
 
+/// The user wrote last, but answers what the other person wrote.
+#[gpui::test]
+fn a_reply_answers_the_other_person(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let now = Utc::now();
+    mailbox.deliver_conversation(vec![
+        Letter {
+            subject: "Budget",
+            html: "<p>Can you send the budget?</p>",
+            sent_at: now - Duration::hours(1),
+            ..Letter::default()
+        },
+        Letter {
+            subject: "Re: Budget",
+            from: "Me",
+            from_address: "me@acme.dev",
+            html: "<p>I will look for it.</p>",
+            sent_at: now,
+            ..Letter::default()
+        },
+    ]);
+    let ai = FakeAi::default();
+    let backend = ai.backend(&mailbox, ai_on(), cx);
+    let (_, cx) = open_workspace(backend, cx);
+    cx.simulate_keystrokes("r");
+    let mut message = front(cx);
+    ai.will([Script::Hangs]);
+    click(&mut message, "composer-assist");
+    message.simulate_keystrokes("down enter");
+    eventually(cx, "the request", |_| (ai.calls() == 1).then_some(()));
+    let prompt = ai.last_prompt();
+    for expected in [
+        "Reply target sender: Alice <sender@example.com>",
+        "Reply target message:\nCan you send the budget?",
+        "[From you] Me <me@acme.dev>",
+    ] {
+        assert!(prompt.contains(expected), "{expected} in {prompt}");
+    }
+}
+
 #[gpui::test]
 fn only_the_selected_text_is_rewritten(cx: &mut TestAppContext) {
     let mut writing = Writing::reply("Keep this. Make that much shorter.", cx);
@@ -409,7 +472,7 @@ fn only_the_selected_text_is_rewritten(cx: &mut TestAppContext) {
     writing.wait_for_body("Keep this. Trim that.");
     let prompt = writing.app.ai.last_prompt();
     assert!(
-        prompt.ends_with("Selected text:\nMake that much shorter."),
+        prompt.contains("Selected text:\nMake that much shorter.\n"),
         "{prompt}"
     );
 }

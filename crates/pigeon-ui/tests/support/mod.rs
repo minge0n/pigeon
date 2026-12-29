@@ -47,6 +47,7 @@ pub struct Mailbox {
 pub struct Letter<'a> {
     pub subject: &'a str,
     pub from: &'a str,
+    pub from_address: &'a str,
     pub reply_to: Vec<EmailAddress>,
     pub to: Vec<EmailAddress>,
     pub cc: Vec<EmailAddress>,
@@ -63,6 +64,7 @@ impl Default for Letter<'_> {
         Self {
             subject: "Hello",
             from: "Alice",
+            from_address: "sender@example.com",
             reply_to: Vec::new(),
             to: Vec::new(),
             cc: Vec::new(),
@@ -279,7 +281,7 @@ impl Mailbox {
     fn ingested(&self, folder: CollectionId, letter: Letter<'_>) -> IngestMessage {
         let message_id = MessageId::new_v7();
         let rfc_message_id = format!("<{message_id}@example.com>");
-        let from = EmailAddress::new(Some(letter.from), "sender@example.com");
+        let from = EmailAddress::new(Some(letter.from), letter.from_address);
         let html = letter.plain_text.is_none().then_some(letter.html);
         let ast = build_email_ast(&EmailBodyInput {
             html,

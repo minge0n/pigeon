@@ -154,6 +154,16 @@ impl FakeAi {
         settings: AiSettings,
         cx: &mut TestAppContext,
     ) -> Arc<SqliteMailUiBackend> {
+        self.backend_with(mailbox, settings, |backend| backend, cx)
+    }
+
+    pub fn backend_with(
+        &self,
+        mailbox: &Mailbox,
+        settings: AiSettings,
+        set_up: impl FnOnce(SqliteMailUiBackend) -> SqliteMailUiBackend,
+        cx: &mut TestAppContext,
+    ) -> Arc<SqliteMailUiBackend> {
         cx.executor().allow_parking();
         let runtime = cx.update(|cx| {
             if !cx.has_global::<TokioRuntime>() {
@@ -163,7 +173,8 @@ impl FakeAi {
         });
         mailbox.store.set_ai_settings(&settings).expect("settings");
         let backend = SqliteMailUiBackend::new(mailbox.store.clone(), runtime);
-        let backend = Arc::new(backend.with_ai_providers(Arc::new(self.clone())));
+        let backend = set_up(backend.with_ai_providers(Arc::new(self.clone())));
+        let backend = Arc::new(backend);
         assert_eq!(backend.ai_settings(), settings);
         backend
     }

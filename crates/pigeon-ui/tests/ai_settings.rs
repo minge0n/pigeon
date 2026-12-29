@@ -11,7 +11,7 @@ use pigeon_ai::{
     AgyEffort, AiProviderConfig, AiProviderKind, AiSettings, DEFAULT_LM_STUDIO_BASE_URL,
     DEFAULT_OLLAMA_BASE_URL,
 };
-use pigeon_store::{AI_SETTINGS_META_KEY, ai_credential_key};
+use pigeon_store::{AI_SETTINGS_META_KEY, AiSessionStore, ai_credential_key};
 use pigeon_ui::select::Select;
 use pigeon_ui::{MailUiBackend, SettingsTab, SettingsWindow, SqliteMailUiBackend};
 use serde_json::json;
@@ -442,6 +442,32 @@ fn turning_ai_off_gives_up_a_sign_in(cx: &mut TestAppContext) {
     });
     tab.click("ai-enable");
     tab.wait_to_see("ai-sign-in");
+}
+
+/// A run that ended badly can leave mail in the files of a tool.
+#[gpui::test]
+fn old_files_of_tools_go_at_the_next_start(cx: &mut TestAppContext) {
+    for (settings, is_kept) in [(AiSettings::default(), true), (ai_on(), false)] {
+        let mailbox = Mailbox::open();
+        let harness = AiSessionStore::for_store(&mailbox.store).agy_harness_dir();
+        let logs = harness.join("pigeon-agy").join("log");
+        std::fs::create_dir_all(&logs).expect("a folder");
+        let old = std::fs::File::create(logs.join("old.log")).expect("a file");
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        old.set_modified(long_ago).expect("an old file");
+        std::fs::File::create(logs.join("new.log")).expect("a file");
+
+        let backend = FakeAi::default().backend(&mailbox, settings, cx);
+        let is_there = |name: &str| logs.join(name).exists();
+        if !is_kept {
+            eventually(cx, "the old file to go", |_| {
+                (!is_there("old.log")).then_some(())
+            });
+        }
+        drop(backend);
+        assert_eq!(is_there("old.log"), is_kept);
+        assert!(is_there("new.log"));
+    }
 }
 
 /// Both windows show the same choice.

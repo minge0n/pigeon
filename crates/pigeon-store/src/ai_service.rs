@@ -133,11 +133,19 @@ impl PimAiService {
     pub fn with_vault(store: PimStore, vault: Arc<dyn CredentialVault>) -> StoreResult<Self> {
         let settings = store.get_ai_settings()?;
         let sessions = AiSessionStore::for_store(&store);
-        let _ = sessions.prune_agy_ephemeral(AGY_EPHEMERAL_PRUNE_AGE);
         let factory = Arc::new(DefaultProviderFactory::with_harness_root(
             sessions.harnesses_dir(),
         ));
-        Ok(Self::with_providers(store, vault, settings, factory))
+        let service = Self::with_providers(store, vault, settings, factory);
+        service.prune_harness_files();
+        Ok(service)
+    }
+
+    /// Deletes what old runs of a command-line tool left. Touches nothing while AI is off.
+    pub fn prune_harness_files(&self) {
+        if self.settings().enabled {
+            self.sessions.prune_agy_ephemeral(AGY_EPHEMERAL_PRUNE_AGE);
+        }
     }
 
     pub fn with_providers(

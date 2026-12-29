@@ -465,13 +465,16 @@ impl SqliteMailUiBackend {
 
         let image_proxy = RemoteImageProxy::new(ImageProxyConfig::default()).ok();
 
+        let harnesses = pigeon_store::AiSessionStore::for_store(&store).harnesses_dir();
+        let ai = ai_service(
+            &store,
+            Arc::new(DefaultProviderFactory::with_harness_root(harnesses)),
+        );
+        let old_files = ai.clone();
+        tokio_handle.spawn_blocking(move || old_files.prune_harness_files());
+
         Self {
-            ai: ai_service(
-                &store,
-                Arc::new(DefaultProviderFactory::with_harness_root(
-                    pigeon_store::AiSessionStore::for_store(&store).harnesses_dir(),
-                )),
-            ),
+            ai,
             store,
             connection_verifier: live_connection_verifier(tokio_handle.clone()),
             domain_lookup: Arc::new(|domain| {

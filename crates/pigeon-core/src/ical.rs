@@ -25,7 +25,8 @@ use crate::model::{
 pub use alarms::{AlarmTrigger, EventAlarms, read_event_alarms};
 
 pub(crate) const MAX_OCCURRENCES_PER_SERIES: u16 = 4096;
-pub(crate) const MAX_RRULE_ITERATIONS: usize = 4_000;
+pub(crate) const MAX_RRULE_OCCURRENCES: usize = 4_000;
+pub(crate) const MAX_RRULE_SCAN_ITERATIONS: usize = 100_000;
 
 /// Safe calendar date/timestamp bounds leaving >= 24h margin inside RFC 5545 4-digit years
 /// (`0001..=9999`) so converting any stored or parsed UTC timestamp to any `±24h` timezone
@@ -651,14 +652,29 @@ pub fn expand_events_in_window(
         if let Some(master_ev) = group.master {
             let owned_exceptions: Vec<CalendarEvent> =
                 group.exceptions.into_iter().cloned().collect();
-            let series_occs = expand_calendar_series(
+            match expand_calendar_series(
                 master_ev,
                 &owned_exceptions,
                 window_start,
                 window_end,
                 display_tz,
-            )?;
-            all_occurrences.extend(series_occs);
+            ) {
+                Ok(series_occs) => all_occurrences.extend(series_occs),
+                Err(_) => {
+                    for exc in &owned_exceptions {
+                        if exc.status == EventStatus::Cancelled {
+                            continue;
+                        }
+                        emit_single_event_occurrence(
+                            exc,
+                            window_start,
+                            window_end,
+                            display_tz,
+                            &mut all_occurrences,
+                        );
+                    }
+                }
+            }
         } else {
             for exc in group.exceptions {
                 if exc.status == EventStatus::Cancelled {
@@ -809,24 +825,34 @@ fn expand_all_day_master(
     if master.rrule.is_none() && master.rdates_utc.is_empty() {
         candidate_dates.insert(start_date);
     } else {
-        let rrule_set = all_day_rule_set(master, start_date)?;
         let after_utc = window_start
             .checked_sub_signed(Duration::days(span_days.saturating_add(2)))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+            .unwrap_or(MIN_SAFE_CALENDAR_UTC)
+            .clamp(MIN_SAFE_CALENDAR_UTC, MAX_SAFE_CALENDAR_UTC)
             .with_timezone(&rrule::Tz::UTC);
         let before_utc = window_end
             .checked_add_signed(Duration::days(2))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .unwrap_or(MAX_SAFE_CALENDAR_UTC)
+            .clamp(MIN_SAFE_CALENDAR_UTC, MAX_SAFE_CALENDAR_UTC)
             .with_timezone(&rrule::Tz::UTC);
+        let rrule_set = all_day_rule_set_for_window(master, start_date, Some(after_utc))?
+            .after(after_utc)
+            .before(before_utc)
+            .limit();
 
         let expanded_dates = catch_rrule_panic("all-day recurrence expansion", || {
             let mut dates = Vec::new();
-            for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
+            let mut matched = 0usize;
+            for dt in rrule_set.into_iter().take(MAX_RRULE_SCAN_ITERATIONS) {
                 if dt > before_utc {
                     break;
                 }
                 if dt >= after_utc {
                     dates.push(dt.date_naive());
+                    matched += 1;
+                    if matched >= MAX_RRULE_OCCURRENCES {
+                        break;
+                    }
                 }
             }
             Ok(dates)
@@ -878,23 +904,33 @@ fn expand_timed_master(
     if master.rrule.is_none() && master.rdates_utc.is_empty() {
         candidate_starts.insert(master.start_utc);
     } else {
-        let rrule_set = timed_rule_set(master)?;
-        let rrule_tz = rrule_set.get_dt_start().timezone();
+        let iana_tz = resolve_timezone(&master.timezone_iana).unwrap_or(Tz::UTC);
+        let rrule_tz = rrule::Tz::Tz(iana_tz);
         let after_dt = window_start
             .checked_sub_signed(duration)
             .and_then(|dt| dt.checked_sub_signed(Duration::seconds(1)))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+            .unwrap_or(MIN_SAFE_CALENDAR_UTC)
+            .clamp(MIN_SAFE_CALENDAR_UTC, MAX_SAFE_CALENDAR_UTC)
             .with_timezone(&rrule_tz);
-        let before_dt = window_end.with_timezone(&rrule_tz);
+        let before_dt = clamp_calendar_timestamp(window_end).with_timezone(&rrule_tz);
+        let rrule_set = timed_rule_set_for_window(master, Some(after_dt))?
+            .after(after_dt)
+            .before(before_dt)
+            .limit();
 
         let expanded_starts = catch_rrule_panic("timed recurrence expansion", || {
             let mut starts = Vec::new();
-            for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
+            let mut matched = 0usize;
+            for dt in rrule_set.into_iter().take(MAX_RRULE_SCAN_ITERATIONS) {
                 if dt > before_dt {
                     break;
                 }
                 if dt >= after_dt {
                     starts.push(dt.with_timezone(&Utc));
+                    matched += 1;
+                    if matched >= MAX_RRULE_OCCURRENCES {
+                        break;
+                    }
                 }
             }
             Ok(starts)
@@ -931,15 +967,60 @@ fn expand_timed_master(
     Ok(())
 }
 
-fn all_day_rule_set(master: &CalendarEvent, start_date: NaiveDate) -> Result<RRuleSet, IcalError> {
-    let dt_start = rrule::Tz::UTC.from_utc_datetime(&start_date.and_time(NaiveTime::MIN));
-    let mut rrule_set = RRuleSet::new(dt_start);
-    match &master.rrule {
-        Some(rule_text) => {
-            rrule_set = rrule_set.rrule(parse_and_validate_rrule(rule_text, dt_start, Tz::UTC)?);
-        }
-        None => rrule_set = rrule_set.rdate(dt_start),
+fn fast_forward_rrule_start(
+    rule: &RRule,
+    local_start: DateTime<rrule::Tz>,
+    iana_tz: Tz,
+    seek_after: DateTime<rrule::Tz>,
+) -> Option<DateTime<rrule::Tz>> {
+    if rule.get_until().is_some_and(|until| *until < seek_after) {
+        return None;
     }
+    let can_fast_forward = rule.get_count().is_none()
+        && rule.get_by_set_pos().is_empty()
+        && rule.get_interval() == 1
+        && matches!(
+            rule.get_freq(),
+            rrule::Frequency::Daily | rrule::Frequency::Hourly
+        )
+        && seek_after > local_start;
+    if can_fast_forward
+        && let Some(target_date) = seek_after
+            .date_naive()
+            .checked_sub_days(chrono::Days::new(2))
+        && target_date > local_start.date_naive()
+    {
+        let candidate = resolve_local_datetime(target_date.and_time(local_start.time()), iana_tz)
+            .with_timezone(&local_start.timezone());
+        if candidate > local_start && rule.get_until().is_none_or(|until| candidate <= *until) {
+            return Some(candidate);
+        }
+    }
+    Some(local_start)
+}
+
+fn all_day_rule_set_for_window(
+    master: &CalendarEvent,
+    start_date: NaiveDate,
+    seek_after: Option<DateTime<rrule::Tz>>,
+) -> Result<RRuleSet, IcalError> {
+    let dt_start = rrule::Tz::UTC.from_utc_datetime(&start_date.and_time(NaiveTime::MIN));
+    let mut rrule_set = match &master.rrule {
+        Some(rule_text) => {
+            let validated = parse_and_validate_rrule(rule_text, dt_start, Tz::UTC)?;
+            match seek_after
+                .map(|after| fast_forward_rrule_start(&validated, dt_start, Tz::UTC, after))
+            {
+                Some(None) => RRuleSet::new(dt_start),
+                Some(Some(fast_start)) if fast_start != dt_start => {
+                    let shifted = parse_and_validate_rrule(rule_text, fast_start, Tz::UTC)?;
+                    RRuleSet::new(fast_start).rrule(shifted)
+                }
+                _ => RRuleSet::new(dt_start).rrule(validated),
+            }
+        }
+        None => RRuleSet::new(dt_start).rdate(dt_start),
+    };
     for rdate in &master.rdates_utc {
         let midnight = rdate.date_naive().and_time(NaiveTime::MIN);
         rrule_set = rrule_set.rdate(rrule::Tz::UTC.from_utc_datetime(&midnight));
@@ -947,19 +1028,31 @@ fn all_day_rule_set(master: &CalendarEvent, start_date: NaiveDate) -> Result<RRu
     Ok(rrule_set)
 }
 
-fn timed_rule_set(master: &CalendarEvent) -> Result<RRuleSet, IcalError> {
+fn timed_rule_set_for_window(
+    master: &CalendarEvent,
+    seek_after: Option<DateTime<rrule::Tz>>,
+) -> Result<RRuleSet, IcalError> {
     let iana_tz = resolve_timezone(&master.timezone_iana).unwrap_or(Tz::UTC);
     let rrule_tz = rrule::Tz::Tz(iana_tz);
-    let local_start = master.start_utc.with_timezone(&rrule_tz);
-    let mut rrule_set = RRuleSet::new(local_start);
-    match &master.rrule {
+    let local_start = clamp_calendar_timestamp(master.start_utc).with_timezone(&rrule_tz);
+    let mut rrule_set = match &master.rrule {
         Some(rule_text) => {
-            rrule_set = rrule_set.rrule(parse_and_validate_rrule(rule_text, local_start, iana_tz)?);
+            let validated = parse_and_validate_rrule(rule_text, local_start, iana_tz)?;
+            match seek_after
+                .map(|after| fast_forward_rrule_start(&validated, local_start, iana_tz, after))
+            {
+                Some(None) => RRuleSet::new(local_start),
+                Some(Some(fast_start)) if fast_start != local_start => {
+                    let shifted = parse_and_validate_rrule(rule_text, fast_start, iana_tz)?;
+                    RRuleSet::new(fast_start).rrule(shifted)
+                }
+                _ => RRuleSet::new(local_start).rrule(validated),
+            }
         }
-        None => rrule_set = rrule_set.rdate(local_start),
-    }
+        None => RRuleSet::new(local_start).rdate(local_start),
+    };
     for rdate in &master.rdates_utc {
-        rrule_set = rrule_set.rdate(rdate.with_timezone(&rrule_tz));
+        rrule_set = rrule_set.rdate(clamp_calendar_timestamp(*rdate).with_timezone(&rrule_tz));
     }
     Ok(rrule_set)
 }
@@ -974,9 +1067,9 @@ pub(crate) fn series_starts(
         let start_date = master
             .all_day_start_date
             .unwrap_or_else(|| master.start_utc.date_naive());
-        all_day_rule_set(master, start_date)?
+        all_day_rule_set_for_window(master, start_date, None)?
     } else {
-        timed_rule_set(master)?
+        timed_rule_set_for_window(master, None)?
     };
     catch_rrule_panic("series starts expansion", || {
         Ok(rrule_set

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
-use pigeon_core::ical::{Tz, resolve_timezone};
+use pigeon_core::ical::{Tz, clamp_calendar_timestamp, resolve_timezone};
 use pigeon_core::model::{
     AccountId, CalendarEvent, CalendarId, CalendarOccurrence, CalendarOutboxOp,
     CalendarSeriesChange, CalendarSeriesMember, DirtyEvent, EventId, MutationId, OutboxStatus,
@@ -316,7 +316,7 @@ impl PimStore {
                  )
                  SELECT DISTINCT account_id, calendar_id, ical_uid FROM coverage
                  WHERE CASE
-                    WHEN rrule_text IS NOT NULL THEN IFNULL(last_start_ms, 0) < ?3
+                    WHEN rrule_text IS NOT NULL THEN last_start_ms IS NULL OR last_start_ms < ?3
                     ELSE last_start_ms IS NULL AND start_ms < ?2 AND end_ms > ?1
                  END",
             )?;
@@ -495,8 +495,12 @@ fn covering_window(
     let slack = Duration::days(1);
     let mut covering = *window;
     for member in members.iter().filter(|member| !is_recurring(&member.event)) {
-        covering.start = covering.start.min(member.event.start_utc - slack);
-        covering.end = covering.end.max(member.event.end_utc + slack);
+        if let Some(start) = member.event.start_utc.checked_sub_signed(slack) {
+            covering.start = covering.start.min(clamp_calendar_timestamp(start));
+        }
+        if let Some(end) = member.event.end_utc.checked_add_signed(slack) {
+            covering.end = covering.end.max(clamp_calendar_timestamp(end));
+        }
     }
     covering
 }

@@ -943,9 +943,12 @@ fn secondly_and_minutely_rrules_are_rejected_and_hourly_expansion_is_capped() {
     for forbidden in ["FREQ=SECONDLY", "FREQ=MINUTELY;INTERVAL=1"] {
         let ev = base_event(forbidden, win_start);
         assert!(
-            expand_events_in_window(&[ev], win_start, win_end, Tz::UTC).is_err(),
+            expand_calendar_series(&ev, &[], win_start, win_end, Tz::UTC).is_err(),
             "{forbidden} must be rejected"
         );
+        let isolated = expand_events_in_window(&[ev], win_start, win_end, Tz::UTC)
+            .expect("multi-series window expansion isolates invalid RRULE");
+        assert!(isolated.is_empty());
     }
 
     let ancient_hourly = base_event(
@@ -1039,6 +1042,193 @@ fn non_ascii_rrule_returns_validation_error_without_panicking() {
             pigeon_core::ical::IcalError::InvalidRecurrenceRule(_)
         )
     ));
+}
+
+#[test]
+fn long_running_series_expand_fully_in_2026_window_including_ongoing_multiday() {
+    let account_id = AccountId::new_v7();
+    let calendar_id = CalendarId::new_v7();
+    let make_ev =
+        |uid: &str, start: chrono::DateTime<Utc>, dur: Duration, rrule: &str| CalendarEvent {
+            id: EventId::new_v7(),
+            calendar_id,
+            account_id,
+            remote_id_or_href: String::new(),
+            remote_etag: None,
+            ical_uid: uid.to_string(),
+            recurrence_id_utc: None,
+            sequence: 0,
+            summary: uid.to_string(),
+            description: String::new(),
+            location: None,
+            conference_url: None,
+            start_utc: start,
+            end_utc: start + dur,
+            timezone_iana: "UTC".to_string(),
+            is_all_day: false,
+            all_day_start_date: None,
+            all_day_end_date: None,
+            rrule: Some(rrule.to_string()),
+            rdates_utc: Vec::new(),
+            exdates_utc: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: None,
+            organizer_dtstamp_utc: None,
+            self_rsvp: None,
+            raw_ics_relpath: None,
+        };
+
+    let win_start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let win_end = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+
+    let daily_2013 = make_ev(
+        "daily-2013@test",
+        Utc.with_ymd_and_hms(2013, 1, 1, 9, 0, 0).unwrap(),
+        Duration::hours(1),
+        "FREQ=DAILY",
+    );
+    let occs = expand_events_in_window(&[daily_2013], win_start, win_end, Tz::UTC)
+        .expect("daily since 2013");
+    assert_eq!(occs.len(), 365, "daily since 2013 must have 365 in 2026");
+
+    let weekdays_2010 = make_ev(
+        "weekdays-2010@test",
+        Utc.with_ymd_and_hms(2010, 1, 4, 9, 0, 0).unwrap(),
+        Duration::hours(1),
+        "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+    );
+    let occs = expand_events_in_window(&[weekdays_2010], win_start, win_end, Tz::UTC)
+        .expect("weekdays since 2010");
+    assert_eq!(occs.len(), 261, "weekdays since 2010 must have 261 in 2026");
+
+    let thrice_daily_2022 = make_ev(
+        "3x-2022@test",
+        Utc.with_ymd_and_hms(2022, 1, 1, 8, 0, 0).unwrap(),
+        Duration::minutes(30),
+        "FREQ=HOURLY;INTERVAL=8",
+    );
+    let occs = expand_events_in_window(&[thrice_daily_2022], win_start, win_end, Tz::UTC)
+        .expect("3x daily since 2022");
+    assert_eq!(
+        occs.len(),
+        1_095,
+        "3x daily since 2022 must have 1095 in 2026"
+    );
+
+    // Multi-day event starting Dec 30, 2025 for 3 days overlaps 2026-01-01..2026-01-02.
+    let multiday = make_ev(
+        "multiday-2015@test",
+        Utc.with_ymd_and_hms(2015, 12, 30, 12, 0, 0).unwrap(),
+        Duration::days(3),
+        "FREQ=YEARLY",
+    );
+    let overlap_occs = expand_events_in_window(
+        &[multiday],
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2026, 1, 10, 0, 0, 0).unwrap(),
+        Tz::UTC,
+    )
+    .expect("multiday overlap");
+    assert_eq!(
+        overlap_occs.len(),
+        1,
+        "ongoing multi-day occurrence starting before range_start must be included"
+    );
+    assert_eq!(
+        overlap_occs[0].occurrence_start,
+        Utc.with_ymd_and_hms(2025, 12, 30, 12, 0, 0).unwrap()
+    );
+}
+
+#[test]
+fn pathological_bysetpos_rrule_finishes_under_100ms() {
+    let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let ev = CalendarEvent {
+        id: EventId::new_v7(),
+        calendar_id: CalendarId::new_v7(),
+        account_id: AccountId::new_v7(),
+        remote_id_or_href: String::new(),
+        remote_etag: None,
+        ical_uid: "bysetpos-dos@test".to_string(),
+        recurrence_id_utc: None,
+        sequence: 0,
+        summary: "BySetPos DoS".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start,
+        end_utc: start + Duration::minutes(30),
+        timezone_iana: "UTC".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: Some("FREQ=HOURLY;BYMINUTE=0;BYSETPOS=20".to_string()),
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        organizer_dtstamp_utc: None,
+        self_rsvp: None,
+        raw_ics_relpath: None,
+    };
+
+    let t0 = std::time::Instant::now();
+    let occs = expand_events_in_window(&[ev], start, start + Duration::days(365), Tz::UTC)
+        .expect("bounded pathological bysetpos");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "FREQ=HOURLY;BYMINUTE=0;BYSETPOS=20 took {elapsed:?} (expected < 100ms)"
+    );
+    assert!(occs.is_empty());
+}
+
+#[test]
+fn invalid_rrule_series_is_isolated_from_valid_sibling_series() {
+    let account_id = AccountId::new_v7();
+    let calendar_id = CalendarId::new_v7();
+    let start = Utc.with_ymd_and_hms(2026, 4, 1, 9, 0, 0).unwrap();
+    let make_ev = |uid: &str, rrule: &str| CalendarEvent {
+        id: EventId::new_v7(),
+        calendar_id,
+        account_id,
+        remote_id_or_href: String::new(),
+        remote_etag: None,
+        ical_uid: uid.to_string(),
+        recurrence_id_utc: None,
+        sequence: 0,
+        summary: uid.to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start,
+        end_utc: start + Duration::hours(1),
+        timezone_iana: "UTC".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: Some(rrule.to_string()),
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        organizer_dtstamp_utc: None,
+        self_rsvp: None,
+        raw_ics_relpath: None,
+    };
+
+    let events = vec![
+        make_ev("bad-minutely@test", "FREQ=MINUTELY"),
+        make_ev("bad-secondly@test", "FREQ=SECONDLY"),
+        make_ev("bad-hangul@test", "FREQ=DAILY;BYDAY=한"),
+        make_ev("bad-syntax@test", "NOT_A_VALID_RRULE"),
+        make_ev("good-daily@test", "FREQ=DAILY"),
+    ];
+
+    let occs = expand_events_in_window(&events, start, start + Duration::days(7), Tz::UTC)
+        .expect("sibling series must not fail entire calendar query");
+    assert_eq!(occs.len(), 7);
+    assert!(occs.iter().all(|o| o.ical_uid == "good-daily@test"));
 }
 
 #[test]

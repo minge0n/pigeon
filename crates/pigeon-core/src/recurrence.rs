@@ -173,9 +173,22 @@ impl EventSeries {
         &self,
         window: &OccurrenceWindow,
     ) -> Result<Vec<CalendarOccurrence>, IcalError> {
-        let events: Vec<CalendarEvent> =
-            self.members().map(|member| member.event.clone()).collect();
-        expand_events_in_window(&events, window.start, window.end, window.display_tz)
+        let overrides: Vec<CalendarEvent> = self
+            .overrides
+            .iter()
+            .map(|member| member.event.clone())
+            .collect();
+        if let Some(master) = &self.master {
+            expand_calendar_series(
+                &master.event,
+                &overrides,
+                window.start,
+                window.end,
+                window.display_tz,
+            )
+        } else {
+            expand_events_in_window(&overrides, window.start, window.end, window.display_tz)
+        }
     }
 
     /// The occurrence as the calendar shows it: its override, or an instance of the master.

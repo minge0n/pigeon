@@ -762,3 +762,112 @@ fn concurrent_extend_occurrences_never_resurrects_moved_or_deleted_occurrences()
     }
     assert_eq!(fixture.starts(), expected_edited);
 }
+
+#[test]
+fn daily_since_2010_returns_all_365_occurrences_inside_and_outside_horizon() {
+    let fixture = Fixture::with_unsent_event();
+    let start_2010 = Utc.with_ymd_and_hms(2010, 1, 1, 9, 0, 0).unwrap();
+    let horizon_2026 = OccurrenceWindow {
+        start: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        end: Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+        display_tz: Tz::UTC,
+    };
+
+    let draft = EventDraft {
+        summary: "Daily Since 2010".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start_2010,
+        end_utc: start_2010 + Duration::hours(1),
+        is_all_day: false,
+        rrule: Some("FREQ=DAILY".to_string()),
+        guests: Vec::new(),
+        timezone: Tz::UTC,
+        self_address: EmailAddress::new(None::<String>, "me@example.com"),
+    };
+    let created = EventSeries::new_event(
+        NewEventIds {
+            event_id: EventId::new_v7(),
+            calendar_id: fixture.key.calendar_id,
+            account_id: fixture.key.account_id,
+        },
+        &draft,
+        start_2010,
+    )
+    .expect("create daily since 2010");
+    let uid = created.members().next().unwrap().event.ical_uid.clone();
+
+    fixture
+        .store
+        .change_calendar_series(
+            CalendarSeriesKey {
+                account_id: fixture.key.account_id,
+                calendar_id: fixture.key.calendar_id,
+                ical_uid: uid.clone(),
+            },
+            horizon_2026,
+            move |_| Ok(created),
+        )
+        .expect("store daily since 2010");
+
+    let in_horizon: Vec<_> = fixture
+        .store
+        .list_calendar_occurrences(&CalendarRangeQuery {
+            window_start: horizon_2026.start,
+            window_end: horizon_2026.end,
+            visible_only: true,
+        })
+        .expect("list occurrences in 2026")
+        .into_iter()
+        .filter(|occ| occ.ical_uid == uid)
+        .collect();
+    assert_eq!(
+        in_horizon.len(),
+        365,
+        "pre-materialized 2026 horizon must contain all 365 daily occurrences"
+    );
+
+    // Querying outside the pre-materialized horizon (2027) via stored events must also yield 365.
+    let stored_events = fixture
+        .store
+        .list_calendar_events(fixture.key.calendar_id)
+        .expect("list events");
+    let out_of_horizon: Vec<_> = pigeon_core::ical::expand_events_in_window(
+        &stored_events,
+        Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2028, 1, 1, 0, 0, 0).unwrap(),
+        Tz::UTC,
+    )
+    .expect("expand 2027 outside horizon")
+    .into_iter()
+    .filter(|occ| occ.ical_uid == uid)
+    .collect();
+    assert_eq!(
+        out_of_horizon.len(),
+        365,
+        "outside-horizon 2027 expansion must also return all 365 daily occurrences"
+    );
+
+    // And extend_occurrences into 2027 populates the store table too.
+    fixture
+        .store
+        .extend_occurrences(OccurrenceWindow {
+            start: Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+            end: Utc.with_ymd_and_hms(2028, 1, 1, 0, 0, 0).unwrap(),
+            display_tz: Tz::UTC,
+        })
+        .expect("extend into 2027");
+    let extended_2027: Vec<_> = fixture
+        .store
+        .list_calendar_occurrences(&CalendarRangeQuery {
+            window_start: Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+            window_end: Utc.with_ymd_and_hms(2028, 1, 1, 0, 0, 0).unwrap(),
+            visible_only: true,
+        })
+        .expect("list extended 2027")
+        .into_iter()
+        .filter(|occ| occ.ical_uid == uid)
+        .collect();
+    assert_eq!(extended_2027.len(), 365);
+}

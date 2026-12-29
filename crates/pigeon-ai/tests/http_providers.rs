@@ -1,0 +1,451 @@
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{MockHttpServer, MockResponse};
+use pigeon_ai::{
+    AiCapability, AiError, AiMessage, AiProvider, AiProviderConfig, AiProviderKind, AiRequest,
+    AiRuntime, AiSettings, AiStreamEvent, AnthropicProvider, GeminiProvider, JsonSchemaSpec,
+    NoCredentials, OpenAiCompatibleProvider, SecretString, StaticCredentialStore,
+};
+use serde::Deserialize;
+
+#[tokio::test]
+async fn anthropic_complete_structured_stream_and_errors() {
+    let secret = "sk-ant-test-secret-xyz";
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "Hello from Claude"}],
+                "usage": {"input_tokens": 12, "output_tokens": 5}
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "id": "msg_2",
+                "model": "claude-sonnet-4-5",
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "calendar_event",
+                    "input": {"title": "Design Review"}
+                }],
+                "usage": {"input_tokens": 20, "output_tokens": 10}
+            })
+            .to_string(),
+        },
+        MockResponse::Sse {
+            status: 200,
+            delay_per_chunk: Duration::from_millis(2),
+            chunks: vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":11}}}\n\n".to_owned(),
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n".to_owned(),
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"lo!\"}}\n\n".to_owned(),
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n".to_owned(),
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned(),
+            ],
+        },
+        MockResponse::Json {
+            status: 429,
+            headers: vec![("Retry-After".to_owned(), "7".to_owned())],
+            body: r#"{"error":{"message":"rate limit"}}"#.to_owned(),
+        },
+        MockResponse::Json {
+            status: 401,
+            headers: vec![],
+            body: r#"{"error":{"message":"invalid x-api-key"}}"#.to_owned(),
+        },
+    ])
+    .await;
+
+    let provider = AnthropicProvider::new(
+        server.base_url.clone(),
+        "claude-sonnet-4-5",
+        SecretString::new(secret),
+    )
+    .expect("construct provider");
+    assert!(!format!("{provider:?}").contains(secret));
+
+    let req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")])
+        .with_system_prompt("Be concise");
+    let resp = provider.complete(&req).await.expect("complete succeeds");
+    assert_eq!(resp.text, "Hello from Claude");
+    assert_eq!(resp.usage.input_tokens, Some(12));
+    assert_eq!(resp.usage.output_tokens, Some(5));
+
+    let schema_req = AiRequest::new(AiCapability::EventExtraction, vec![AiMessage::user("sync")])
+        .with_response_schema(JsonSchemaSpec::new(
+            "calendar_event",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"]
+            }),
+        ));
+    let structured = provider
+        .complete(&schema_req)
+        .await
+        .expect("structured complete succeeds");
+    let parsed: serde_json::Value = serde_json::from_str(&structured.text).expect("valid json");
+    assert_eq!(parsed["title"], "Design Review");
+
+    let mut stream = provider.stream(&req).await.expect("stream starts");
+    let mut deltas = String::new();
+    let mut final_resp = None;
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            AiStreamEvent::Delta(d) => deltas.push_str(&d),
+            AiStreamEvent::Done(r) => final_resp = Some(r),
+            AiStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
+        }
+    }
+    assert_eq!(deltas, "Hello!");
+    let final_resp = final_resp.expect("stream emitted Done");
+    assert_eq!(final_resp.text, "Hello!");
+    assert_eq!(final_resp.usage.output_tokens, Some(2));
+
+    let rate_err = provider
+        .complete(&req)
+        .await
+        .expect_err("429 maps to RateLimited");
+    assert!(matches!(
+        rate_err,
+        AiError::RateLimited {
+            provider: AiProviderKind::Anthropic,
+            retry_after_secs: Some(7),
+            ..
+        }
+    ));
+    assert!(!format!("{rate_err}").contains(secret));
+
+    let auth_err = provider
+        .complete(&req)
+        .await
+        .expect_err("401 maps to AuthRequired");
+    assert!(matches!(
+        auth_err,
+        AiError::AuthRequired {
+            provider: AiProviderKind::Anthropic,
+            ..
+        }
+    ));
+    assert!(!format!("{auth_err}").contains(secret));
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 5);
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/v1/messages");
+    assert_eq!(
+        recorded[0].headers.get("x-api-key").map(String::as_str),
+        Some(secret)
+    );
+    assert_eq!(
+        recorded[0]
+            .headers
+            .get("anthropic-version")
+            .map(String::as_str),
+        Some("2023-06-01")
+    );
+    let schema_body: serde_json::Value =
+        serde_json::from_str(&recorded[1].body).expect("json body");
+    assert_eq!(schema_body["tool_choice"]["name"], "calendar_event");
+}
+
+#[tokio::test]
+async fn openai_compatible_supports_byok_and_keyless_local_ollama_plus_streaming() {
+    let secret = "sk-openai-secret-123";
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "model": "llama3.2",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "{\"ok\":true}"},
+                    "finish_reason": "stop"
+                }],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 4}
+            })
+            .to_string(),
+        },
+        MockResponse::Sse {
+            status: 200,
+            delay_per_chunk: Duration::from_millis(2),
+            chunks: vec![
+                "data: {\"model\":\"gpt-4.1-mini\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n".to_owned(),
+                "data: {\"model\":\"gpt-4.1-mini\",\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
+                "data: [DONE]\n\n".to_owned(),
+            ],
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: r#"{"data":[{"id":"llama3.2"}]}"#.to_owned(),
+        },
+    ])
+    .await;
+
+    let ollama = OpenAiCompatibleProvider::new(format!("{}/v1", server.base_url), "llama3.2", None)
+        .expect("construct keyless ollama provider");
+
+    let req = AiRequest::new(
+        AiCapability::NaturalLanguageSearch,
+        vec![AiMessage::user("from alice")],
+    )
+    .with_response_schema(JsonSchemaSpec::new(
+        "search_plan",
+        serde_json::json!({"type": "object"}),
+    ));
+    let resp = ollama
+        .complete(&req)
+        .await
+        .expect("ollama complete succeeds");
+    assert_eq!(resp.text, r#"{"ok":true}"#);
+
+    let openai = OpenAiCompatibleProvider::new(
+        format!("{}/v1", server.base_url),
+        "gpt-4.1-mini",
+        Some(SecretString::new(secret)),
+    )
+    .expect("construct keyed openai provider");
+    assert!(!format!("{openai:?}").contains(secret));
+
+    let mut stream = openai.stream(&req).await.expect("openai stream starts");
+    let mut chunks = String::new();
+    let mut done_text = None;
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            AiStreamEvent::Delta(d) => chunks.push_str(&d),
+            AiStreamEvent::Done(r) => done_text = Some(r.text),
+            AiStreamEvent::Error(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    assert_eq!(chunks, "Hi there");
+    assert_eq!(done_text.as_deref(), Some("Hi there"));
+
+    let probe = ollama.probe().await.expect("probe succeeds");
+    assert!(probe.available);
+    assert!(probe.authenticated);
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].target, "/v1/chat/completions");
+    assert!(!recorded[0].headers.contains_key("authorization"));
+    let req0_body: serde_json::Value = serde_json::from_str(&recorded[0].body).expect("json");
+    assert_eq!(req0_body["response_format"]["type"], "json_schema");
+    assert_eq!(
+        recorded[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-openai-secret-123")
+    );
+    assert_eq!(recorded[2].target, "/v1/models");
+}
+
+#[tokio::test]
+async fn gemini_uses_header_not_query_for_api_key_and_supports_sse_streaming() {
+    let secret = "AIzaSy-secret-gemini-key-777";
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "candidates": [{
+                    "content": {"parts": [{"text": "{\"title\":\"Lunch\"}"}]},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {"promptTokenCount": 14, "candidatesTokenCount": 6}
+            })
+            .to_string(),
+        },
+        MockResponse::Sse {
+            status: 200,
+            delay_per_chunk: Duration::from_millis(2),
+            chunks: vec![
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Draft \"}]}}]}\n\n".to_owned(),
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"reply\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2}}\n\n".to_owned(),
+            ],
+        },
+        MockResponse::Json {
+            status: 403,
+            headers: vec![],
+            body: r#"{"error":{"message":"API key invalid"}}"#.to_owned(),
+        },
+    ])
+    .await;
+
+    let provider = GeminiProvider::new(
+        format!("{}/v1beta", server.base_url),
+        "gemini-2.5-flash",
+        SecretString::new(secret),
+    )
+    .expect("construct gemini provider");
+    assert!(!format!("{provider:?}").contains(secret));
+
+    let req = AiRequest::new(
+        AiCapability::EventExtraction,
+        vec![AiMessage::user("Lunch tomorrow")],
+    )
+    .with_system_prompt("Extract event")
+    .with_response_schema(JsonSchemaSpec::new(
+        "event",
+        serde_json::json!({
+            "type": "object",
+            "properties": {"title": {"type": "string"}}
+        }),
+    ));
+    let resp = provider
+        .complete(&req)
+        .await
+        .expect("gemini complete succeeds");
+    assert_eq!(resp.text, r#"{"title":"Lunch"}"#);
+    assert_eq!(resp.usage.input_tokens, Some(14));
+    assert_eq!(resp.usage.output_tokens, Some(6));
+
+    let mut stream = provider.stream(&req).await.expect("gemini stream starts");
+    let mut text = String::new();
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            AiStreamEvent::Delta(d) => text.push_str(&d),
+            AiStreamEvent::Done(r) => assert_eq!(r.text, "Draft reply"),
+            AiStreamEvent::Error(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    assert_eq!(text, "Draft reply");
+
+    let err = provider
+        .complete(&req)
+        .await
+        .expect_err("403 maps to AuthRequired");
+    assert!(matches!(
+        err,
+        AiError::AuthRequired {
+            provider: AiProviderKind::Gemini,
+            ..
+        }
+    ));
+    assert!(!format!("{err}").contains(secret));
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[0].target,
+        "/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+    assert!(!recorded[0].target.contains(secret));
+    assert_eq!(
+        recorded[0]
+            .headers
+            .get("x-goog-api-key")
+            .map(String::as_str),
+        Some(secret)
+    );
+    let body0: serde_json::Value = serde_json::from_str(&recorded[0].body).expect("json");
+    assert_eq!(
+        body0["generationConfig"]["responseMimeType"],
+        "application/json"
+    );
+    assert_eq!(
+        recorded[1].target,
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+    );
+    assert!(!recorded[1].target.contains(secret));
+}
+
+#[tokio::test]
+async fn runtime_with_default_factory_makes_zero_http_calls_when_disabled_and_routes_when_enabled()
+{
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct Reply {
+        answer: String,
+    }
+
+    let server = MockHttpServer::start(vec![MockResponse::Json {
+        status: 200,
+        headers: vec![],
+        body: serde_json::json!({
+            "model": "llama3.2",
+            "choices": [{
+                "message": {"role": "assistant", "content": "{\"answer\":\"42\"}"},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string(),
+    }])
+    .await;
+
+    let mut settings = AiSettings {
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: format!("{}/v1", server.base_url),
+            model: "llama3.2".to_owned(),
+            credential_key: None,
+            requires_api_key: false,
+        },
+        ..Default::default()
+    };
+
+    let runtime = AiRuntime::new(settings.clone(), Arc::new(NoCredentials));
+    let req = AiRequest::new(
+        AiCapability::NaturalLanguageSearch,
+        vec![AiMessage::user("test")],
+    );
+    assert!(matches!(
+        runtime.complete_structured::<Reply>(&req).await,
+        Err(AiError::Disabled)
+    ));
+    assert!(server.requests().is_empty());
+
+    settings.enabled = true;
+    runtime.update_settings(settings);
+    let structured = runtime
+        .complete_structured::<Reply>(&req)
+        .await
+        .expect("enabled runtime succeeds");
+    assert_eq!(
+        structured.value,
+        Reply {
+            answer: "42".to_owned()
+        }
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn provider_request_timeout_maps_to_timeout_error() {
+    let server = MockHttpServer::start(vec![MockResponse::DelayedJson {
+        status: 200,
+        delay: Duration::from_millis(300),
+        body: "{}".to_owned(),
+    }])
+    .await;
+
+    let creds = Arc::new(StaticCredentialStore::new().with_credential("openai", "sk-key"));
+    let settings = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: format!("{}/v1", server.base_url),
+            model: "gpt-4.1-mini".to_owned(),
+            credential_key: Some("openai".to_owned()),
+            requires_api_key: true,
+        },
+        ..Default::default()
+    };
+    let runtime = AiRuntime::new(settings, creds);
+    let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("slow")])
+        .with_timeout_ms(50);
+    let err = runtime.complete(&req).await.expect_err("should time out");
+    assert!(matches!(
+        err,
+        AiError::Timeout {
+            provider: AiProviderKind::OpenAiCompatible
+        }
+    ));
+}

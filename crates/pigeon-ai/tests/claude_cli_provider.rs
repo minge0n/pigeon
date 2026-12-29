@@ -1,0 +1,283 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use pigeon_ai::{
+    AiCapability, AiError, AiMessage, AiProvider, AiProviderConfig, AiProviderKind, AiRequest,
+    AiRuntime, AiSettings, AiStreamEvent, ClaudeAgentCliProvider, JsonSchemaSpec, NoCredentials,
+};
+use serde::Deserialize;
+use tempfile::TempDir;
+
+#[cfg(unix)]
+fn write_mock_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    let script = format!("#!/bin/sh\nset -eu\n{body}\n");
+    std::fs::write(&path, script).expect("write mock script");
+    let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).expect("chmod +x");
+    path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_sandboxes_tools_uses_stdin_empty_cwd_and_supports_json_schema() {
+    let dir = TempDir::new().expect("tempdir");
+    let args_log = dir.path().join("args.log");
+    let stdin_log = dir.path().join("stdin.log");
+    let cwd_log = dir.path().join("cwd.log");
+
+    let script = write_mock_cli(
+        dir.path(),
+        "mock-claude",
+        &format!(
+            r#"
+pwd > "{cwd}"
+for a in "$@"; do
+    printf '%s\n' "$a" >> "{args}"
+done
+cat > "{stdin}"
+if printf '%s\n' "$@" | grep -q -- '--json-schema'; then
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{{"title":"Standup"}},"usage":{{"input_tokens":15,"output_tokens":6}}}}'
+else
+    printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Sandboxed OK","usage":{{"input_tokens":10,"output_tokens":3}}}}'
+fi
+"#,
+            cwd = cwd_log.display(),
+            args = args_log.display(),
+            stdin = stdin_log.display(),
+        ),
+    );
+
+    let provider = ClaudeAgentCliProvider::new(
+        Some(script.clone()),
+        Some("claude-sonnet-4-5".to_owned()),
+        15,
+    );
+    let secret_email = "CONFIDENTIAL_EMAIL_BODY_NEVER_IN_ARGV";
+    let req = AiRequest::new(
+        AiCapability::ThreadSummary,
+        vec![AiMessage::user(secret_email)],
+    )
+    .with_system_prompt("Summarize faithfully");
+
+    let resp = provider.complete(&req).await.expect("complete succeeds");
+    assert_eq!(resp.text, "Sandboxed OK");
+    assert_eq!(resp.usage.input_tokens, Some(10));
+    assert_eq!(resp.usage.output_tokens, Some(3));
+
+    let recorded_args = std::fs::read_to_string(&args_log).expect("read args");
+    let arg_lines: Vec<&str> = recorded_args.lines().collect();
+    assert!(arg_lines.contains(&"-p"));
+    let tools_pos = arg_lines
+        .iter()
+        .position(|a| *a == "--tools")
+        .expect("--tools flag must be present");
+    assert_eq!(arg_lines.get(tools_pos + 1), Some(&""));
+    assert!(!recorded_args.contains(secret_email));
+
+    let recorded_stdin = std::fs::read_to_string(&stdin_log).expect("read stdin");
+    assert!(recorded_stdin.contains(secret_email));
+
+    let recorded_cwd = std::fs::read_to_string(&cwd_log).expect("read cwd");
+    let cwd_path = PathBuf::from(recorded_cwd.trim());
+    assert_ne!(cwd_path, std::env::current_dir().expect("current dir"));
+
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct Event {
+        title: String,
+    }
+    let settings = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::ClaudeAgentCli {
+            binary_path: Some(script),
+            model: None,
+            timeout_secs: 15,
+        },
+        ..Default::default()
+    };
+    let runtime = AiRuntime::new(settings, Arc::new(NoCredentials));
+    let schema_req = AiRequest::new(
+        AiCapability::EventExtraction,
+        vec![AiMessage::user("Standup at 10am")],
+    )
+    .with_response_schema(JsonSchemaSpec::new(
+        "event",
+        serde_json::json!({"type": "object", "properties": {"title": {"type": "string"}}}),
+    ));
+    let structured = runtime
+        .complete_structured::<Event>(&schema_req)
+        .await
+        .expect("structured cli response parses");
+    assert_eq!(
+        structured.value,
+        Event {
+            title: "Standup".to_owned()
+        }
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_streams_ndjson_and_kills_child_on_stream_drop() {
+    let dir = TempDir::new().expect("tempdir");
+    let pid_file = dir.path().join("child.pid");
+
+    let stream_script = write_mock_cli(
+        dir.path(),
+        "mock-claude-stream",
+        r#"
+cat >/dev/null
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Part 1 "}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Part 2"}}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Part 1 Part 2","usage":{"input_tokens":5,"output_tokens":4}}'
+"#,
+    );
+
+    let provider = ClaudeAgentCliProvider::new(Some(stream_script), None, 15);
+    let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("draft")]);
+    let mut stream = provider.stream(&req).await.expect("stream starts");
+    let mut deltas = String::new();
+    let mut done = None;
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            AiStreamEvent::Delta(d) => deltas.push_str(&d),
+            AiStreamEvent::Done(r) => done = Some(r),
+            AiStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
+        }
+    }
+    assert_eq!(deltas, "Part 1 Part 2");
+    assert_eq!(done.expect("Done emitted").text, "Part 1 Part 2");
+
+    let hanging_script = write_mock_cli(
+        dir.path(),
+        "mock-claude-hang",
+        &format!(
+            r#"
+cat >/dev/null
+printf '%s\n' "$$" > "{pid}"
+printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"start"}}}}}}'
+exec sleep 30
+"#,
+            pid = pid_file.display()
+        ),
+    );
+
+    let hang_provider = ClaudeAgentCliProvider::new(Some(hanging_script), None, 30);
+    let mut hang_stream = hang_provider
+        .stream(&req)
+        .await
+        .expect("hang stream starts");
+    let first = hang_stream.recv().await.expect("first delta arrives");
+    assert!(matches!(first, AiStreamEvent::Delta(ref d) if d == "start"));
+
+    let child_pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("pid written")
+        .trim()
+        .parse()
+        .expect("valid pid");
+
+    drop(hang_stream);
+
+    let mut exited = false;
+    for _ in 0..40 {
+        let status = std::process::Command::new("kill")
+            .args(["-0", &child_pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("check pid");
+        if !status.success() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "child process {child_pid} should be killed on stream drop"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_probe_checks_auth_without_running_login_and_disabled_runtime_never_spawns() {
+    let dir = TempDir::new().expect("tempdir");
+    let marker = dir.path().join("invoked.marker");
+    let auth_args = dir.path().join("auth_args.log");
+
+    let script = write_mock_cli(
+        dir.path(),
+        "mock-claude-auth",
+        &format!(
+            r#"
+touch "{marker}"
+printf '%s\n' "$*" >> "{auth_args}"
+if [ "${{1:-}}" = "auth" ] && [ "${{2:-}}" = "status" ]; then
+    printf '%s\n' '{{"loggedIn":false,"authMethod":"none"}}'
+    exit 1
+fi
+cat >/dev/null
+printf '%s\n' 'Not logged in. Please run claude auth login.' >&2
+exit 1
+"#,
+            marker = marker.display(),
+            auth_args = auth_args.display(),
+        ),
+    );
+
+    let disabled_settings = AiSettings {
+        enabled: false,
+        provider: AiProviderConfig::ClaudeAgentCli {
+            binary_path: Some(script.clone()),
+            model: None,
+            timeout_secs: 10,
+        },
+        ..Default::default()
+    };
+    let disabled_runtime = AiRuntime::new(disabled_settings, Arc::new(NoCredentials));
+    let req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")]);
+    assert!(matches!(
+        disabled_runtime.complete(&req).await,
+        Err(AiError::Disabled)
+    ));
+    assert!(!marker.exists(), "disabled runtime must never spawn CLI");
+
+    let provider = ClaudeAgentCliProvider::new(Some(script), None, 10);
+    let availability = provider.probe().await.expect("probe returns availability");
+    assert!(availability.available);
+    assert!(!availability.authenticated);
+
+    let logged_args = std::fs::read_to_string(&auth_args).expect("read auth args");
+    assert!(!logged_args.contains("login"));
+
+    let err = provider
+        .complete(&req)
+        .await
+        .expect_err("unauthenticated fails");
+    assert!(matches!(
+        err,
+        AiError::AuthRequired {
+            provider: AiProviderKind::ClaudeAgentCli,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn claude_cli_reports_missing_binary_cleanly() {
+    let missing = PathBuf::from("/nonexistent-pigeon-ai-dir/claude-does-not-exist");
+    let provider = ClaudeAgentCliProvider::new(Some(missing), None, 5);
+    let req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")]);
+    assert!(matches!(
+        provider.complete(&req).await,
+        Err(AiError::CliNotFound { .. })
+    ));
+
+    let availability = provider.probe().await.expect("probe returns unavailable");
+    assert!(!availability.available);
+    assert!(!availability.authenticated);
+}

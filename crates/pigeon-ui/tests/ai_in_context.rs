@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use gpui::{Entity, Focusable, TestAppContext, VisualTestContext, px, size};
+use pigeon_ai::{AiProviderConfig, AiSettings};
 use pigeon_core::model::{MessageId, ThreadId};
+use pigeon_store::ai_credential_key;
 use pigeon_ui::composer::Composer;
 use pigeon_ui::{
     EventEditorWindow, MailUiBackend, MessageView, PigeonWorkspace, SqliteMailUiBackend,
@@ -264,6 +266,27 @@ fn an_event_is_looked_for_in_the_time_zone_of_the_user(cx: &mut TestAppContext) 
     let prompt = ai.last_prompt();
     assert!(prompt.contains("2026-03-03T05:30:00+09:00"), "{prompt}");
     assert!(prompt.contains("User timezone: Asia/Seoul"), "{prompt}");
+}
+
+#[gpui::test]
+fn a_locked_keychain_is_explained_in_plain_words(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    let settings = AiSettings {
+        provider: AiProviderConfig::anthropic("claude"),
+        ..ai_on()
+    };
+    let backend = app.backend.clone();
+    app.cx
+        .update(|_, cx| pigeon_ui::ai::change_settings(backend.as_ref(), settings, cx))
+        .expect("save");
+    let key = ai_credential_key("anthropic").expect("a name");
+    let vault = app.mailbox.store.vault();
+    vault.set_secret(&key, &[0xff]).expect("an unreadable key");
+    app.click("extract-event");
+    assert_eq!(
+        app.wait_for_toast(),
+        "Pigeon couldn't read the Keychain. Unlock it and try again."
+    );
 }
 
 #[gpui::test]

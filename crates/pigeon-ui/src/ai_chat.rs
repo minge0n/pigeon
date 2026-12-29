@@ -374,7 +374,7 @@ impl AiChat {
                     this.update(cx, |this, cx| this.finish(outcome, cx)).ok();
                 }));
             }
-            Err(err) => exchange.ending = Ending::Failed(AiProblem::from(&err)),
+            Err(err) => exchange.ending = Ending::Failed(ai::problem(&err, cx)),
         }
         self.exchanges.push(exchange);
         self.scroll.scroll_to_bottom();
@@ -451,7 +451,7 @@ impl AiChat {
                     false => Ending::Answered,
                 }
             }
-            Err(err) => Ending::Failed(AiProblem::from(&err)),
+            Err(err) => Ending::Failed(ai::problem(&err, cx)),
         };
         self.end_with(ending, cx);
     }

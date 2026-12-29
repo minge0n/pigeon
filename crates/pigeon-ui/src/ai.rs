@@ -1,7 +1,8 @@
 use gpui::{App, Global, SharedString};
-use pigeon_ai::{AiCapability, AiError, AiProviderKind, AiSettings};
+use pigeon_ai::{AiCapability, AiError, AiProviderConfig, AiProviderKind, AiSettings};
 
 use crate::actions::{offer_ai_chat_in_menus, rebind_keys};
+use crate::ai_provider_settings::Server;
 use crate::bridge::{BackendError, MailUiBackend};
 
 const DETAIL_MAX_CHARS: usize = 160;
@@ -57,14 +58,20 @@ fn adopt(next: AiSettings, cx: &mut App) {
     }
 }
 
-pub(crate) fn provider_name(kind: AiProviderKind) -> &'static str {
+/// What the user calls the provider they chose. Many servers speak the protocol of OpenAI, so
+/// only the settings tell which one it is.
+pub(crate) fn provider_name(kind: AiProviderKind, chosen: &AiProviderConfig) -> SharedString {
     match kind {
-        AiProviderKind::ChatGptOAuth => "ChatGPT",
-        AiProviderKind::ClaudeAgentCli => "Claude Code",
-        AiProviderKind::AgyCli => "Google Antigravity",
-        AiProviderKind::Anthropic => "Anthropic",
-        AiProviderKind::OpenAiCompatible => "The AI server",
-        AiProviderKind::Gemini => "Google Gemini",
+        AiProviderKind::ChatGptOAuth => "ChatGPT".into(),
+        AiProviderKind::ClaudeAgentCli => "Claude Code".into(),
+        AiProviderKind::AgyCli => "Google Antigravity".into(),
+        AiProviderKind::Anthropic => "Anthropic".into(),
+        AiProviderKind::Gemini => "Google Gemini".into(),
+        AiProviderKind::OpenAiCompatible => match Server::of(chosen) {
+            Some(Server::Custom) => Server::host(chosen).unwrap_or("Your AI server".into()),
+            Some(server) => server.label().into(),
+            None => "Your AI server".into(),
+        },
     }
 }
 
@@ -76,17 +83,25 @@ pub struct AiProblem {
     pub is_setup: bool,
 }
 
-impl From<&AiError> for AiProblem {
-    fn from(err: &AiError) -> Self {
+/// Explains why the chosen provider gave no answer.
+pub(crate) fn problem(err: &AiError, cx: &App) -> AiProblem {
+    AiProblem::new(err, &settings(cx).provider)
+}
+
+impl AiProblem {
+    pub(crate) fn new(err: &AiError, chosen: &AiProviderConfig) -> Self {
+        let name_of = |kind: &AiProviderKind| provider_name(*kind, chosen);
         let (message, is_setup) = match err {
             AiError::Disabled => ("AI is off. Turn it on in Settings.".to_string(), true),
-            AiError::AuthRequired { provider, .. } => (sign_in_advice(*provider), true),
+            AiError::AuthRequired { provider, .. } => {
+                (sign_in_advice(*provider, &name_of(provider)), true)
+            }
             AiError::RateLimited {
                 provider,
                 retry_after_secs,
                 ..
             } => {
-                let name = provider_name(*provider);
+                let name = name_of(provider);
                 let when = match retry_after_secs {
                     Some(1) => "in 1 second".to_string(),
                     Some(seconds) => format!("in {seconds} seconds"),
@@ -96,50 +111,78 @@ impl From<&AiError> for AiProblem {
                 (message, false)
             }
             AiError::Timeout { provider } => {
-                let name = provider_name(*provider);
+                let name = name_of(provider);
                 (format!("{name} took too long to answer. Try again."), false)
             }
             AiError::InvalidRequest(detail) => {
-                let detail = brief(detail);
-                (format!("Pigeon couldn't ask this: {detail}"), false)
-            }
-            AiError::ProviderHttp {
-                provider,
-                status: 404,
-                ..
-            } => {
-                let name = provider_name(*provider);
-                let message =
-                    format!("{name} doesn't have this model. Choose another in Settings.");
-                (message, true)
+                tracing::warn!(detail, "Pigeon could not make an AI request");
+                let (message, is_setup) = explain_refusal(detail);
+                (message.to_string(), is_setup)
             }
             AiError::ProviderHttp {
                 provider,
                 status,
                 detail,
             } => {
-                let name = provider_name(*provider);
-                let detail = brief(detail);
-                (format!("{name} reported error {status}: {detail}"), false)
+                let name = name_of(provider);
+                match status {
+                    404 => (
+                        format!("{name} doesn't have this model. Choose another in Settings."),
+                        true,
+                    ),
+                    500.. => (
+                        format!("{name} has a problem right now. Try again in a few minutes."),
+                        false,
+                    ),
+                    _ => (
+                        match readable(detail) {
+                            Some(reason) => format!("{name} didn't accept the request: {reason}"),
+                            None => format!(
+                                "{name} didn't accept the request. Try again, or choose another \
+                                 model in Settings."
+                            ),
+                        },
+                        true,
+                    ),
+                }
             }
             AiError::Transport { provider, .. } => {
-                let name = provider_name(*provider);
-                let message = match provider {
-                    AiProviderKind::OpenAiCompatible => format!(
-                        "{name} can't be reached. Check that it runs and that its address in \
-                         Settings is right."
+                let name = name_of(provider);
+                match Server::of(chosen).filter(|_| *provider == chosen.kind()) {
+                    Some(Server::Ollama | Server::LmStudio) => (
+                        format!("{name} can't be reached. Open it on this Mac and try again."),
+                        false,
                     ),
-                    _ => format!("{name} can't be reached. Check your connection and try again."),
-                };
-                (message, *provider == AiProviderKind::OpenAiCompatible)
+                    Some(Server::Custom) => (
+                        format!(
+                            "{name} can't be reached. Check that it runs and that its address in \
+                             Settings is right."
+                        ),
+                        true,
+                    ),
+                    Some(Server::OpenAi) | None => (
+                        format!("{name} can't be reached. Check your connection and try again."),
+                        false,
+                    ),
+                }
             }
             AiError::CliNotFound { binary } => (
                 format!("Pigeon can't find {binary}. Install it, or set its path in Settings."),
                 true,
             ),
             AiError::Subprocess { detail } => {
-                let detail = brief(detail);
-                (format!("The command-line tool failed: {detail}"), false)
+                tracing::warn!(detail, "a command-line AI tool failed");
+                let name = name_of(&chosen.kind());
+                let command = match chosen.kind() {
+                    AiProviderKind::ClaudeAgentCli => Some("claude"),
+                    AiProviderKind::AgyCli => Some("agy"),
+                    _ => None,
+                };
+                let advice = match command {
+                    Some(command) => format!("Run {command} in Terminal to see why."),
+                    None => "Try again.".to_string(),
+                };
+                (format!("{name} stopped before it answered. {advice}"), true)
             }
             AiError::StructuredOutputInvalid { .. } => (
                 "The model gave an answer that Pigeon can't use. Try again, or choose another \
@@ -156,28 +199,137 @@ impl From<&AiError> for AiProblem {
     }
 }
 
-fn sign_in_advice(provider: AiProviderKind) -> String {
+fn sign_in_advice(provider: AiProviderKind, name: &str) -> String {
     match provider {
         AiProviderKind::ChatGptOAuth => "Sign in with ChatGPT in Settings.".to_string(),
         AiProviderKind::ClaudeAgentCli => {
-            "Claude Code isn't signed in. Run claude in Terminal and sign in there.".to_string()
+            format!("{name} isn't signed in. Run claude in Terminal and sign in there.")
         }
-        AiProviderKind::AgyCli => {
-            "Google Antigravity isn't signed in. Run agy login in Terminal.".to_string()
-        }
+        AiProviderKind::AgyCli => format!("{name} isn't signed in. Run agy login in Terminal."),
         AiProviderKind::Anthropic | AiProviderKind::OpenAiCompatible | AiProviderKind::Gemini => {
-            let name = provider_name(provider);
             format!("{name} needs a valid API key. Check it in Settings.")
         }
     }
 }
 
-/// The first line of what a server or a tool said, cut to a length that fits a sentence.
-fn brief(detail: &str) -> String {
-    let line = detail.lines().find(|line| !line.trim().is_empty());
-    let line = line.unwrap_or("no details").trim();
-    match line.char_indices().nth(DETAIL_MAX_CHARS) {
+/// Why Pigeon could not even ask, and whether Settings can solve it. The detail is written for the
+/// log, so only its subject is looked at.
+fn explain_refusal(detail: &str) -> (&'static str, bool) {
+    if detail.starts_with("credential ") {
+        return (
+            "Pigeon couldn't read the Keychain. Unlock it and try again.",
+            false,
+        );
+    }
+    if detail.contains("base_url") {
+        return (
+            "The address of the AI server isn't valid. Check it in Settings.",
+            true,
+        );
+    }
+    if detail.contains("not found: ") || detail.contains("has no messages") {
+        return ("This conversation is no longer in Pigeon.", false);
+    }
+    ("Pigeon couldn't prepare the request. Try again.", false)
+}
+
+/// The first line of what a server said, cut to a length that fits a sentence. `None` for a page
+/// or for data that only a program can read.
+fn readable(detail: &str) -> Option<String> {
+    let mut lines = detail.lines().map(str::trim);
+    let line = lines.find(|line| !line.is_empty())?;
+    if line.starts_with(['<', '{', '[']) {
+        return None;
+    }
+    Some(match line.char_indices().nth(DETAIL_MAX_CHARS) {
         Some((end, _)) => format!("{}…", line[..end].trim_end()),
         None => line.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(err: AiError, chosen: &AiProviderConfig) -> String {
+        AiProblem::new(&err, chosen).message.to_string()
+    }
+
+    fn unreachable(chosen: &AiProviderConfig) -> String {
+        let err = AiError::Transport {
+            provider: chosen.kind(),
+            detail: "tcp connect error: os error 61".to_string(),
+        };
+        message(err, chosen)
+    }
+
+    #[test]
+    fn a_problem_names_the_server_that_the_user_chose() {
+        let custom = |base_url: &str| AiProviderConfig::OpenAiCompatible {
+            base_url: base_url.to_string(),
+            model: String::new(),
+            credential_key: Some(pigeon_store::AI_CUSTOM_SERVER_SLOT.to_string()),
+            requires_api_key: false,
+        };
+        for (chosen, name) in [
+            (AiProviderConfig::openai("gpt"), "OpenAI"),
+            (AiProviderConfig::ollama("llama"), "Ollama"),
+            (AiProviderConfig::lm_studio("qwen"), "LM Studio"),
+            (custom("https://llm.example.com/v1"), "llm.example.com"),
+            (custom(""), "Your AI server"),
+        ] {
+            let text = unreachable(&chosen);
+            assert!(
+                text.starts_with(&format!("{name} can't be reached.")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_went_wrong_inside_stays_out_of_the_message() {
+        let claude = AiProviderConfig::claude_agent_cli();
+        for detail in [
+            "credential lookup failed: credential vault error: -25308",
+            "store read failed: sqlite error: disk I/O error",
+            "invalid openai_compatible base_url: relative URL without a base",
+            "message not found: 0199",
+            "host id error: sqlite error: disk I/O error",
+        ] {
+            let text = message(AiError::InvalidRequest(detail.to_string()), &claude);
+            for word in ["error", "failed", "base_url", "0199", "sqlite"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
+        }
+        let crash = AiError::Subprocess {
+            detail: "failed to spawn claude: No such file or directory (os error 2)".to_string(),
+        };
+        assert_eq!(
+            message(crash, &claude),
+            "Claude Code stopped before it answered. Run claude in Terminal to see why."
+        );
+    }
+
+    #[test]
+    fn a_server_explains_itself_only_in_words() {
+        let openai = AiProviderConfig::openai("gpt");
+        let refused = |detail: &str| {
+            let err = AiError::ProviderHttp {
+                provider: AiProviderKind::OpenAiCompatible,
+                status: 400,
+                detail: detail.to_string(),
+            };
+            message(err, &openai)
+        };
+        assert_eq!(
+            refused("Your credit balance is too low."),
+            "OpenAI didn't accept the request: Your credit balance is too low."
+        );
+        for page in ["<html><body>Bad Request</body></html>", "{\"code\":7}", ""] {
+            assert_eq!(
+                refused(page),
+                "OpenAI didn't accept the request. Try again, or choose another model in Settings."
+            );
+        }
     }
 }

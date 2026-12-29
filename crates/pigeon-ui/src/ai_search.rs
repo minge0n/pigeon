@@ -2,7 +2,7 @@ use gpui::{AnyElement, Context, Focusable, Window, prelude::*};
 use noon::{Button, ToastTone};
 use pigeon_ai::{AiCapability, AiError};
 
-use crate::ai::{self, AiProblem};
+use crate::ai;
 use crate::conversation_summary::mail_button;
 use crate::workspace::PigeonWorkspace;
 
@@ -46,7 +46,7 @@ impl PigeonWorkspace {
                 let input = self.mail.search_input.clone();
                 input.update(cx, |input, cx| input.replace_text(&filter, window, cx));
             }
-            Err(err) => self.push_toast(AiProblem::from(&err).message, ToastTone::Error, false, cx),
+            Err(err) => self.push_toast(ai::problem(&err, cx).message, ToastTone::Error, false, cx),
         }
     }
 

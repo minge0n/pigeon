@@ -132,7 +132,7 @@ fn binary_of(config: &AiProviderConfig) -> Option<&PathBuf> {
 
 /// The servers that speak the protocol of OpenAI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Server {
+pub(crate) enum Server {
     OpenAi,
     Ollama,
     LmStudio,
@@ -142,7 +142,7 @@ enum Server {
 impl Server {
     const ALL: [Self; 4] = [Self::OpenAi, Self::Ollama, Self::LmStudio, Self::Custom];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
             Self::Ollama => "Ollama",
@@ -151,7 +151,16 @@ impl Server {
         }
     }
 
-    fn of(config: &AiProviderConfig) -> Option<Self> {
+    /// Where a custom server is.
+    pub(crate) fn host(config: &AiProviderConfig) -> Option<SharedString> {
+        let AiProviderConfig::OpenAiCompatible { base_url, .. } = config else {
+            return None;
+        };
+        let host = parse_address(base_url)?.host_str()?.to_string();
+        Some(host.into())
+    }
+
+    pub(crate) fn of(config: &AiProviderConfig) -> Option<Self> {
         let AiProviderConfig::OpenAiCompatible {
             base_url,
             credential_key,
@@ -564,7 +573,7 @@ impl SettingsWindow {
             this.update(cx, |this, cx| {
                 this.ai.check = match answer {
                     Ok(availability) => ConnectionCheck::Answered(availability),
-                    Err(err) => ConnectionCheck::Failed(AiProblem::from(&err)),
+                    Err(err) => ConnectionCheck::Failed(ai::problem(&err, cx)),
                 };
                 cx.notify();
             })
@@ -592,7 +601,7 @@ impl SettingsWindow {
                         this.ai.names_model = false;
                         this.refresh_model_choices(&ai::settings(cx).provider, cx);
                     }
-                    Err(err) => this.ai.problem = Some(AiProblem::from(&err).message),
+                    Err(err) => this.ai.problem = Some(ai::problem(&err, cx).message),
                 }
                 cx.notify();
             })
@@ -881,7 +890,7 @@ impl SettingsWindow {
 
 fn describe(answer: &ProviderAvailability, config: &AiProviderConfig) -> (bool, SharedString) {
     let kind = config.kind();
-    let name = provider_name(kind);
+    let name = provider_name(kind, config);
     match (
         answer.available,
         answer.authenticated,
@@ -890,11 +899,11 @@ fn describe(answer: &ProviderAvailability, config: &AiProviderConfig) -> (bool, 
         (true, true, true) => (true, "Ready".into()),
         (true, true, false) => (true, "Connected".into()),
         (true, false, _) => {
-            let problem = AiProblem::from(&AiError::AuthRequired {
+            let refused = AiError::AuthRequired {
                 provider: kind,
                 detail: String::new(),
-            });
-            (false, problem.message)
+            };
+            (false, AiProblem::new(&refused, config).message)
         }
         (false, _, true) => (
             false,

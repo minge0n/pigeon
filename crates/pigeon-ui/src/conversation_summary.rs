@@ -98,7 +98,7 @@ impl PigeonWorkspace {
                 if let Some(summary) = &mut this.reader.summary {
                     summary.state = match answer {
                         Ok(brief) => SummaryState::Ready(brief),
-                        Err(err) => SummaryState::Failed(AiProblem::from(&err)),
+                        Err(err) => SummaryState::Failed(ai::problem(&err, cx)),
                     };
                     cx.notify();
                 }
@@ -172,7 +172,7 @@ impl PigeonWorkspace {
                 return;
             }
             Err(err) => {
-                let problem = AiProblem::from(&err);
+                let problem = ai::problem(&err, cx);
                 self.push_toast(problem.message, ToastTone::Error, false, cx);
                 return;
             }

@@ -14,7 +14,7 @@ use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::text_buffer::TextEdit;
 
 use crate::actions::{CTX_POPOVER, ConfirmItem, Dismiss, SelectNextItem, SelectPrevItem};
-use crate::ai::{self, AiProblem};
+use crate::ai;
 use crate::composer::{Composer, ComposerPane};
 
 const MENU_WIDTH: f32 = 208.0;
@@ -268,7 +268,7 @@ impl Composer {
             }
             Ok(text) => text,
             Err(err) => {
-                self.show_error(AiProblem::from(&err).message, cx);
+                self.show_error(ai::problem(&err, cx).message, cx);
                 return;
             }
         };

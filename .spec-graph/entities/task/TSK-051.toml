@@ -5,13 +5,14 @@ title = "Keep the Main Window Back When a Notification Viewer Opens or Closes"
 description = "Open the viewer before Pigeon comes forward, keep the main window hidden, minimized or behind the other apps, and hand the focus back to the app from before when the last window of the visit closes."
 status = "active"
 created_at = 2026-12-29T10:00:00+09:00
-updated_at = 2026-12-29T10:00:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 acceptance = [
   "A notification click with a viewer as its target never opens, unhides, raises or restores the main window.",
+  "Arriving notification toasts open with show: false, set setCanHide(false) before orderFrontRegardless(), and never unhide a hidden app or closed main window.",
   "Closing the last window of the visit hands the focus back before the window goes away, so AppKit has no reason to promote the main window.",
-  "Opening the main window on purpose ends the visit, and Dock clicks still bring a minimized main window back.",
+  "Opening the main window on purpose ends the visit; Dock clicks reopen a minimized or inactive main window immediately when notification_style is Toast (keeping the 0.3s wait only for NotificationCenter/Both).",
 ]
 instructions = [
   "Add the visit state and the DesktopHost seam to pigeon-ui, and the AppKit side to pigeon.",
@@ -25,14 +26,17 @@ must_not = [
 order = 18.0
 qa = [
   {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test notification_visits --test notification_clicks --test notification_toasts --locked", evidence = "", expected = "Visit, click and toast suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test hidden_app_toast --locked", evidence = "", expected = "Real-AppKit hidden_app_toast harness confirms arriving toasts leave a hidden main window hidden."},
   {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
 ]
 references = [
+  "crates/pigeon-ui/src/notification_toast.rs",
   "crates/pigeon-ui/src/visit.rs",
   "crates/pigeon-ui/src/windows.rs",
   "crates/pigeon-ui/src/secondary_windows.rs",
   "crates/pigeon/src/desktop.rs",
   "crates/pigeon/src/main.rs",
+  "crates/pigeon-ui/tests/hidden_app_toast.rs",
   "crates/pigeon-ui/tests/notification_visits.rs",
 ]
 

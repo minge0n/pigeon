@@ -2,14 +2,15 @@ schema = 1
 id = "TST-169"
 type = "test"
 title = "A Notification Never Brings the Main Window Along — Tests"
-description = "Clicks go through GPUI's notification delegate and through real toast windows. A recording desktop stands in for macOS and says where the user came from. The tests check which windows open, that the main window never becomes active, and that the user is sent back exactly once."
+description = "Clicks go through GPUI's notification delegate and through real toast windows. A recording desktop stands in for macOS and verifies window opening, immediate Toast-style Dock reopen, and returning focus once. hidden_app_toast.rs (harness = false) drives real AppKit on the macOS main thread to prove arriving toasts leave a hidden main window hidden."
 status = "active"
 created_at = 2026-12-29T10:00:00+09:00
-updated_at = 2026-12-29T10:00:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
-command = "cargo test -p pigeon-ui --test notification_visits"
+command = "cargo test -p pigeon-ui --test notification_visits --test hidden_app_toast --locked"
 paths = [
+  "crates/pigeon-ui/tests/hidden_app_toast.rs",
   "crates/pigeon-ui/tests/notification_visits.rs",
   "crates/pigeon-ui/tests/support/windows.rs",
 ]

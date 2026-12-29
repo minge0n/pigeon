@@ -2,13 +2,14 @@ schema = 1
 id = "API-169"
 type = "interface"
 title = "Notification Visits and the Desktop Host"
-description = "visit.rs in pigeon-ui follows the windows of one visit that a notification started, and closes the last one only after the app from before is in front. DesktopHost is the seam to macOS. MacOsDesktop in pigeon remembers the app in front, keeps the main window back, and answers applicationShouldHandleReopen, so that a notification click does not restore a minimized main window."
+description = "visit.rs in pigeon-ui follows the windows of one visit that a notification started, closes the last one only after the app from before is in front, and reopens a minimized/inactive main window immediately on Dock click when notification_style is Toast (0.3s wait only for NotificationCenter/Both). notification_toast.rs opens toast windows with show: false, applies setCanHide(false), and then calls orderFrontRegardless() so arriving toasts never unhide a hidden app. DesktopHost is the seam to macOS. MacOsDesktop in pigeon remembers the app in front, keeps the main window back, and answers applicationShouldHandleReopen, so that a notification click does not restore a minimized main window."
 status = "active"
 created_at = 2026-12-29T10:00:00+09:00
-updated_at = 2026-12-29T10:00:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 paths = [
+  "crates/pigeon-ui/src/notification_toast.rs",
   "crates/pigeon-ui/src/visit.rs",
   "crates/pigeon-ui/src/windows.rs",
   "crates/pigeon-ui/src/secondary_windows.rs",

@@ -2,10 +2,10 @@ schema = 1
 id = "TST-170"
 type = "test"
 title = "CID Attachment Classification and Startup Self-Heal — Tests"
-description = "Integration tests covering MIME CID classification in pigeon-core, consistent attachment classification across Gmail, IMAP, and Microsoft Graph connectors, and idempotent PimStore::open startup self-healing in pigeon-store."
+description = "Integration tests covering MIME CID classification in pigeon-core, consistent attachment classification and fail-closed inline handling across Gmail (classify_gmail_attachment_part), IMAP, and Microsoft Graph connectors, unified .ics has_attachments parity, and idempotent PimStore::open startup self-healing in pigeon-store."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 command = "cargo test -p pigeon-core --test mime_tests --locked && cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --test microsoft_graph_tests --locked && cargo test -p pigeon-store --test charset_repair_and_ast_cache --locked"

@@ -5,13 +5,13 @@ title = "Add In-Conversation All Attachments Panel and Resizable Conversation Li
 description = "Add an in-conversation All Attachments panel accessible from the conversation header and command palette (with resilient Save All continuing past failed downloads), add conversation list width expand toggle and draggable divider with persistence and double-click reset, and keep width-only pane transitions opaque in noon."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 acceptance = [
   "Width-only pane transitions in noon::utils::motion keep the pane fully opaque and fade only when folding or unfolding.",
-  "Users can expand or drag the conversation list divider (double-clicking to reset), preferences persist, reader keeps at least 360 px, and narrow widths adapt header controls cleanly.",
-  "Save All continues saving remaining attachments when one download fails and reports exact saved and in-flight status.",
+  "Users can expand or drag the conversation list divider (double-clicking to reset), preferences persist only when a drag changes the effective width, reader keeps at least 360 px, and narrow widths adapt header controls cleanly.",
+  "Save All continues saving remaining attachments when one download fails and reports exact saved and in-flight status; Save All, single-file Save, and Export Message distinguish download failures from local folder write failures.",
   "The conversation header button and command palette open an All Attachments list with sender/time metadata, open/save/jump-to-message actions, and folder Save All.",
 ]
 instructions = [

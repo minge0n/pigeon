@@ -2,10 +2,10 @@ schema = 1
 id = "REQ-171"
 type = "requirement"
 title = "Provide an In-Conversation All Attachments Panel and Resizable Conversation List Width"
-description = "Users must be able to view and act on every attachment across all messages of a conversation from a single header panel (with resilient Save All reporting partial failures), and adjust the conversation list width via an expand toggle, command palette action, or draggable divider (double-click to reset) while preserving reader minimum width and keeping width transitions opaque."
+description = "Users must be able to view and act on every attachment across all messages of a conversation from a single header panel (with resilient Save All reporting partial failures, and Save All, single-file Save, and Export Message distinguishing download failures from local folder write failures), and adjust the conversation list width via an expand toggle, command palette action, or draggable divider (saving width only when the effective width actually changes, double-click to reset) while preserving reader minimum width and keeping width transitions opaque."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 source = "User requests of 2026-12-29 for conversation-wide attachment access and adjustable conversation list width"

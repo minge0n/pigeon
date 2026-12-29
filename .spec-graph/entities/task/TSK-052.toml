@@ -5,12 +5,13 @@ title = "Fix False-Inline Content-ID Attachment Classification and Add Startup S
 description = "Classify non-image Content-ID parts and HTML-unreferenced inline Content-ID parts as regular attachments across pigeon-core and the Gmail, IMAP, and Microsoft Graph connectors, and self-heal previously misclassified attachment rows idempotently on PimStore::open startup."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 acceptance = [
   "pigeon-core classifies non-image Content-ID parts and inline parts not referenced via cid: in HTML as regular attachments while keeping referenced inline images inline.",
-  "Gmail, IMAP, and Microsoft Graph drivers apply consistent Content-ID attachment classification through driver and store_adapter ingestion.",
+  "Gmail (classify_gmail_attachment_part, failing closed on inline parts), IMAP, and Microsoft Graph drivers apply consistent Content-ID attachment classification through driver and store_adapter ingestion.",
+  "Unified .ics has_attachments rule: is_inline = 0 includes non-inline .ics calendar invites across both thread list paperclip / has:attachment queries in pigeon-store and reader attachment chips / 'N Attachments' counts.",
   "PimStore::open idempotently repairs existing false-inline attachment rows on startup without altering SQLite SCHEMA_VERSION.",
 ]
 instructions = [

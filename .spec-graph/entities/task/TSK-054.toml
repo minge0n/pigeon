@@ -5,11 +5,12 @@ title = "Fix Notification Toast Stack Reflow/Dedup and Unlock Guests on Writable
 description = "Reflow remaining desktop notification toasts downward to close gaps when one leaves, gate burst evictions before window creation, renew repeated notification IDs in place, and treat writable secondary/shared calendars as user-owned organizers in the calendar event editor while keeping read-only calendars out of the picker."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 acceptance = [
   "Closing a toast in a stack slides remaining toasts down to close the gap and burst-evicted toasts never open over newer ones.",
+  "Hovering any toast holds the entire stack (pausing expiry, downward sliding, and burst eviction with a 0.3s bridge grace across gaps) so no toast slides under the pointer while new arrivals take free slots and newest overflow toasts wait.",
   "Repeated notifications with the same identifier renew the existing toast in place rather than duplicating it, and clicking any toast in a stack opens its target.",
   "Events organized by a writable secondary or shared calendar keep the Guests invite list unlocked regardless of the calendar selected in the form, and read-only calendars are excluded from the event picker.",
 ]

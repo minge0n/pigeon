@@ -2,10 +2,10 @@ schema = 1
 id = "REQ-170"
 type = "requirement"
 title = "Classify False-Inline Content-ID Parts as Regular Attachments and Self-Heal Stored Messages"
-description = "Non-image MIME parts carrying a Content-ID header (such as PDFs or documents sent by Gmail/Outlook clients) and unreferenced inline Content-ID images not cited by cid: in the HTML body must be classified as regular user-visible attachments across pigeon-core and all mail connectors (Gmail, IMAP, Microsoft Graph), and PimStore::open must idempotently self-heal pre-existing false-inline rows on startup without changing SCHEMA_VERSION."
+description = "Non-image MIME parts carrying a Content-ID header (such as PDFs or documents sent by Gmail/Outlook clients) and unreferenced inline Content-ID images not cited by cid: in the HTML body must be classified as regular user-visible attachments across pigeon-core and all mail connectors (Gmail via classify_gmail_attachment_part failing closed on inline parts, IMAP, Microsoft Graph). Non-inline .ics calendar invites (is_inline = 0) must count toward has_attachments consistently across both thread list paperclip / has:attachment queries and reader chips / 'N Attachments' counts, and PimStore::open must idempotently self-heal pre-existing false-inline rows on startup without changing SCHEMA_VERSION."
 status = "active"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T18:15:00+09:00
 
 [metadata]
 source = "User report and cross-connector attachment audit of 2026-12-29"

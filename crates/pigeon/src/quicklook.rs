@@ -15,7 +15,6 @@ pub enum QuickLookOutcome {
     PresentedNative,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     OpenedExternal,
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
     HeadlessSkipped,
 }
 
@@ -179,11 +178,13 @@ fn windows_explorer_path() -> PathBuf {
 
 #[cfg(not(target_os = "macos"))]
 fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
-    #[cfg(not(target_os = "windows"))]
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    let is_headless_unix = cfg!(not(target_os = "windows"))
+        && std::env::var_os("DISPLAY").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none();
+    if std::env::var_os("PIGEON_QA_BACKGROUND").is_some() || is_headless_unix {
         tracing::debug!(
             path = %path.display(),
-            "no GUI display session active; skipping external attachment viewer"
+            "headless or QA background session active; skipping external attachment viewer"
         );
         return Ok(QuickLookOutcome::HeadlessSkipped);
     }

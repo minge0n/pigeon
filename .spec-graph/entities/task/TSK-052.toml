@@ -3,9 +3,9 @@ id = "TSK-052"
 type = "task"
 title = "Fix False-Inline Content-ID Attachment Classification and Add Startup Self-Heal"
 description = "Classify non-image Content-ID parts and HTML-unreferenced inline Content-ID parts as regular attachments across pigeon-core and the Gmail, IMAP, and Microsoft Graph connectors, and self-heal previously misclassified attachment rows idempotently on PimStore::open startup."
-status = "active"
+status = "resolved"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T18:15:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
 
 [metadata]
 acceptance = [
@@ -25,10 +25,10 @@ must_not = [
 ]
 order = 19.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test mime_tests --locked", evidence = "", expected = "MIME CID attachment classification tests pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --test microsoft_graph_tests --locked", evidence = "", expected = "Gmail, IMAP, and Microsoft Graph CID attachment tests pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test charset_repair_and_ast_cache --locked", evidence = "", expected = "Startup false-inline attachment self-heal tests pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test mime_tests --locked", evidence = ".spec-graph/evidence/TSK-052.md", expected = "MIME CID attachment classification tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --test microsoft_graph_tests --locked", evidence = ".spec-graph/evidence/TSK-052.md", expected = "Gmail, IMAP, and Microsoft Graph CID attachment tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test charset_repair_and_ast_cache --locked", evidence = ".spec-graph/evidence/TSK-052.md", expected = "Startup false-inline attachment self-heal tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-052.md", expected = "Full locked pre-push verification gate passes."},
 ]
 references = [
   "crates/pigeon-core/src/mime.rs",

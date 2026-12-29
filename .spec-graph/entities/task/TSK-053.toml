@@ -3,9 +3,9 @@ id = "TSK-053"
 type = "task"
 title = "Add In-Conversation All Attachments Panel and Resizable Conversation List Width"
 description = "Add an in-conversation All Attachments panel accessible from the conversation header and command palette (with resilient Save All continuing past failed downloads), add conversation list width expand toggle and draggable divider with persistence and double-click reset, and keep width-only pane transitions opaque in noon."
-status = "active"
+status = "resolved"
 created_at = 2026-12-29T17:25:00+09:00
-updated_at = 2026-12-29T18:15:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
 
 [metadata]
 acceptance = [
@@ -24,9 +24,9 @@ must_not = [
 ]
 order = 20.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test conversation_attachments --test thread_list_width --locked", evidence = "", expected = "Conversation attachments and thread list width suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test webview_sandbox --locked -- -AppleShowScrollBars Always", evidence = "", expected = "Classic scrollbar WebView sandbox harness passes."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test conversation_attachments --test thread_list_width --locked", evidence = ".spec-graph/evidence/TSK-053.md", expected = "Conversation attachments and thread list width suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test webview_sandbox --locked -- -AppleShowScrollBars Always", evidence = ".spec-graph/evidence/TSK-053.md", expected = "Classic scrollbar WebView sandbox harness passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-053.md", expected = "Full locked pre-push verification gate passes."},
 ]
 references = [
   "crates/noon/src/utils/motion.rs",

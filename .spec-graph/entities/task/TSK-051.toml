@@ -3,9 +3,9 @@ id = "TSK-051"
 type = "task"
 title = "Keep the Main Window Back When a Notification Viewer Opens or Closes"
 description = "Open the viewer before Pigeon comes forward, keep the main window hidden, minimized or behind the other apps, and hand the focus back to the app from before when the last window of the visit closes."
-status = "active"
+status = "resolved"
 created_at = 2026-12-29T10:00:00+09:00
-updated_at = 2026-12-29T18:15:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
 
 [metadata]
 acceptance = [
@@ -25,9 +25,9 @@ must_not = [
 ]
 order = 18.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test notification_visits --test notification_clicks --test notification_toasts --locked", evidence = "", expected = "Visit, click and toast suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test hidden_app_toast --locked", evidence = "", expected = "Real-AppKit hidden_app_toast harness confirms arriving toasts leave a hidden main window hidden."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test notification_visits --test notification_clicks --test notification_toasts --locked", evidence = ".spec-graph/evidence/TSK-051.md", expected = "Visit, click and toast suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test hidden_app_toast --locked", evidence = ".spec-graph/evidence/TSK-051.md", expected = "Real-AppKit hidden_app_toast harness confirms arriving toasts leave a hidden main window hidden."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-051.md", expected = "Full locked pre-push verification gate passes."},
 ]
 references = [
   "crates/pigeon-ui/src/notification_toast.rs",

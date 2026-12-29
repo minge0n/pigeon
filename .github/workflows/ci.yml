@@ -97,11 +97,11 @@ jobs:
       # once pigeon-ui and pigeon integration tests are ported.
       - name: Clippy
         run: |
-          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --all-targets --locked -- -D warnings
+          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --all-targets --locked -- -D warnings
           cargo clippy -p pigeon --bins --no-deps --locked -- -D warnings
 
-      - name: Core, store, connector, and updater tests
-        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --locked
+      - name: Core, store, connector, updater, and AI tests
+        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --locked
 
   check-windows:
     runs-on: windows-latest
@@ -139,9 +139,9 @@ jobs:
       - name: Clippy
         shell: bash
         run: |
-          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --all-targets --locked -- -D warnings
+          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --all-targets --locked -- -D warnings
           cargo clippy -p pigeon --bins --no-deps --locked -- -D warnings
 
-      - name: Core, store, connector, and updater tests
+      - name: Core, store, connector, updater, and AI tests
         shell: bash
-        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --locked
+        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --locked

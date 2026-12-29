@@ -23,3 +23,4 @@ pub use utils::motion::{
     CubicBezier, Emphasis, HoverFade, MotionDuration, MotionExt, OVERLAY_RISE_PX, SETTLE_RISE_PX,
     SETTLE_SPRING, TOAST_RISE_PX, prefers_reduced_motion,
 };
+pub use utils::shortcut_text::shortcut_text;

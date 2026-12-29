@@ -2,7 +2,9 @@ use gpui::{App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Wi
 
 use crate::theme::NoonAppExt;
 use crate::tokens::{FontWeight, Radius, TypeScale, tabular_nums};
+use crate::utils::shortcut_text::shortcut_text;
 
+/// A key or a shortcut, named with the glyphs of Apple and drawn the way the host system writes it.
 #[derive(IntoElement)]
 pub struct Kbd {
     label: SharedString,
@@ -53,7 +55,7 @@ impl RenderOnce for Kbd {
             .text_size(px(TypeScale::XS2))
             .font_weight(FontWeight::MEDIUM)
             .whitespace_nowrap()
-            .child(self.label);
+            .child(shortcut_text(&self.label, cx.platform_info().os));
         el.style().text.font_features = Some(tabular_nums());
         el
     }

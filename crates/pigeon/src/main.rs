@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod desktop;
 pub mod macos_events;
 mod notifications;
 mod quicklook;
@@ -35,6 +37,8 @@ use pigeon_ui::{
 };
 use tracing_subscriber::EnvFilter;
 
+#[cfg(target_os = "macos")]
+use crate::desktop::{MacOsDesktop, reopen_requests};
 use crate::macos_events::{
     SleepWakeObserver, SystemPowerEvent, is_low_power_mode, show_about_panel,
     system_prefers_reduced_motion,
@@ -44,6 +48,8 @@ use crate::quicklook::MacOsQuickLookPresenter;
 
 #[cfg(target_os = "macos")]
 use pigeon_store::MacOsKeychainVault;
+#[cfg(target_os = "macos")]
+use pigeon_ui::{DesktopHost, reopen_main_window};
 
 fn init_tracing(env: &PigeonEnv) {
     let filter = env
@@ -309,6 +315,22 @@ fn forward_power_events(cx: &mut App) {
     .detach();
 }
 
+/// Lets a click on a notification leave the main window alone.
+#[cfg(target_os = "macos")]
+fn follow_desktop(cx: &mut App) {
+    let Some(main_thread) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    DesktopHost::configure(Rc::new(MacOsDesktop::watch(main_thread)), cx);
+    let requests = reopen_requests(main_thread);
+    cx.spawn(async move |cx| {
+        while requests.recv().await.is_ok() {
+            cx.update(reopen_main_window);
+        }
+    })
+    .detach();
+}
+
 /// Everything a launch was asked to do, for as long as an alert may hold it up.
 #[derive(Clone)]
 struct Launch {
@@ -419,6 +441,10 @@ fn main() {
             MacOsNotificationSink::new()
         };
         NotificationHost::configure(Arc::new(notifications), cx);
+        #[cfg(target_os = "macos")]
+        if !runs_background_qa {
+            follow_desktop(cx);
+        }
 
         let launch = Launch {
             env,

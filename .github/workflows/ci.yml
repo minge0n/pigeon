@@ -98,7 +98,7 @@ jobs:
       - name: Clippy
         run: |
           cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --all-targets --locked -- -D warnings
-          cargo clippy -p pigeon --bins --locked -- -D warnings
+          cargo clippy -p pigeon --bins --no-deps --locked -- -D warnings
 
       - name: Core, store, connector, and updater tests
         run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --locked
@@ -140,7 +140,7 @@ jobs:
         shell: bash
         run: |
           cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater --all-targets --locked -- -D warnings
-          cargo clippy -p pigeon --bins --locked -- -D warnings
+          cargo clippy -p pigeon --bins --no-deps --locked -- -D warnings
 
       - name: Core, store, connector, and updater tests
         shell: bash

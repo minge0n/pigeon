@@ -5,15 +5,125 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use common::{MockHttpServer, MockResponse};
+use common::{MockHttpServer, MockResponse, RecordedRequest};
 use pigeon_ai::{
     AiCapability, AiError, AiMessage, AiProvider, AiProviderConfig, AiProviderKind, AiRequest,
-    AiRuntime, AiSettings, AiStreamEvent, ChatGptOAuthCredentials, ChatGptOAuthProvider,
-    ChatTranscriptMessage, JsonSchemaSpec, ProviderToolTurnRequest, SecretString, SiwcAuthConfig,
-    SiwcAuthFlow, StaticCredentialStore, ToolDefinition, ToolResultMessage, ToolSafety,
+    AiRole, AiRuntime, AiSettings, AiStreamEvent, ChatGptOAuthCredentials, ChatGptOAuthProvider,
+    ChatTranscriptMessage, JsonSchemaSpec, ProviderToolTurnRequest, SIWC_CLIENT_ID_ENV,
+    SecretString, SiwcAuthConfig, SiwcAuthFlow, StaticCredentialStore, ToolDefinition,
+    ToolResultMessage, ToolSafety, resolve_siwc_client_id_from_lookup,
 };
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
+
+const UNSUPPORTED_SIWC_RESPONSE_FIELDS: &[&str] = &[
+    "max_output_tokens",
+    "max_tool_calls",
+    "temperature",
+    "top_p",
+    "top_logprobs",
+    "metadata",
+    "user",
+    "truncation",
+    "background",
+    "conversation",
+    "moderation",
+    "safety_identifier",
+    "prompt_cache_retention",
+];
+
+fn validate_siwc_responses_request(req: &RecordedRequest) -> Result<(), String> {
+    if req.target != "/v1/responses" {
+        return Ok(());
+    }
+    let body: serde_json::Value =
+        serde_json::from_str(&req.body).map_err(|err| format!("invalid JSON body: {err}"))?;
+    let obj = body
+        .as_object()
+        .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+
+    if obj.get("store") != Some(&serde_json::Value::Bool(false)) {
+        return Err("SIWC /v1/responses requires store=false".to_owned());
+    }
+    if obj.get("stream") != Some(&serde_json::Value::Bool(true)) {
+        return Err("SIWC /v1/responses requires stream=true".to_owned());
+    }
+    for &field in UNSUPPORTED_SIWC_RESPONSE_FIELDS {
+        if obj.contains_key(field) {
+            return Err(format!("SIWC /v1/responses forbids field `{field}`"));
+        }
+    }
+    if let Some(input) = obj.get("input").and_then(|v| v.as_array()) {
+        for item in input {
+            if item.get("role").and_then(|v| v.as_str()) == Some("system") {
+                return Err("SIWC /v1/responses forbids role=system in input".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_siwc_authorize_url(url_str: &str) -> Result<(), String> {
+    let params = query_map(url_str);
+    let client_id = params
+        .get("client_id")
+        .map(String::as_str)
+        .ok_or_else(|| "missing client_id".to_owned())?;
+    let has_host_id = params
+        .get("ext_agent_host_id")
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_host_id {
+        return Err("missing ext_agent_host_id".to_owned());
+    }
+    if client_id.starts_with("oaiapp_") {
+        if params.contains_key("agent_name_hint") {
+            return Err("oaiapp_* re-auth must omit agent_name_hint".to_owned());
+        }
+    } else if client_id == "dynamic_agent_client" {
+        if params.get("agent_name_hint").map(String::as_str) != Some("Pigeon") {
+            return Err("dynamic_agent_client must send agent_name_hint=Pigeon".to_owned());
+        }
+    } else {
+        return Err(format!("unexpected client_id `{client_id}`"));
+    }
+    Ok(())
+}
+
+fn sse_text_response(text: &str, model: &str, usage: Option<(u64, u64)>) -> MockResponse {
+    let mut completed_resp = serde_json::json!({
+        "id": "resp_sse",
+        "model": model,
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}]
+        }]
+    });
+    if let Some((inp, out)) = usage {
+        completed_resp["usage"] = serde_json::json!({
+            "input_tokens": inp,
+            "output_tokens": out
+        });
+    }
+    let delta_event = serde_json::json!({
+        "type": "response.output_text.delta",
+        "delta": text
+    });
+    let completed_event = serde_json::json!({
+        "type": "response.completed",
+        "response": completed_resp
+    });
+    MockResponse::Sse {
+        status: 200,
+        delay_per_chunk: Duration::ZERO,
+        chunks: vec![
+            format!("event: response.output_text.delta\ndata: {delta_event}\n\n"),
+            format!("event: response.completed\ndata: {completed_event}\n\n"),
+        ],
+    }
+}
 
 fn query_map(url_str: &str) -> std::collections::HashMap<String, String> {
     let parsed = Url::parse(url_str).expect("valid url");
@@ -157,7 +267,11 @@ async fn siwc_reuses_persisted_oaiapp_client_id_and_rejects_state_mismatch_or_dy
         Some("oaiapp_existing_987")
     );
     assert!(!reuse_params.contains_key("agent_name_hint"));
-    assert!(!reuse_params.contains_key("ext_agent_host_id"));
+    assert_eq!(
+        reuse_params.get("ext_agent_host_id").map(String::as_str),
+        Some("urn:uuid:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    );
+    validate_siwc_authorize_url(reuse_flow.authorize_url()).expect("valid SIWC re-auth URL");
 
     let redirect_uri = reuse_flow.redirect_uri().to_owned();
     let wait_handle = tokio::spawn(reuse_flow.wait_for_callback(Duration::from_secs(5)));
@@ -206,72 +320,53 @@ async fn siwc_reuses_persisted_oaiapp_client_id_and_rejects_state_mismatch_or_dy
 #[tokio::test]
 async fn chatgpt_oauth_provider_refresh_models_responses_stream_structured_and_tools_with_store_false()
  {
-    let server = MockHttpServer::start(vec![
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "access_token": "eyJ-rotated-access-2",
-                "refresh_token": "rt-rotated-refresh-2",
-                "expires_in": 7200
-            })
-            .to_string(),
-        },
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "data": [
-                    {"id": "gpt-5", "visibility": "list", "owned_by": "openai"},
-                    {"id": "gpt-5-hidden", "visibility": "hide", "owned_by": "openai"},
-                    {"id": "gpt-4.1-mini", "owned_by": "openai"}
-                ]
-            })
-            .to_string(),
-        },
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "id": "resp_1",
-                "model": "gpt-5",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "{\"title\":\"Budget Review\"}"}]
-                }],
-                "usage": {"input_tokens": 18, "output_tokens": 9}
-            })
-            .to_string(),
-        },
-        MockResponse::Sse {
-            status: 200,
-            delay_per_chunk: Duration::from_millis(2),
-            chunks: vec![
-                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n".to_owned(),
-                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Pigeon\"}\n\n".to_owned(),
-                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n".to_owned(),
-            ],
-        },
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "id": "resp_2",
-                "model": "gpt-5",
-                "status": "completed",
-                "output": [{
-                    "type": "function_call",
-                    "call_id": "call_search_1",
-                    "name": "search_mail",
-                    "arguments": "{\"query\":\"invoice\"}"
-                }],
-                "usage": {"input_tokens": 25, "output_tokens": 11}
-            })
-            .to_string(),
-        },
-    ])
+    let server = MockHttpServer::start_with_validator(
+        vec![
+            MockResponse::Json {
+                status: 200,
+                headers: vec![],
+                body: serde_json::json!({
+                    "access_token": "eyJ-rotated-access-2",
+                    "refresh_token": "rt-rotated-refresh-2",
+                    "expires_in": 7200
+                })
+                .to_string(),
+            },
+            MockResponse::Json {
+                status: 200,
+                headers: vec![],
+                body: serde_json::json!({
+                    "data": [
+                        {"id": "gpt-5", "visibility": "list", "owned_by": "openai"},
+                        {"id": "gpt-5-hidden", "visibility": "hide", "owned_by": "openai"},
+                        {"id": "gpt-4.1-mini", "owned_by": "openai"}
+                    ]
+                })
+                .to_string(),
+            },
+            sse_text_response(r#"{"title":"Budget Review"}"#, "gpt-5", Some((18, 9))),
+            MockResponse::Sse {
+                status: 200,
+                delay_per_chunk: Duration::from_millis(2),
+                chunks: vec![
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n".to_owned(),
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Pigeon\"}\n\n".to_owned(),
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n".to_owned(),
+                ],
+            },
+            MockResponse::Sse {
+                status: 200,
+                delay_per_chunk: Duration::ZERO,
+                chunks: vec![
+                    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_search_1\",\"name\":\"search_mail\",\"arguments\":\"\"}}\n\n".to_owned(),
+                    "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"query\\\":\"}\n\n".to_owned(),
+                    "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"\\\"invoice\\\"}\"}\n\n".to_owned(),
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-5\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_search_1\",\"name\":\"search_mail\",\"arguments\":\"{\\\"query\\\":\\\"invoice\\\"}\"}],\"usage\":{\"input_tokens\":25,\"output_tokens\":11}}}\n\n".to_owned(),
+                ],
+            },
+        ],
+        validate_siwc_responses_request,
+    )
     .await;
 
     let initial_creds = ChatGptOAuthCredentials {
@@ -402,6 +497,7 @@ async fn chatgpt_oauth_provider_refresh_models_responses_stream_structured_and_t
     let structured_body: serde_json::Value =
         serde_json::from_str(&recorded[2].body).expect("json body");
     assert_eq!(structured_body["store"], false);
+    assert_eq!(structured_body["stream"], true);
     assert_eq!(structured_body["text"]["format"]["type"], "json_schema");
     assert_eq!(structured_body["text"]["format"]["name"], "calendar_event");
     assert_eq!(structured_body["text"]["format"]["strict"], true);
@@ -413,27 +509,19 @@ async fn chatgpt_oauth_provider_refresh_models_responses_stream_structured_and_t
 
     let tool_body: serde_json::Value = serde_json::from_str(&recorded[4].body).expect("json body");
     assert_eq!(tool_body["store"], false);
+    assert_eq!(tool_body["stream"], true);
+    assert!(tool_body.get("max_output_tokens").is_none());
+    assert!(tool_body.get("temperature").is_none());
     assert_eq!(tool_body["tools"][0]["type"], "function");
     assert_eq!(tool_body["tools"][0]["name"], "search_mail");
 }
 
 #[tokio::test]
 async fn runtime_wires_chatgpt_oauth_config_and_respects_kill_switch() {
-    let server = MockHttpServer::start(vec![MockResponse::Json {
-        status: 200,
-        headers: vec![],
-        body: serde_json::json!({
-            "id": "resp_runtime",
-            "model": "gpt-5",
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "Runtime OK"}]
-            }]
-        })
-        .to_string(),
-    }])
+    let server = MockHttpServer::start_with_validator(
+        vec![sse_text_response("Runtime OK", "gpt-5", None)],
+        validate_siwc_responses_request,
+    )
     .await;
 
     let creds = ChatGptOAuthCredentials {
@@ -564,33 +652,23 @@ async fn chatgpt_oauth_auto_refreshes_expired_token_and_persists_to_credential_s
         URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","email":"rotated@example.com"}"#.as_bytes());
     let fake_id_token = format!("eyJhbGciOiJub25lIn0.{id_token_payload}.sig");
 
-    let server = MockHttpServer::start(vec![
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "access_token": "eyJ-auto-rotated-access",
-                "refresh_token": "rt-auto-rotated-refresh",
-                "expires_in": 3600,
-                "id_token": fake_id_token
-            })
-            .to_string(),
-        },
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "model": "gpt-5",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Refreshed OK"}]
-                }]
-            })
-            .to_string(),
-        },
-    ])
+    let server = MockHttpServer::start_with_validator(
+        vec![
+            MockResponse::Json {
+                status: 200,
+                headers: vec![],
+                body: serde_json::json!({
+                    "access_token": "eyJ-auto-rotated-access",
+                    "refresh_token": "rt-auto-rotated-refresh",
+                    "expires_in": 3600,
+                    "id_token": fake_id_token
+                })
+                .to_string(),
+            },
+            sse_text_response("Refreshed OK", "gpt-5", None),
+        ],
+        validate_siwc_responses_request,
+    )
     .await;
 
     let expired_creds = ChatGptOAuthCredentials {
@@ -680,46 +758,23 @@ async fn runtime_concurrent_chatgpt_requests_share_single_flight_refresh_lock() 
         }
     }
 
-    let server = MockHttpServer::start(vec![
-        MockResponse::DelayedJson {
-            status: 200,
-            delay: Duration::from_millis(80),
-            body: serde_json::json!({
-                "access_token": "eyJ-shared-lock-rotated",
-                "refresh_token": "rt-shared-lock-rotated",
-                "expires_in": 3600
-            })
-            .to_string(),
-        },
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "model": "gpt-5.2",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "OK-1"}]
-                }]
-            })
-            .to_string(),
-        },
-        MockResponse::Json {
-            status: 200,
-            headers: vec![],
-            body: serde_json::json!({
-                "model": "gpt-5.2",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "OK-2"}]
-                }]
-            })
-            .to_string(),
-        },
-    ])
+    let server = MockHttpServer::start_with_validator(
+        vec![
+            MockResponse::DelayedJson {
+                status: 200,
+                delay: Duration::from_millis(80),
+                body: serde_json::json!({
+                    "access_token": "eyJ-shared-lock-rotated",
+                    "refresh_token": "rt-shared-lock-rotated",
+                    "expires_in": 3600
+                })
+                .to_string(),
+            },
+            sse_text_response("OK-1", "gpt-5.2", None),
+            sse_text_response("OK-2", "gpt-5.2", None),
+        ],
+        validate_siwc_responses_request,
+    )
     .await;
 
     let expired = ChatGptOAuthCredentials {
@@ -825,4 +880,280 @@ async fn siwc_loopback_ignores_idle_preconnect_favicon_and_stateless_error_befor
         .expect("join wait")
         .expect("sign-in must still succeed after idle socket and forged error");
     assert_eq!(creds.access_token.expose(), "eyJ-resilient-access");
+}
+
+#[tokio::test]
+async fn siwc_enforces_all_four_wire_invariants_across_responses_and_reauth() {
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct StructuredTitle {
+        title: String,
+    }
+
+    let server = MockHttpServer::start_with_validator(
+        vec![
+            MockResponse::Sse {
+                status: 200,
+                delay_per_chunk: Duration::ZERO,
+                chunks: vec![
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Plain \"}\n\n".to_owned(),
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"reply\"}\n\n".to_owned(),
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1-mini\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":5}}}\n\n".to_owned(),
+                ],
+            },
+            MockResponse::Sse {
+                status: 200,
+                delay_per_chunk: Duration::ZERO,
+                chunks: vec![
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"title\\\":\"}\n\n".to_owned(),
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"Quarterly Sync\\\"}\"}\n\n".to_owned(),
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1-mini\",\"status\":\"completed\",\"usage\":{\"input_tokens\":14,\"output_tokens\":6}}}\n\n".to_owned(),
+                ],
+            },
+            MockResponse::Sse {
+                status: 200,
+                delay_per_chunk: Duration::ZERO,
+                chunks: vec![
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Streamed\"}\n\n".to_owned(),
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1-mini\",\"status\":\"completed\"}}\n\n".to_owned(),
+                ],
+            },
+            MockResponse::Sse {
+                status: 200,
+                delay_per_chunk: Duration::ZERO,
+                chunks: vec![
+                    "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_delta_only\",\"call_id\":\"call_delta_1\",\"name\":\"search_mail\",\"arguments\":\"\"}}\n\n".to_owned(),
+                    "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_delta_only\",\"delta\":\"{\\\"query\\\":\"}\n\n".to_owned(),
+                    "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_delta_only\",\"delta\":\"\\\"receipt\\\"}\"}\n\n".to_owned(),
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-4.1-mini\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":8}}}\n\n".to_owned(),
+                ],
+            },
+            MockResponse::Sse {
+                status: 200,
+                delay_per_chunk: Duration::ZERO,
+                chunks: vec![
+                    "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"upstream stream failure\"}}}\n\n".to_owned(),
+                ],
+            },
+        ],
+        validate_siwc_responses_request,
+    )
+    .await;
+
+    let creds = ChatGptOAuthCredentials {
+        access_token: SecretString::new("eyJ-wire-check-token"),
+        refresh_token: None,
+        client_id: "oaiapp_wire_check_1".to_owned(),
+        expires_at: None,
+        account_email: None,
+    };
+
+    let provider = ChatGptOAuthProvider::new(
+        server.base_url.clone(),
+        format!("{}/v1", server.base_url),
+        "gpt-4.1-mini",
+        creds.clone(),
+    )
+    .expect("construct provider");
+
+    let complete_req = AiRequest::new(
+        AiCapability::ComposeAssist,
+        vec![
+            AiMessage {
+                role: AiRole::System,
+                content: "Second system instruction".to_owned(),
+            },
+            AiMessage::user("Say hello"),
+        ],
+    )
+    .with_system_prompt("Top system instruction")
+    .with_max_tokens(512)
+    .with_temperature(0.7);
+    let complete_resp = provider
+        .complete(&complete_req)
+        .await
+        .expect("complete consumes SSE with SIWC invariants");
+    assert_eq!(complete_resp.text, "Plain reply");
+    assert_eq!(complete_resp.usage.input_tokens, Some(12));
+    assert_eq!(complete_resp.usage.output_tokens, Some(5));
+
+    let store = Arc::new(
+        StaticCredentialStore::new()
+            .with_credential("chatgpt_oauth", creds.to_secret_json().expect("encode")),
+    );
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            event_extraction: true,
+            provider: AiProviderConfig::ChatGptOAuth {
+                auth_base_url: server.base_url.clone(),
+                api_base_url: format!("{}/v1", server.base_url),
+                model: "gpt-4.1-mini".to_owned(),
+                credential_key: "chatgpt_oauth".to_owned(),
+            },
+            ..Default::default()
+        },
+        store,
+    );
+    let structured_req = AiRequest::new(
+        AiCapability::EventExtraction,
+        vec![
+            AiMessage {
+                role: AiRole::System,
+                content: "Return strict JSON".to_owned(),
+            },
+            AiMessage::user("Quarterly Sync on Monday"),
+        ],
+    )
+    .with_system_prompt("Extract calendar event")
+    .with_max_tokens(256)
+    .with_temperature(0.3)
+    .with_response_schema(JsonSchemaSpec::new(
+        "structured_title",
+        serde_json::json!({
+            "type": "object",
+            "properties": {"title": {"type": "string"}},
+            "required": ["title"],
+            "additionalProperties": false
+        }),
+    ));
+    let structured_resp = runtime
+        .complete_structured::<StructuredTitle>(&structured_req)
+        .await
+        .expect("structured completion consumes SSE");
+    assert_eq!(
+        structured_resp.value,
+        StructuredTitle {
+            title: "Quarterly Sync".to_owned(),
+        }
+    );
+
+    let stream_req = AiRequest::new(
+        AiCapability::ComposeAssist,
+        vec![
+            AiMessage {
+                role: AiRole::System,
+                content: "Stream system".to_owned(),
+            },
+            AiMessage::user("Go"),
+        ],
+    )
+    .with_max_tokens(128)
+    .with_temperature(0.9);
+    let mut stream = provider.stream(&stream_req).await.expect("stream succeeds");
+    let mut streamed_text = String::new();
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            AiStreamEvent::Delta(d) => streamed_text.push_str(&d),
+            AiStreamEvent::Done(done) => assert_eq!(done.text, "Streamed"),
+            AiStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
+        }
+    }
+    assert_eq!(streamed_text, "Streamed");
+
+    let tool_resp = provider
+        .complete_tool_turn(&ProviderToolTurnRequest {
+            capability: AiCapability::SidebarChat,
+            system_prompt: Some("Use search_mail".to_owned()),
+            messages: vec![ChatTranscriptMessage::User {
+                content: "Find receipt".to_owned(),
+            }],
+            tools: vec![ToolDefinition {
+                name: "search_mail".to_owned(),
+                description: "Search mail".to_owned(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}}
+                }),
+                safety: ToolSafety::ReadOnly,
+            }],
+            max_tokens: Some(400),
+            temperature: Some(0.5),
+            timeout_ms: Some(10_000),
+        })
+        .await
+        .expect("tool turn assembles streamed function_call deltas");
+    assert_eq!(tool_resp.tool_calls.len(), 1);
+    assert_eq!(tool_resp.tool_calls[0].call_id, "call_delta_1");
+    assert_eq!(tool_resp.tool_calls[0].name, "search_mail");
+    assert_eq!(
+        tool_resp.tool_calls[0].arguments,
+        serde_json::json!({"query": "receipt"})
+    );
+
+    let failed = provider
+        .complete(&AiRequest::new(
+            AiCapability::ComposeAssist,
+            vec![AiMessage::user("trigger failure")],
+        ))
+        .await
+        .expect_err("response.failed must surface as ProviderHttp");
+    assert!(matches!(
+        failed,
+        AiError::ProviderHttp {
+            provider: AiProviderKind::ChatGptOAuth,
+            status: 500,
+            ref detail,
+        } if detail.contains("upstream stream failure")
+    ));
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 5);
+    let first_body: serde_json::Value = serde_json::from_str(&recorded[0].body).expect("json");
+    assert_eq!(
+        first_body["instructions"],
+        "Top system instruction\n\nSecond system instruction"
+    );
+    let first_input = first_body["input"].as_array().expect("input array");
+    assert_eq!(first_input.len(), 1);
+    assert_eq!(first_input[0]["role"], "user");
+
+    for req in &recorded {
+        validate_siwc_responses_request(req).expect("every /v1/responses request satisfies SIWC");
+    }
+
+    let resolved_partner = resolve_siwc_client_id_from_lookup(|key| {
+        (key == SIWC_CLIENT_ID_ENV).then(|| "  oaiapp_partner_static_77  ".to_owned())
+    });
+    assert_eq!(
+        resolved_partner.as_deref(),
+        Some("oaiapp_partner_static_77")
+    );
+    assert_eq!(
+        resolve_siwc_client_id_from_lookup(|key| {
+            (key == SIWC_CLIENT_ID_ENV).then(|| "dynamic_agent_client".to_owned())
+        }),
+        None
+    );
+    assert_eq!(
+        resolve_siwc_client_id_from_lookup(|key| {
+            (key == SIWC_CLIENT_ID_ENV).then(|| "not_a_valid_id".to_owned())
+        }),
+        None
+    );
+
+    let mut partner_cfg = SiwcAuthConfig::new("urn:uuid:99999999-8888-7777-6666-555555555555");
+    partner_cfg.existing_client_id = resolved_partner;
+    let partner_flow = SiwcAuthFlow::start(partner_cfg)
+        .await
+        .expect("start partner flow");
+    validate_siwc_authorize_url(partner_flow.authorize_url())
+        .expect("partner oaiapp_* flow omits agent_name_hint and sends ext_agent_host_id");
+    let partner_params = query_map(partner_flow.authorize_url());
+    assert_eq!(
+        partner_params.get("client_id").map(String::as_str),
+        Some("oaiapp_partner_static_77")
+    );
+    assert_eq!(
+        partner_params.get("ext_agent_host_id").map(String::as_str),
+        Some("urn:uuid:99999999-8888-7777-6666-555555555555")
+    );
+    assert!(!partner_params.contains_key("agent_name_hint"));
+
+    let initial_flow = SiwcAuthFlow::start(SiwcAuthConfig::new(
+        "urn:uuid:12345678-1234-1234-1234-1234567890ab",
+    ))
+    .await
+    .expect("start initial flow");
+    validate_siwc_authorize_url(initial_flow.authorize_url())
+        .expect("initial dynamic_agent_client flow sends agent_name_hint and ext_agent_host_id");
 }

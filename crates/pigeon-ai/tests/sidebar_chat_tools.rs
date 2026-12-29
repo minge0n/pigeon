@@ -692,36 +692,22 @@ async fn chat_loop_enforces_max_tool_rounds_guard() {
 #[tokio::test]
 async fn chatgpt_oauth_runs_multi_turn_tool_loop_with_store_false() {
     let server = MockHttpServer::start(vec![
-        MockResponse::Json {
+        MockResponse::Sse {
             status: 200,
-            headers: vec![],
-            body: json!({
-                "id": "resp_t1",
-                "model": "gpt-5",
-                "status": "completed",
-                "output": [{
-                    "type": "function_call",
-                    "call_id": "fc_1",
-                    "name": "search_mail",
-                    "arguments": "{\"query\":\"contract\"}"
-                }]
-            })
-            .to_string(),
+            delay_per_chunk: std::time::Duration::ZERO,
+            chunks: vec![
+                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_item_1\",\"call_id\":\"fc_1\",\"name\":\"search_mail\",\"arguments\":\"\"}}\n\n".to_owned(),
+                "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_item_1\",\"delta\":\"{\\\"query\\\":\\\"contract\\\"}\"}\n\n".to_owned(),
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_t1\",\"model\":\"gpt-5\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"fc_1\",\"name\":\"search_mail\",\"arguments\":\"{\\\"query\\\":\\\"contract\\\"}\"}]}}\n\n".to_owned(),
+            ],
         },
-        MockResponse::Json {
+        MockResponse::Sse {
             status: 200,
-            headers: vec![],
-            body: json!({
-                "id": "resp_t2",
-                "model": "gpt-5",
-                "status": "completed",
-                "output": [{
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Found contract thread thr-42."}]
-                }]
-            })
-            .to_string(),
+            delay_per_chunk: std::time::Duration::ZERO,
+            chunks: vec![
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Found contract thread thr-42.\"}\n\n".to_owned(),
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_t2\",\"model\":\"gpt-5\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Found contract thread thr-42.\"}]}]}}\n\n".to_owned(),
+            ],
         },
     ])
     .await;
@@ -772,6 +758,15 @@ async fn chatgpt_oauth_runs_multi_turn_tool_loop_with_store_false() {
     for req in &reqs {
         let body: serde_json::Value = serde_json::from_str(&req.body).expect("json");
         assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+        let inputs = body["input"].as_array().expect("input array");
+        assert!(
+            inputs
+                .iter()
+                .all(|item| item.get("role").and_then(|r| r.as_str()) != Some("system"))
+        );
     }
     let second_body: serde_json::Value = serde_json::from_str(&reqs[1].body).expect("json");
     let inputs = second_body["input"].as_array().expect("input array");

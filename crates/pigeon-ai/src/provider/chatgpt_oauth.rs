@@ -22,8 +22,7 @@ use url::Url;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::http_common::{
-    build_http_client, map_http_error, map_reqwest_error, normalize_base_url,
-    openai_model_rejects_temperature, request_timeout,
+    build_http_client, map_http_error, map_reqwest_error, normalize_base_url, request_timeout,
 };
 use crate::provider::sse::SseParser;
 use crate::runtime::CredentialStore;
@@ -38,10 +37,31 @@ use crate::types::{
 };
 
 pub const SIWC_DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
+pub const SIWC_CLIENT_ID_ENV: &str = "PIGEON_OPENAI_CLIENT_ID";
 pub const SIWC_DEFAULT_AGENT_NAME: &str = "Pigeon";
 pub const SIWC_SCOPE: &str =
     "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 pub const SIWC_RESOURCE: &str = "https://api.openai.com/v1";
+
+pub fn resolve_siwc_client_id_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    normalize_persisted_client_id(lookup(SIWC_CLIENT_ID_ENV))
+        .or_else(resolve_siwc_compiled_client_id)
+}
+
+pub fn resolve_siwc_client_id_override() -> Option<String> {
+    resolve_siwc_client_id_from_lookup(|key| std::env::var(key).ok())
+}
+
+fn resolve_siwc_compiled_client_id() -> Option<String> {
+    normalize_persisted_client_id(option_env!("PIGEON_OPENAI_CLIENT_ID").map(str::to_owned))
+}
+
+fn normalize_persisted_client_id(raw: Option<String>) -> Option<String> {
+    raw.map(|value| value.trim().to_owned())
+        .filter(|id| is_valid_persisted_client_id(id))
+}
 
 const CALLBACK_SUCCESS_HTML: &str =
     "<!doctype html><html><body><p>Signed in to Pigeon. You can close this tab.</p></body></html>";
@@ -185,11 +205,13 @@ impl SiwcAuthFlow {
             normalize_base_url(&config.auth_base_url, AiProviderKind::ChatGptOAuth)?;
         let _ = normalize_base_url(&config.api_base_url, AiProviderKind::ChatGptOAuth)?;
 
-        let persisted_client_id = config
-            .existing_client_id
-            .filter(|id| is_valid_persisted_client_id(id));
+        let persisted_client_id =
+            normalize_persisted_client_id(std::env::var(SIWC_CLIENT_ID_ENV).ok())
+                .or_else(|| normalize_persisted_client_id(config.existing_client_id))
+                .or_else(resolve_siwc_compiled_client_id);
+        let ext_agent_host_id = config.ext_agent_host_id.trim();
 
-        if persisted_client_id.is_none() && config.ext_agent_host_id.trim().is_empty() {
+        if persisted_client_id.is_none() && ext_agent_host_id.is_empty() {
             return Err(AiError::InvalidRequest(
                 "ext_agent_host_id is required for initial Sign in with ChatGPT flow".to_owned(),
             ));
@@ -229,10 +251,13 @@ impl SiwcAuthFlow {
 
             if let Some(client_id) = &persisted_client_id {
                 pairs.append_pair("client_id", client_id);
+                if !ext_agent_host_id.is_empty() {
+                    pairs.append_pair("ext_agent_host_id", ext_agent_host_id);
+                }
             } else {
                 pairs.append_pair("client_id", SIWC_DYNAMIC_CLIENT_ID);
                 pairs.append_pair("agent_name_hint", &config.agent_name_hint);
-                pairs.append_pair("ext_agent_host_id", &config.ext_agent_host_id);
+                pairs.append_pair("ext_agent_host_id", ext_agent_host_id);
             }
         }
 
@@ -653,7 +678,7 @@ impl ChatGptOAuthProvider {
         Ok(current.access_token)
     }
 
-    fn build_request_payload(&self, request: &AiRequest, stream: bool) -> serde_json::Value {
+    fn build_request_payload(&self, request: &AiRequest) -> serde_json::Value {
         let mut system_parts = Vec::new();
         if let Some(sys) = &request.system_prompt
             && !sys.trim().is_empty()
@@ -664,7 +689,11 @@ impl ChatGptOAuthProvider {
         let mut input = Vec::with_capacity(request.messages.len());
         for msg in &request.messages {
             match msg.role {
-                AiRole::System => system_parts.push(msg.content.as_str()),
+                AiRole::System => {
+                    if !msg.content.trim().is_empty() {
+                        system_parts.push(msg.content.as_str());
+                    }
+                }
                 AiRole::User => input.push(json!({
                     "role": "user",
                     "content": msg.content,
@@ -680,19 +709,11 @@ impl ChatGptOAuthProvider {
             "model": self.model,
             "input": input,
             "store": false,
-            "stream": stream,
+            "stream": true,
         });
 
         if !system_parts.is_empty() {
             body["instructions"] = json!(system_parts.join("\n\n"));
-        }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_output_tokens"] = json!(max_tokens);
-        }
-        if let Some(temp) = request.temperature
-            && !openai_model_rejects_temperature(&self.model)
-        {
-            body["temperature"] = json!(temp);
         }
         if let Some(schema) = &request.response_schema {
             body["text"] = json!({
@@ -766,7 +787,7 @@ impl ChatGptOAuthProvider {
             "input": input,
             "tools": tools,
             "store": false,
-            "stream": false,
+            "stream": true,
         });
 
         if let Some(sys) = &request.system_prompt
@@ -774,34 +795,23 @@ impl ChatGptOAuthProvider {
         {
             body["instructions"] = json!(sys);
         }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_output_tokens"] = json!(max_tokens);
-        }
-        if let Some(temp) = request.temperature
-            && !openai_model_rejects_temperature(&self.model)
-        {
-            body["temperature"] = json!(temp);
-        }
 
         body
     }
-}
 
-#[async_trait]
-impl AiProvider for ChatGptOAuthProvider {
-    fn kind(&self) -> AiProviderKind {
-        AiProviderKind::ChatGptOAuth
-    }
-
-    async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
-        let payload = self.build_request_payload(request, false);
+    async fn send_responses_request(
+        &self,
+        payload: &serde_json::Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<reqwest::Response, AiError> {
         let token = self.valid_access_token().await?;
         let mut response = self
             .client
             .post(self.responses_url())
             .bearer_auth(token.expose())
-            .timeout(request_timeout(request.timeout_ms))
-            .json(&payload)
+            .header("accept", "text/event-stream")
+            .timeout(request_timeout(timeout_ms))
+            .json(payload)
             .send()
             .await
             .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
@@ -812,8 +822,9 @@ impl AiProvider for ChatGptOAuthProvider {
                 .client
                 .post(self.responses_url())
                 .bearer_auth(rotated.access_token.expose())
-                .timeout(request_timeout(request.timeout_ms))
-                .json(&payload)
+                .header("accept", "text/event-stream")
+                .timeout(request_timeout(timeout_ms))
+                .json(payload)
                 .send()
                 .await
                 .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
@@ -823,39 +834,35 @@ impl AiProvider for ChatGptOAuthProvider {
             return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
         }
 
-        let parsed: ResponsesApiResponse = response
-            .json()
-            .await
-            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+        Ok(response)
+    }
+}
 
-        let (text, _calls) = extract_responses_output(&parsed);
+#[async_trait]
+impl AiProvider for ChatGptOAuthProvider {
+    fn kind(&self) -> AiProviderKind {
+        AiProviderKind::ChatGptOAuth
+    }
+
+    async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+        let payload = self.build_request_payload(request);
+        let response = self
+            .send_responses_request(&payload, request.timeout_ms)
+            .await?;
+        let collected = collect_responses_sse(response, &self.model).await?;
         Ok(AiResponse {
-            text,
-            model: parsed.model.unwrap_or_else(|| self.model.clone()),
-            usage: TokenUsage {
-                input_tokens: parsed.usage.as_ref().and_then(|u| u.input_tokens),
-                output_tokens: parsed.usage.as_ref().and_then(|u| u.output_tokens),
-            },
-            finish_reason: parsed.status,
+            text: collected.text,
+            model: collected.model,
+            usage: collected.usage,
+            finish_reason: collected.finish_reason,
         })
     }
 
     async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
-        let payload = self.build_request_payload(request, true);
-        let token = self.valid_access_token().await?;
+        let payload = self.build_request_payload(request);
         let response = self
-            .client
-            .post(self.responses_url())
-            .bearer_auth(token.expose())
-            .timeout(request_timeout(request.timeout_ms))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
-
-        if !response.status().is_success() {
-            return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
-        }
+            .send_responses_request(&payload, request.timeout_ms)
+            .await?;
 
         let (tx, rx) = mpsc::channel(32);
         let default_model = self.model.clone();
@@ -1013,49 +1020,16 @@ impl AiProvider for ChatGptOAuthProvider {
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
         let payload = self.build_tool_turn_payload(request);
-        let token = self.valid_access_token().await?;
-        let mut response = self
-            .client
-            .post(self.responses_url())
-            .bearer_auth(token.expose())
-            .timeout(request_timeout(request.timeout_ms))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
-
-        if response.status().as_u16() == 401 && self.credentials().refresh_token.is_some() {
-            let rotated = self.refresh_tokens().await?;
-            response = self
-                .client
-                .post(self.responses_url())
-                .bearer_auth(rotated.access_token.expose())
-                .timeout(request_timeout(request.timeout_ms))
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
-        }
-
-        if !response.status().is_success() {
-            return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
-        }
-
-        let parsed: ResponsesApiResponse = response
-            .json()
-            .await
-            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
-
-        let (text, tool_calls) = extract_responses_output(&parsed);
+        let response = self
+            .send_responses_request(&payload, request.timeout_ms)
+            .await?;
+        let collected = collect_responses_sse(response, &self.model).await?;
         Ok(ProviderToolTurnResponse {
-            text,
-            tool_calls,
-            model: parsed.model.unwrap_or_else(|| self.model.clone()),
-            usage: TokenUsage {
-                input_tokens: parsed.usage.as_ref().and_then(|u| u.input_tokens),
-                output_tokens: parsed.usage.as_ref().and_then(|u| u.output_tokens),
-            },
-            finish_reason: parsed.status,
+            text: collected.text,
+            tool_calls: collected.tool_calls,
+            model: collected.model,
+            usage: collected.usage,
+            finish_reason: collected.finish_reason,
         })
     }
 }
@@ -1166,7 +1140,7 @@ async fn handle_responses_sse_event(
                 }
             }
         }
-        Some("response.completed") => {
+        Some("response.completed") | Some("response.incomplete") => {
             if let Some(resp) = val.get("response") {
                 if let Some(m) = resp.get("model").and_then(|v| v.as_str()) {
                     *model = m.to_owned();
@@ -1185,13 +1159,7 @@ async fn handle_responses_sse_event(
             }
         }
         Some("response.failed") | Some("error") => {
-            let detail = val
-                .pointer("/response/error/message")
-                .or_else(|| val.pointer("/error/message"))
-                .or_else(|| val.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("ChatGPT Responses stream error")
-                .to_owned();
+            let detail = extract_sse_error_detail(&val);
             let _ = tx
                 .send(AiStreamEvent::Error(AiError::ProviderHttp {
                     provider: AiProviderKind::ChatGptOAuth,
@@ -1204,6 +1172,271 @@ async fn handle_responses_sse_event(
         _ => {}
     }
     false
+}
+
+struct CollectedResponsesStream {
+    text: String,
+    tool_calls: Vec<ToolCallRequest>,
+    model: String,
+    usage: TokenUsage,
+    finish_reason: Option<String>,
+}
+
+#[derive(Default)]
+struct PartialFunctionCall {
+    output_index: Option<usize>,
+    item_id: Option<String>,
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+#[derive(Default)]
+struct ResponsesStreamAccumulator {
+    accumulated_text: String,
+    partial_calls: Vec<PartialFunctionCall>,
+    completed: Option<ResponsesApiResponse>,
+    model: String,
+    usage: TokenUsage,
+    finish_reason: Option<String>,
+}
+
+impl ResponsesStreamAccumulator {
+    fn new(default_model: &str) -> Self {
+        Self {
+            model: default_model.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    fn apply_event(&mut self, event_name: Option<&str>, data: &str) -> Result<(), AiError> {
+        if data.trim() == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+            return Ok(());
+        };
+        let event_type = val.get("type").and_then(|v| v.as_str()).or(event_name);
+
+        match event_type {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                    self.accumulated_text.push_str(delta);
+                }
+            }
+            Some("response.output_text.done") => {
+                if self.accumulated_text.is_empty()
+                    && let Some(text) = val.get("text").and_then(|v| v.as_str())
+                {
+                    self.accumulated_text.push_str(text);
+                }
+            }
+            Some("response.output_item.added") | Some("response.output_item.done") => {
+                if let Some(item) = val.get("item")
+                    && item.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                {
+                    let output_index = val
+                        .get("output_index")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| usize::try_from(v).ok());
+                    let item_id = item.get("id").and_then(|v| v.as_str());
+                    let call_id = item.get("call_id").and_then(|v| v.as_str());
+                    let entry = self.entry_for_call(output_index, item_id, call_id);
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        entry.name = Some(name.to_owned());
+                    }
+                    if let Some(args) = item.get("arguments").and_then(|v| v.as_str())
+                        && !args.is_empty()
+                    {
+                        entry.arguments = args.to_owned();
+                    }
+                }
+            }
+            Some("response.function_call_arguments.delta") => {
+                if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                    let output_index = val
+                        .get("output_index")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| usize::try_from(v).ok());
+                    let item_id = val.get("item_id").and_then(|v| v.as_str());
+                    let call_id = val.get("call_id").and_then(|v| v.as_str());
+                    let entry = self.entry_for_call(output_index, item_id, call_id);
+                    entry.arguments.push_str(delta);
+                }
+            }
+            Some("response.function_call_arguments.done") => {
+                let output_index = val
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| usize::try_from(v).ok());
+                let item_id = val.get("item_id").and_then(|v| v.as_str());
+                let call_id = val.get("call_id").and_then(|v| v.as_str());
+                let entry = self.entry_for_call(output_index, item_id, call_id);
+                if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                    entry.name = Some(name.to_owned());
+                }
+                if let Some(args) = val.get("arguments").and_then(|v| v.as_str())
+                    && !args.is_empty()
+                {
+                    entry.arguments = args.to_owned();
+                }
+            }
+            Some("response.completed") | Some("response.incomplete") => {
+                if let Some(resp) = val.get("response") {
+                    if let Some(m) = resp.get("model").and_then(|v| v.as_str()) {
+                        self.model = m.to_owned();
+                    }
+                    if let Some(status) = resp.get("status").and_then(|v| v.as_str()) {
+                        self.finish_reason = Some(status.to_owned());
+                    }
+                    if let Some(u) = resp.get("usage") {
+                        if let Some(inp) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+                            self.usage.input_tokens = Some(inp);
+                        }
+                        if let Some(out) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                            self.usage.output_tokens = Some(out);
+                        }
+                    }
+                    if let Ok(parsed) = serde_json::from_value::<ResponsesApiResponse>(resp.clone())
+                    {
+                        self.completed = Some(parsed);
+                    }
+                }
+            }
+            Some("response.failed") | Some("error") => {
+                return Err(AiError::ProviderHttp {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    status: 500,
+                    detail: extract_sse_error_detail(&val),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn entry_for_call(
+        &mut self,
+        output_index: Option<usize>,
+        item_id: Option<&str>,
+        call_id: Option<&str>,
+    ) -> &mut PartialFunctionCall {
+        if let Some(pos) = self.partial_calls.iter().position(|existing| {
+            (output_index.is_some() && existing.output_index == output_index)
+                || (item_id.is_some() && existing.item_id.as_deref() == item_id)
+                || (call_id.is_some() && existing.call_id.as_deref() == call_id)
+        }) {
+            let entry = &mut self.partial_calls[pos];
+            if entry.output_index.is_none() {
+                entry.output_index = output_index;
+            }
+            if entry.item_id.is_none() {
+                entry.item_id = item_id.map(str::to_owned);
+            }
+            if entry.call_id.is_none() {
+                entry.call_id = call_id.map(str::to_owned);
+            }
+            return entry;
+        }
+
+        if output_index.is_none()
+            && item_id.is_none()
+            && call_id.is_none()
+            && self.partial_calls.len() == 1
+        {
+            return &mut self.partial_calls[0];
+        }
+
+        self.partial_calls.push(PartialFunctionCall {
+            output_index,
+            item_id: item_id.map(str::to_owned),
+            call_id: call_id.map(str::to_owned),
+            name: None,
+            arguments: String::new(),
+        });
+        let last = self.partial_calls.len() - 1;
+        &mut self.partial_calls[last]
+    }
+
+    fn finish(mut self) -> CollectedResponsesStream {
+        let (completed_text, completed_calls) = self
+            .completed
+            .as_ref()
+            .map(extract_responses_output)
+            .unwrap_or_default();
+
+        let text = if !self.accumulated_text.is_empty() {
+            self.accumulated_text
+        } else {
+            completed_text
+        };
+
+        let tool_calls = if !completed_calls.is_empty() {
+            completed_calls
+        } else {
+            self.partial_calls
+                .sort_by_key(|c| c.output_index.unwrap_or(usize::MAX));
+            self.partial_calls
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, call)| {
+                    let name = call.name?;
+                    let call_id = call
+                        .call_id
+                        .or(call.item_id)
+                        .unwrap_or_else(|| format!("call_{idx}"));
+                    let arguments = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .unwrap_or_else(|_| json!({}));
+                    Some(ToolCallRequest {
+                        call_id,
+                        name,
+                        arguments,
+                        thought_signature: None,
+                    })
+                })
+                .collect()
+        };
+
+        CollectedResponsesStream {
+            text,
+            tool_calls,
+            model: self.model,
+            usage: self.usage,
+            finish_reason: self.finish_reason,
+        }
+    }
+}
+
+async fn collect_responses_sse(
+    response: reqwest::Response,
+    default_model: &str,
+) -> Result<CollectedResponsesStream, AiError> {
+    let mut bytes_stream = response.bytes_stream();
+    let mut parser = SseParser::default();
+    let mut accumulator = ResponsesStreamAccumulator::new(default_model);
+
+    while let Some(chunk_res) = bytes_stream.next().await {
+        let bytes =
+            chunk_res.map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+        for ev in parser.push(&bytes) {
+            accumulator.apply_event(ev.event.as_deref(), &ev.data)?;
+        }
+    }
+
+    if let Some(ev) = parser.finish() {
+        accumulator.apply_event(ev.event.as_deref(), &ev.data)?;
+    }
+
+    Ok(accumulator.finish())
+}
+
+fn extract_sse_error_detail(val: &serde_json::Value) -> String {
+    val.pointer("/response/error/message")
+        .or_else(|| val.pointer("/error/message"))
+        .or_else(|| val.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("ChatGPT Responses stream error")
+        .to_owned()
 }
 
 fn extract_responses_output(parsed: &ResponsesApiResponse) -> (String, Vec<ToolCallRequest>) {
@@ -1366,12 +1599,9 @@ struct ModelListEntry {
 
 #[derive(Deserialize)]
 struct ResponsesApiResponse {
-    model: Option<String>,
-    status: Option<String>,
     output_text: Option<String>,
     #[serde(default)]
     output: Vec<ResponsesOutputItem>,
-    usage: Option<ResponsesUsage>,
 }
 
 #[derive(Deserialize)]
@@ -1391,10 +1621,4 @@ struct ResponsesContentItem {
     #[serde(rename = "type")]
     content_type: Option<String>,
     text: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ResponsesUsage {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
 }

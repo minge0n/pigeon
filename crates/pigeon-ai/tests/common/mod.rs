@@ -46,8 +46,25 @@ pub struct MockHttpServer {
     handle: JoinHandle<()>,
 }
 
+type RequestValidator = Arc<dyn Fn(&RecordedRequest) -> Result<(), String> + Send + Sync>;
+
 impl MockHttpServer {
     pub async fn start(responses: Vec<MockResponse>) -> Self {
+        Self::start_inner(responses, None).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn start_with_validator<F>(responses: Vec<MockResponse>, validator: F) -> Self
+    where
+        F: Fn(&RecordedRequest) -> Result<(), String> + Send + Sync + 'static,
+    {
+        Self::start_inner(responses, Some(Arc::new(validator))).await
+    }
+
+    async fn start_inner(
+        responses: Vec<MockResponse>,
+        validator: Option<RequestValidator>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback listener");
@@ -62,10 +79,23 @@ impl MockHttpServer {
                     Some(req) => req,
                     None => continue,
                 };
+                let validation_err = validator.as_ref().and_then(|v| v(&recorded_req).err());
                 recorded_clone
                     .lock()
                     .expect("lock recorded")
                     .push(recorded_req);
+
+                if let Some(reason) = validation_err {
+                    let body = serde_json::json!({ "error": { "message": reason } }).to_string();
+                    let head = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
 
                 let next = queue.lock().expect("lock queue").pop_front();
                 match next {

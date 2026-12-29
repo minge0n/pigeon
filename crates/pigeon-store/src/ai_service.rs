@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use pigeon_ai::{
     AiSettings, ChatTurnEvent, ChatTurnOutcome, DEFAULT_CHATGPT_API_BASE_URL,
     DEFAULT_CHATGPT_AUTH_BASE_URL, DefaultProviderFactory, PersistedChatSession,
     ProviderAvailability, ProviderFactory, SecretString, SiwcAuthConfig, SiwcAuthFlow,
+    resolve_siwc_client_id_from_lookup,
 };
 use pigeon_core::model::{EmailAddress, Message, MessageId, ThreadId};
 use tokio::sync::mpsc;
@@ -323,13 +325,17 @@ impl PimAiService {
             .ensure_siwc_host_id()
             .map_err(|err| AiError::InvalidRequest(format!("host id error: {err}")))?;
 
-        let existing_client_id = self
-            .credentials
-            .load_chatgpt_credentials(&credential_slot)
-            .ok()
-            .flatten()
-            .map(|c| c.client_id)
-            .or_else(|| self.store.get_siwc_client_id().ok().flatten());
+        let existing_client_id = resolve_siwc_client_id_override_with_dotenv_paths(
+            &pigeon_core::dotenv::default_dotenv_paths(),
+        )
+        .or_else(|| {
+            self.credentials
+                .load_chatgpt_credentials(&credential_slot)
+                .ok()
+                .flatten()
+                .map(|c| c.client_id)
+        })
+        .or_else(|| self.store.get_siwc_client_id().ok().flatten());
 
         let mut config = SiwcAuthConfig::new(ext_agent_host_id);
         config.auth_base_url = auth_base_url;
@@ -707,4 +713,15 @@ fn custom_server_origin_of(provider: &AiProviderConfig) -> Option<String> {
         } if slot == AI_CUSTOM_SERVER_SLOT => normalized_url_origin(base_url),
         _ => None,
     }
+}
+
+pub fn resolve_siwc_client_id_override_with_dotenv_paths(
+    dotenv_paths: &[PathBuf],
+) -> Option<String> {
+    resolve_siwc_client_id_from_lookup(|key| {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| pigeon_core::dotenv::resolve_env_key_from_dotenv_paths(key, dotenv_paths))
+    })
 }

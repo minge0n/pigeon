@@ -26,8 +26,9 @@ pub use provider::agy_cli::{
 };
 pub use provider::anthropic::AnthropicProvider;
 pub use provider::chatgpt_oauth::{
-    ChatGptOAuthCredentials, ChatGptOAuthProvider, SIWC_DEFAULT_AGENT_NAME, SIWC_DYNAMIC_CLIENT_ID,
-    SIWC_RESOURCE, SIWC_SCOPE, SiwcAuthConfig, SiwcAuthFlow,
+    ChatGptOAuthCredentials, ChatGptOAuthProvider, SIWC_CLIENT_ID_ENV, SIWC_DEFAULT_AGENT_NAME,
+    SIWC_DYNAMIC_CLIENT_ID, SIWC_RESOURCE, SIWC_SCOPE, SiwcAuthConfig, SiwcAuthFlow,
+    resolve_siwc_client_id_from_lookup, resolve_siwc_client_id_override,
 };
 pub use provider::claude_cli::ClaudeAgentCliProvider;
 pub use provider::cli_common::MAX_CLI_OUTPUT_BYTES;

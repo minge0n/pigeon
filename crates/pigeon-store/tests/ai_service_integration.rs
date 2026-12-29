@@ -18,7 +18,7 @@ use pigeon_core::model::{
     ProviderCapabilities, ProviderKind, RsvpStatus, SystemRole, ThreadId, WorkSchedule,
 };
 use pigeon_store::ai_credentials::{AI_CHATGPT_OAUTH_SLOT, AI_SIWC_HOST_ID_META_KEY};
-use pigeon_store::ai_service::PimAiService;
+use pigeon_store::ai_service::{PimAiService, resolve_siwc_client_id_override_with_dotenv_paths};
 use pigeon_store::ai_tools::{AiWorkspaceContext, StorePigeonToolExecutor};
 use pigeon_store::keychain::{CredentialVault, MemoryCredentialVault};
 use pigeon_store::writer::{
@@ -42,6 +42,7 @@ struct RecordedRequest {
 #[derive(Clone)]
 struct MockJsonResponse {
     status: u16,
+    content_type: &'static str,
     body: String,
 }
 
@@ -49,7 +50,34 @@ impl MockJsonResponse {
     fn ok(body: serde_json::Value) -> Self {
         Self {
             status: 200,
+            content_type: "application/json",
             body: body.to_string(),
+        }
+    }
+
+    fn sse_text(model: &str, text: &str) -> Self {
+        let delta = serde_json::json!({
+            "type": "response.output_text.delta",
+            "delta": text
+        });
+        let completed = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "model": model,
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}]
+                }]
+            }
+        });
+        Self {
+            status: 200,
+            content_type: "text/event-stream",
+            body: format!(
+                "event: response.output_text.delta\ndata: {delta}\n\nevent: response.completed\ndata: {completed}\n\n"
+            ),
         }
     }
 }
@@ -84,11 +112,13 @@ impl MockHttpServer {
                         .pop_front()
                         .unwrap_or(MockJsonResponse {
                             status: 500,
+                            content_type: "application/json",
                             body: r#"{"error":"unexpected request"}"#.to_owned(),
                         });
                 let head = format!(
-                    "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     resp.status,
+                    resp.content_type,
                     resp.body.len()
                 );
                 let _ = stream.write_all(head.as_bytes()).await;
@@ -1264,29 +1294,13 @@ async fn chatgpt_siwc_sign_in_persists_credentials_and_host_id_calls_responses_r
                 {"id": "gpt-5", "owned_by": "openai"}
             ]
         })),
-        MockJsonResponse::ok(serde_json::json!({
-            "model": "gpt-5",
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "Polished via ChatGPT"}]
-            }]
-        })),
+        MockJsonResponse::sse_text("gpt-5", "Polished via ChatGPT"),
         MockJsonResponse::ok(serde_json::json!({
             "access_token": "eyJ-siwc-access-2",
             "refresh_token": "rt-siwc-refresh-2",
             "expires_in": 3600
         })),
-        MockJsonResponse::ok(serde_json::json!({
-            "model": "gpt-5",
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "After rotation"}]
-            }]
-        })),
+        MockJsonResponse::sse_text("gpt-5", "After rotation"),
     ])
     .await;
 
@@ -1400,12 +1414,24 @@ async fn chatgpt_siwc_sign_in_persists_credentials_and_host_id_calls_responses_r
         recorded[3].headers.get("authorization").map(String::as_str),
         Some("Bearer eyJ-siwc-access-1")
     );
+    let first_resp_body: serde_json::Value =
+        serde_json::from_str(&recorded[3].body).expect("json body");
+    assert_eq!(first_resp_body["store"], false);
+    assert_eq!(first_resp_body["stream"], true);
+    assert!(first_resp_body.get("max_output_tokens").is_none());
+    assert!(first_resp_body.get("temperature").is_none());
     assert_eq!(recorded[4].target, "/api/accounts/oauth/token");
     assert_eq!(recorded[5].target, "/v1/responses");
     assert_eq!(
         recorded[5].headers.get("authorization").map(String::as_str),
         Some("Bearer eyJ-siwc-access-2")
     );
+    let second_resp_body: serde_json::Value =
+        serde_json::from_str(&recorded[5].body).expect("json body");
+    assert_eq!(second_resp_body["store"], false);
+    assert_eq!(second_resp_body["stream"], true);
+    assert!(second_resp_body.get("max_output_tokens").is_none());
+    assert!(second_resp_body.get("temperature").is_none());
 
     let persisted_raw = fixture
         .vault
@@ -1438,7 +1464,38 @@ async fn chatgpt_siwc_sign_in_persists_credentials_and_host_id_calls_responses_r
         second_params.get("client_id").map(String::as_str),
         Some("oaiapp_pigeon_store_1")
     );
+    assert_eq!(
+        second_params.get("ext_agent_host_id").map(String::as_str),
+        Some(host_id.as_str())
+    );
+    assert!(!second_params.contains_key("agent_name_hint"));
     drop(second_pending);
+
+    let dotenv_dir = tempdir().expect("dotenv tempdir");
+    let dotenv_path = dotenv_dir.path().join(".env");
+    std::fs::write(
+        &dotenv_path,
+        "PIGEON_OPENAI_CLIENT_ID=\"oaiapp_dotenv_partner_9\"\n",
+    )
+    .expect("write dotenv");
+    if std::env::var_os("PIGEON_OPENAI_CLIENT_ID").is_none() {
+        assert_eq!(
+            resolve_siwc_client_id_override_with_dotenv_paths(std::slice::from_ref(&dotenv_path))
+                .as_deref(),
+            Some("oaiapp_dotenv_partner_9")
+        );
+    }
+    std::fs::write(
+        &dotenv_path,
+        "PIGEON_OPENAI_CLIENT_ID=dynamic_agent_client\n",
+    )
+    .expect("write invalid dotenv");
+    if std::env::var_os("PIGEON_OPENAI_CLIENT_ID").is_none() {
+        assert_eq!(
+            resolve_siwc_client_id_override_with_dotenv_paths(&[dotenv_path]),
+            None
+        );
+    }
 
     service.sign_out_chatgpt().expect("sign out chatgpt");
     assert!(

@@ -226,6 +226,13 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             ToggleThreadListDensity,
         ),
         C::new(
+            "Expand or restore conversation list",
+            "wide width resize column 목록 넓게 너비",
+            IconName::ChevronsRight,
+            None,
+            ToggleThreadListWidth,
+        ),
+        C::new(
             "Sync now",
             "refresh fetch 동기화 새로고침",
             IconName::RefreshCw,

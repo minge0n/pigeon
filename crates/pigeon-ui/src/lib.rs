@@ -93,6 +93,7 @@ pub mod thread_list;
 mod thread_list_exit;
 pub mod thread_list_selection;
 mod thread_list_triage;
+mod thread_list_width;
 mod thread_pages;
 pub mod thread_viewer;
 pub mod update_window;

@@ -65,6 +65,7 @@ actions!(
         ToggleSidebar,
         ToggleMyDayDrawer,
         ToggleThreadListDensity,
+        ToggleThreadListWidth,
         FocusSearch,
         SyncNow,
         UndoLastAction,

@@ -27,6 +27,7 @@ use crate::rsvp::answer_badge;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::thread_list_exit::{RowExits, RowOffsets};
 use crate::thread_list_selection::MultiSelection;
+use crate::thread_list_width::{ListResize, ListWidthChange};
 use crate::thread_pages::{Listing, ThreadPages};
 use crate::webview::WebViewClearElement;
 use crate::windows::show_add_account;
@@ -37,12 +38,16 @@ pub const THREAD_ROW_HEIGHT_ULTRA_DENSE_PX: f32 = 34.0;
 pub const THREAD_LIST_WIDTH_COMPACT_PX: f32 = 380.0;
 pub const THREAD_LIST_WIDTH_ULTRA_DENSE_PX: f32 = 560.0;
 const STATUS_SLOT_PX: f32 = 14.0;
-const THREAD_LIST_MIN_WIDTH_PX: f32 = 340.0;
-const READER_MIN_WIDTH_PX: f32 = 340.0;
 /// How long a conversation has to stay open to count as read, when the user wants a moment.
 const READING_TIME: Duration = Duration::from_secs(2);
 /// A narrower list has no room for the word "Inbox" next to its filter.
 const INBOX_TITLE_MIN_WIDTH_PX: f32 = 370.0;
+/// A narrower list leaves the density to its shortcut, the View menu and Settings.
+const DENSITY_BUTTON_MIN_WIDTH_PX: f32 = 420.0;
+/// A narrower list leaves the number of active conversations to the sidebar.
+const FILTER_COUNT_MIN_WIDTH_PX: f32 = 340.0;
+/// The part of a one-line row that the names of the people get.
+const SENDER_COLUMN_SHARE: f32 = 0.29;
 /// A narrower list shortens the longest names of its filters.
 const FULL_FILTER_LABELS_MIN_WIDTH_PX: f32 = 500.0;
 
@@ -266,7 +271,8 @@ pub struct MailState {
     pub account_filter: Option<AccountId>,
     pub inbox_filter: InboxFilterMode,
     pub filter_generation: u64,
-    pub density_generation: u64,
+    pub(crate) width_change: ListWidthChange,
+    pub(crate) resize: Option<ListResize>,
     pub threads: Vec<ThreadSummary>,
     pub selected: Option<ThreadId>,
     pub selection: MultiSelection,
@@ -298,7 +304,8 @@ impl MailState {
             account_filter: None,
             inbox_filter,
             filter_generation: 0,
-            density_generation: 0,
+            width_change: ListWidthChange::default(),
+            resize: None,
             threads: Vec::new(),
             selected: None,
             selection: MultiSelection::default(),
@@ -602,8 +609,8 @@ impl PigeonWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mail.width_change.start(self.list_width(window, cx));
         self.density = density;
-        self.mail.density_generation += 1;
         self.scroll_to_selected();
         self.ensure_valid_focus(window, cx);
         cx.notify();
@@ -663,14 +670,6 @@ impl PigeonWorkspace {
         }
     }
 
-    /// Leaves the reader enough room for its toolbar when the window or its panels are tight.
-    fn list_width(&self, density: ThreadListDensity, content_width: f32) -> f32 {
-        density
-            .list_width()
-            .min(content_width - READER_MIN_WIDTH_PX)
-            .max(THREAD_LIST_MIN_WIDTH_PX)
-    }
-
     pub(crate) fn render_mail(
         &mut self,
         window: &mut Window,
@@ -681,12 +680,7 @@ impl PigeonWorkspace {
         }
         let colors = cx.noon().colors;
         let content_width = self.content_width(window);
-        let list_width = self.list_width(self.density, content_width);
-        let from = if self.mail.density_generation == 0 {
-            list_width
-        } else {
-            self.list_width(self.density.toggled(), content_width)
-        };
+        let list_width = self.list_width(window, cx);
         let list_pane = div()
             .debug_selector(|| "thread-list-pane".to_string())
             .h_full()
@@ -700,9 +694,9 @@ impl PigeonWorkspace {
             .width_transition(
                 SharedString::from(format!(
                     "thread-list-width-{}",
-                    self.mail.density_generation
+                    self.mail.width_change.generation
                 )),
-                from,
+                self.mail.width_change.starting_width(list_width),
                 list_width,
                 MotionDuration::PANEL,
             );
@@ -722,6 +716,7 @@ impl PigeonWorkspace {
             }))
             .child(list_pane)
             .child(div().flex_1().min_w_0().h_full().child(reader))
+            .child(self.render_list_divider(list_width, cx))
             .children(selection_bar)
             .into_any_element()
     }
@@ -780,8 +775,7 @@ impl PigeonWorkspace {
         let colors = cx.noon().colors;
         let leading = self.render_leading_toolbar(window, cx);
         let generation = self.sidebar.generation;
-        let list_width = self.list_width(self.density, self.content_width(window));
-        let controls = self.render_list_controls(list_width, cx);
+        let controls = self.render_list_controls(window, cx);
         let primary = toolbar("list-toolbar", colors)
             .gap(px(0.0))
             .children(leading);
@@ -810,9 +804,10 @@ impl PigeonWorkspace {
 
     fn render_list_controls(
         &self,
-        list_width: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let list_width = self.list_width(window, cx);
         let filter = self.mail.inbox_filter;
         let active_count = self.folder_counts.active_inbox;
         let label = if list_width >= FULL_FILTER_LABELS_MIN_WIDTH_PX {
@@ -827,11 +822,15 @@ impl PigeonWorkspace {
                     this.set_inbox_filter(mode, window, cx)
                 }))
         };
+        let mut active = segment("filter-active", InboxFilterMode::ActiveOnly);
+        if list_width >= FILTER_COUNT_MIN_WIDTH_PX {
+            active = active.count(active_count);
+        }
         let filter_control = self.mail.folder.supports_inbox_filter().then(|| {
             SegmentedControl::new("inbox-filter")
                 .size(SegmentedSize::Sm)
                 .dense(true)
-                .segment(segment("filter-active", InboxFilterMode::ActiveOnly).count(active_count))
+                .segment(active)
                 .segment(segment("filter-done", InboxFilterMode::DoneOnly))
                 .segment(segment(
                     "filter-inline",
@@ -861,31 +860,36 @@ impl PigeonWorkspace {
                 )
             })
             .children(filter_control.map(|control| toolbar_group().child(control)))
-            .child(div().flex_1())
             .child(
                 toolbar_group()
+                    .ml_auto()
                     .child(
-                        toolbar_button("list-search", IconName::Search)
-                            .active(self.mail.search_open)
-                            .tooltip("Search")
-                            .shortcut("/")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                if this.mail.search_open {
-                                    this.close_search(window, cx);
-                                } else {
-                                    this.open_search(window, cx);
-                                }
-                            })),
+                        div().debug_selector(|| "list-search".to_string()).child(
+                            toolbar_button("list-search", IconName::Search)
+                                .active(self.mail.search_open)
+                                .tooltip("Search")
+                                .shortcut("/")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    if this.mail.search_open {
+                                        this.close_search(window, cx);
+                                    } else {
+                                        this.open_search(window, cx);
+                                    }
+                                })),
+                        ),
                     )
-                    .child(
-                        toolbar_button("list-density", IconName::List)
-                            .active(self.density == ThreadListDensity::UltraDense)
-                            .tooltip("Compact list")
-                            .shortcut("⇧⌘L")
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.toggle_density(window, cx)
-                            })),
-                    ),
+                    .when(list_width >= DENSITY_BUTTON_MIN_WIDTH_PX, |el| {
+                        el.child(
+                            toolbar_button("list-density", IconName::List)
+                                .active(self.density == ThreadListDensity::UltraDense)
+                                .tooltip("Compact list")
+                                .shortcut("⇧⌘L")
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.toggle_density(window, cx)
+                                })),
+                        )
+                    })
+                    .child(self.render_list_expander(window, cx)),
             )
     }
 
@@ -1098,6 +1102,15 @@ impl PigeonWorkspace {
             colors.text_2
         };
 
+        let subject = div()
+            .debug_selector(move || format!("thread-subject-{thread_id}"))
+            .flex_shrink(1.0)
+            .min_w_0()
+            .truncate()
+            .font_weight(noon::FontWeight::MEDIUM)
+            .text_color(subject_color)
+            .child(row.subject.clone());
+
         match self.density {
             ThreadListDensity::Compact => div()
                 .size_full()
@@ -1131,16 +1144,7 @@ impl PigeonWorkspace {
                                 .gap(px(6.0))
                                 .min_w_0()
                                 .text_size(px(TypeScale::SM))
-                                .child(
-                                    div()
-                                        .flex_shrink(1.0)
-                                        .min_w_0()
-                                        .max_w(gpui::relative(0.7))
-                                        .truncate()
-                                        .font_weight(noon::FontWeight::MEDIUM)
-                                        .text_color(subject_color)
-                                        .child(row.subject.clone()),
-                                )
+                                .child(subject)
                                 .child(
                                     div()
                                         .flex_1()
@@ -1162,7 +1166,7 @@ impl PigeonWorkspace {
                 .child(status)
                 .child(
                     sender(sender_weight)
-                        .w(px(158.0))
+                        .w(gpui::relative(SENDER_COLUMN_SHARE))
                         .flex_shrink_0()
                         .pr(px(6.0)),
                 )
@@ -1173,16 +1177,7 @@ impl PigeonWorkspace {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_shrink(1.0)
-                                .min_w_0()
-                                .max_w(gpui::relative(0.7))
-                                .truncate()
-                                .font_weight(noon::FontWeight::MEDIUM)
-                                .text_color(subject_color)
-                                .child(row.subject.clone()),
-                        )
+                        .child(subject)
                         .child(
                             div()
                                 .flex_1()

@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -10,9 +9,9 @@ use tokio::process::Command;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::cli_common::{
-    CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn, format_stdin_prompt,
-    non_empty_detail, prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_stream,
-    user_home_dir,
+    CliOutputResult, CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn,
+    format_stdin_prompt, non_empty_detail, prepare_sandboxed_command, resolve_binary,
+    run_cli_complete, run_cli_output, run_cli_stream, user_home_dir,
 };
 use crate::settings::{AgyEffort, AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
 use crate::types::{
@@ -38,6 +37,7 @@ pub struct AgyCliProvider {
     model: Option<String>,
     effort: Option<AgyEffort>,
     timeout_secs: u64,
+    probe_timeout: Duration,
     state_dir: Option<PathBuf>,
 }
 
@@ -57,8 +57,14 @@ impl AgyCliProvider {
             } else {
                 timeout_secs
             },
+            probe_timeout: Duration::from_secs(10),
             state_dir: None,
         }
+    }
+
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
@@ -227,22 +233,18 @@ impl AiProvider for AgyCliProvider {
             .arg("--app_data_dir")
             .arg(AGY_APP_DATA_DIR_NAME)
             .args(["login", "--status"])
-            .current_dir(sandbox_dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .current_dir(sandbox_dir.path());
 
-        let output = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
+        let output = match run_cli_output(cmd, self.probe_timeout).await {
+            CliOutputResult::Completed(out) => out,
+            CliOutputResult::SpawnOrIo(err) => {
                 return Ok(ProviderAvailability {
                     available: false,
                     authenticated: false,
                     detail: Some(err.to_string()),
                 });
             }
-            Err(_) => {
+            CliOutputResult::TimedOut => {
                 return Ok(ProviderAvailability {
                     available: true,
                     authenticated: false,
@@ -283,20 +285,21 @@ impl AiProvider for AgyCliProvider {
             .arg(AGY_APP_DATA_DIR_NAME)
             .arg("--no-server")
             .arg("models")
-            .current_dir(sandbox_dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .current_dir(sandbox_dir.path());
 
-        let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
-            .await
-            .map_err(|_| AiError::Timeout {
-                provider: AiProviderKind::AgyCli,
-            })?
-            .map_err(|err| AiError::Subprocess {
-                detail: format!("failed running agy models: {err}"),
-            })?;
+        let output = match run_cli_output(cmd, Duration::from_secs(15)).await {
+            CliOutputResult::Completed(out) => out,
+            CliOutputResult::TimedOut => {
+                return Err(AiError::Timeout {
+                    provider: AiProviderKind::AgyCli,
+                });
+            }
+            CliOutputResult::SpawnOrIo(err) => {
+                return Err(AiError::Subprocess {
+                    detail: format!("failed running agy models: {err}"),
+                });
+            }
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

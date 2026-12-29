@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,9 +8,9 @@ use tokio::process::Command;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::cli_common::{
-    CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn, format_stdin_prompt,
-    looks_like_auth_failure, non_empty_detail, prepare_sandboxed_command, resolve_binary,
-    run_cli_complete, run_cli_stream, user_home_dir,
+    CliOutputResult, CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn,
+    format_stdin_prompt, looks_like_auth_failure, non_empty_detail, prepare_sandboxed_command,
+    resolve_binary, run_cli_complete, run_cli_output, run_cli_stream, user_home_dir,
 };
 use crate::settings::{AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
 use crate::types::{
@@ -24,6 +23,7 @@ pub struct ClaudeAgentCliProvider {
     binary_path: Option<PathBuf>,
     model: Option<String>,
     timeout_secs: u64,
+    probe_timeout: Duration,
 }
 
 impl ClaudeAgentCliProvider {
@@ -36,7 +36,13 @@ impl ClaudeAgentCliProvider {
             } else {
                 timeout_secs
             },
+            probe_timeout: Duration::from_secs(10),
         }
+    }
+
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.probe_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     fn resolve_binary(&self) -> Result<PathBuf, AiError> {
@@ -164,23 +170,18 @@ impl AiProvider for ClaudeAgentCliProvider {
 
         let mut cmd = Command::new(&binary);
         apply_sanitized_cli_env(&mut cmd);
-        cmd.args(["auth", "status"])
-            .current_dir(sandbox_dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        cmd.args(["auth", "status"]).current_dir(sandbox_dir.path());
 
-        let output = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
+        let output = match run_cli_output(cmd, self.probe_timeout).await {
+            CliOutputResult::Completed(out) => out,
+            CliOutputResult::SpawnOrIo(err) => {
                 return Ok(ProviderAvailability {
                     available: false,
                     authenticated: false,
                     detail: Some(err.to_string()),
                 });
             }
-            Err(_) => {
+            CliOutputResult::TimedOut => {
                 return Ok(ProviderAvailability {
                     available: true,
                     authenticated: false,

@@ -494,3 +494,61 @@ wait "$GRANDCHILD"
         "grandchild process {grandchild_pid} must be terminated when CLI stream is dropped"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_cli_probe_timeout_kills_and_reaps_child_process_tree() {
+    let dir = TempDir::new().expect("tempdir");
+    let pid_file = dir.path().join("agy_probe_grandchild.pid");
+    let script = write_mock_agy(
+        dir.path(),
+        "mock-agy-probe-hang",
+        &format!(
+            r#"
+sleep 60 &
+GRANDCHILD=$!
+printf '%s\n' "$GRANDCHILD" > "{pid}"
+wait "$GRANDCHILD"
+"#,
+            pid = pid_file.display()
+        ),
+    );
+
+    let provider = AgyCliProvider::new(Some(script), None, None, 20)
+        .with_probe_timeout(Duration::from_millis(250));
+    let avail = provider.probe().await.expect("probe returns availability");
+    assert!(avail.available);
+    assert!(!avail.authenticated);
+    assert!(
+        avail
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("timed out")),
+        "expected timeout detail, got {:?}",
+        avail.detail
+    );
+
+    let grandchild_pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("probe grandchild pid written")
+        .trim()
+        .parse()
+        .expect("valid pid");
+    let mut exited = false;
+    for _ in 0..40 {
+        let status = std::process::Command::new("/bin/kill")
+            .args(["-0", &grandchild_pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("check pid");
+        if !status.success() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "timed-out agy probe child tree {grandchild_pid} must be killed and reaped"
+    );
+}

@@ -315,6 +315,88 @@ async fn write_stdin_allowing_early_exit(
     Ok(())
 }
 
+pub enum CliOutputResult {
+    Completed(std::process::Output),
+    SpawnOrIo(std::io::Error),
+    TimedOut,
+}
+
+pub async fn run_cli_output(mut cmd: Command, timeout: Duration) -> CliOutputResult {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return CliOutputResult::SpawnOrIo(err),
+    };
+    let mut tree_guard = ChildTreeGuard::new(&child);
+
+    let Some(stdout) = child.stdout.take() else {
+        tree_guard.terminate_and_reap(&mut child).await;
+        return CliOutputResult::SpawnOrIo(std::io::Error::other("child stdout unavailable"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        tree_guard.terminate_and_reap(&mut child).await;
+        return CliOutputResult::SpawnOrIo(std::io::Error::other("child stderr unavailable"));
+    };
+
+    let collect = async {
+        let stdout_fut = async {
+            read_bounded(stdout, MAX_CLI_OUTPUT_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedReadError::Io(io_err) => io_err,
+                    BoundedReadError::LimitExceeded => {
+                        std::io::Error::other("probe stdout exceeded limit")
+                    }
+                })
+        };
+        let stderr_fut = async {
+            read_bounded(stderr, MAX_CLI_OUTPUT_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedReadError::Io(io_err) => io_err,
+                    BoundedReadError::LimitExceeded => {
+                        std::io::Error::other("probe stderr exceeded limit")
+                    }
+                })
+        };
+        let (stdout_bytes, stderr_bytes) = tokio::try_join!(stdout_fut, stderr_fut)?;
+        let status = child.wait().await?;
+        Ok::<std::process::Output, std::io::Error>(std::process::Output {
+            status,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        })
+    };
+
+    match tokio::time::timeout(timeout, collect).await {
+        Ok(Ok(output)) => {
+            tree_guard.disarm();
+            CliOutputResult::Completed(output)
+        }
+        Ok(Err(err)) => {
+            tree_guard.terminate_and_reap(&mut child).await;
+            CliOutputResult::SpawnOrIo(err)
+        }
+        Err(_) => {
+            tree_guard.terminate_and_reap(&mut child).await;
+            CliOutputResult::TimedOut
+        }
+    }
+}
+
 pub async fn run_cli_complete(
     mut cmd: Command,
     sandbox_dir: TempDir,

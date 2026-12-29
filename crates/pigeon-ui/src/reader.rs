@@ -30,7 +30,7 @@ use crate::reader_images::{ReaderImages, sender_of};
 use crate::reader_original::{OriginalView, view_control_slots};
 use crate::reader_selection::ReaderText;
 use crate::secondary_windows::is_being_written;
-use crate::webview::WebViewClearElement;
+use crate::webview::{WebViewClearElement, WindowWebViewRegistry};
 use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::MenuPlacement;
 use envelope::{MessageEnvelope, distinct_name};
@@ -135,10 +135,12 @@ fn display_name(address: &EmailAddress) -> String {
 }
 
 pub(crate) fn sender_name(detail: &MessageDetail) -> String {
-    detail
-        .message
-        .from
-        .first()
+    sender_label(&detail.message.from)
+}
+
+/// The name for the `From` line of a message.
+pub(crate) fn sender_label(from: &[EmailAddress]) -> String {
+    from.first()
         .map(display_name)
         .unwrap_or_else(|| "Unknown sender".to_string())
 }
@@ -1268,6 +1270,31 @@ impl PigeonWorkspace {
                 );
             }
         }
+    }
+
+    /// Opens a message of the conversation in either view, and brings it into view.
+    pub(crate) fn show_message(
+        &mut self,
+        message_id: MessageId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.mail.detail.as_ref() else {
+            return;
+        };
+        if !self.reader.html_view || !has_html_message(detail) {
+            let newest = newest_message_id(detail);
+            self.reader.expand(message_id, newest);
+            self.reader.scroll_target.set(Some(message_id));
+        } else if self.reader.expands_all {
+            let messages = self.shown_messages(detail, cx);
+            let index = messages.iter().position(|it| it.message.id == message_id);
+            let page = WindowWebViewRegistry::slot_for_window(window.window_handle(), cx);
+            if let (Some(index), Some(page)) = (index, page) {
+                page.read(cx).scroll_to_message(index);
+            }
+        }
+        self.put_on_page(message_id, cx);
     }
 
     fn toggle_message(&mut self, message_id: MessageId, cx: &mut Context<Self>) {

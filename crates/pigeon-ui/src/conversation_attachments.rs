@@ -14,10 +14,7 @@ use crate::actions::{
 };
 use crate::attachment_files::human_size;
 use crate::bridge::{MessageDetail, ThreadDetail};
-use crate::reader::{
-    format_message_time, has_html_message, newest_message_id, previewable_attachments, sender_name,
-};
-use crate::webview::WindowWebViewRegistry;
+use crate::reader::{format_message_time, has_html_message, previewable_attachments, sender_name};
 use crate::workspace::{Overlay, PigeonWorkspace};
 
 const PANEL_WIDTH_PX: f32 = 420.0;
@@ -187,7 +184,6 @@ impl PigeonWorkspace {
         self.save_attachments(files, window, cx);
     }
 
-    /// Opens a message of the conversation and brings it into view.
     fn jump_to_message(
         &mut self,
         message_id: MessageId,
@@ -195,22 +191,7 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.close_overlay(window, cx);
-        let Some(detail) = self.mail.detail.as_ref() else {
-            return;
-        };
-        if !self.reader.html_view || !has_html_message(detail) {
-            let newest = newest_message_id(detail);
-            self.reader.expand(message_id, newest);
-            self.reader.scroll_target.set(Some(message_id));
-        } else if self.reader.expands_all {
-            let messages = self.shown_messages(detail, cx);
-            let index = messages.iter().position(|it| it.message.id == message_id);
-            let page = WindowWebViewRegistry::slot_for_window(window.window_handle(), cx);
-            if let (Some(index), Some(page)) = (index, page) {
-                page.read(cx).scroll_to_message(index);
-            }
-        }
-        self.put_on_page(message_id, cx);
+        self.show_message(message_id, window, cx);
     }
 
     pub(crate) fn render_attachment_panel(

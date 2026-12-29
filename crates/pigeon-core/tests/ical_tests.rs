@@ -847,6 +847,34 @@ fn secondly_and_minutely_rrules_are_rejected_and_hourly_expansion_is_capped() {
     assert!(occs.len() <= 4_000);
 }
 
+#[test]
+fn meeting_url_sanitizer_rejects_non_http_schemes_and_unc_paths() {
+    use pigeon_core::ical::sanitize_meeting_url;
+
+    assert_eq!(
+        sanitize_meeting_url("https://meet.google.com/abc-defg-hij").as_deref(),
+        Some("https://meet.google.com/abc-defg-hij")
+    );
+    assert_eq!(
+        sanitize_meeting_url("http://localhost:8080/room").as_deref(),
+        Some("http://localhost:8080/room")
+    );
+    for forbidden in [
+        "file:///etc/passwd",
+        r"\\attacker.example\share\payload.exe",
+        "javascript:alert(1)",
+        "ms-excel:ofe|u|https://evil.example/a.xlsx",
+        "data:text/html,<script>alert(1)</script>",
+        "   ",
+    ] {
+        assert_eq!(
+            sanitize_meeting_url(forbidden),
+            None,
+            "{forbidden} must be rejected"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn proptest_sweep_line_overlapping_events_never_share_column(

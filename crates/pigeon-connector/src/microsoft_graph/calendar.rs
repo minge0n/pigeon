@@ -943,9 +943,7 @@ fn graph_event_to_model(
         .as_ref()
         .and_then(|meeting| meeting.join_url.as_deref())
         .or(ev.online_meeting_url.as_deref())
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_string);
+        .and_then(pigeon_core::ical::sanitize_meeting_url);
 
     let location = ev
         .location

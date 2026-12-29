@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lettre::transport::smtp::Error as SmtpError;
@@ -49,15 +51,19 @@ fn build_smtp_tls_parameters(config: &ImapSmtpConfig) -> Result<TlsParameters, C
         .map_err(|err| ConnectorError::Permanent(format!("SMTP TLS build failed: {err}")))
 }
 
+const SMTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SMTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 async fn connect_encrypted_smtp(
     config: &ImapSmtpConfig,
 ) -> Result<AsyncSmtpConnection, SmtpAuthOpenError> {
     let tls_params = build_smtp_tls_parameters(config).map_err(SmtpAuthOpenError::Setup)?;
     let hello = ClientId::default();
+    let connect_timeout = Some(config.connect_timeout.min(SMTP_CONNECT_TIMEOUT));
     match config.smtp_tls {
         SmtpTlsMode::ImplicitTls => AsyncSmtpConnection::connect_tokio1(
             (config.smtp_host.as_str(), config.smtp_port),
-            None,
+            connect_timeout,
             &hello,
             Some(tls_params),
             None,
@@ -67,15 +73,20 @@ async fn connect_encrypted_smtp(
         SmtpTlsMode::StartTls => {
             let mut conn = AsyncSmtpConnection::connect_tokio1(
                 (config.smtp_host.as_str(), config.smtp_port),
-                None,
+                connect_timeout,
                 &hello,
                 None,
                 None,
             )
             .await
             .map_err(SmtpAuthOpenError::Smtp)?;
-            conn.starttls(tls_params, &hello)
+            tokio::time::timeout(SMTP_CONNECT_TIMEOUT, conn.starttls(tls_params, &hello))
                 .await
+                .map_err(|_| {
+                    SmtpAuthOpenError::Setup(ConnectorError::Transient(
+                        "SMTP STARTTLS timed out".to_string(),
+                    ))
+                })?
                 .map_err(SmtpAuthOpenError::Smtp)?;
             Ok(conn)
         }
@@ -243,6 +254,7 @@ pub fn build_smtp_transport(
     Ok(
         AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.smtp_host)
             .port(config.smtp_port)
+            .timeout(Some(SMTP_REQUEST_TIMEOUT))
             .tls(tls)
             .credentials(creds)
             .authentication(mechanisms)

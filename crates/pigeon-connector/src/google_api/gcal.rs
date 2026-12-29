@@ -1629,27 +1629,31 @@ fn parse_google_datetime(
 
 fn extract_conference_url(ev: &GoogleCalendarEvent) -> Option<String> {
     if let Some(conf) = &ev.conference_data {
-        if let Some(video) = conf.entry_points.iter().find(|ep| {
-            ep.entry_point_type
+        if let Some(video_url) = conf.entry_points.iter().find_map(|ep| {
+            let is_video = ep
+                .entry_point_type
                 .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("video"))
-                && ep.uri.as_deref().is_some_and(|u| !u.trim().is_empty())
-        }) {
-            return video.uri.clone();
-        }
-        if let Some(https_ep) = conf.entry_points.iter().find(|ep| {
+                .is_some_and(|t| t.eq_ignore_ascii_case("video"));
+            if !is_video {
+                return None;
+            }
             ep.uri
                 .as_deref()
-                .is_some_and(|u| u.starts_with("https://") || u.starts_with("http://"))
+                .and_then(pigeon_core::ical::sanitize_meeting_url)
         }) {
-            return https_ep.uri.clone();
+            return Some(video_url);
+        }
+        if let Some(http_url) = conf.entry_points.iter().find_map(|ep| {
+            ep.uri
+                .as_deref()
+                .and_then(pigeon_core::ical::sanitize_meeting_url)
+        }) {
+            return Some(http_url);
         }
     }
     ev.hangout_link
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .and_then(pigeon_core::ical::sanitize_meeting_url)
 }
 
 fn parse_google_recurrence(

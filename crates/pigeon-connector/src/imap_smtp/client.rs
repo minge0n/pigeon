@@ -32,10 +32,11 @@ use crate::imap_smtp::protocol::{
     build_enable_qresync_command, build_examine_command, build_idle_command, build_list_command,
     build_login_command, build_namespace_command, build_select_command, build_status_command,
     build_uid_copy_command, build_uid_expunge_command, build_uid_fetch_bodies_command,
-    build_uid_fetch_headers_command, build_uid_fetch_sections_command, build_uid_flags_command,
-    build_uid_move_command, build_uid_search_command, build_uid_search_header_message_id,
-    build_uid_search_live_command, build_uid_store_flags_command, build_xoauth2_sasl_bytes,
-    extract_capabilities, extract_fetched_item, extract_folder_status, extract_listed_mailbox,
+    build_uid_fetch_headers_command, build_uid_fetch_headers_without_bodystructure_command,
+    build_uid_fetch_sections_command, build_uid_flags_command, build_uid_move_command,
+    build_uid_search_command, build_uid_search_header_message_id, build_uid_search_live_command,
+    build_uid_store_flags_command, build_xoauth2_sasl_bytes, extract_capabilities,
+    extract_fetched_item, extract_folder_status, extract_listed_mailbox,
     extract_personal_namespace, extract_search_uids, extract_select_data, extract_status_appenduid,
     extract_status_copyuid, status_code,
 };
@@ -608,6 +609,22 @@ impl ImapSession {
         self.ensure_selected(mailbox).await?;
         self.fetch(build_uid_fetch_headers_command(uids)?, "UID FETCH HEADER")
             .await
+    }
+
+    pub async fn fetch_headers_without_bodystructure_by_uids(
+        &mut self,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<FetchedMessageItem>, ConnectorError> {
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ensure_selected(mailbox).await?;
+        self.fetch(
+            build_uid_fetch_headers_without_bodystructure_command(uids)?,
+            "UID FETCH HEADER (no BODYSTRUCTURE)",
+        )
+        .await
     }
 
     pub async fn fetch_bodies_by_uids(

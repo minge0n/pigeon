@@ -74,12 +74,21 @@ pub async fn send_raw_smtp(
         .map_err(|err| ConnectorError::Permanent(format!("invalid SMTP envelope: {err}")))?;
 
     let stripped = without_bcc_header(raw_rfc5322);
-    let mut conn = open_authenticated_smtp_connection(config, auth)
-        .await
-        .map_err(map_smtp_open_error)?;
-    let send_res = conn.send(&envelope, &stripped).await;
+    let mut conn = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        open_authenticated_smtp_connection(config, auth),
+    )
+    .await
+    .map_err(|_| ConnectorError::Transient("SMTP connection timed out".to_string()))?
+    .map_err(map_smtp_open_error)?;
+    let send_res = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        conn.send(&envelope, &stripped),
+    )
+    .await
+    .map_err(|_| ConnectorError::Transient("SMTP send timed out".to_string()))?;
     if send_res.is_ok() {
-        let _ = conn.quit().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.quit()).await;
         return Ok(());
     }
     conn.abort().await;

@@ -697,7 +697,7 @@ async fn exchange_authorization_code(
                 "Google OAuth token response did not include a refresh_token".to_string(),
             )
         })?;
-    let expires_in = payload.expires_in.unwrap_or(3600).max(0);
+    let expires_in = payload.expires_in.unwrap_or(3600).clamp(0, 86_400 * 365);
     let expires_at = Utc::now() + chrono::Duration::seconds(expires_in);
 
     Ok(GoogleCalendarOAuthTokens {
@@ -757,7 +757,7 @@ async fn refresh_access_token(
     };
 
     let payload = post_token_form(http, &config.token_endpoint, body).await?;
-    let expires_in = payload.expires_in.unwrap_or(3600).max(0);
+    let expires_in = payload.expires_in.unwrap_or(3600).clamp(0, 86_400 * 365);
     let expires_at = Utc::now() + chrono::Duration::seconds(expires_in);
 
     Ok((Zeroizing::new(payload.access_token), expires_at))

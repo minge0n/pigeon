@@ -638,7 +638,7 @@ impl ChatGptOAuthProvider {
             client_id: next_client_id,
             expires_at: token_resp
                 .expires_in
-                .map(|secs| Utc::now() + chrono::Duration::seconds(secs as i64)),
+                .map(|secs| Utc::now() + chrono::Duration::seconds(secs.min(86_400 * 365) as i64)),
             account_email: next_email,
         };
 
@@ -1105,7 +1105,7 @@ async fn exchange_authorization_code(
         client_id: persisted_client_id,
         expires_at: token_resp
             .expires_in
-            .map(|secs| Utc::now() + chrono::Duration::seconds(secs as i64)),
+            .map(|secs| Utc::now() + chrono::Duration::seconds(secs.min(86_400 * 365) as i64)),
         account_email: token_resp
             .id_token
             .as_deref()

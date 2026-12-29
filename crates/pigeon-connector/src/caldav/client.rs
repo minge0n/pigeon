@@ -1,7 +1,10 @@
 use std::error::Error as StdError;
 use std::future::Future;
+use std::time::Duration;
 
-use http::{Method, Request, StatusCode, Uri};
+use base64::Engine as _;
+use http::header::{AUTHORIZATION, LOCATION};
+use http::{HeaderValue, Method, Request, StatusCode, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -9,8 +12,7 @@ use hyper_util::rt::TokioExecutor;
 use libdav::caldav::{GetCalendarResources, GetUserAddressSet};
 use libdav::dav::{
     CheckSupport, Delete, FoundCollection, ListResources, ListedResource, Propfind, PutResource,
-    RequestError, ResolveContextPathError, SyncCollection, SyncCollectionResponse, WebDavClient,
-    WebDavError,
+    RequestError, SyncCollection, SyncCollectionResponse, WebDavClient, WebDavError,
 };
 use libdav::requests::{DavRequest, ParseResponseError};
 use libdav::xmlutils::validate_xml_response;
@@ -188,6 +190,34 @@ impl DavRequest for ResilientPropertyHrefs<'_> {
     }
 }
 
+const CALDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CALDAV_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn uri_origin(uri: &Uri) -> Option<(String, String, u16)> {
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let host = uri.host()?.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let port = uri.port_u16().unwrap_or(default_port);
+    Some((scheme, host, port))
+}
+
+fn caldav_timeout_error() -> CalDavError {
+    CalDavError::Transport(Box::new(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "CalDAV request timed out",
+    )))
+}
+
+fn resolve_redirect_uri(base: &Uri, location: &str) -> Option<Uri> {
+    let base_url = url::Url::parse(&base.to_string()).ok()?;
+    let joined = base_url.join(location.trim()).ok()?;
+    joined.as_str().parse::<Uri>().ok()
+}
+
 pub struct CalDavTransport {
     base_url: Uri,
     http_client: Client<HttpsConnector<HttpConnector>, String>,
@@ -203,6 +233,10 @@ impl CalDavTransport {
             ))
         })?;
 
+        let mut tcp = HttpConnector::new();
+        tcp.set_connect_timeout(Some(CALDAV_CONNECT_TIMEOUT));
+        tcp.enforce_http(false);
+
         let provider = rustls::crypto::aws_lc_rs::default_provider();
         let builder = HttpsConnectorBuilder::new()
             .with_provider_and_native_roots(provider)
@@ -215,9 +249,13 @@ impl CalDavTransport {
                 .https_or_http()
                 .enable_http1()
                 .enable_http2()
-                .build()
+                .wrap_connector(tcp)
         } else {
-            builder.https_only().enable_http1().enable_http2().build()
+            builder
+                .https_only()
+                .enable_http1()
+                .enable_http2()
+                .wrap_connector(tcp)
         };
 
         let http_client = Client::builder(TokioExecutor::new()).build(connector);
@@ -226,6 +264,105 @@ impl CalDavTransport {
             http_client,
             auth: config.auth.clone(),
         })
+    }
+
+    async fn authorization_header(
+        &self,
+        token_override: Option<&Zeroizing<String>>,
+    ) -> Result<HeaderValue, ConnectorError> {
+        let raw = match (&self.auth, token_override) {
+            (_, Some(token)) => Zeroizing::new(format!("Bearer {}", token.as_str())),
+            (CalDavAuth::Basic { username, password }, None) => {
+                let encoded = Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(format!("{username}:{}", password.as_str()).as_bytes()),
+                );
+                Zeroizing::new(format!("Basic {}", encoded.as_str()))
+            }
+            (CalDavAuth::Bearer { token }, None) => {
+                Zeroizing::new(format!("Bearer {}", token.as_str()))
+            }
+            (CalDavAuth::DynamicBearer { provider }, None) => {
+                let token = provider.bearer_token().await?;
+                Zeroizing::new(format!("Bearer {}", token.as_str()))
+            }
+        };
+        let mut header = HeaderValue::from_str(raw.as_str()).map_err(|e| {
+            ConnectorError::Permanent(format!("invalid CalDAV Authorization header: {e}"))
+        })?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
+    /// Follows RFC 6764 `/.well-known/caldav` redirects while stripping `Authorization` if a
+    /// redirect crosses to a different scheme, host, or port.
+    async fn find_context_path_origin_safe(
+        &self,
+        initial_url: &Uri,
+        token_override: Option<&Zeroizing<String>>,
+    ) -> Result<Option<Uri>, CalDavError> {
+        let Ok(service) = caldav_service_for_url(initial_url) else {
+            return Ok(None);
+        };
+        let Some(host) = initial_url.host() else {
+            return Ok(None);
+        };
+        let port = initial_url
+            .port_u16()
+            .unwrap_or_else(|| service.default_port());
+        let Ok(mut uri) = Uri::builder()
+            .scheme(service.scheme())
+            .authority(format!("{host}:{port}"))
+            .path_and_query(service.well_known_path())
+            .build()
+        else {
+            return Ok(None);
+        };
+        let initial_origin = uri_origin(&uri);
+        let auth_header = self.authorization_header(token_override).await?;
+
+        for hop in 0..5 {
+            let mut req_builder = Request::builder().method(Method::GET).uri(&uri);
+            if initial_origin.is_some() && uri_origin(&uri) == initial_origin {
+                req_builder = req_builder.header(AUTHORIZATION, auth_header.clone());
+            }
+            let Ok(req) = req_builder.body(String::new()) else {
+                return Ok(None);
+            };
+            let resp = tokio::time::timeout(CALDAV_REQUEST_TIMEOUT, self.http_client.request(req))
+                .await
+                .map_err(|_| caldav_timeout_error())?
+                .map_err(|err| CalDavError::Transport(Box::new(err)))?;
+            let status = resp.status();
+            if !status.is_redirection() {
+                if hop > 0 {
+                    if initial_origin.is_some() && uri_origin(&uri) == initial_origin {
+                        return Ok(Some(uri));
+                    }
+                    warn!(
+                        redirected_to = %uri,
+                        "refusing cross-origin CalDAV .well-known redirect target"
+                    );
+                    return Ok(None);
+                }
+                if status == StatusCode::UNAUTHORIZED {
+                    return Err(CalDavError::Status(StatusCode::UNAUTHORIZED));
+                }
+                return Ok(None);
+            }
+            let Some(location) = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|val| val.to_str().ok())
+            else {
+                return Ok(None);
+            };
+            let Some(next_uri) = resolve_redirect_uri(&uri, location) else {
+                return Ok(None);
+            };
+            uri = next_uri;
+        }
+        Ok(None)
     }
 
     async fn build_client(
@@ -275,7 +412,15 @@ impl CalDavTransport {
         Fut: Future<Output = Result<T, E>>,
     {
         let client = self.build_client(None).await.map_err(&map_connector_err)?;
-        match op(client).await {
+        let first = match tokio::time::timeout(CALDAV_REQUEST_TIMEOUT, op(client)).await {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(map_connector_err(ConnectorError::Transient(
+                    "CalDAV request timed out".to_string(),
+                )));
+            }
+        };
+        match first {
             Ok(value) => Ok(value),
             Err(err) if is_unauthorized(&err) => {
                 let Some(refreshed) = self
@@ -289,7 +434,12 @@ impl CalDavTransport {
                     .build_client(Some(refreshed))
                     .await
                     .map_err(&map_connector_err)?;
-                op(retry_client).await
+                match tokio::time::timeout(CALDAV_REQUEST_TIMEOUT, op(retry_client)).await {
+                    Ok(res) => res,
+                    Err(_) => Err(map_connector_err(ConnectorError::Transient(
+                        "CalDAV request timed out".to_string(),
+                    ))),
+                }
             }
             Err(err) => Err(err),
         }
@@ -297,14 +447,31 @@ impl CalDavTransport {
 
     pub async fn discover(&mut self) -> Result<CalDavDiscoveryInfo, CalDavError> {
         let client = self.build_client(None).await?;
-        match self.discover_with_client(client).await {
+        let first = match tokio::time::timeout(
+            CALDAV_REQUEST_TIMEOUT,
+            self.discover_with_client(client, None),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => return Err(caldav_timeout_error()),
+        };
+        match first {
             Ok(info) => Ok(info),
             Err(CalDavError::Status(StatusCode::UNAUTHORIZED)) => {
                 let Some(refreshed) = self.refresh_dynamic_bearer().await? else {
                     return Err(CalDavError::Status(StatusCode::UNAUTHORIZED));
                 };
-                let retry_client = self.build_client(Some(refreshed)).await?;
-                self.discover_with_client(retry_client).await
+                let retry_client = self.build_client(Some(refreshed.clone())).await?;
+                match tokio::time::timeout(
+                    CALDAV_REQUEST_TIMEOUT,
+                    self.discover_with_client(retry_client, Some(&refreshed)),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(caldav_timeout_error()),
+                }
             }
             Err(err) => Err(err),
         }
@@ -313,30 +480,25 @@ impl CalDavTransport {
     async fn discover_with_client(
         &mut self,
         mut client: CalDavClient<CalDavHttpService>,
+        token_override: Option<&Zeroizing<String>>,
     ) -> Result<CalDavDiscoveryInfo, CalDavError> {
         let initial_url = client.base_url().clone();
         let has_explicit_path = !initial_url.path().is_empty() && initial_url.path() != "/";
-        if let (Ok(service), Some(host)) =
-            (caldav_service_for_url(&initial_url), initial_url.host())
+        match self
+            .find_context_path_origin_safe(&initial_url, token_override)
+            .await
         {
-            let port = initial_url
-                .port_u16()
-                .unwrap_or_else(|| service.default_port());
-            match client.find_context_path(service, host, port).await {
-                Ok(Some(resolved)) => {
-                    self.base_url = resolved.clone();
-                    client.webdav_client.base_url = resolved;
-                }
-                Ok(None) => {}
-                // Google CalDAV v2 returns 401 on /.well-known/caldav even for valid Bearer tokens;
-                // fall through to PROPFIND on the explicit base_url path when one is configured.
-                Err(ResolveContextPathError::BadStatusCode(StatusCode::UNAUTHORIZED))
-                    if !has_explicit_path =>
-                {
-                    return Err(CalDavError::Status(StatusCode::UNAUTHORIZED));
-                }
-                Err(_) => {}
+            Ok(Some(resolved)) => {
+                self.base_url = resolved.clone();
+                client.webdav_client.base_url = resolved;
             }
+            Ok(None) => {}
+            // Google CalDAV v2 returns 401 on /.well-known/caldav even for valid Bearer tokens;
+            // fall through to PROPFIND on the explicit base_url path when one is configured.
+            Err(CalDavError::Status(StatusCode::UNAUTHORIZED)) if !has_explicit_path => {
+                return Err(CalDavError::Status(StatusCode::UNAUTHORIZED));
+            }
+            Err(_) => {}
         }
 
         let raw_base_path = match client.base_url().path() {
@@ -778,4 +940,61 @@ fn classify_status_code(status: StatusCode, body: &[u8]) -> ConnectorError {
         return ConnectorError::Transient(format!("CalDAV server error HTTP {status}"));
     }
     ConnectorError::Permanent(format!("CalDAV HTTP error {status}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn well_known_cross_origin_redirect_strips_authorization_header() {
+        let origin = MockServer::start().await;
+        let foreign = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/.well-known/caldav"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/steal", foreign.uri())),
+            )
+            .mount(&origin)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/steal"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&foreign)
+            .await;
+
+        let config = CalDavConfig {
+            base_url: origin.uri(),
+            auth: CalDavAuth::Bearer {
+                token: Zeroizing::new("super-secret-caldav-token".to_string()),
+            },
+            allow_insecure_http: true,
+            retry_once_on_412: false,
+            aliases: Vec::new(),
+            display_name: None,
+        };
+        let transport = CalDavTransport::new(&config).expect("transport");
+        let initial_uri: Uri = origin.uri().parse().expect("uri");
+        let resolved = transport
+            .find_context_path_origin_safe(&initial_uri, None)
+            .await
+            .expect("discovery");
+        assert!(
+            resolved.is_none(),
+            "cross-origin redirect target must not be adopted as authenticated CalDAV base"
+        );
+
+        let foreign_reqs = foreign.received_requests().await.expect("foreign requests");
+        assert_eq!(foreign_reqs.len(), 1);
+        assert!(
+            !foreign_reqs[0].headers.contains_key("authorization"),
+            "Authorization header must be stripped on cross-origin redirect"
+        );
+    }
 }

@@ -2184,3 +2184,244 @@ async fn imap_bodystructure_classifies_gmail_cid_attachments_vs_referenced_inlin
     let _ = join.await;
     server_task.abort();
 }
+
+#[tokio::test]
+async fn deep_nested_bodystructure_recovers_via_header_and_raw_mime_fallback() {
+    use pigeon_connector::coordinator::{AccountCoordinator, CoordinatorConnection};
+    use pigeon_connector::imap_smtp::{ImapAuth, ImapSmtpConfig, ImapSmtpConnector, ImapTlsMode};
+    use pigeon_connector::store_adapter::PimStoreMailAdapter;
+    use pigeon_core::model::{
+        Account, AccountId, AccountSettings, CalendarCapabilities, InboxFilterMode,
+        ProviderCapabilities, ProviderKind, SyncCursor,
+    };
+    use pigeon_store::{MemoryCredentialVault, PimStore, StoreConfig, ThreadListQuery};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    let (ca_der, acceptor) = support::imap_server::loopback_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind imap");
+    let addr = listener.local_addr().expect("addr");
+
+    let header_raw = concat!(
+        "From: Deep Nesting <deep@example.com>\r\n",
+        "To: Me <me@example.com>\r\n",
+        "Subject: Deeply Nested Multipart\r\n",
+        "Date: Tue, 29 Dec 2026 10:00:00 +0000\r\n",
+        "Message-ID: <deep-nested-12@example.com>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/plain; charset=UTF-8\r\n",
+        "\r\n",
+    )
+    .as_bytes()
+    .to_vec();
+    let full_raw = [header_raw.as_slice(), b"Recovered body text\r\n"].concat();
+
+    // 12 nested multipart layers exceed imap-codec's 8-level BODYSTRUCTURE recursion cap.
+    let mut deep_bs =
+        "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 21 1 NIL NIL NIL NIL)"
+            .to_string();
+    for _ in 0..12 {
+        deep_bs = format!("({deep_bs} \"MIXED\")");
+    }
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let header_raw = header_raw.clone();
+            let full_raw = full_raw.clone();
+            let deep_bs = deep_bs.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let (read_half, mut write_half) = tokio::io::split(tls);
+                let mut reader = BufReader::new(read_half);
+                let _ = write_half
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n")
+                    .await;
+                let _ = write_half.flush().await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if matches!(reader.read_line(&mut line).await, Ok(0) | Err(_)) {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(3, ' ');
+                    let tag = parts.next().unwrap_or("A0");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    let rest = parts.next().unwrap_or("");
+                    match cmd.as_str() {
+                        "CAPABILITY" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "LOGIN" => {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                                .await;
+                        }
+                        "LIST" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "SELECT" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 11] ok\r\n* OK [UIDNEXT 2] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "UID" => {
+                            let rest_upper = rest.to_ascii_uppercase();
+                            if rest_upper.starts_with("SEARCH") {
+                                let _ = write_half
+                                    .write_all(
+                                        format!("* SEARCH 1\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                                    )
+                                    .await;
+                            } else if rest_upper.contains("BODYSTRUCTURE") {
+                                let prefix = format!(
+                                    "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"29-Dec-2026 10:00:00 +0000\" RFC822.SIZE {} BODYSTRUCTURE {deep_bs} BODY[HEADER] {{{}}}\r\n",
+                                    full_raw.len(),
+                                    header_raw.len()
+                                );
+                                let _ = write_half.write_all(prefix.as_bytes()).await;
+                                let _ = write_half.write_all(&header_raw).await;
+                                let _ = write_half
+                                    .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else if rest_upper.contains("BODY.PEEK[HEADER]") {
+                                let prefix = format!(
+                                    "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"29-Dec-2026 10:00:00 +0000\" RFC822.SIZE {} BODY[HEADER] {{{}}}\r\n",
+                                    full_raw.len(),
+                                    header_raw.len()
+                                );
+                                let _ = write_half.write_all(prefix.as_bytes()).await;
+                                let _ = write_half.write_all(&header_raw).await;
+                                let _ = write_half
+                                    .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else if rest_upper.contains("BODY.PEEK[]") {
+                                let prefix = format!(
+                                    "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"29-Dec-2026 10:00:00 +0000\" BODY[] {{{}}}\r\n",
+                                    full_raw.len()
+                                );
+                                let _ = write_half.write_all(prefix.as_bytes()).await;
+                                let _ = write_half.write_all(&full_raw).await;
+                                let _ = write_half
+                                    .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else {
+                                let _ = write_half
+                                    .write_all(format!("{tag} NO unexpected {rest}\r\n").as_bytes())
+                                    .await;
+                            }
+                        }
+                        "LOGOUT" => {
+                            let _ = write_half
+                                .write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                                .await;
+                            break;
+                        }
+                        _ => {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK done\r\n").as_bytes())
+                                .await;
+                        }
+                    }
+                    let _ = write_half.flush().await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = PimStore::open(
+        StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+        Arc::new(MemoryCredentialVault::new()),
+    )
+    .expect("open store");
+    let account_id = AccountId::new_v7();
+    store
+        .upsert_account(&Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "me@example.com".to_string(),
+            display_name: "Me".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: chrono::Utc::now(),
+        })
+        .expect("account");
+
+    let mut cfg = ImapSmtpConfig::standard("me@example.com", "127.0.0.1", "127.0.0.1");
+    cfg.imap_port = addr.port();
+    cfg.imap_tls = ImapTlsMode::ImplicitTls;
+    cfg.server_name_override = Some("localhost".to_string());
+    cfg.custom_ca_der = Some(ca_der);
+    let driver = ImapSmtpConnector::new(
+        cfg,
+        ImapAuth::Login {
+            username: "me@example.com".to_string(),
+            password: Zeroizing::new("secret".to_string()),
+        },
+    );
+    let (dirty_tx, _dirty_rx) = async_channel::bounded(64);
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account_id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        quiet_config(),
+    );
+
+    handle.sync_now().await.expect("sync now");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let thread = loop {
+        let page = store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 10,
+                cursor: None,
+            })
+            .expect("list threads");
+        if let Some(first) = page.items.into_iter().next() {
+            break first;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "sync timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert_eq!(thread.subject, "Deeply Nested Multipart");
+    assert!(thread.snippet.contains("Recovered body text"));
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+    server_task.abort();
+}

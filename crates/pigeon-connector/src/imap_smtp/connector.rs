@@ -422,6 +422,71 @@ impl ImapSmtpConnector {
     }
 
     /// Adds messages to the store, given newest first. One that is already stored under another
+    /// Fetches message headers (with `BODYSTRUCTURE` for selective part planning). If the server
+    /// returns an undecodable `BODYSTRUCTURE` (such as deeply nested multiparts exceeding codec
+    /// recursion limits), reconnects and retries without `BODYSTRUCTURE`, falling back to per-UID
+    /// raw MIME fetch if needed so a single pathological message never halts IMAP sync.
+    async fn fetch_headers_resilient(
+        &self,
+        session: &mut ImapSession,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<Vec<FetchedMessageItem>, ConnectorError> {
+        match session.fetch_headers_by_uids(mailbox, uids).await {
+            Ok(items) => Ok(items),
+            Err(ConnectorError::Refused(reason)) => {
+                warn!(
+                    mailbox,
+                    uid_count = uids.len(),
+                    reason = %reason,
+                    "BODYSTRUCTURE header fetch failed; reconnecting and falling back without BODYSTRUCTURE"
+                );
+                if session.is_broken() {
+                    *session = ImapSession::connect(&self.config, &self.auth).await?;
+                }
+                match session
+                    .fetch_headers_without_bodystructure_by_uids(mailbox, uids)
+                    .await
+                {
+                    Ok(items) => Ok(items),
+                    Err(ConnectorError::Refused(fallback_err)) => {
+                        warn!(
+                            mailbox,
+                            uid_count = uids.len(),
+                            reason = %fallback_err,
+                            "batch header fallback failed; retrying per-UID raw MIME fetch"
+                        );
+                        if session.is_broken() {
+                            *session = ImapSession::connect(&self.config, &self.auth).await?;
+                        }
+                        let mut recovered = Vec::new();
+                        for &uid in uids {
+                            match session.fetch_bodies_by_uids(mailbox, &[uid]).await {
+                                Ok(mut one) => recovered.append(&mut one),
+                                Err(ConnectorError::Refused(uid_err)) => {
+                                    warn!(
+                                        mailbox,
+                                        uid,
+                                        reason = %uid_err,
+                                        "skipping undecodable IMAP message during per-UID recovery"
+                                    );
+                                    if session.is_broken() {
+                                        *session =
+                                            ImapSession::connect(&self.config, &self.auth).await?;
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Ok(recovered)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// UID or folder is only linked, never downloaded again. Returns `false` when it stopped early.
     async fn add_messages(
         &mut self,
@@ -441,7 +506,7 @@ impl ImapSmtpConnector {
             if index > 0 && plan.may_yield && context.should_yield() {
                 return Ok(false);
             }
-            let headers = session.fetch_headers_by_uids(name, chunk).await?;
+            let headers = self.fetch_headers_resilient(session, name, chunk).await?;
             // A draft keeps its Message-ID when another device edits it, so its identity does not
             // tell that its text is current.
             let missing = if is_drafts {
@@ -1586,6 +1651,15 @@ impl AccountSyncDriver for ImapSmtpConnector {
                 let header_fetched = session.fetch_headers_by_uids(&folder, &[uid]).await;
                 let header_item = match header_fetched {
                     Ok(items) => items.into_iter().next(),
+                    Err(ConnectorError::Refused(reason)) => {
+                        warn!(
+                            folder = %folder,
+                            uid,
+                            reason = %reason,
+                            "hydrate BODYSTRUCTURE fetch failed; falling back to full raw MIME fetch"
+                        );
+                        None
+                    }
                     Err(err) => {
                         self.keep_session(session);
                         return Err(err);
@@ -1625,7 +1699,9 @@ impl AccountSyncDriver for ImapSmtpConnector {
             }
             HydrationMode::MetadataOnly => {
                 let mut session = self.take_session().await?;
-                let fetched = session.fetch_headers_by_uids(&folder, &[uid]).await;
+                let fetched = self
+                    .fetch_headers_resilient(&mut session, &folder, &[uid])
+                    .await;
                 self.keep_session(session);
                 let item = fetched?.into_iter().next().ok_or_else(|| {
                     ConnectorError::Refused("this message is no longer on the server".to_string())

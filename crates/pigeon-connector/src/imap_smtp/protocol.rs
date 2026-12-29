@@ -487,6 +487,25 @@ pub fn build_uid_fetch_headers_command(
     ))
 }
 
+pub fn build_uid_fetch_headers_without_bodystructure_command(
+    uids: &[u32],
+) -> Result<CommandBody<'static>, ConnectorError> {
+    Ok(uid_fetch(
+        format_uid_sequence_set(uids)?,
+        vec![
+            MessageDataItemName::Uid,
+            MessageDataItemName::Flags,
+            MessageDataItemName::InternalDate,
+            MessageDataItemName::Rfc822Size,
+            MessageDataItemName::BodyExt {
+                section: Some(Section::Header(None)),
+                partial: None,
+                peek: true,
+            },
+        ],
+    ))
+}
+
 pub fn build_uid_fetch_sections_command(
     uid: u32,
     sections: &[&str],
@@ -1072,11 +1091,17 @@ fn is_ascii_or_utf8_charset(label: &str) -> bool {
     )
 }
 
-fn find_body_charset_hint(structure: &BodyStructure<'_>) -> Option<String> {
+const MAX_BODY_STRUCTURE_WALK_DEPTH: usize = 32;
+
+fn find_body_charset_hint(structure: &BodyStructure<'_>, depth: usize) -> Option<String> {
+    if depth >= MAX_BODY_STRUCTURE_WALK_DEPTH {
+        return None;
+    }
     match structure {
-        BodyStructure::Multi { bodies, .. } => {
-            bodies.as_ref().iter().find_map(find_body_charset_hint)
-        }
+        BodyStructure::Multi { bodies, .. } => bodies
+            .as_ref()
+            .iter()
+            .find_map(|child| find_body_charset_hint(child, depth + 1)),
         BodyStructure::Single { body, .. } => {
             if matches!(body.specific, SpecificFields::Text { .. }) {
                 find_param(&body.basic.parameter_list, "charset")
@@ -1091,8 +1116,8 @@ fn find_body_charset_hint(structure: &BodyStructure<'_>) -> Option<String> {
 pub fn plan_body_structure(structure: &BodyStructure<'_>) -> ImapBodyPartPlan {
     let mut plan = ImapBodyPartPlan::default();
     let mut path = Vec::new();
-    let charset_hint = find_body_charset_hint(structure);
-    walk_body_structure(structure, &mut path, charset_hint.as_deref(), &mut plan);
+    let charset_hint = find_body_charset_hint(structure, 0);
+    walk_body_structure(structure, &mut path, charset_hint.as_deref(), &mut plan, 0);
     plan
 }
 
@@ -1101,12 +1126,16 @@ fn walk_body_structure(
     path: &mut Vec<u32>,
     charset_hint: Option<&str>,
     plan: &mut ImapBodyPartPlan,
+    depth: usize,
 ) {
+    if depth >= MAX_BODY_STRUCTURE_WALK_DEPTH {
+        return;
+    }
     match structure {
         BodyStructure::Multi { bodies, .. } => {
             for (idx, child) in bodies.as_ref().iter().enumerate() {
                 path.push((idx + 1) as u32);
-                walk_body_structure(child, path, charset_hint, plan);
+                walk_body_structure(child, path, charset_hint, plan, depth + 1);
                 path.pop();
             }
         }

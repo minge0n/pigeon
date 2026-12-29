@@ -97,11 +97,29 @@ const fn build_embedded_release_metadata() -> [u8; 128] {
 #[used]
 static EMBEDDED_RELEASE_METADATA: [u8; 128] = build_embedded_release_metadata();
 
-fn init_tracing(env: &PigeonEnv) {
-    let filter = env
-        .get("RUST_LOG")
+fn build_tracing_filter(rust_log: Option<&str>) -> EnvFilter {
+    let mut filter = rust_log
         .and_then(|directives| EnvFilter::try_new(directives).ok())
         .unwrap_or_else(|| EnvFilter::new("info"));
+    // Never let RUST_LOG=trace dump raw IMAP/SMTP/HTTP wire bytes containing passwords or tokens.
+    for clamped in [
+        "imap_next=warn",
+        "imap_codec=warn",
+        "lettre=warn",
+        "hyper=info",
+        "hyper_util=info",
+        "h2=info",
+        "reqwest=info",
+    ] {
+        if let Ok(directive) = clamped.parse() {
+            filter = filter.add_directive(directive);
+        }
+    }
+    filter
+}
+
+fn init_tracing(env: &PigeonEnv) {
+    let filter = build_tracing_filter(env.get("RUST_LOG"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 

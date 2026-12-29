@@ -3,9 +3,9 @@ id = "TSK-056"
 type = "task"
 title = "Remove the Width Button of the Conversation List and Keep Its Divider"
 description = "Remove the column-width button, its action, palette command and preference that 0.2.2 added by mistake. Keep the divider with drag, double-click reset, clamping and persistence."
-status = "active"
+status = "resolved"
 created_at = 2026-12-29T23:00:00+09:00
-updated_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-30T00:10:00+09:00
 
 [metadata]
 acceptance = [
@@ -22,8 +22,8 @@ must_not = [
 ]
 order = 23.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test thread_list_width --test preferences --locked", evidence = "", expected = "Width and preference suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test thread_list_width --test preferences --locked", evidence = ".spec-graph/evidence/TSK-056.md", expected = "Width and preference suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-056.md", expected = "Full locked pre-push verification gate passes."},
 ]
 references = [
   "crates/pigeon-ui/src/actions.rs",

@@ -3,9 +3,9 @@ id = "TSK-058"
 type = "task"
 title = "Open Conversations in Place in the Conversation List"
 description = "Turn the message count of a conversation into a disclosure button that shows its messages as indented rows of the same virtualized list, and open the selected message in the reader."
-status = "active"
+status = "resolved"
 created_at = 2026-12-29T23:00:00+09:00
-updated_at = 2026-12-29T23:00:00+09:00
+updated_at = 2026-12-30T00:10:00+09:00
 
 [metadata]
 acceptance = [
@@ -24,8 +24,8 @@ must_not = [
 ]
 order = 25.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test thread_list_messages --test painted_colors --locked", evidence = "", expected = "Message row suites pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test thread_list_messages --test painted_colors --locked", evidence = ".spec-graph/evidence/TSK-058.md", expected = "Message row suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-058.md", expected = "Full locked pre-push verification gate passes."},
 ]
 references = [
   "crates/pigeon-ui/src/actions.rs",

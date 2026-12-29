@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, EntityId, Global, MouseMoveEvent, Pixels, Render,
     Size, Subscription, Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, size,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 use noon::{
     FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, OVERLAY_RISE_PX,
-    Radius, TypeScale, prefers_reduced_motion, tabular_nums,
+    Radius, TypeScale, tabular_nums,
 };
 #[cfg(target_os = "macos")]
 use objc2::rc::Retained;
@@ -108,20 +108,21 @@ fn toast_bounds(place: usize, cx: &App) -> Bounds<Pixels> {
     Bounds::new(origin, TOAST_SIZE)
 }
 
-/// The window opens hidden, because AppKit brings a hidden app back when GPUI shows a window of it.
-/// [`float_above_apps`] shows it without that.
+/// On macOS the window opens hidden, because AppKit brings a hidden app back when GPUI shows a
+/// window of it. [`float_above_apps`] shows it without that.
 fn toast_options(place: usize, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(toast_bounds(place, cx))),
         titlebar: None,
         kind: WindowKind::PopUp,
         focus: false,
-        show: false,
+        show: !cfg!(target_os = "macos") && !is_background_qa(cx),
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
         display_id: cx.primary_display().map(|display| display.id()),
         window_background: WindowBackgroundAppearance::Transparent,
+        window_decorations: Some(WindowDecorations::Client),
         ..WindowOptions::default()
     }
 }
@@ -312,6 +313,7 @@ fn float_above_apps(_: &Window) {}
 /// Moves a toast to `bounds` on the primary display, which GPUI cannot do.
 #[cfg(target_os = "macos")]
 fn slide_to(bounds: Bounds<Pixels>, window: &Window, cx: &App) {
+    use noon::prefers_reduced_motion;
     use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 

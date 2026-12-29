@@ -21,7 +21,7 @@ use pigeon_core::model::{
     Account, AccountId, AccountSettings, AttachmentId, AttachmentMeta, BodyCacheState,
     CalendarCapabilities, Collection, CollectionId, CollectionKind, DirtyEvent, EmailAddress,
     FolderPath, InboxFilterMode, ItipMethod, Message, MessageId, ProviderCapabilities,
-    ProviderKind, SyncCursor, SystemRole, ThreadId,
+    ProviderKind, SyncCursor, SyncState, SystemRole, ThreadId,
 };
 use pigeon_store::{
     IngestMessage, MailSyncBatch, MemoryCredentialVault, PimStore, StoreConfig, ThreadListQuery,
@@ -125,6 +125,68 @@ impl Respond for CountingBytesResponder {
     fn respond(&self, _: &Request) -> ResponseTemplate {
         self.count.fetch_add(1, Ordering::SeqCst);
         ResponseTemplate::new(200).set_body_raw(self.bytes.clone(), "application/pdf")
+    }
+}
+
+const GRAPH_MESSAGE_BASE_SELECT_PROPERTIES: &[&str] = &[
+    "id",
+    "conversationId",
+    "internetMessageId",
+    "internetMessageHeaders",
+    "subject",
+    "from",
+    "sender",
+    "toRecipients",
+    "ccRecipients",
+    "replyTo",
+    "receivedDateTime",
+    "sentDateTime",
+    "parentFolderId",
+    "body",
+    "bodyPreview",
+    "isRead",
+    "isDraft",
+    "hasAttachments",
+    "flag",
+];
+
+struct GraphSelectValidatingResponder {
+    ok_count: Option<Arc<AtomicUsize>>,
+    bad_request_count: Option<Arc<AtomicUsize>>,
+    allow_event_message_cast: bool,
+    body: serde_json::Value,
+}
+
+impl Respond for GraphSelectValidatingResponder {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        if let Some((_, select_raw)) = req.url.query_pairs().find(|(k, _)| k == "$select") {
+            for field in select_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let is_base = GRAPH_MESSAGE_BASE_SELECT_PROPERTIES.contains(&field);
+                let is_allowed_cast = self.allow_event_message_cast
+                    && field == "microsoft.graph.eventMessage/meetingMessageType";
+                if !is_base && !is_allowed_cast {
+                    if let Some(bad) = &self.bad_request_count {
+                        bad.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return ResponseTemplate::new(400).set_body_json(json!({
+                        "error": {
+                            "code": "BadRequest",
+                            "message": format!(
+                                "Could not find a property named '{field}' on type 'microsoft.graph.message'."
+                            )
+                        }
+                    }));
+                }
+            }
+        }
+        if let Some(ok) = &self.ok_count {
+            ok.fetch_add(1, Ordering::SeqCst);
+        }
+        ResponseTemplate::new(200).set_body_json(self.body.clone())
     }
 }
 
@@ -445,10 +507,15 @@ async fn microsoft_graph_two_tier_sync_lazy_attachments_and_on_demand_hydration(
 
     Mock::given(method("GET"))
         .and(path("/v1.0/me/mailFolders/fld-inbox/messages/delta"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "value": delta_items,
-            "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d1")
-        })))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: None,
+            bad_request_count: None,
+            allow_event_message_cast: true,
+            body: json!({
+                "value": delta_items,
+                "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d1")
+            }),
+        })
         .mount(&server)
         .await;
 
@@ -467,8 +534,10 @@ async fn microsoft_graph_two_tier_sync_lazy_attachments_and_on_demand_hydration(
         };
         Mock::given(method("GET"))
             .and(path(format!("/v1.0/me/messages/{id}")))
-            .respond_with(CountingJsonResponder {
-                count: Arc::clone(&full_calls),
+            .respond_with(GraphSelectValidatingResponder {
+                ok_count: Some(Arc::clone(&full_calls)),
+                bad_request_count: None,
+                allow_event_message_cast: true,
                 body: json!({
                     "id": id,
                     "conversationId": format!("ms-conv-{idx}"),
@@ -1421,6 +1490,8 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
     let base = format!("{}/v1.0", server.uri());
     let att_ics_calls = Arc::new(AtomicUsize::new(0));
     let raw_meeting_calls = Arc::new(AtomicUsize::new(0));
+    let raw_base_event_calls = Arc::new(AtomicUsize::new(0));
+    let att_tentative_calls = Arc::new(AtomicUsize::new(0));
 
     let ics_attached = sample_invite_ics(
         "graph-ics-1@contoso.test",
@@ -1433,6 +1504,27 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
         "Teams Standup",
         "lead@contoso.test",
         "alex@contoso.test",
+    );
+    let ics_base_event = sample_invite_ics(
+        "graph-base-event-1@contoso.test",
+        "Design Sync",
+        "design@contoso.test",
+        "alex@contoso.test",
+    );
+    let ics_tentative_no_method = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "PRODID:-//Contoso//Graph//EN\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:graph-tentative-1@contoso.test\r\n",
+        "DTSTAMP:20261229T133000Z\r\n",
+        "DTSTART:20270107T020000Z\r\n",
+        "DTEND:20270107T030000Z\r\n",
+        "SUMMARY:Tentative Sync\r\n",
+        "ORGANIZER:mailto:lead@contoso.test\r\n",
+        "ATTENDEE;PARTSTAT=TENTATIVE:mailto:alex@contoso.test\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
     );
     let raw_meeting_mime = format!(
         "From: Lead <lead@contoso.test>\r\n\
@@ -1450,6 +1542,22 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
          {ics_meeting}\r\n\
          --ms-cal-bnd--\r\n"
     );
+    let raw_base_event_mime = format!(
+        "From: Design <design@contoso.test>\r\n\
+         To: alex@contoso.test\r\n\
+         Subject: Design Sync\r\n\
+         Message-ID: <ms-base-event-1@contoso.test>\r\n\
+         Date: Tue, 29 Dec 2026 13:25:00 +0000\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/alternative; boundary=\"ms-base-bnd\"\r\n\r\n\
+         --ms-base-bnd\r\n\
+         Content-Type: text/plain; charset=UTF-8\r\n\r\n\
+         Join Design Sync\r\n\
+         --ms-base-bnd\r\n\
+         Content-Type: text/calendar; charset=UTF-8; method=REQUEST\r\n\r\n\
+         {ics_base_event}\r\n\
+         --ms-base-bnd--\r\n"
+    );
 
     Mock::given(method("GET"))
         .and(path("/v1.0/me/mailFolders"))
@@ -1459,7 +1567,7 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
                 "displayName": "Inbox",
                 "wellKnownName": "inbox",
                 "childFolderCount": 0,
-                "totalItemCount": 2
+                "totalItemCount": 4
             }]
         })))
         .mount(&server)
@@ -1467,69 +1575,109 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
 
     Mock::given(method("GET"))
         .and(path("/v1.0/me/mailFolders/fld-inbox/messages/delta"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "value": [
-                {
-                    "id": "ms-msg-ics",
-                    "conversationId": "ms-conv-ics",
-                    "parentFolderId": "fld-inbox",
-                    "internetMessageId": "<ms-ics-1@contoso.test>",
-                    "subject": "Quarterly Architecture Review",
-                    "from": {"emailAddress": {"name": "PM", "address": "pm@contoso.test"}},
-                    "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
-                    "isRead": false,
-                    "isDraft": false,
-                    "hasAttachments": true,
-                    "flag": {"flagStatus": "notFlagged"},
-                    "receivedDateTime": "2026-12-29T13:15:00Z",
-                    "bodyPreview": "Attached invite"
-                },
-                {
-                    "id": "ms-msg-meeting",
-                    "conversationId": "ms-conv-meeting",
-                    "parentFolderId": "fld-inbox",
-                    "internetMessageId": "<ms-meeting-1@contoso.test>",
-                    "subject": "Teams Standup",
-                    "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
-                    "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
-                    "isRead": false,
-                    "isDraft": false,
-                    "hasAttachments": false,
-                    "flag": {"flagStatus": "notFlagged"},
-                    "receivedDateTime": "2026-12-29T13:20:00Z",
-                    "bodyPreview": "Join Teams Standup"
-                }
-            ],
-            "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d2")
-        })))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: None,
+            bad_request_count: None,
+            allow_event_message_cast: true,
+            body: json!({
+                "value": [
+                    {
+                        "id": "ms-msg-ics",
+                        "conversationId": "ms-conv-ics",
+                        "parentFolderId": "fld-inbox",
+                        "internetMessageId": "<ms-ics-1@contoso.test>",
+                        "subject": "Quarterly Architecture Review",
+                        "from": {"emailAddress": {"name": "PM", "address": "pm@contoso.test"}},
+                        "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                        "isRead": false,
+                        "isDraft": false,
+                        "hasAttachments": true,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-29T13:15:00Z",
+                        "bodyPreview": "Attached invite"
+                    },
+                    {
+                        "id": "ms-msg-meeting",
+                        "conversationId": "ms-conv-meeting",
+                        "parentFolderId": "fld-inbox",
+                        "internetMessageId": "<ms-meeting-1@contoso.test>",
+                        "subject": "Teams Standup",
+                        "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
+                        "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                        "isRead": false,
+                        "isDraft": false,
+                        "hasAttachments": false,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-29T13:20:00Z",
+                        "bodyPreview": "Join Teams Standup"
+                    },
+                    {
+                        "id": "ms-msg-base-event",
+                        "conversationId": "ms-conv-base-event",
+                        "parentFolderId": "fld-inbox",
+                        "internetMessageId": "<ms-base-event-1@contoso.test>",
+                        "subject": "Design Sync",
+                        "from": {"emailAddress": {"name": "Design", "address": "design@contoso.test"}},
+                        "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                        "isRead": false,
+                        "isDraft": false,
+                        "hasAttachments": false,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-29T13:25:00Z",
+                        "bodyPreview": "Join Design Sync"
+                    },
+                    {
+                        "id": "ms-msg-tentative",
+                        "conversationId": "ms-conv-tentative",
+                        "parentFolderId": "fld-inbox",
+                        "internetMessageId": "<ms-tentative-1@contoso.test>",
+                        "subject": "Tentative: Tentative Sync",
+                        "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
+                        "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                        "isRead": false,
+                        "isDraft": false,
+                        "hasAttachments": true,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-29T13:30:00Z",
+                        "bodyPreview": "Tentatively accepted"
+                    }
+                ],
+                "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d2")
+            }),
+        })
         .mount(&server)
         .await;
 
     Mock::given(method("GET"))
         .and(path("/v1.0/me/messages/ms-msg-ics"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "ms-msg-ics",
-            "conversationId": "ms-conv-ics",
-            "parentFolderId": "fld-inbox",
-            "internetMessageId": "<ms-ics-1@contoso.test>",
-            "subject": "Quarterly Architecture Review",
-            "from": {"emailAddress": {"name": "PM", "address": "pm@contoso.test"}},
-            "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
-            "isRead": false,
-            "isDraft": false,
-            "hasAttachments": true,
-            "flag": {"flagStatus": "notFlagged"},
-            "receivedDateTime": "2026-12-29T13:15:00Z",
-            "bodyPreview": "Attached invite",
-            "body": {"contentType": "html", "content": "<p>See invite.ics attached.</p>"},
-            "attachments": [{
-                "id": "att-ics",
-                "name": "invite.ics",
-                "contentType": "text/calendar; method=REQUEST",
-                "size": ics_attached.len(),
-                "isInline": false
-            }]
-        })))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: None,
+            bad_request_count: None,
+            allow_event_message_cast: true,
+            body: json!({
+                "id": "ms-msg-ics",
+                "conversationId": "ms-conv-ics",
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": "<ms-ics-1@contoso.test>",
+                "subject": "Quarterly Architecture Review",
+                "from": {"emailAddress": {"name": "PM", "address": "pm@contoso.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                "isRead": false,
+                "isDraft": false,
+                "hasAttachments": true,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": "2026-12-29T13:15:00Z",
+                "bodyPreview": "Attached invite",
+                "body": {"contentType": "html", "content": "<p>See invite.ics attached.</p>"},
+                "attachments": [{
+                    "id": "att-ics",
+                    "name": "invite.ics",
+                    "contentType": "text/calendar; method=REQUEST",
+                    "size": ics_attached.len(),
+                    "isInline": false
+                }]
+            }),
+        })
         .mount(&server)
         .await;
 
@@ -1546,25 +1694,30 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
 
     Mock::given(method("GET"))
         .and(path("/v1.0/me/messages/ms-msg-meeting"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "@odata.type": "#microsoft.graph.eventMessageRequest",
-            "id": "ms-msg-meeting",
-            "conversationId": "ms-conv-meeting",
-            "parentFolderId": "fld-inbox",
-            "internetMessageId": "<ms-meeting-1@contoso.test>",
-            "subject": "Teams Standup",
-            "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
-            "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
-            "isRead": false,
-            "isDraft": false,
-            "hasAttachments": false,
-            "flag": {"flagStatus": "notFlagged"},
-            "meetingMessageType": "meetingRequest",
-            "receivedDateTime": "2026-12-29T13:20:00Z",
-            "bodyPreview": "Join Teams Standup",
-            "body": {"contentType": "html", "content": "<p>Join Teams Standup</p>"},
-            "attachments": []
-        })))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: None,
+            bad_request_count: None,
+            allow_event_message_cast: true,
+            body: json!({
+                "@odata.type": "#microsoft.graph.eventMessageRequest",
+                "id": "ms-msg-meeting",
+                "conversationId": "ms-conv-meeting",
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": "<ms-meeting-1@contoso.test>",
+                "subject": "Teams Standup",
+                "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                "isRead": false,
+                "isDraft": false,
+                "hasAttachments": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "meetingMessageType": "meetingRequest",
+                "receivedDateTime": "2026-12-29T13:20:00Z",
+                "bodyPreview": "Join Teams Standup",
+                "body": {"contentType": "html", "content": "<p>Join Teams Standup</p>"},
+                "attachments": []
+            }),
+        })
         .mount(&server)
         .await;
 
@@ -1573,6 +1726,89 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
         .respond_with(CountingBytesResponder {
             count: Arc::clone(&raw_meeting_calls),
             bytes: raw_meeting_mime.into_bytes(),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/ms-msg-base-event"))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: None,
+            bad_request_count: None,
+            allow_event_message_cast: true,
+            body: json!({
+                "@odata.type": "#microsoft.graph.eventMessage",
+                "id": "ms-msg-base-event",
+                "conversationId": "ms-conv-base-event",
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": "<ms-base-event-1@contoso.test>",
+                "subject": "Design Sync",
+                "from": {"emailAddress": {"name": "Design", "address": "design@contoso.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                "isRead": false,
+                "isDraft": false,
+                "hasAttachments": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": "2026-12-29T13:25:00Z",
+                "bodyPreview": "Join Design Sync",
+                "body": {"contentType": "html", "content": "<p>Join Design Sync</p>"},
+                "attachments": []
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/ms-msg-base-event/$value"))
+        .respond_with(CountingBytesResponder {
+            count: Arc::clone(&raw_base_event_calls),
+            bytes: raw_base_event_mime.into_bytes(),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/ms-msg-tentative"))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: None,
+            bad_request_count: None,
+            allow_event_message_cast: true,
+            body: json!({
+                "@odata.type": "#microsoft.graph.eventMessageResponse",
+                "id": "ms-msg-tentative",
+                "conversationId": "ms-conv-tentative",
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": "<ms-tentative-1@contoso.test>",
+                "subject": "Tentative: Tentative Sync",
+                "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                "isRead": false,
+                "isDraft": false,
+                "hasAttachments": true,
+                "flag": {"flagStatus": "notFlagged"},
+                "meetingMessageType": "meetingTenativelyAccepted",
+                "receivedDateTime": "2026-12-29T13:30:00Z",
+                "bodyPreview": "Tentatively accepted",
+                "body": {"contentType": "html", "content": "<p>Tentatively accepted</p>"},
+                "attachments": [{
+                    "id": "att-tentative",
+                    "name": "reply.ics",
+                    "contentType": "text/calendar",
+                    "size": ics_tentative_no_method.len(),
+                    "isInline": false
+                }]
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1.0/me/messages/ms-msg-tentative/attachments/att-tentative/$value",
+        ))
+        .respond_with(CountingBytesResponder {
+            count: Arc::clone(&att_tentative_calls),
+            bytes: ics_tentative_no_method.as_bytes().to_vec(),
         })
         .mount(&server)
         .await;
@@ -1607,9 +1843,9 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
 
     handle.sync_now().await.expect("initial sync");
     wait_for_condition(
-        "both Graph invite threads synced",
+        "all 4 Graph invite threads synced",
         Duration::from_secs(3),
-        || active_threads(&store, account.id).len() == 2,
+        || active_threads(&store, account.id).len() == 4,
     )
     .await;
 
@@ -1679,8 +1915,308 @@ async fn microsoft_graph_hydrates_ics_attachment_and_meeting_message_raw_mime() 
         Some("Teams Standup")
     );
 
+    let base_event_thr = threads
+        .iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("ms-conv-base-event"))
+        .expect("ms-conv-base-event");
+    assert!(base_event_thr.has_calendar_invite);
+    let base_event_detail = store
+        .get_thread_detail(base_event_thr.id)
+        .expect("base event detail")
+        .expect("exists");
+    assert_eq!(base_event_detail.invite_links.len(), 1);
+    assert_eq!(
+        base_event_detail.invite_links[0].ical_uid,
+        "graph-base-event-1@contoso.test"
+    );
+
+    let tentative_thr = threads
+        .iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("ms-conv-tentative"))
+        .expect("ms-conv-tentative");
+    assert!(tentative_thr.has_calendar_invite);
+    let tentative_detail = store
+        .get_thread_detail(tentative_thr.id)
+        .expect("tentative detail")
+        .expect("exists");
+    assert_eq!(tentative_detail.invite_links.len(), 1);
+    assert_eq!(
+        tentative_detail.invite_links[0].itip_method,
+        ItipMethod::Reply
+    );
+    assert_eq!(
+        tentative_detail.invite_links[0].ical_uid,
+        "graph-tentative-1@contoso.test"
+    );
+
     assert_eq!(att_ics_calls.load(Ordering::SeqCst), 1);
     assert_eq!(raw_meeting_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(raw_base_event_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(att_tentative_calls.load(Ordering::SeqCst), 1);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn microsoft_graph_falls_back_to_base_select_when_event_message_cast_returns_400() {
+    let server = MockServer::start().await;
+    let base = format!("{}/v1.0", server.uri());
+    let cast_bad_request_calls = Arc::new(AtomicUsize::new(0));
+    let base_select_ok_calls = Arc::new(AtomicUsize::new(0));
+    let raw_meeting_calls = Arc::new(AtomicUsize::new(0));
+
+    let ics_meeting = sample_invite_ics(
+        "graph-fallback-meeting@contoso.test",
+        "Hybrid Fallback Sync",
+        "lead@contoso.test",
+        "alex@contoso.test",
+    );
+    let raw_meeting_mime = format!(
+        "From: Lead <lead@contoso.test>\r\n\
+         To: alex@contoso.test\r\n\
+         Subject: Hybrid Fallback Sync\r\n\
+         Message-ID: <ms-fallback-meeting@contoso.test>\r\n\
+         Date: Tue, 29 Dec 2026 14:00:00 +0000\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/alternative; boundary=\"ms-fb-bnd\"\r\n\r\n\
+         --ms-fb-bnd\r\n\
+         Content-Type: text/plain; charset=UTF-8\r\n\r\n\
+         Join Hybrid Fallback Sync\r\n\
+         --ms-fb-bnd\r\n\
+         Content-Type: text/calendar; charset=UTF-8; method=REQUEST\r\n\r\n\
+         {ics_meeting}\r\n\
+         --ms-fb-bnd--\r\n"
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{
+                "id": "fld-inbox",
+                "displayName": "Inbox",
+                "wellKnownName": "inbox",
+                "childFolderCount": 0,
+                "totalItemCount": 2
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders/fld-inbox/messages/delta"))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: None,
+            bad_request_count: None,
+            allow_event_message_cast: false,
+            body: json!({
+                "value": [
+                    {
+                        "id": "ms-fb-normal",
+                        "conversationId": "ms-conv-fb-normal",
+                        "parentFolderId": "fld-inbox",
+                        "internetMessageId": "<ms-fb-normal@contoso.test>",
+                        "subject": "Regular Update",
+                        "from": {"emailAddress": {"name": "PM", "address": "pm@contoso.test"}},
+                        "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                        "isRead": false,
+                        "isDraft": false,
+                        "hasAttachments": false,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-29T13:55:00Z",
+                        "bodyPreview": "Regular message preview"
+                    },
+                    {
+                        "id": "ms-fb-meeting",
+                        "conversationId": "ms-conv-fb-meeting",
+                        "parentFolderId": "fld-inbox",
+                        "internetMessageId": "<ms-fallback-meeting@contoso.test>",
+                        "subject": "Hybrid Fallback Sync",
+                        "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
+                        "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                        "isRead": false,
+                        "isDraft": false,
+                        "hasAttachments": false,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "receivedDateTime": "2026-12-29T14:00:00Z",
+                        "bodyPreview": "Join Hybrid Fallback Sync"
+                    }
+                ],
+                "@odata.deltaLink": format!("{base}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d3")
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/ms-fb-normal"))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: Some(Arc::clone(&base_select_ok_calls)),
+            bad_request_count: Some(Arc::clone(&cast_bad_request_calls)),
+            allow_event_message_cast: false,
+            body: json!({
+                "id": "ms-fb-normal",
+                "conversationId": "ms-conv-fb-normal",
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": "<ms-fb-normal@contoso.test>",
+                "subject": "Regular Update",
+                "from": {"emailAddress": {"name": "PM", "address": "pm@contoso.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                "isRead": false,
+                "isDraft": false,
+                "hasAttachments": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": "2026-12-29T13:55:00Z",
+                "bodyPreview": "Regular message preview",
+                "body": {"contentType": "html", "content": "<p>Regular message body</p>"},
+                "attachments": []
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/ms-fb-meeting"))
+        .respond_with(GraphSelectValidatingResponder {
+            ok_count: Some(Arc::clone(&base_select_ok_calls)),
+            bad_request_count: Some(Arc::clone(&cast_bad_request_calls)),
+            allow_event_message_cast: false,
+            body: json!({
+                "@odata.type": "#microsoft.graph.eventMessage",
+                "id": "ms-fb-meeting",
+                "conversationId": "ms-conv-fb-meeting",
+                "parentFolderId": "fld-inbox",
+                "internetMessageId": "<ms-fallback-meeting@contoso.test>",
+                "subject": "Hybrid Fallback Sync",
+                "from": {"emailAddress": {"name": "Lead", "address": "lead@contoso.test"}},
+                "toRecipients": [{"emailAddress": {"name": "Alex", "address": "alex@contoso.test"}}],
+                "isRead": false,
+                "isDraft": false,
+                "hasAttachments": false,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": "2026-12-29T14:00:00Z",
+                "bodyPreview": "Join Hybrid Fallback Sync",
+                "body": {"contentType": "html", "content": "<p>Join Hybrid Fallback Sync</p>"},
+                "attachments": []
+            }),
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/messages/ms-fb-meeting/$value"))
+        .respond_with(CountingBytesResponder {
+            count: Arc::clone(&raw_meeting_calls),
+            bytes: raw_meeting_mime.into_bytes(),
+        })
+        .mount(&server)
+        .await;
+
+    let (store, _dir) = open_test_store();
+    let account = seed_account(&store, ProviderKind::MicrosoftGraph, "alex@contoso.test");
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticToken("ms-tok".into())),
+        )
+        .with_base_url(&base)
+        .with_recent_full_body_count(10),
+    )
+    .expect("graph driver");
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig {
+            focused_poll_interval: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    handle
+        .sync_now()
+        .await
+        .expect("sync succeeds via base $select fallback");
+    wait_for_condition(
+        "both normal and meeting threads synced after 400 fallback",
+        Duration::from_secs(3),
+        || active_threads(&store, account.id).len() == 2,
+    )
+    .await;
+
+    let mut saw_idle = false;
+    while let Ok(event) = dirty_rx.try_recv() {
+        if matches!(
+            event,
+            DirtyEvent::SyncStatusChanged {
+                account_id,
+                state: SyncState::Idle,
+            } if account_id == account.id
+        ) {
+            saw_idle = true;
+        }
+    }
+    assert!(
+        saw_idle,
+        "coordinator must reach SyncState::Idle after fallback"
+    );
+
+    assert_eq!(cast_bad_request_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(base_select_ok_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(raw_meeting_calls.load(Ordering::SeqCst), 1);
+
+    let threads = active_threads(&store, account.id);
+    let normal_thr = threads
+        .iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("ms-conv-fb-normal"))
+        .expect("ms-conv-fb-normal");
+    assert!(!normal_thr.has_calendar_invite);
+    let normal_detail = store
+        .get_thread_detail(normal_thr.id)
+        .expect("normal detail")
+        .expect("exists");
+    assert_eq!(
+        normal_detail.messages[0].body_cache_state,
+        BodyCacheState::BodyCached
+    );
+
+    let meeting_thr = threads
+        .iter()
+        .find(|t| t.remote_thread_id.as_deref() == Some("ms-conv-fb-meeting"))
+        .expect("ms-conv-fb-meeting");
+    assert!(meeting_thr.has_calendar_invite);
+    let meeting_detail = store
+        .get_thread_detail(meeting_thr.id)
+        .expect("meeting detail")
+        .expect("exists");
+    assert_eq!(meeting_detail.invite_links.len(), 1);
+    assert_eq!(
+        meeting_detail.invite_links[0].ical_uid,
+        "graph-fallback-meeting@contoso.test"
+    );
+    let meeting_ast = store
+        .blobs()
+        .read_email_ast(
+            meeting_detail.messages[0]
+                .sanitized_html_relpath
+                .as_deref()
+                .expect("ast"),
+        )
+        .expect("read fallback meeting ast");
+    assert_eq!(
+        meeting_ast
+            .calendar_banner
+            .as_ref()
+            .map(|b| b.summary.as_str()),
+        Some("Hybrid Fallback Sync")
+    );
 
     handle.shutdown().await.expect("shutdown");
     let _ = join.await;

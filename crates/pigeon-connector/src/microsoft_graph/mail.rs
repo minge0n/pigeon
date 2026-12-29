@@ -27,7 +27,8 @@ use crate::microsoft_graph::{GraphHttpClient, GraphWriteStatus, percent_encode_s
 
 pub(crate) const IMMUTABLE_ID_HEADERS: [(&str, &str); 1] = [("Prefer", "IdType=\"ImmutableId\"")];
 const MESSAGE_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,bodyPreview,isRead,isDraft,hasAttachments,flag";
-const MESSAGE_FULL_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,body,bodyPreview,isRead,isDraft,hasAttachments,flag,meetingMessageType";
+const MESSAGE_BASE_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,body,bodyPreview,isRead,isDraft,hasAttachments,flag";
+const MESSAGE_FULL_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,body,bodyPreview,isRead,isDraft,hasAttachments,flag,microsoft.graph.eventMessage/meetingMessageType";
 const ATTACHMENTS_EXPAND_QUERY: &str =
     "attachments($select=id,name,contentType,size,isInline,contentId)";
 
@@ -169,9 +170,9 @@ impl GraphMessageItem {
         {
             return !kind.eq_ignore_ascii_case("none");
         }
-        self.odata_type.as_deref().is_some_and(|ty| {
-            ty.eq_ignore_ascii_case("#microsoft.graph.eventMessageRequest")
-                || ty.eq_ignore_ascii_case("#microsoft.graph.eventMessageResponse")
+        self.odata_type.as_deref().map(str::trim).is_some_and(|ty| {
+            ty.to_ascii_lowercase()
+                .starts_with("#microsoft.graph.eventmessage")
         })
     }
 
@@ -183,6 +184,7 @@ impl GraphMessageItem {
             Some(ItipMethod::Cancel)
         } else if kind.eq_ignore_ascii_case("meetingAccepted")
             || kind.eq_ignore_ascii_case("meetingTentativelyAccepted")
+            || kind.eq_ignore_ascii_case("meetingTenativelyAccepted")
             || kind.eq_ignore_ascii_case("meetingDeclined")
         {
             Some(ItipMethod::Reply)
@@ -636,6 +638,15 @@ pub(crate) async fn fetch_message_metadata(
     client.get_json(&path, &IMMUTABLE_ID_HEADERS).await
 }
 
+fn is_meeting_select_bad_request(err: &ConnectorError) -> bool {
+    let ConnectorError::Permanent(detail) = err else {
+        return false;
+    };
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("http 400")
+        && (lower.contains("meetingmessagetype") || lower.contains("eventmessage"))
+}
+
 pub(crate) async fn fetch_message_full(
     client: &GraphHttpClient,
     message_id: &str,
@@ -644,7 +655,16 @@ pub(crate) async fn fetch_message_full(
     let path = format!(
         "/me/messages/{encoded}?$select={MESSAGE_FULL_SELECT_FIELDS}&$expand={ATTACHMENTS_EXPAND_QUERY}"
     );
-    client.get_json(&path, &IMMUTABLE_ID_HEADERS).await
+    match client.get_json(&path, &IMMUTABLE_ID_HEADERS).await {
+        Ok(item) => Ok(item),
+        Err(err) if is_meeting_select_bad_request(&err) => {
+            let fallback_path = format!(
+                "/me/messages/{encoded}?$select={MESSAGE_BASE_SELECT_FIELDS}&$expand={ATTACHMENTS_EXPAND_QUERY}"
+            );
+            client.get_json(&fallback_path, &IMMUTABLE_ID_HEADERS).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) async fn hydrate_graph_message(
@@ -1298,5 +1318,41 @@ mod tests {
                 .chars()
                 .any(|c| ('\u{1100}'..='\u{11FF}').contains(&c))
         );
+    }
+
+    #[test]
+    fn graph_meeting_message_classification_handles_odata_subtypes_none_and_tentative_typo() {
+        let base_event: GraphMessageItem = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "@odata.type": "#microsoft.graph.eventMessage"
+        }))
+        .expect("deserialize base eventMessage");
+        assert!(base_event.is_meeting_message());
+        assert_eq!(base_event.itip_method(), None);
+
+        let explicit_none: GraphMessageItem = serde_json::from_value(serde_json::json!({
+            "id": "m2",
+            "@odata.type": "#microsoft.graph.eventMessage",
+            "meetingMessageType": "none"
+        }))
+        .expect("deserialize none eventMessage");
+        assert!(!explicit_none.is_meeting_message());
+        assert_eq!(explicit_none.itip_method(), None);
+
+        let tentative_standard: GraphMessageItem = serde_json::from_value(serde_json::json!({
+            "id": "m3",
+            "meetingMessageType": "meetingTentativelyAccepted"
+        }))
+        .expect("deserialize tentative standard");
+        assert!(tentative_standard.is_meeting_message());
+        assert_eq!(tentative_standard.itip_method(), Some(ItipMethod::Reply));
+
+        let tentative_typo: GraphMessageItem = serde_json::from_value(serde_json::json!({
+            "id": "m4",
+            "meetingMessageType": "meetingTenativelyAccepted"
+        }))
+        .expect("deserialize tentative typo");
+        assert!(tentative_typo.is_meeting_message());
+        assert_eq!(tentative_typo.itip_method(), Some(ItipMethod::Reply));
     }
 }

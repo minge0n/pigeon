@@ -1706,8 +1706,9 @@ fn is_windows_reserved_device_stem(stem: &str) -> bool {
 pub fn normalize_filename_nfc(raw: &str) -> String {
     let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     let cleaned: String = basename
-        .nfc()
+        .chars()
         .filter(|ch| !ch.is_control() && *ch != '\0' && !is_bidi_control(*ch))
+        .nfc()
         .map(|ch| {
             if is_windows_forbidden_filename_char(ch) {
                 '_'

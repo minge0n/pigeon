@@ -214,6 +214,11 @@ fn nfc_filename_normalization_strips_bidi_spoofing_characters() {
         "report.pdf"
     );
     assert_eq!(normalize_filename_nfc("\u{202E}\u{2066}"), "attachment");
+    for raw in ["e\u{200E}\u{301}.txt", "e\x00\u{301}.txt"] {
+        let normalized = normalize_filename_nfc(raw);
+        assert_eq!(normalized, "é.txt");
+        assert_eq!(normalize_filename_nfc(&normalized), normalized);
+    }
 }
 
 #[test]

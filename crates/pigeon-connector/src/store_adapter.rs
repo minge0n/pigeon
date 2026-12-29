@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use pigeon_core::email_ast::{CalendarInviteBanner, EmailBodyInput, build_email_ast};
-use pigeon_core::ical::{Tz, parse_icalendar};
+use pigeon_core::ical::{Tz, parse_icalendar, strip_valarms_from_ics};
 use pigeon_core::itip::{
     AttendeeIdentitySet, ExistingEventState, ItipIngestAction, apply_itip_action_to_event,
     process_inbound_itip,
@@ -17,7 +17,7 @@ use pigeon_core::model::{
     CalendarId, Collection, CollectionId, CollectionKind, EmailAddress, EventAttendee, FolderPath,
     HydratedPayload, InviteLink, ItipMethod, Message, MessageId, MutationId, MutationReceipt,
     OutboxMutation, OutboxOp, OutboxStatus, RemoteCollection, RemoteMessageRef, SyncCursor,
-    SyncDeltaItem, ThreadId, parse_imap_copy_id,
+    SyncDeltaItem, SystemRole, ThreadId, parse_imap_copy_id,
 };
 use pigeon_core::recurrence::{EventSeries, OccurrenceWindow};
 use pigeon_store::{
@@ -563,9 +563,12 @@ fn apply_delta_batch_blocking(
     account_id: AccountId,
     items: Vec<SyncDeltaItem>,
 ) -> Result<DeltaApplyReport, PortError> {
-    let mut col_map: HashMap<String, CollectionId> = store
-        .list_collections(account_id)
-        .map_err(map_store_err)?
+    let existing_collections = store.list_collections(account_id).map_err(map_store_err)?;
+    let col_roles: HashMap<CollectionId, Option<SystemRole>> = existing_collections
+        .iter()
+        .map(|col| (col.id, col.system_role))
+        .collect();
+    let mut col_map: HashMap<String, CollectionId> = existing_collections
         .into_iter()
         .map(|col| (col.remote_id, col.id))
         .collect();
@@ -608,6 +611,17 @@ fn apply_delta_batch_blocking(
                     )?);
                     continue;
                 }
+                let is_spam_or_trash_only = !payload.collection_remote_ids.is_empty()
+                    && payload
+                        .collection_remote_ids
+                        .iter()
+                        .zip(collection_ids.iter())
+                        .all(|(remote_id, (col_id, _))| {
+                            is_spam_or_trash_collection(
+                                remote_id,
+                                col_roles.get(col_id).copied().flatten(),
+                            )
+                        });
                 let message_id = stored_id.unwrap_or_else(MessageId::new_v7);
                 batch.upserted_messages.push(match &payload.raw_rfc5322 {
                     Some(raw) => read_full_message(
@@ -617,7 +631,7 @@ fn apply_delta_batch_blocking(
                         raw,
                         &payload,
                         collection_ids,
-                        &mut inbound_itip,
+                        (!is_spam_or_trash_only).then_some(&mut inbound_itip),
                     )?,
                     None => {
                         read_header_only_message(account_id, message_id, &payload, collection_ids)
@@ -939,7 +953,7 @@ fn read_full_message(
     raw: &[u8],
     payload: &HydratedPayload,
     collection_ids: Vec<(CollectionId, Option<u32>)>,
-    inbound_itip: &mut Vec<InboundItip>,
+    mut inbound_itip: Option<&mut Vec<InboundItip>>,
 ) -> Result<IngestMessage, PortError> {
     let mut message = message_shell(account_id, message_id, payload);
     let raw_blob = store
@@ -962,13 +976,17 @@ fn read_full_message(
             referenced_html_cids = Some(content.referenced_html_cids);
             adopt_headers(&mut message, &content.parsed, payload);
             for (raw_ics, ical_doc, method) in content.parsed_calendars {
-                inbound_itip.push(InboundItip {
-                    raw_ics: raw_ics.clone(),
-                    senders: content.parsed.from.clone(),
-                });
+                let safe_ics = strip_valarms_from_ics(&raw_ics);
+                if let Some(queue) = inbound_itip.as_deref_mut() {
+                    queue.push(InboundItip {
+                        raw_ics: safe_ics.clone(),
+                        senders: content.parsed.from.clone(),
+                        reply_to: content.parsed.reply_to.clone(),
+                    });
+                }
                 let ics_relpath = store
                     .blobs()
-                    .write_ics(account_id, &raw_ics)
+                    .write_ics(account_id, &safe_ics)
                     .map(|b| b.relpath)
                     .unwrap_or_default();
                 for ev in &ical_doc.events {
@@ -1098,9 +1116,70 @@ fn read_full_message(
     })
 }
 
+const GOOGLE_CALENDAR_NOTIFIER: &str = "calendar-notification@google.com";
+
+fn is_spam_or_trash_collection(remote_id: &str, role: Option<SystemRole>) -> bool {
+    if matches!(role, Some(SystemRole::Spam | SystemRole::Trash)) {
+        return true;
+    }
+    if matches!(
+        well_known_system_role(remote_id),
+        Some(SystemRole::Spam | SystemRole::Trash)
+    ) {
+        return true;
+    }
+    let leaf = remote_id
+        .rsplit(['/', '.'])
+        .next()
+        .unwrap_or(remote_id)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        leaf.as_str(),
+        "spam"
+            | "junk"
+            | "junk e-mail"
+            | "junk email"
+            | "bulk mail"
+            | "trash"
+            | "deleted"
+            | "deleted items"
+            | "deleted messages"
+            | "bin"
+    )
+}
+
 struct InboundItip {
     raw_ics: String,
     senders: Vec<EmailAddress>,
+    reply_to: Vec<EmailAddress>,
+}
+
+impl InboundItip {
+    fn sender_matches_organizer(&self, organizer_email: &str) -> bool {
+        if self
+            .senders
+            .iter()
+            .any(|addr| addr.email.eq_ignore_ascii_case(organizer_email))
+        {
+            return true;
+        }
+        let from_google_notifier = self
+            .senders
+            .iter()
+            .any(|addr| addr.email.eq_ignore_ascii_case(GOOGLE_CALENDAR_NOTIFIER));
+        from_google_notifier
+            && self
+                .reply_to
+                .iter()
+                .any(|addr| addr.email.eq_ignore_ascii_case(organizer_email))
+    }
+
+    fn sender_matches_attendee(&self, attendee_email: &str) -> bool {
+        self.senders
+            .iter()
+            .any(|addr| addr.email.eq_ignore_ascii_case(attendee_email))
+    }
 }
 
 pub(crate) fn account_identity(
@@ -1115,14 +1194,15 @@ pub(crate) fn account_identity(
     Ok(AttendeeIdentitySet::new(account.primary_email).with_display_name(sender_name))
 }
 
-/// Applies an emailed invitation, reply or cancellation.
+/// Applies an emailed invitation, reply or cancellation after verifying sender authorization.
 fn follow_inbound_itip(
     store: &PimStore,
     account_id: AccountId,
     inbound: &InboundItip,
     now: DateTime<Utc>,
 ) -> Result<(), PortError> {
-    let Ok(parsed) = parse_icalendar(&inbound.raw_ics) else {
+    let safe_ics = strip_valarms_from_ics(&inbound.raw_ics);
+    let Ok(parsed) = parse_icalendar(&safe_ics) else {
         return Ok(());
     };
     let identity = account_identity(store, account_id)?;
@@ -1145,10 +1225,53 @@ fn follow_inbound_itip(
         }
     }
     if matches!(method, ItipMethod::Request | ItipMethod::Cancel) {
-        let revisions = parsed
-            .events
-            .iter()
-            .map(|event| InviteRevision {
+        let mut authorized_revisions = Vec::new();
+        for event in &parsed.events {
+            let Some(org) = event.organizer.as_ref() else {
+                tracing::warn!(
+                    account_id = %account_id,
+                    uid = %event.uid,
+                    "ignoring inbound emailed iTIP REQUEST/CANCEL missing ORGANIZER"
+                );
+                return Ok(());
+            };
+            if !inbound.sender_matches_organizer(&org.email) {
+                tracing::warn!(
+                    account_id = %account_id,
+                    uid = %event.uid,
+                    organizer = %org.email,
+                    "rejecting spoofed inbound iTIP REQUEST/CANCEL whose From header does not match ORGANIZER"
+                );
+                return Ok(());
+            }
+            let existing = store
+                .get_events_by_ical_uid(account_id, &event.uid)
+                .map_err(map_store_err)?;
+            for stored in &existing {
+                if let Some(stored_org) = stored.organizer.as_ref() {
+                    if identity.matches_address(&stored_org.email) {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            uid = %event.uid,
+                            "rejecting inbound emailed iTIP REQUEST/CANCEL targeting locally organized event"
+                        );
+                        return Ok(());
+                    }
+                    if !stored_org.email.eq_ignore_ascii_case(&org.email)
+                        || !inbound.sender_matches_organizer(&stored_org.email)
+                    {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            uid = %event.uid,
+                            stored_organizer = %stored_org.email,
+                            incoming_organizer = %org.email,
+                            "rejecting inbound iTIP REQUEST/CANCEL whose ORGANIZER does not match stored event"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            authorized_revisions.push(InviteRevision {
                 key: InviteKey {
                     account_id,
                     ical_uid: event.uid.clone(),
@@ -1157,13 +1280,13 @@ fn follow_inbound_itip(
                 sequence: event.sequence,
                 dtstamp_utc: event.dtstamp_utc,
                 is_cancelled: method == ItipMethod::Cancel,
-            })
-            .collect();
+            });
+        }
         store
-            .record_invite_revisions(revisions)
+            .record_invite_revisions(authorized_revisions)
             .map_err(map_store_err)?;
     }
-    apply_itip_to_calendars(store, account_id, &inbound.raw_ics, &identity, now)
+    apply_itip_to_calendars_with_auth(store, account_id, &safe_ics, &identity, Some(inbound), now)
 }
 
 /// Mail never changes a read-only calendar. Without one the user can edit, nothing happens.
@@ -1172,6 +1295,17 @@ pub(crate) fn apply_itip_to_calendars(
     account_id: AccountId,
     raw_ics: &str,
     identity: &AttendeeIdentitySet,
+    now: DateTime<Utc>,
+) -> Result<(), PortError> {
+    apply_itip_to_calendars_with_auth(store, account_id, raw_ics, identity, None, now)
+}
+
+fn apply_itip_to_calendars_with_auth(
+    store: &PimStore,
+    account_id: AccountId,
+    raw_ics: &str,
+    identity: &AttendeeIdentitySet,
+    inbound_auth: Option<&InboundItip>,
     now: DateTime<Utc>,
 ) -> Result<(), PortError> {
     let Ok(parsed_doc) = parse_icalendar(raw_ics) else {
@@ -1226,6 +1360,78 @@ pub(crate) fn apply_itip_to_calendars(
 
     let mut by_calendar: HashMap<CalendarId, Vec<CalendarDeltaItem>> = HashMap::new();
     for action in &actions {
+        if let Some(inbound) = inbound_auth {
+            match action {
+                ItipIngestAction::UpdateAttendeePartstat {
+                    uid,
+                    recurrence_id_utc,
+                    attendee_email,
+                    ..
+                } => {
+                    if !inbound.sender_matches_attendee(attendee_email) {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            uid = %uid,
+                            attendee = %attendee_email,
+                            "ignoring inbound iTIP REPLY attendee update not matching email From sender"
+                        );
+                        continue;
+                    }
+                    let organized_by_local_user = existing_models
+                        .iter()
+                        .find(|(e, _)| {
+                            e.ical_uid == *uid && e.recurrence_id_utc == *recurrence_id_utc
+                        })
+                        .or_else(|| existing_models.iter().find(|(e, _)| e.ical_uid == *uid))
+                        .and_then(|(e, _)| e.organizer.as_ref())
+                        .is_some_and(|org| identity.matches_address(&org.email));
+                    if !organized_by_local_user {
+                        tracing::warn!(
+                            account_id = %account_id,
+                            uid = %uid,
+                            "ignoring inbound iTIP REPLY for event not organized by local account"
+                        );
+                        continue;
+                    }
+                }
+                ItipIngestAction::UpsertRequest { parsed: ev, .. }
+                | ItipIngestAction::CancelOccurrence { parsed: ev, .. } => {
+                    let Some(org) = ev.organizer.as_ref() else {
+                        continue;
+                    };
+                    if !inbound.sender_matches_organizer(&org.email) {
+                        continue;
+                    }
+                    let conflicts_with_existing = existing_models
+                        .iter()
+                        .filter(|(e, _)| e.ical_uid == ev.uid)
+                        .any(|(e, _)| {
+                            e.organizer.as_ref().is_some_and(|stored_org| {
+                                identity.matches_address(&stored_org.email)
+                                    || !stored_org.email.eq_ignore_ascii_case(&org.email)
+                            })
+                        });
+                    if conflicts_with_existing {
+                        continue;
+                    }
+                }
+                ItipIngestAction::CancelSeries { uid, .. } => {
+                    let conflicts_with_existing = existing_models
+                        .iter()
+                        .filter(|(e, _)| e.ical_uid == *uid)
+                        .any(|(e, _)| {
+                            e.organizer.as_ref().is_some_and(|stored_org| {
+                                identity.matches_address(&stored_org.email)
+                                    || !inbound.sender_matches_organizer(&stored_org.email)
+                            })
+                        });
+                    if conflicts_with_existing {
+                        continue;
+                    }
+                }
+                ItipIngestAction::IgnoredStale { .. } => {}
+            }
+        }
         if !server_collects_answers
             && let Some(event) = event_with_new_answer(action, &existing_models, identity)
         {
@@ -1532,5 +1738,338 @@ fn resolve_remote_mutation_blocking(
                 smtp_transmitted: *smtp_transmitted,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use std::sync::Arc;
+
+    use chrono::{TimeZone, Utc};
+    use pigeon_core::ical::read_event_alarms;
+    use pigeon_core::model::{
+        Account, AccountSettings, Calendar, CalendarCapabilities, CalendarEvent, EventAttendee,
+        EventId, EventStatus, ProviderCapabilities, ProviderKind, RsvpStatus,
+    };
+    use pigeon_store::{MemoryCredentialVault, StoreConfig};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn test_store_with_calendar(primary_email: &str) -> (TempDir, PimStore, AccountId, CalendarId) {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+        let store =
+            PimStore::open(cfg, Arc::new(MemoryCredentialVault::new())).expect("open store");
+        let account_id = AccountId::new_v7();
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::ImapSmtpCalDav,
+                primary_email: primary_email.to_string(),
+                display_name: "Me".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: SyncCursor::None,
+                mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+                cal_capabilities: CalendarCapabilities::caldav_default(),
+                settings: AccountSettings::default(),
+                created_at: Utc::now(),
+            })
+            .expect("upsert account");
+        let cal_id = CalendarId::new_v7();
+        store
+            .sync_account_calendars(
+                account_id,
+                vec![Calendar {
+                    id: cal_id,
+                    account_id,
+                    remote_id_or_href: "primary".to_string(),
+                    display_name: "Primary".to_string(),
+                    color_hex: 0x3b82f6,
+                    timezone_iana: "UTC".to_string(),
+                    is_primary: true,
+                    is_writable: true,
+                    is_visible: true,
+                    sync_token_or_ctag: None,
+                }],
+            )
+            .expect("sync calendar");
+        (dir, store, account_id, cal_id)
+    }
+
+    fn build_itip_eml(from: &str, reply_to: Option<&str>, ics: &str) -> Vec<u8> {
+        let mut headers = format!(
+            "From: {from}\r\nTo: me@example.com\r\nSubject: Invite\r\nMIME-Version: 1.0\r\n"
+        );
+        if let Some(rt) = reply_to {
+            headers.push_str(&format!("Reply-To: {rt}\r\n"));
+        }
+        headers.push_str("Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n");
+        headers.push_str(ics);
+        headers.into_bytes()
+    }
+
+    #[test]
+    fn inbound_itip_rejects_spam_spoofed_organizer_and_strips_valarms() {
+        let (_dir, store, account_id, cal_id) = test_store_with_calendar("me@example.com");
+
+        let invite_with_alarm = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+METHOD:REQUEST\r
+BEGIN:VEVENT\r
+UID:auth-test-1@example.com\r
+SEQUENCE:1\r
+DTSTAMP:20261201T090000Z\r
+DTSTART:20261215T100000Z\r
+DTEND:20261215T110000Z\r
+SUMMARY:Legit Meeting\r
+ORGANIZER:mailto:alice@example.com\r
+ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com\r
+BEGIN:VALARM\r
+ACTION:DISPLAY\r
+TRIGGER:-PT15M\r
+DESCRIPTION:Sneaky Alarm\r
+END:VALARM\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+
+        // 1. Spam-only invite must be completely ignored for calendar ingestion.
+        let spam_payload = HydratedPayload {
+            remote_id: "imap:Spam:1".to_string(),
+            remote_thread_id: None,
+            collection_remote_ids: vec!["[Gmail]/Spam".to_string()],
+            internal_date: Some(Utc::now()),
+            is_unread: true,
+            is_starred: false,
+            is_draft: false,
+            raw_rfc5322: Some(build_itip_eml("alice@example.com", None, invite_with_alarm)),
+            raw_headers: None,
+            snippet: None,
+            deferred_attachments: Vec::new(),
+        };
+        apply_delta_batch_blocking(
+            &store,
+            account_id,
+            vec![SyncDeltaItem::MessageUpserted(spam_payload)],
+        )
+        .expect("apply spam batch");
+        assert!(
+            store
+                .get_events_by_ical_uid(account_id, "auth-test-1@example.com")
+                .expect("query")
+                .is_empty(),
+            "spam iTIP must not create calendar events"
+        );
+
+        // 2. Spoofed From (mallory@evil.com forging ORGANIZER:alice@example.com) must be rejected.
+        let spoof_payload = HydratedPayload {
+            remote_id: "imap:INBOX:2".to_string(),
+            remote_thread_id: None,
+            collection_remote_ids: vec!["INBOX".to_string()],
+            internal_date: Some(Utc::now()),
+            is_unread: true,
+            is_starred: false,
+            is_draft: false,
+            raw_rfc5322: Some(build_itip_eml(
+                "mallory@evil.com",
+                Some("alice@example.com"),
+                invite_with_alarm,
+            )),
+            raw_headers: None,
+            snippet: None,
+            deferred_attachments: Vec::new(),
+        };
+        apply_delta_batch_blocking(
+            &store,
+            account_id,
+            vec![SyncDeltaItem::MessageUpserted(spoof_payload)],
+        )
+        .expect("apply spoof batch");
+        assert!(
+            store
+                .get_events_by_ical_uid(account_id, "auth-test-1@example.com")
+                .expect("query")
+                .is_empty(),
+            "spoofed From header must not create calendar events"
+        );
+
+        // 3. Legitimate Google Calendar delegated invite (From calendar-notification@google.com + Reply-To alice) succeeds, with VALARM stripped.
+        let gcal_payload = HydratedPayload {
+            remote_id: "imap:INBOX:3".to_string(),
+            remote_thread_id: None,
+            collection_remote_ids: vec!["INBOX".to_string()],
+            internal_date: Some(Utc::now()),
+            is_unread: true,
+            is_starred: false,
+            is_draft: false,
+            raw_rfc5322: Some(build_itip_eml(
+                "calendar-notification@google.com",
+                Some("alice@example.com"),
+                invite_with_alarm,
+            )),
+            raw_headers: None,
+            snippet: None,
+            deferred_attachments: Vec::new(),
+        };
+        apply_delta_batch_blocking(
+            &store,
+            account_id,
+            vec![SyncDeltaItem::MessageUpserted(gcal_payload)],
+        )
+        .expect("apply legit gcal batch");
+        let events = store
+            .get_events_by_ical_uid(account_id, "auth-test-1@example.com")
+            .expect("query");
+        assert_eq!(events.len(), 1);
+        let stored_ics_rel = events[0]
+            .raw_ics_relpath
+            .as_deref()
+            .expect("raw_ics_relpath");
+        let stored_ics = store
+            .blobs()
+            .read_ics(stored_ics_rel, None)
+            .expect("read ics");
+        let alarms = read_event_alarms(&stored_ics).expect("read alarms");
+        assert!(
+            alarms.iter().all(|a| a.triggers.is_empty()),
+            "emailed iTIP VALARM must be stripped"
+        );
+
+        // 4. Forged REPLY from mallory@evil.com trying to mark bob@example.com as DECLINED on user's own event must be rejected.
+        let own_event_id = EventId::new_v7();
+        let own_event = CalendarEvent {
+            id: own_event_id,
+            calendar_id: cal_id,
+            account_id,
+            remote_id_or_href: "own-1".to_string(),
+            remote_etag: None,
+            ical_uid: "own-event@example.com".to_string(),
+            recurrence_id_utc: None,
+            sequence: 1,
+            summary: "My Board Meeting".to_string(),
+            description: String::new(),
+            location: None,
+            conference_url: None,
+            start_utc: Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap(),
+            end_utc: Utc.with_ymd_and_hms(2026, 12, 20, 11, 0, 0).unwrap(),
+            timezone_iana: "UTC".to_string(),
+            is_all_day: false,
+            all_day_start_date: None,
+            all_day_end_date: None,
+            rrule: None,
+            rdates_utc: Vec::new(),
+            exdates_utc: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: Some(EmailAddress::new(Some("Me"), "me@example.com")),
+            organizer_dtstamp_utc: Some(Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap()),
+            self_rsvp: Some(RsvpStatus::Accepted),
+            raw_ics_relpath: None,
+        };
+        let bob = EventAttendee {
+            event_id: own_event_id,
+            email: "bob@example.com".to_string(),
+            display_name: Some("Bob".to_string()),
+            partstat: RsvpStatus::Accepted,
+            rsvp_requested: true,
+            is_organizer: false,
+            is_self: false,
+            attendee_dtstamp_utc: None,
+            comment: None,
+        };
+        apply_calendar_delta_blocking(
+            &store,
+            account_id,
+            cal_id,
+            vec![CalendarDeltaItem::EventUpserted {
+                event: Box::new(own_event),
+                attendees: vec![bob],
+                raw_ics: None,
+            }],
+            None,
+            false,
+            CalendarExpansionWindow::rolling_around(Utc::now(), Tz::UTC),
+        )
+        .expect("seed own event");
+
+        let forged_reply = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+METHOD:REPLY\r
+BEGIN:VEVENT\r
+UID:own-event@example.com\r
+SEQUENCE:1\r
+DTSTAMP:20261202T100000Z\r
+DTSTART:20261220T100000Z\r
+DTEND:20261220T110000Z\r
+ORGANIZER:mailto:me@example.com\r
+ATTENDEE;PARTSTAT=DECLINED:mailto:bob@example.com\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+        let forged_reply_payload = HydratedPayload {
+            remote_id: "imap:INBOX:4".to_string(),
+            remote_thread_id: None,
+            collection_remote_ids: vec!["INBOX".to_string()],
+            internal_date: Some(Utc::now()),
+            is_unread: true,
+            is_starred: false,
+            is_draft: false,
+            raw_rfc5322: Some(build_itip_eml("mallory@evil.com", None, forged_reply)),
+            raw_headers: None,
+            snippet: None,
+            deferred_attachments: Vec::new(),
+        };
+        apply_delta_batch_blocking(
+            &store,
+            account_id,
+            vec![SyncDeltaItem::MessageUpserted(forged_reply_payload)],
+        )
+        .expect("apply forged reply");
+        let attendees_after = store
+            .get_event_attendees(own_event_id)
+            .expect("get attendees");
+        assert_eq!(attendees_after[0].partstat, RsvpStatus::Accepted);
+
+        // 5. Forged CANCEL from mallory@evil.com trying to cancel user's own event must be rejected.
+        let forged_cancel = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+METHOD:CANCEL\r
+BEGIN:VEVENT\r
+UID:own-event@example.com\r
+SEQUENCE:9\r
+DTSTAMP:20261205T100000Z\r
+DTSTART:20261220T100000Z\r
+DTEND:20261220T110000Z\r
+ORGANIZER:mailto:mallory@evil.com\r
+STATUS:CANCELLED\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+        let forged_cancel_payload = HydratedPayload {
+            remote_id: "imap:INBOX:5".to_string(),
+            remote_thread_id: None,
+            collection_remote_ids: vec!["INBOX".to_string()],
+            internal_date: Some(Utc::now()),
+            is_unread: true,
+            is_starred: false,
+            is_draft: false,
+            raw_rfc5322: Some(build_itip_eml("mallory@evil.com", None, forged_cancel)),
+            raw_headers: None,
+            snippet: None,
+            deferred_attachments: Vec::new(),
+        };
+        apply_delta_batch_blocking(
+            &store,
+            account_id,
+            vec![SyncDeltaItem::MessageUpserted(forged_cancel_payload)],
+        )
+        .expect("apply forged cancel");
+        let own_after = store
+            .get_events_by_ical_uid(account_id, "own-event@example.com")
+            .expect("query own event");
+        assert_eq!(own_after[0].status, EventStatus::Confirmed);
     }
 }

@@ -15,13 +15,30 @@ pub enum AlarmTrigger {
     At(DateTime<Utc>),
 }
 
+const MAX_ALARM_OFFSET_DAYS: i64 = 366 * 10;
+
 impl AlarmTrigger {
-    pub fn fires_at(self, start: DateTime<Utc>, end: DateTime<Utc>) -> DateTime<Utc> {
+    pub fn checked_fires_at(
+        self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
         match self {
-            Self::FromStart(offset) => start + offset,
-            Self::FromEnd(offset) => end + offset,
-            Self::At(at) => at,
+            Self::FromStart(offset) => start.checked_add_signed(offset),
+            Self::FromEnd(offset) => end.checked_add_signed(offset),
+            Self::At(at) => Some(at),
         }
+    }
+
+    pub fn fires_at(self, start: DateTime<Utc>, end: DateTime<Utc>) -> DateTime<Utc> {
+        self.checked_fires_at(start, end)
+            .unwrap_or_else(|| match self {
+                Self::FromStart(offset) | Self::FromEnd(offset) if offset < Duration::zero() => {
+                    DateTime::<Utc>::MIN_UTC
+                }
+                Self::FromStart(_) | Self::FromEnd(_) => DateTime::<Utc>::MAX_UTC,
+                Self::At(at) => at,
+            })
     }
 }
 
@@ -50,6 +67,11 @@ pub fn read_event_alarms(raw_ics: &str) -> Result<Vec<EventAlarms>, IcalError> {
                 .filter(|child| child.component_type == ICalendarComponentType::VAlarm)
                 .filter(|alarm| alerts_the_user(alarm))
                 .filter_map(alarm_trigger)
+                .filter(|trigger| {
+                    trigger
+                        .checked_fires_at(event.start_utc, event.end_utc)
+                        .is_some()
+                })
                 .collect();
             let mut seen = std::collections::HashSet::new();
             triggers.retain(|trigger| seen.insert(*trigger));
@@ -78,7 +100,10 @@ fn alarm_trigger(alarm: &ICalendarComponent) -> Option<AlarmTrigger> {
     let entry = alarm.property(&ICalendarProperty::Trigger)?;
     match entry.values.first()? {
         ICalendarValue::Duration(duration) => {
-            let offset = duration_to_chrono(duration);
+            let offset = duration_to_chrono(duration)?;
+            if offset.num_days().abs() > MAX_ALARM_OFFSET_DAYS {
+                return None;
+            }
             let counts_from_end = matches!(
                 entry.parameter(&ICalendarParameterName::Related),
                 Some(ICalendarParameterValue::Related(ICalendarRelated::End))

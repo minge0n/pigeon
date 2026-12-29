@@ -25,6 +25,58 @@ use crate::model::{
 pub use alarms::{AlarmTrigger, EventAlarms, read_event_alarms};
 
 pub(crate) const MAX_OCCURRENCES_PER_SERIES: u16 = 4096;
+pub(crate) const MAX_RRULE_ITERATIONS: usize = 4_000;
+
+/// Removes all `VALARM` components from an untrusted iCalendar payload so emailed invitations
+/// cannot plant arbitrary alert triggers without user consent.
+pub fn strip_valarms_from_ics(raw_ics: &str) -> String {
+    let mut logical_lines: Vec<String> = Vec::new();
+    for raw_line in raw_ics.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(prev) = logical_lines.last_mut()
+        {
+            prev.push_str(&line[1..]);
+        } else {
+            logical_lines.push(line.to_string());
+        }
+    }
+
+    let mut out = String::with_capacity(raw_ics.len());
+    let mut valarm_depth = 0usize;
+    for line in logical_lines {
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("BEGIN:VALARM") {
+            valarm_depth += 1;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("END:VALARM") {
+            valarm_depth = valarm_depth.saturating_sub(1);
+            continue;
+        }
+        if valarm_depth > 0 {
+            continue;
+        }
+        out.push_str(&line);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Validates an external meeting or conference URL, allowing only `https://` or `http://`
+/// with a non-empty host. Rejects `file://`, UNC paths, `javascript:`, `ms-*`, etc.
+pub fn sanitize_meeting_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if matches!(parsed.scheme(), "https" | "http") && parsed.host_str().is_some() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum IcalError {
@@ -677,15 +729,22 @@ fn expand_all_day_master(
         candidate_dates.insert(start_date);
     } else {
         let rrule_set = all_day_rule_set(master, start_date)?;
-        let after_utc = window_start - Duration::days(span_days + 2);
-        let before_utc = window_end + Duration::days(2);
-        let expanded = rrule_set
-            .after(after_utc.with_timezone(&rrule::Tz::UTC))
-            .before(before_utc.with_timezone(&rrule::Tz::UTC))
-            .all(MAX_OCCURRENCES_PER_SERIES);
+        let after_utc = window_start
+            .checked_sub_signed(Duration::days(span_days.saturating_add(2)))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+            .with_timezone(&rrule::Tz::UTC);
+        let before_utc = window_end
+            .checked_add_signed(Duration::days(2))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+            .with_timezone(&rrule::Tz::UTC);
 
-        for dt in expanded.dates {
-            candidate_dates.insert(dt.date_naive());
+        for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
+            if dt > before_utc {
+                break;
+            }
+            if dt >= after_utc {
+                candidate_dates.insert(dt.date_naive());
+            }
         }
     }
 
@@ -693,7 +752,12 @@ fn expand_all_day_master(
         if suppressed_dates.contains(&date) {
             continue;
         }
-        let end_date = date + Duration::days(span_days);
+        let Ok(span_days_u64) = u64::try_from(span_days) else {
+            continue;
+        };
+        let Some(end_date) = date.checked_add_days(chrono::Days::new(span_days_u64)) else {
+            continue;
+        };
         let (occ_start, occ_end) = floating_all_day_bounds(date, end_date, display_tz);
         if suppressed_ms.contains(&occ_start.timestamp_millis()) {
             continue;
@@ -730,15 +794,20 @@ fn expand_timed_master(
     } else {
         let rrule_set = timed_rule_set(master)?;
         let rrule_tz = rrule_set.get_dt_start().timezone();
-        let after_dt = (window_start - duration - Duration::seconds(1)).with_timezone(&rrule_tz);
+        let after_dt = window_start
+            .checked_sub_signed(duration)
+            .and_then(|dt| dt.checked_sub_signed(Duration::seconds(1)))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+            .with_timezone(&rrule_tz);
         let before_dt = window_end.with_timezone(&rrule_tz);
-        let expanded = rrule_set
-            .after(after_dt)
-            .before(before_dt)
-            .all(MAX_OCCURRENCES_PER_SERIES);
 
-        for dt in expanded.dates {
-            candidate_starts.insert(dt.with_timezone(&Utc));
+        for dt in rrule_set.into_iter().take(MAX_RRULE_ITERATIONS) {
+            if dt > before_dt {
+                break;
+            }
+            if dt >= after_dt {
+                candidate_starts.insert(dt.with_timezone(&Utc));
+            }
         }
     }
 
@@ -746,7 +815,9 @@ fn expand_timed_master(
         if suppressed_ms.contains(&occ_start.timestamp_millis()) {
             continue;
         }
-        let occ_end = occ_start + duration;
+        let Some(occ_end) = occ_start.checked_add_signed(duration) else {
+            continue;
+        };
         let overlaps = if duration.is_zero() {
             occ_start >= window_start && occ_start < window_end
         } else {
@@ -837,7 +908,8 @@ fn emit_single_event_occurrence(
             .unwrap_or_else(|| event.start_utc.date_naive());
         let end_date = event
             .all_day_end_date
-            .unwrap_or_else(|| start_date + Duration::days(1));
+            .or_else(|| start_date.checked_add_days(chrono::Days::new(1)))
+            .unwrap_or(start_date);
         floating_all_day_bounds(start_date, end_date, display_tz)
     } else {
         (event.start_utc, event.end_utc)
@@ -877,6 +949,15 @@ fn parse_and_validate_rrule(
     let mut unvalidated: RRule<Unvalidated> = stripped
         .parse()
         .map_err(|e| IcalError::InvalidRecurrenceRule(format!("{stripped}: {e}")))?;
+
+    if matches!(
+        unvalidated.get_freq(),
+        rrule::Frequency::Secondly | rrule::Frequency::Minutely
+    ) {
+        return Err(IcalError::InvalidRecurrenceRule(format!(
+            "{stripped}: SECONDLY and MINUTELY frequencies are not supported"
+        )));
+    }
 
     // rrule 0.14 requires UNTIL to be in Tz::UTC when DTSTART uses an IANA timezone.
     if let Some(until) = unvalidated.get_until()
@@ -1025,15 +1106,36 @@ fn parse_vevent(
             if parsed > start_date {
                 parsed
             } else {
-                start_date + Duration::days(1)
+                start_date
+                    .checked_add_days(chrono::Days::new(1))
+                    .ok_or_else(|| {
+                        IcalError::InvalidDateTime(format!("VEVENT {uid} end date overflow"))
+                    })?
             }
         } else if let Some(dur_entry) = comp.property(&ICalendarProperty::Duration)
             && let Some(ICalendarValue::Duration(dur)) = dur_entry.values.first()
         {
-            let days = (i64::from(dur.weeks) * 7 + i64::from(dur.days)).max(1);
-            start_date + Duration::days(days)
+            let days = i64::from(dur.weeks)
+                .checked_mul(7)
+                .and_then(|w| w.checked_add(i64::from(dur.days)))
+                .ok_or_else(|| {
+                    IcalError::InvalidDateTime(format!("VEVENT {uid} duration overflow"))
+                })?
+                .max(1);
+            let days_u64 = u64::try_from(days).map_err(|_| {
+                IcalError::InvalidDateTime(format!("VEVENT {uid} duration overflow"))
+            })?;
+            start_date
+                .checked_add_days(chrono::Days::new(days_u64))
+                .ok_or_else(|| {
+                    IcalError::InvalidDateTime(format!("VEVENT {uid} end date overflow"))
+                })?
         } else {
-            start_date + Duration::days(1)
+            start_date
+                .checked_add_days(chrono::Days::new(1))
+                .ok_or_else(|| {
+                    IcalError::InvalidDateTime(format!("VEVENT {uid} end date overflow"))
+                })?
         };
         let end_utc = end_date
             .and_hms_opt(0, 0, 0)
@@ -1046,8 +1148,12 @@ fn parse_vevent(
     } else if let Some(dur_entry) = comp.property(&ICalendarProperty::Duration)
         && let Some(ICalendarValue::Duration(dur)) = dur_entry.values.first()
     {
-        let delta = duration_to_chrono(dur);
-        ((start_utc + delta).max(start_utc), None)
+        let delta = duration_to_chrono(dur)
+            .ok_or_else(|| IcalError::InvalidDateTime(format!("VEVENT {uid} duration overflow")))?;
+        let end = start_utc
+            .checked_add_signed(delta)
+            .ok_or_else(|| IcalError::InvalidDateTime(format!("VEVENT {uid} end time overflow")))?;
+        (end.max(start_utc), None)
     } else {
         (start_utc, None)
     };
@@ -1185,13 +1291,10 @@ fn extract_explicit_conference_prop(comp: &ICalendarComponent) -> Option<String>
             continue;
         }
         for value in &entry.values {
-            if let Some(raw) = value.as_text() {
-                let trimmed = raw.trim();
-                if let Ok(parsed) = Url::parse(trimmed)
-                    && matches!(parsed.scheme(), "https" | "http")
-                {
-                    return Some(trimmed.to_string());
-                }
+            if let Some(raw) = value.as_text()
+                && let Some(safe) = sanitize_meeting_url(raw)
+            {
+                return Some(safe);
             }
         }
     }
@@ -1330,9 +1433,8 @@ fn resolve_local_datetime(naive: NaiveDateTime, tz: Tz) -> DateTime<Utc> {
         chrono::LocalResult::Ambiguous(earliest, _) => earliest.with_timezone(&Utc),
         chrono::LocalResult::None => {
             // Preserve offset within DST spring-forward gap by interpreting with pre-transition offset.
-            if let Some(before) = tz
-                .from_local_datetime(&(naive - Duration::hours(3)))
-                .earliest()
+            if let Some(shifted_before) = naive.checked_sub_signed(Duration::hours(3))
+                && let Some(before) = tz.from_local_datetime(&shifted_before).earliest()
             {
                 use chrono::Offset as _;
                 let fixed = before.offset().fix();
@@ -1341,9 +1443,8 @@ fn resolve_local_datetime(naive: NaiveDateTime, tz: Tz) -> DateTime<Utc> {
                 }
             }
             for mins in 1..=180 {
-                if let Some(dt) = tz
-                    .from_local_datetime(&(naive + Duration::minutes(mins)))
-                    .earliest()
+                if let Some(shifted_after) = naive.checked_add_signed(Duration::minutes(mins))
+                    && let Some(dt) = tz.from_local_datetime(&shifted_after).earliest()
                 {
                     return dt.with_timezone(&Utc);
                 }
@@ -1358,17 +1459,22 @@ fn resolve_local_midnight(date: NaiveDate, tz: Tz) -> DateTime<Utc> {
     resolve_local_datetime(naive, tz)
 }
 
-fn duration_to_chrono(dur: &ICalendarDuration) -> Duration {
-    let total_secs = i64::from(dur.weeks) * 7 * 86_400
-        + i64::from(dur.days) * 86_400
-        + i64::from(dur.hours) * 3600
-        + i64::from(dur.minutes) * 60
-        + i64::from(dur.seconds);
-    if dur.neg {
-        Duration::seconds(-total_secs)
+fn duration_to_chrono(dur: &ICalendarDuration) -> Option<Duration> {
+    let weeks_secs = i64::from(dur.weeks).checked_mul(7 * 86_400)?;
+    let days_secs = i64::from(dur.days).checked_mul(86_400)?;
+    let hours_secs = i64::from(dur.hours).checked_mul(3600)?;
+    let minutes_secs = i64::from(dur.minutes).checked_mul(60)?;
+    let total_secs = weeks_secs
+        .checked_add(days_secs)?
+        .checked_add(hours_secs)?
+        .checked_add(minutes_secs)?
+        .checked_add(i64::from(dur.seconds))?;
+    let signed_secs = if dur.neg {
+        total_secs.checked_neg()?
     } else {
-        Duration::seconds(total_secs)
-    }
+        total_secs
+    };
+    Duration::try_seconds(signed_secs)
 }
 
 fn clean_tzid(raw: &str) -> &str {

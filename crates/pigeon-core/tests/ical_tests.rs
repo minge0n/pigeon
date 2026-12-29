@@ -729,6 +729,124 @@ fn alarms_are_read_per_occurrence_and_email_alarms_are_left_to_the_server() {
     assert!(moved.triggers.is_empty(), "the override has no alarm");
 }
 
+#[test]
+fn overflowing_duration_and_alarm_trigger_never_panic() {
+    let huge_timed_duration = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:huge-dur@evil.test\r
+DTSTART:20260401T100000Z\r
+DURATION:P140000000W\r
+SUMMARY:Overflow\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    assert!(parse_icalendar(huge_timed_duration).is_err());
+
+    let huge_all_day_duration = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:huge-allday@evil.test\r
+DTSTART;VALUE=DATE:20260401\r
+DURATION:P140000000W\r
+SUMMARY:Overflow All Day\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    assert!(parse_icalendar(huge_all_day_duration).is_err());
+
+    let huge_alarm_trigger = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:huge-alarm@evil.test\r
+DTSTART:20260401T100000Z\r
+DTEND:20260401T110000Z\r
+SUMMARY:Alarm Overflow\r
+BEGIN:VALARM\r
+ACTION:DISPLAY\r
+TRIGGER:-P140000000W\r
+DESCRIPTION:Boom\r
+END:VALARM\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    let alarms = read_event_alarms(huge_alarm_trigger).expect("parse event with huge alarm");
+    assert_eq!(alarms.len(), 1);
+    assert!(
+        alarms[0].triggers.is_empty(),
+        "overflowing alarm trigger must be dropped"
+    );
+
+    let stripped = pigeon_core::ical::strip_valarms_from_ics(ALARMS_ICS);
+    let stripped_alarms = read_event_alarms(&stripped).expect("parse stripped ics");
+    assert!(
+        stripped_alarms.iter().all(|a| a.triggers.is_empty()),
+        "strip_valarms_from_ics must remove all VALARM blocks"
+    );
+}
+
+#[test]
+fn secondly_and_minutely_rrules_are_rejected_and_hourly_expansion_is_capped() {
+    let account_id = AccountId::new_v7();
+    let calendar_id = CalendarId::new_v7();
+    let base_event = |rrule: &str, start: chrono::DateTime<Utc>| CalendarEvent {
+        id: EventId::new_v7(),
+        calendar_id,
+        account_id,
+        remote_id_or_href: String::new(),
+        remote_etag: None,
+        ical_uid: "rrule-dos@test".to_string(),
+        recurrence_id_utc: None,
+        sequence: 0,
+        summary: "DoS".to_string(),
+        description: String::new(),
+        location: None,
+        conference_url: None,
+        start_utc: start,
+        end_utc: start + Duration::minutes(30),
+        timezone_iana: "UTC".to_string(),
+        is_all_day: false,
+        all_day_start_date: None,
+        all_day_end_date: None,
+        rrule: Some(rrule.to_string()),
+        rdates_utc: Vec::new(),
+        exdates_utc: Vec::new(),
+        status: EventStatus::Confirmed,
+        organizer: None,
+        organizer_dtstamp_utc: None,
+        self_rsvp: None,
+        raw_ics_relpath: None,
+    };
+
+    let win_start = Utc.with_ymd_and_hms(2026, 4, 1, 0, 0, 0).unwrap();
+    let win_end = Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap();
+
+    for forbidden in ["FREQ=SECONDLY", "FREQ=MINUTELY;INTERVAL=1"] {
+        let ev = base_event(forbidden, win_start);
+        assert!(
+            expand_events_in_window(&[ev], win_start, win_end, Tz::UTC).is_err(),
+            "{forbidden} must be rejected"
+        );
+    }
+
+    let ancient_hourly = base_event(
+        "FREQ=HOURLY",
+        Utc.with_ymd_and_hms(1970, 1, 1, 0, 0, 0).unwrap(),
+    );
+    let started = std::time::Instant::now();
+    let occs = expand_events_in_window(&[ancient_hourly], win_start, win_end, Tz::UTC)
+        .expect("bounded hourly expansion");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "hourly expansion from 1970 took {:?}",
+        started.elapsed()
+    );
+    assert!(occs.len() <= 4_000);
+}
+
 proptest! {
     #[test]
     fn proptest_sweep_line_overlapping_events_never_share_column(

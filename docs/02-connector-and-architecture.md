@@ -126,6 +126,6 @@ An update replaces the app only when all of these are true:
 4. `codesign --verify --deep --strict` accepts the new app, and its identifier is one that Pigeon trusts.
 5. If the running app has a certificate signature, the new app has one that Apple issued. An ad-hoc signature is not enough, whatever team it claims.
 6. If the running app pins Apple teams (`PIGEON_TRUSTED_TEAM_IDS` at build time), one of those teams signed the new app.
-7. The new app can open the database on disk. Packaging writes `SCHEMA_VERSION` to `PigeonMaxSchemaVersion` in `Info.plist` and to `max_schema_version` in `latest.json`. A release without it counts as schema 3. The value in `latest.json` is not signed, so it only saves a download. The value in the signed app decides.
+7. The new app can open the database on disk. Packaging writes `SCHEMA_VERSION` to `PigeonMaxSchemaVersion` in `Info.plist` (on macOS), into embedded release metadata in the binary (on Windows and Linux), and into `latest.json` as top-level `max_schema_version` plus per-artifact `max_schema_version` with an Ed25519 `max_schema_signature` (`schema_signing_payload`). A release without it counts as schema 3. The top-level `max_schema_version` in `latest.json` is an unsigned pre-download hint; the signed artifact `max_schema_signature` and the staged app metadata (`Info.plist` or embedded binary metadata) decide before install.
 
 Pigeon checks points 4 to 6 again just before it swaps the app, and it puts the old app back if the swap fails. The code is in [`crates/pigeon-updater`](../crates/pigeon-updater/src).

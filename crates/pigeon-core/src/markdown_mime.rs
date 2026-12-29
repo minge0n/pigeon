@@ -6,7 +6,9 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::email_ast::{html_to_plain_text, sanitize_html_fragment};
+use crate::email_ast::{
+    EmailBlock, EmailBodyInput, build_email_ast, html_to_plain_text, sanitize_html_fragment,
+};
 use crate::error::PimCoreError;
 use crate::mime::{
     OutgoingAttachment, OutgoingInlineResource, OutgoingMessageDraft, build_rfc5322_message,
@@ -286,6 +288,19 @@ pub fn compile_markdown_to_mime(
         text_html,
         raw_rfc5322,
     })
+}
+
+/// Lays out Markdown that is shown in the app and never sent.
+pub fn markdown_to_blocks(markdown: &str) -> Vec<EmailBlock> {
+    let mut html = String::new();
+    render_markdown_inline_html(markdown, &mut html);
+    build_email_ast(&EmailBodyInput {
+        html: Some(&html),
+        plain_text: None,
+        known_cids: &Default::default(),
+        calendar_banner: None,
+    })
+    .blocks
 }
 
 /// Takes the quote that [`compile_markdown_to_mime`] added back off a plain-text body. `None`

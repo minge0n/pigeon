@@ -190,12 +190,27 @@ impl DavRequest for ResilientPropertyHrefs<'_> {
     }
 }
 
-const CALDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CALDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALDAV_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const CALDAV_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
+    "ac.jp", "ac.kr", "ac.nz", "ac.uk", "ac.za", "co.id", "co.il", "co.in", "co.jp", "co.kr",
+    "co.nz", "co.th", "co.uk", "co.za", "com.ar", "com.au", "com.br", "com.cn", "com.co", "com.hk",
+    "com.mx", "com.my", "com.pe", "com.ph", "com.pl", "com.sg", "com.tr", "com.tw", "com.ua",
+    "com.vn", "edu.au", "edu.br", "edu.cn", "edu.hk", "edu.in", "edu.jp", "edu.kr", "edu.sg",
+    "edu.tw", "go.jp", "go.kr", "gov.au", "gov.br", "gov.cn", "gov.hk", "gov.in", "gov.sg",
+    "gov.uk", "me.uk", "ne.jp", "net.au", "net.br", "net.cn", "net.hk", "net.in", "net.nz",
+    "net.sg", "net.tw", "net.uk", "or.jp", "or.kr", "org.au", "org.br", "org.cn", "org.hk",
+    "org.in", "org.nz", "org.sg", "org.tw", "org.uk", "sch.uk",
+];
 
 fn uri_origin(uri: &Uri) -> Option<(String, String, u16)> {
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
-    let host = uri.host()?.to_ascii_lowercase();
+    let host = uri.host()?.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
     let default_port = match scheme.as_str() {
         "https" => 443,
         "http" => 80,
@@ -203,6 +218,69 @@ fn uri_origin(uri: &Uri) -> Option<(String, String, u16)> {
     };
     let port = uri.port_u16().unwrap_or(default_port);
     Some((scheme, host, port))
+}
+
+fn registrable_domain(host: &str) -> Option<String> {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.starts_with('[')
+        || normalized.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+        return None;
+    }
+    let n = labels.len();
+    let last_two = format!("{}.{}", labels[n - 2], labels[n - 1]);
+    if TWO_LABEL_PUBLIC_SUFFIXES
+        .binary_search(&last_two.as_str())
+        .is_ok()
+    {
+        if n < 3 {
+            return None;
+        }
+        Some(format!("{}.{last_two}", labels[n - 3]))
+    } else {
+        Some(last_two)
+    }
+}
+
+fn caldav_redirect_allows_auth(origin: &Uri, target: &Uri) -> bool {
+    let (Some((orig_scheme, orig_host, orig_port)), Some((tgt_scheme, tgt_host, tgt_port))) =
+        (uri_origin(origin), uri_origin(target))
+    else {
+        return false;
+    };
+
+    if orig_scheme == "https" && tgt_scheme != "https" {
+        return false;
+    }
+
+    if orig_host == tgt_host && (orig_host == "127.0.0.1" || orig_host == "localhost") {
+        return true;
+    }
+
+    if orig_scheme == tgt_scheme && orig_host == tgt_host && orig_port == tgt_port {
+        return true;
+    }
+
+    if tgt_scheme != "https" {
+        return false;
+    }
+
+    if orig_host == tgt_host {
+        return true;
+    }
+
+    match (
+        registrable_domain(&orig_host),
+        registrable_domain(&tgt_host),
+    ) {
+        (Some(orig_domain), Some(tgt_domain)) => orig_domain == tgt_domain,
+        _ => false,
+    }
 }
 
 fn caldav_timeout_error() -> CalDavError {
@@ -294,8 +372,8 @@ impl CalDavTransport {
         Ok(header)
     }
 
-    /// Follows RFC 6764 `/.well-known/caldav` redirects while stripping `Authorization` if a
-    /// redirect crosses to a different scheme, host, or port.
+    /// Follows RFC 6764 `/.well-known/caldav` redirects while stripping `Authorization` on
+    /// HTTPS-to-HTTP downgrades or redirects outside the origin's registrable domain.
     async fn find_context_path_origin_safe(
         &self,
         initial_url: &Uri,
@@ -318,12 +396,16 @@ impl CalDavTransport {
         else {
             return Ok(None);
         };
-        let initial_origin = uri_origin(&uri);
+        let origin_uri = uri.clone();
         let auth_header = self.authorization_header(token_override).await?;
+        let mut trust_intact = true;
 
         for hop in 0..5 {
+            if !caldav_redirect_allows_auth(&origin_uri, &uri) {
+                trust_intact = false;
+            }
             let mut req_builder = Request::builder().method(Method::GET).uri(&uri);
-            if initial_origin.is_some() && uri_origin(&uri) == initial_origin {
+            if trust_intact {
                 req_builder = req_builder.header(AUTHORIZATION, auth_header.clone());
             }
             let Ok(req) = req_builder.body(String::new()) else {
@@ -336,7 +418,7 @@ impl CalDavTransport {
             let status = resp.status();
             if !status.is_redirection() {
                 if hop > 0 {
-                    if initial_origin.is_some() && uri_origin(&uri) == initial_origin {
+                    if trust_intact && caldav_redirect_allows_auth(&origin_uri, &uri) {
                         return Ok(Some(uri));
                     }
                     warn!(
@@ -405,6 +487,26 @@ impl CalDavTransport {
         &self,
         is_unauthorized: impl Fn(&E) -> bool,
         map_connector_err: impl Fn(ConnectorError) -> E,
+        op: F,
+    ) -> Result<T, E>
+    where
+        F: FnMut(CalDavClient<CalDavHttpService>) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
+        self.with_client_retry_with_timeout(
+            CALDAV_REQUEST_TIMEOUT,
+            is_unauthorized,
+            map_connector_err,
+            op,
+        )
+        .await
+    }
+
+    async fn with_client_retry_with_timeout<T, E, F, Fut>(
+        &self,
+        timeout: Duration,
+        is_unauthorized: impl Fn(&E) -> bool,
+        map_connector_err: impl Fn(ConnectorError) -> E,
         mut op: F,
     ) -> Result<T, E>
     where
@@ -412,7 +514,7 @@ impl CalDavTransport {
         Fut: Future<Output = Result<T, E>>,
     {
         let client = self.build_client(None).await.map_err(&map_connector_err)?;
-        let first = match tokio::time::timeout(CALDAV_REQUEST_TIMEOUT, op(client)).await {
+        let first = match tokio::time::timeout(timeout, op(client)).await {
             Ok(res) => res,
             Err(_) => {
                 return Err(map_connector_err(ConnectorError::Transient(
@@ -434,7 +536,7 @@ impl CalDavTransport {
                     .build_client(Some(refreshed))
                     .await
                     .map_err(&map_connector_err)?;
-                match tokio::time::timeout(CALDAV_REQUEST_TIMEOUT, op(retry_client)).await {
+                match tokio::time::timeout(timeout, op(retry_client)).await {
                     Ok(res) => res,
                     Err(_) => Err(map_connector_err(ConnectorError::Transient(
                         "CalDAV request timed out".to_string(),
@@ -680,7 +782,8 @@ impl CalDavTransport {
         calendar_href: &str,
         sync_token: Option<&str>,
     ) -> Result<SyncCollectionResponse, ConnectorError> {
-        self.with_client_retry(
+        self.with_client_retry_with_timeout(
+            CALDAV_DOWNLOAD_TIMEOUT,
             ConnectorError::is_auth_revoked,
             |err| err,
             |client| async move {
@@ -700,7 +803,8 @@ impl CalDavTransport {
         &self,
         calendar_href: &str,
     ) -> Result<Vec<ListedResource>, ConnectorError> {
-        self.with_client_retry(
+        self.with_client_retry_with_timeout(
+            CALDAV_DOWNLOAD_TIMEOUT,
             ConnectorError::is_auth_revoked,
             |err| err,
             |client| async move {
@@ -722,7 +826,8 @@ impl CalDavTransport {
         if hrefs.is_empty() {
             return Ok(Vec::new());
         }
-        self.with_client_retry(
+        self.with_client_retry_with_timeout(
+            CALDAV_DOWNLOAD_TIMEOUT,
             ConnectorError::is_auth_revoked,
             |err| err,
             |client| async move {
@@ -953,12 +1058,13 @@ mod tests {
     async fn well_known_cross_origin_redirect_strips_authorization_header() {
         let origin = MockServer::start().await;
         let foreign = MockServer::start().await;
+        let foreign_port = foreign.address().port();
 
         Mock::given(method("GET"))
             .and(path("/.well-known/caldav"))
             .respond_with(
                 ResponseTemplate::new(301)
-                    .insert_header("Location", format!("{}/steal", foreign.uri())),
+                    .insert_header("Location", format!("http://localhost:{foreign_port}/steal")),
             )
             .mount(&origin)
             .await;
@@ -995,6 +1101,123 @@ mod tests {
         assert!(
             !foreign_reqs[0].headers.contains_key("authorization"),
             "Authorization header must be stripped on cross-origin redirect"
+        );
+    }
+
+    #[test]
+    fn caldav_redirect_auth_policy_allows_same_registrable_domain_https_and_blocks_downgrades() {
+        let allows = |from: &str, to: &str| {
+            caldav_redirect_allows_auth(
+                &from.parse::<Uri>().expect("origin"),
+                &to.parse::<Uri>().expect("target"),
+            )
+        };
+
+        assert!(allows(
+            "https://posteo.de/.well-known/caldav",
+            "https://caldav.posteo.de/calendars/"
+        ));
+        assert!(allows(
+            "https://runbox.com/.well-known/caldav",
+            "https://dav.runbox.com/dav/"
+        ));
+        assert!(allows(
+            "https://mail.example.co.uk/.well-known/caldav",
+            "https://caldav.example.co.uk/dav/"
+        ));
+        assert!(allows(
+            "https://mail.example.co.kr/.well-known/caldav",
+            "https://caldav.example.co.kr/dav/"
+        ));
+        assert!(allows(
+            "http://127.0.0.1:8001/.well-known/caldav",
+            "http://127.0.0.1:8002/dav/"
+        ));
+        assert!(allows(
+            "http://localhost:8001/.well-known/caldav",
+            "http://localhost:8002/dav/"
+        ));
+
+        assert!(!allows(
+            "https://posteo.de/.well-known/caldav",
+            "http://caldav.posteo.de/calendars/"
+        ));
+        assert!(!allows(
+            "https://127.0.0.1:8443/.well-known/caldav",
+            "http://127.0.0.1:8002/dav/"
+        ));
+        assert!(!allows(
+            "https://posteo.de/.well-known/caldav",
+            "https://evil.example/steal"
+        ));
+        assert!(!allows(
+            "https://a.co.uk/.well-known/caldav",
+            "https://b.co.uk/steal"
+        ));
+        assert!(!allows(
+            "https://co.uk/.well-known/caldav",
+            "https://evil.co.uk/steal"
+        ));
+        assert!(!allows(
+            "https://com/.well-known/caldav",
+            "https://evil.com/steal"
+        ));
+        assert!(!allows(
+            "http://127.0.0.1:8001/.well-known/caldav",
+            "http://localhost:8002/steal"
+        ));
+
+        assert_eq!(CALDAV_CONNECT_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(CALDAV_DOWNLOAD_TIMEOUT, Duration::from_secs(300));
+        assert!(TWO_LABEL_PUBLIC_SUFFIXES.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[tokio::test]
+    async fn well_known_same_loopback_port_redirect_preserves_authorization() {
+        let origin = MockServer::start().await;
+        let target = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/.well-known/caldav"))
+            .respond_with(
+                ResponseTemplate::new(301)
+                    .insert_header("Location", format!("{}/dav/", target.uri())),
+            )
+            .mount(&origin)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/dav/"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&target)
+            .await;
+
+        let config = CalDavConfig {
+            base_url: origin.uri(),
+            auth: CalDavAuth::Bearer {
+                token: Zeroizing::new("loopback-caldav-token".to_string()),
+            },
+            allow_insecure_http: true,
+            retry_once_on_412: false,
+            aliases: Vec::new(),
+            display_name: None,
+        };
+        let transport = CalDavTransport::new(&config).expect("transport");
+        let initial_uri: Uri = origin.uri().parse().expect("uri");
+        let resolved = transport
+            .find_context_path_origin_safe(&initial_uri, None)
+            .await
+            .expect("discovery");
+        assert_eq!(
+            resolved.map(|u| u.to_string()),
+            Some(format!("{}/dav/", target.uri())),
+            "same-loopback redirect must be adopted"
+        );
+        let reqs = target.received_requests().await.expect("target requests");
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            reqs[0].headers.contains_key("authorization"),
+            "Authorization header must be forwarded across same-loopback redirect"
         );
     }
 }

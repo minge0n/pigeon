@@ -84,6 +84,7 @@ mod reader_original;
 mod reader_selection;
 mod reader_table;
 pub mod recipient_field;
+pub mod recovery_window;
 mod release_notes;
 pub mod reminders;
 mod remote_sources;
@@ -166,6 +167,7 @@ pub use preferences::{
     AfterFiling, MarkAsRead, MessageView, NotificationClick, NotificationStyle, PreferenceStore,
     Preferences, WeekStart,
 };
+pub use recovery_window::{RecoveryWindow, StartupFailure};
 pub use settings::{SettingsTab, SettingsWindow};
 pub use sqlite_backend::SqliteMailUiBackend;
 pub use text_input::{TextInput, TextInputEvent};
@@ -188,7 +190,6 @@ pub struct LaunchOptions {
     pub initial_mode: WorkspaceMode,
     pub force_onboarding: bool,
     pub open_settings: Option<SettingsTab>,
-    pub open_settings_advanced: bool,
     pub force_settings_on_startup_failure: bool,
     pub open_composer: bool,
     pub open_palette: bool,

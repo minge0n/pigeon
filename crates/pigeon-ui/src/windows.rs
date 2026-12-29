@@ -14,10 +14,12 @@ use crate::LaunchOptions;
 use crate::alert_window::{AlertContent, AlertWindow};
 use crate::bridge::MailUiBackend;
 use crate::chrome::{TOOLBAR_HEIGHT, traffic_light_position};
+use crate::env_file::PigeonEnv;
 use crate::event_viewer::{find_occurrence, open_event_viewer};
 use crate::notifications::NotificationTarget;
 use crate::onboarding::OnboardingWindow;
 use crate::preferences::{NotificationClick, Preferences};
+use crate::recovery_window::{RecoveryWindow, RetryLaunch, StartupFailure};
 use crate::secondary_windows::close_secondary_windows;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::theme::follow_system_appearance;
@@ -29,7 +31,9 @@ const MAIN_WINDOW_SIZE: Size<Pixels> = size(px(1440.0), px(900.0));
 const MAIN_WINDOW_MIN_SIZE: Size<Pixels> = size(px(1040.0), px(600.0));
 const ONBOARDING_WINDOW_SIZE: Size<Pixels> = size(px(540.0), px(640.0));
 const SETTINGS_WINDOW_SIZE: Size<Pixels> = size(px(920.0), px(680.0));
-const ALERT_WINDOW_SIZE: Size<Pixels> = size(px(460.0), px(268.0));
+const RECOVERY_WINDOW_SIZE: Size<Pixels> = size(px(720.0), px(720.0));
+const RECOVERY_WINDOW_MIN_SIZE: Size<Pixels> = size(px(640.0), px(480.0));
+const ALERT_WINDOW_SIZE: Size<Pixels> = size(px(560.0), px(268.0));
 /// How far a new window sits from the one before it, so that none hides another.
 const CASCADE_STEP: f32 = 24.0;
 const CASCADE_LENGTH: usize = 8;
@@ -219,6 +223,24 @@ pub(crate) fn open_alert_window(
     })
 }
 
+/// Opens the advanced settings after a launch with `env` failed. `retry` launches again.
+pub fn open_recovery_window(
+    env: PigeonEnv,
+    failure: StartupFailure,
+    retry: RetryLaunch,
+    cx: &mut App,
+) -> Task<gpui::Result<WindowHandle<RecoveryWindow>>> {
+    activate_app(cx);
+    let window_options = WindowOptions {
+        window_min_size: Some(RECOVERY_WINDOW_MIN_SIZE),
+        ..window_options("Advanced Settings", RECOVERY_WINDOW_SIZE, true, cx)
+    };
+    cx.open_window(window_options, move |window, cx| {
+        follow_system_appearance(window, cx);
+        cx.new(|cx| RecoveryWindow::new(env, failure, retry, window, cx))
+    })
+}
+
 pub fn open_main_window(
     backend: Arc<dyn MailUiBackend>,
     options: LaunchOptions,
@@ -264,11 +286,15 @@ pub fn open_launch_window(
     host.backend = Some(backend.clone());
     host.is_opening = true;
     if options.force_onboarding || backend.accounts().is_empty() {
-        let opened = open_onboarding_window(backend, options, cx);
+        let opened = open_onboarding_window(backend.clone(), options, cx);
         return cx.spawn(async move |cx| {
             let opened = opened.await;
             cx.update(finish_opening);
-            opened.map(|_| ())
+            opened?;
+            if let Some(tab) = settings_tab {
+                cx.update(|cx| show_settings(backend, tab, cx));
+            }
+            Ok(())
         });
     }
     let opened = open_main_window(backend.clone(), options, cx);

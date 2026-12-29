@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use gpui::{Global, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{Global, Modifiers, TestAppContext, VisualTestContext, WindowHandle, px};
 use pigeon_connector::coordinator::{CoordinatorConfig, PowerFocusState};
 use pigeon_connector::imap_smtp::ImapSmtpConfig;
 use pigeon_core::markdown_mime::ComposeMode;
@@ -403,6 +403,18 @@ fn alert(cx: &mut TestAppContext) -> Option<(String, Vec<String>)> {
         .ok()
 }
 
+fn assert_buttons_fit(cx: &mut TestAppContext) {
+    let alert = window::<AlertWindow>(cx).expect("an alert is open");
+    let mut alert = VisualTestContext::from_window(alert.into(), cx);
+    let width = alert.update(|window, _| window.viewport_size().width);
+    let first = alert.debug_bounds("alert-button-0").expect("a button");
+    let last = alert.debug_bounds("alert-button-2").expect("a button");
+    assert!(
+        first.left() >= px(24.0) && last.right() <= width - px(24.0),
+        "{first:?} {last:?} {width:?}"
+    );
+}
+
 fn press_in_alert(keystroke: &str, cx: &mut TestAppContext) {
     let alert = window::<AlertWindow>(cx).expect("an alert is open");
     VisualTestContext::from_window(alert.into(), cx).simulate_keystrokes(keystroke);
@@ -524,12 +536,12 @@ fn a_mailbox_that_does_not_open_is_explained_and_left_alone(cx: &mut TestAppCont
         (
             &newer,
             "This mailbox needs a newer version of Pigeon",
-            ["Quit", "Get the Latest Version"],
+            ["Quit", "Open Advanced Settings…", "Get the Latest Version"],
         ),
         (
             &damaged,
             "Pigeon couldn't open your mailbox",
-            ["Show Data Folder", "Quit"],
+            ["Show Data Folder", "Open Advanced Settings…", "Quit"],
         ),
     ] {
         let database = dir.path().join(DATABASE_FILE_NAME);
@@ -538,11 +550,12 @@ fn a_mailbox_that_does_not_open_is_explained_and_left_alone(cx: &mut TestAppCont
             panic!("{title}: the mailbox opened");
         };
         let data_dir = dir.path().to_path_buf();
-        cx.update(|cx| show_store_failure(&err, data_dir, cx).detach());
+        cx.update(|cx| show_store_failure(&err, data_dir, |_| {}, cx).detach());
         assert_eq!(
             alert(cx),
             Some((title.to_string(), buttons.map(str::to_string).to_vec()))
         );
+        assert_buttons_fit(cx);
         assert_eq!(std::fs::read(&database).expect("read"), before);
         close(window::<AlertWindow>(cx).expect("open"), cx);
     }
@@ -550,7 +563,7 @@ fn a_mailbox_that_does_not_open_is_explained_and_left_alone(cx: &mut TestAppCont
     let Err(err) = open_store_at(newer.path()) else {
         panic!("the mailbox opened");
     };
-    cx.update(|cx| show_store_failure(&err, newer.path().to_path_buf(), cx).detach());
+    cx.update(|cx| show_store_failure(&err, newer.path().to_path_buf(), |_| {}, cx).detach());
     press_in_alert("enter", cx);
     let page = cx.opened_url().expect("the download page opens");
     assert!(page.contains("/releases"), "{page}");
@@ -563,13 +576,21 @@ fn passwords_stay_in_memory_only_after_the_user_agrees(cx: &mut TestAppContext) 
     let show = |cx: &mut TestAppContext| {
         let agreed = agreed.clone();
         let err = StoreError::Keychain("the login keychain is locked".to_string());
-        cx.update(|cx| show_keychain_failure(&err, move |_| agreed.set(true), cx).detach());
+        cx.update(|cx| show_keychain_failure(&err, move |_| agreed.set(true), |_| {}, cx).detach());
         cx.run_until_parked();
     };
     show(cx);
     let (title, buttons) = alert(cx).expect("an alert");
     assert_eq!(title, "Pigeon can't use the Keychain");
-    assert_eq!(buttons, ["Quit", "Continue Without Keychain"]);
+    assert_eq!(
+        buttons,
+        [
+            "Quit",
+            "Open Advanced Settings…",
+            "Continue Without Keychain"
+        ]
+    );
+    assert_buttons_fit(cx);
     press_in_alert("escape", cx);
     assert!(!agreed.get(), "Escape quits");
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, Render, SharedString, Task,
+    AnyElement, App, ClickEvent, Context, Div, FocusHandle, Focusable, Render, SharedString, Task,
     Window, WindowHandle, div, prelude::*, px,
 };
 use noon::{
@@ -32,6 +32,14 @@ impl AlertButton {
             label: label.into(),
             run: Rc::new(run),
         }
+    }
+
+    /// Closes the alert and goes on with `run`.
+    fn leave(label: &'static str, run: impl Fn(&mut App) + 'static) -> Self {
+        Self::new(label, move |window, cx| {
+            run(cx);
+            window.remove_window();
+        })
     }
 
     fn quit(label: &'static str) -> Self {
@@ -195,21 +203,41 @@ impl Render for AlertWindow {
                                     .text_color(colors.text_2)
                                     .child(content.message.clone()),
                             )
-                            .children(content.detail.clone().map(|detail| {
-                                div()
-                                    .mt(px(6.0))
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(Radius::SM))
-                                    .bg(colors.surface_2)
-                                    .font_family(FontTokens::MONO_FAMILY)
-                                    .text_size(px(TypeScale::XS))
-                                    .text_color(colors.text_3)
-                                    .child(detail)
-                            })),
+                            .children(
+                                content
+                                    .detail
+                                    .clone()
+                                    .map(|detail| technical_detail(detail, cx).mt(px(6.0))),
+                            ),
                     ),
             )
             .child(div().flex().justify_end().gap(px(8.0)).children(buttons))
+    }
+}
+
+/// The words of the system or the database, for a bug report.
+pub(crate) fn technical_detail(detail: impl Into<SharedString>, cx: &App) -> Div {
+    let colors = cx.noon().colors;
+    div()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(Radius::SM))
+        .bg(colors.surface_2)
+        .font_family(FontTokens::MONO_FAMILY)
+        .text_size(px(TypeScale::XS))
+        .text_color(colors.text_3)
+        .child(detail.into())
+}
+
+pub(crate) const KEYCHAIN_FAILURE_TITLE: &str = "Pigeon can't use the Keychain";
+const OPEN_ADVANCED_SETTINGS: &str = "Open Advanced Settings…";
+
+pub(crate) fn store_failure_title(err: &StoreError) -> &'static str {
+    match err {
+        StoreError::UnsupportedSchemaVersion { .. } => {
+            "This mailbox needs a newer version of Pigeon"
+        }
+        _ => "Pigeon couldn't open your mailbox",
     }
 }
 
@@ -217,11 +245,13 @@ impl Render for AlertWindow {
 pub fn show_store_failure(
     err: &StoreError,
     data_dir: PathBuf,
+    open_settings: impl Fn(&mut App) + 'static,
     cx: &mut App,
 ) -> Task<gpui::Result<WindowHandle<AlertWindow>>> {
+    let open_settings = AlertButton::leave(OPEN_ADVANCED_SETTINGS, open_settings);
     let content = match err {
         StoreError::UnsupportedSchemaVersion { .. } => AlertContent {
-            title: "This mailbox needs a newer version of Pigeon".into(),
+            title: store_failure_title(err).into(),
             message: "A newer version already upgraded this mailbox. Install the latest version \
                       to open it."
                 .into(),
@@ -229,13 +259,14 @@ pub fn show_store_failure(
             is_busy: false,
             buttons: vec![
                 AlertButton::quit("Quit"),
+                open_settings,
                 AlertButton::new("Get the Latest Version", |_, cx| {
                     cx.open_url(RELEASES_PAGE_URL)
                 }),
             ],
         },
         _ => AlertContent {
-            title: "Pigeon couldn't open your mailbox".into(),
+            title: store_failure_title(err).into(),
             message: "The mail database on this Mac may be damaged, or the disk may be full. \
                       Mail on your server is not affected. Check the disk, then open Pigeon again."
                 .into(),
@@ -245,6 +276,7 @@ pub fn show_store_failure(
                 AlertButton::new("Show Data Folder", move |_, cx| {
                     reveal_in_finder(&data_dir, cx)
                 }),
+                open_settings,
                 AlertButton::quit("Quit"),
             ],
         },
@@ -256,10 +288,11 @@ pub fn show_store_failure(
 pub fn show_keychain_failure(
     err: &StoreError,
     go_on: impl Fn(&mut App) + 'static,
+    open_settings: impl Fn(&mut App) + 'static,
     cx: &mut App,
 ) -> Task<gpui::Result<WindowHandle<AlertWindow>>> {
     let content = AlertContent {
-        title: "Pigeon can't use the Keychain".into(),
+        title: KEYCHAIN_FAILURE_TITLE.into(),
         message: "Your accounts can't sync without their saved passwords. You can continue and \
                   sign in again, but Pigeon will forget the new passwords when you quit."
             .into(),
@@ -267,10 +300,8 @@ pub fn show_keychain_failure(
         is_busy: false,
         buttons: vec![
             AlertButton::quit("Quit"),
-            AlertButton::new("Continue Without Keychain", move |window, cx| {
-                go_on(cx);
-                window.remove_window();
-            }),
+            AlertButton::leave(OPEN_ADVANCED_SETTINGS, open_settings),
+            AlertButton::leave("Continue Without Keychain", go_on),
         ],
     };
     open_alert_window(content, cx)

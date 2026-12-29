@@ -11,6 +11,7 @@ pub const CTX_COMMAND_PALETTE: &str = "CommandPalette";
 pub const CTX_ACCOUNT_SETUP: &str = "AccountSetup";
 pub const CTX_SETTINGS: &str = "SettingsRoot";
 pub const CTX_ALERT: &str = "AlertRoot";
+pub const CTX_RECOVERY: &str = "RecoveryRoot";
 pub const CTX_UPDATE: &str = "UpdateWindow";
 pub const CTX_COMPOSER: &str = "Composer";
 pub const CTX_COMPOSER_WINDOW: &str = "ComposerWindow";
@@ -37,7 +38,7 @@ pub const SINGLE_KEY_CONTEXT: &str =
 
 const ANY_WINDOW_CONTEXT: &str = "PigeonRoot || OnboardingRoot || SettingsRoot || AlertRoot || \
                                   ComposerWindow || EventEditorWindow || EventViewer || \
-                                  UpdateWindow";
+                                  UpdateWindow || RecoveryRoot";
 /// The main window, and the windows for one message, event or conversation.
 const MAILBOX_WINDOW_CONTEXT: &str =
     "PigeonRoot || ComposerWindow || EventEditorWindow || EventViewer";
@@ -50,6 +51,7 @@ const MAIL_CONTROL_CONTEXT: &str =
     "MailView && !TextInput && !CommandPalette && !Composer && !Popover";
 const AI_CHAT_CONTROL_CONTEXT: &str = "AiChat && !TextInput";
 const SETTINGS_TABS_CONTEXT: &str = "SettingsRoot && !TextInput";
+const RECOVERY_CONTROL_CONTEXT: &str = "RecoveryRoot && !TextInput";
 
 actions!(
     pigeon,
@@ -321,6 +323,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", ConfirmItem, Some(CTX_UPDATE)),
         KeyBinding::new("tab", NextControl, Some(CTX_UPDATE)),
         KeyBinding::new("shift-tab", PrevControl, Some(CTX_UPDATE)),
+        KeyBinding::new("tab", NextControl, Some(RECOVERY_CONTROL_CONTEXT)),
+        KeyBinding::new("shift-tab", PrevControl, Some(RECOVERY_CONTROL_CONTEXT)),
         KeyBinding::new("cmd-backspace", MoveToTrash, Some(CTX_VIEWER)),
         KeyBinding::new("left", SnoozePrevDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("right", SnoozeNextDay, Some(CTX_SNOOZE_SCHEDULE)),

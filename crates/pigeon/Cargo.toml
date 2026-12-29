@@ -40,6 +40,7 @@ objc2-user-notifications.workspace = true
 raw-window-handle.workspace = true
 
 [dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
 tempfile.workspace = true
 unicode-normalization.workspace = true
 

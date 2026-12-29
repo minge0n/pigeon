@@ -168,8 +168,14 @@ fn unescape_double_quoted(value: &str) -> String {
         }
         match chars.next() {
             Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
-            Some(other) => out.push(other),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
             None => out.push('\\'),
         }
     }
@@ -207,9 +213,10 @@ mod tests {
         fs::create_dir_all(&default_dir).expect("mkdir default_dir");
         fs::create_dir_all(&custom_dir).expect("mkdir custom_dir");
 
+        let escaped_custom_dir = custom_dir.display().to_string().replace('\\', "\\\\");
         fs::write(
             default_dir.join(".env"),
-            format!("PIGEON_DATA_DIR=\"{}\"\nTZ=\"UTC\"\n", custom_dir.display()),
+            format!("PIGEON_DATA_DIR=\"{escaped_custom_dir}\"\nTZ=\"UTC\"\n"),
         )
         .expect("write bootstrap .env");
         fs::write(custom_dir.join(".env"), "TZ=\"Asia/Tokyo\"\n").expect("write custom .env");
@@ -231,5 +238,17 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unescape_double_quoted_preserves_windows_path_backslashes() {
+        assert_eq!(
+            super::unescape_double_quoted(r"C:\Users\Alice\AppData\Local\Pigeon"),
+            r"C:\Users\Alice\AppData\Local\Pigeon"
+        );
+        assert_eq!(
+            super::unescape_double_quoted(r"C:\\Users\\Alice\\temp\\new"),
+            r"C:\Users\Alice\temp\new"
+        );
     }
 }

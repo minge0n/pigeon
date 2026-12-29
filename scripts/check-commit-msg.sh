@@ -202,12 +202,23 @@ validate_file() {
 validate_commit() {
     local sha="$1"
     local short_sha="${sha:0:12}"
+    local msg
+    msg="$(git show -s --format=%B "$sha")"
     local raw_lines=()
     local line
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%$'\r'}"
-        raw_lines+=("$line")
-    done < <(git show -s --format=%B "$sha")
+    if [[ -n "$msg" ]]; then
+        local rest="$msg"
+        while :; do
+            if [[ "$rest" == *$'\n'* ]]; then
+                line="${rest%%$'\n'*}"
+                rest="${rest#*$'\n'}"
+                raw_lines+=("${line%$'\r'}")
+            else
+                raw_lines+=("${rest%$'\r'}")
+                break
+            fi
+        done
+    fi
 
     local re_blank='^[[:space:]]*$'
     local end="${#raw_lines[@]}"

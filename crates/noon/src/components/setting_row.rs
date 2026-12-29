@@ -61,8 +61,10 @@ impl RenderOnce for SettingRow {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap_x(px(8.0))
+                    .gap_y(px(2.0))
                     .text_size(px(TypeScale::BASE))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors.text_1)

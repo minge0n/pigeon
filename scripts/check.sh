@@ -81,6 +81,7 @@ if [[ "$MODE" == "full" ]]; then
             --test webview_sandbox \
             --test painted_colors \
             --test attachment_names \
+            --test hidden_app_toast \
             --test platform_text_rendering \
             --locked
         run_step "workspace doc-tests" cargo test --workspace --doc --locked

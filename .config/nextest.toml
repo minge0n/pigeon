@@ -2,7 +2,7 @@
 fail-fast = false
 # Custom `harness = false` macOS main-thread binaries do not implement libtest's
 # `--list --format terse` protocol and are executed via `cargo test` in scripts/check.sh.
-default-filter = "not (binary(webview_sandbox) | binary(painted_colors) | binary(attachment_names) | binary(platform_text_rendering))"
+default-filter = "not (binary(webview_sandbox) | binary(painted_colors) | binary(attachment_names) | binary(hidden_app_toast) | binary(platform_text_rendering))"
 
 # Isolate the 250-message sync test at the start of the run (zero drain bubble)
 # so concurrent SQLite/APFS fsync storms cannot trip its 5s sync deadline.

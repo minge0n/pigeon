@@ -17,7 +17,7 @@ use crate::actions::{
     CTX_UPDATE, CloseWindow, ConfirmItem, Dismiss, NextControl, OpenSettings, PrevControl,
 };
 use crate::bridge::MailUiBackend;
-use crate::chrome::window_titlebar;
+use crate::chrome::{scroll_with_key, window_titlebar};
 use crate::lifecycle::follow_activation;
 use crate::release_notes::{ReleaseNote, parse_release_notes, render_release_notes};
 use crate::secondary_windows::{SubjectWindow, WindowSubject, show_window, with_window_actions};
@@ -324,22 +324,10 @@ impl UpdateWindow {
     }
 
     fn scroll_with_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let page = self.scroll.bounds().size.height - px(LINE_SCROLL_PX);
-        let end = self.scroll.max_offset().y;
-        let distance = match event.keystroke.key.as_str() {
-            "up" => px(-LINE_SCROLL_PX),
-            "down" => px(LINE_SCROLL_PX),
-            "pageup" => -page,
-            "pagedown" => page,
-            "home" => -end,
-            "end" => end,
-            _ => return,
-        };
-        let offset = self.scroll.offset();
-        let y = (offset.y - distance).clamp(-end, px(0.0));
-        self.scroll.set_offset(point(offset.x, y));
-        cx.stop_propagation();
-        cx.notify();
+        if scroll_with_key(&self.scroll, event, LINE_SCROLL_PX) {
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn render_mark(&self, cx: &App) -> AnyElement {

@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Focusable, Render, Role, SharedString, Window, div,
-    prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, Focusable, Render, Role, ScrollHandle, SharedString,
+    Window, div, prelude::*, px, relative,
 };
 use noon::{
     Button, ButtonSize, Dot, FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt,
@@ -18,16 +18,20 @@ use crate::ai_chat::{
 };
 use crate::ai_proposals::{Proposal, ProposedCalendar, TriageChange};
 use crate::bridge::ComposerDraftPayload;
-use crate::chrome::{toolbar, toolbar_button, toolbar_group};
+use crate::chrome::{scroll_with_key, toolbar, toolbar_button, toolbar_group};
 use crate::event_prefill::EventPrefill;
 use crate::reader_body::{BodyImage, BodyRenderer};
+use crate::thread_list_triage::conversations;
 use crate::workspace::PigeonWorkspace;
 
 const PANEL_PADDING: f32 = 14.0;
 const CARD_LABEL_WIDTH: f32 = 60.0;
 const BODY_PREVIEW_LINES: usize = 8;
-/// The rest of a long list is only counted.
-const LISTED_CONVERSATIONS: usize = 5;
+/// A longer list scrolls inside its card.
+const CARD_CONVERSATIONS: usize = 5;
+const CONVERSATION_HEIGHT: f32 = 38.0;
+/// Cuts the last row in half, which shows that there are more.
+const CONVERSATION_LIST_HEIGHT: f32 = CONVERSATION_HEIGHT * 5.5;
 
 const MAIL_SUGGESTIONS: [&str; 3] = [
     "What do I need to do here?",
@@ -339,18 +343,22 @@ impl AiChat {
         (exchange, card): CardPlace,
         name: &'static str,
         button: fn(SharedString, SharedString) -> Button,
-        label: &'static str,
+        label: impl Into<SharedString>,
         event: ChatEvent,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> AnyElement {
+        let label = label.into();
         let id = SharedString::from(format!("{name}-{exchange}-{card}"));
         let selector = id.clone();
-        div().debug_selector(move || selector.to_string()).child(
-            button(id, label.into())
-                .size(ButtonSize::Xs)
-                .tab_stop(true)
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(event.clone()))),
-        )
+        div()
+            .debug_selector(move || selector.to_string())
+            .child(
+                button(id, label)
+                    .size(ButtonSize::Xs)
+                    .tab_stop(true)
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(event.clone()))),
+            )
+            .into_any_element()
     }
 
     fn render_message_card(
@@ -489,45 +497,127 @@ impl AiChat {
         (content.into_any_element(), actions.into_any_element())
     }
 
+    /// One conversation that a card changes: who takes part, and what it is about.
+    fn render_affected_thread(
+        &self,
+        place: CardPlace,
+        index: usize,
+        thread: &ThreadSummary,
+        cx: &App,
+    ) -> AnyElement {
+        let colors = cx.noon().colors;
+        let people: Vec<String> = thread
+            .participants_preview
+            .iter()
+            .map(mailbox_text)
+            .collect();
+        let people: SharedString = match people.is_empty() {
+            true => "Unknown sender".into(),
+            false => people.join(", ").into(),
+        };
+        let subject: SharedString = match thread.subject.trim() {
+            "" => "(no subject)".into(),
+            subject => subject.to_string().into(),
+        };
+        let name = SharedString::from(format!("{people}: {subject}"));
+        let id = format!("ai-card-thread-{}-{}-{index}", place.0, place.1);
+        let selector = format!("{id} {name}");
+        div()
+            .id(SharedString::from(id))
+            .debug_selector(move || selector)
+            .role(Role::ListItem)
+            .aria_label(name.clone())
+            .tooltip(move |_, cx| noon::tooltip_view(name.clone(), None, cx))
+            .h(px(CONVERSATION_HEIGHT))
+            .flex_shrink_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .child(div().min_w_0().truncate().child(people))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(TypeScale::XS))
+                    .text_color(colors.text_2)
+                    .child(subject),
+            )
+            .into_any_element()
+    }
+
+    /// Every conversation that the card changes. A long list scrolls by itself, with the pointer
+    /// or with the keyboard, so that the button stays near.
+    fn render_affected_threads(
+        &self,
+        place: CardPlace,
+        threads: &[ThreadSummary],
+        scroll: &ScrollHandle,
+        cx: &App,
+    ) -> AnyElement {
+        let rows = threads
+            .iter()
+            .enumerate()
+            .map(|(index, thread)| self.render_affected_thread(place, index, thread, cx));
+        let id = SharedString::from(format!("ai-card-threads-{}-{}", place.0, place.1));
+        let selector = id.clone();
+        let list = div()
+            .id(id)
+            .debug_selector(move || selector.to_string())
+            .role(Role::List)
+            .aria_label(conversations(threads.len()))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(rows);
+        if threads.len() <= CARD_CONVERSATIONS {
+            return list.into_any_element();
+        }
+        let colors = cx.noon().colors;
+        let focus_ring = cx.noon().shadows.focus_ring;
+        let (by_key, by_wheel) = (scroll.clone(), scroll.clone());
+        list.max_h(px(CONVERSATION_LIST_HEIGHT))
+            .px(px(8.0))
+            .rounded(px(Radius::MD))
+            .bg(colors.surface_2)
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .tab_index(0)
+            .focus_visible(move |style| style.shadow(focus_ring))
+            .on_key_down(move |event, window, cx| {
+                if scroll_with_key(&by_key, event, CONVERSATION_HEIGHT) {
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            })
+            .on_scroll(move |_, _, cx| {
+                // The chat behind it scrolls only once this list is at its end.
+                let is_within = px(0.0) >= by_wheel.offset().y
+                    && by_wheel.offset().y >= -by_wheel.max_offset().y;
+                if is_within {
+                    cx.stop_propagation();
+                }
+            })
+            .into_any_element()
+    }
+
     fn render_triage_card(
         &self,
         place: CardPlace,
         threads: &[ThreadSummary],
         change: &TriageChange,
+        scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> (AnyElement, AnyElement) {
-        let colors = cx.noon().colors;
-        let rest = threads.len().saturating_sub(LISTED_CONVERSATIONS);
-        let subjects = threads.iter().take(LISTED_CONVERSATIONS).map(|thread| {
-            let subject = match thread.subject.trim() {
-                "" => "(no subject)".to_string(),
-                subject => subject.to_string(),
-            };
-            div().min_w_0().truncate().child(subject)
-        });
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .min_w_0()
-            .children(subjects)
-            .when(rest > 0, |el| {
-                el.child(
-                    div()
-                        .text_color(colors.text_3)
-                        .child(format!("and {rest} more")),
-                )
-            });
+        let content = self.render_affected_threads(place, threads, scroll, cx);
+        let label: SharedString = match threads.len() {
+            0 | 1 => "Apply".into(),
+            count => format!("Apply to {}", conversations(count)).into(),
+        };
         let ids = threads.iter().map(|thread| thread.id).collect();
-        let apply = self.card_button(
-            place,
-            "ai-card-apply",
-            Button::primary,
-            "Apply",
-            ChatEvent::Triage(place, ids, change.clone()),
-            cx,
-        );
-        (content.into_any_element(), apply.into_any_element())
+        let event = ChatEvent::Triage(place, ids, change.clone());
+        let apply = self.card_button(place, "ai-card-apply", Button::primary, label, event, cx);
+        (content, apply)
     }
 
     fn render_card(
@@ -566,7 +656,8 @@ impl AiChat {
                 threads,
                 change,
             } => {
-                let (content, actions) = self.render_triage_card(place, threads, change, cx);
+                let (content, actions) =
+                    self.render_triage_card(place, threads, change, &card.scroll, cx);
                 let icon = match change {
                     TriageChange::Done => IconName::Check,
                     TriageChange::Snooze(_) => IconName::Clock,

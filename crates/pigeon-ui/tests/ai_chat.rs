@@ -5,7 +5,10 @@ mod support;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    Entity, EntityInputHandler, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
+    px, size,
+};
 use pigeon_ai::{AiError, AiSettings};
 use pigeon_core::model::{CollectionId, SystemRole, ThreadId};
 use pigeon_ui::ai_chat::AiChat;
@@ -435,6 +438,69 @@ fn triage_waits_for_the_user_and_can_be_undone(cx: &mut TestAppContext) {
         chat.cx.simulate_keystrokes("cmd-j cmd-j");
         settle(&mut chat.cx);
     }
+}
+
+/// Nothing changes that the card did not show.
+#[gpui::test]
+fn a_card_lists_every_conversation_it_changes(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let letters = (0..12).map(|_| Letter {
+        subject: "Newsletter",
+        from: "News",
+        from_address: "news@example.com",
+        sent_at: Utc::now() - Duration::hours(2),
+        ..Letter::default()
+    });
+    let threads = chat
+        .mailbox
+        .deliver_all(chat.mailbox.inbox, letters.collect());
+    let ids: Vec<String> = threads.iter().map(ToString::to_string).collect();
+    chat.propose(
+        "triage_threads",
+        json!({ "thread_ids": ids, "action": { "type": "archive_done" } }),
+    );
+    for index in 0..threads.len() {
+        let row = format!("ai-card-thread-0-0-{index} News <news@example.com>: Newsletter");
+        assert!(chat.shows(&row), "{row}");
+    }
+    chat.cx.simulate_resize(size(px(1500.0), px(520.0)));
+    settle(&mut chat.cx);
+    let last = "ai-card-thread-0-0-11 News <news@example.com>: Newsletter";
+    let list = |chat: &mut Chat| {
+        chat.shows(last);
+        chat.cx.debug_bounds("ai-card-threads-0-0").expect("a list")
+    };
+    let is_in_view = |chat: &mut Chat| {
+        let list = list(chat);
+        chat.cx.debug_bounds(last).expect("the last row").bottom() <= list.bottom()
+    };
+    let scroll = |chat: &mut Chat, distance: f32| {
+        let position = list(chat).center();
+        chat.cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(distance))),
+            ..ScrollEvent::default()
+        });
+    };
+    assert!(
+        list(&mut chat).size.height < px(260.0),
+        "the button stays near"
+    );
+    assert!(!is_in_view(&mut chat));
+
+    scroll(&mut chat, -1000.0);
+    assert!(is_in_view(&mut chat));
+    let before = list(&mut chat);
+    scroll(&mut chat, 100.0);
+    assert!(!is_in_view(&mut chat));
+    assert_eq!(list(&mut chat), before, "the chat behind it stays");
+    // Back over the context and the button of the card.
+    chat.cx
+        .simulate_keystrokes("shift-tab shift-tab shift-tab end");
+    assert!(is_in_view(&mut chat), "the keyboard scrolls it too");
+
+    chat.click("ai-card-apply-0-0");
+    assert!(threads.iter().all(|it| chat.summary(*it).is_done_archived));
 }
 
 /// "Done" is not a switch here: what is done already must not come back.

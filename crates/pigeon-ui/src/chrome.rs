@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, MouseButton, Pixels, Point, SharedString, Stateful,
-    Window, div, point, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, KeyDownEvent, MouseButton, Pixels, Point,
+    ScrollHandle, SharedString, Stateful, Window, div, point, prelude::*, px,
 };
 use noon::{
     Button, ButtonSize, FontWeight, Icon, IconButton, IconName, Kbd, MotionDuration, MotionExt,
@@ -93,6 +93,25 @@ pub fn toolbar_group() -> Div {
         .items_center()
         .gap(px(2.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// Scrolls a list up or down the way the keys of a page do. Returns whether `event` was such a key.
+pub(crate) fn scroll_with_key(scroll: &ScrollHandle, event: &KeyDownEvent, line: f32) -> bool {
+    let page = scroll.bounds().size.height - px(line);
+    let end = scroll.max_offset().y;
+    let distance = match event.keystroke.key.as_str() {
+        "up" => px(-line),
+        "down" => px(line),
+        "pageup" => -page,
+        "pagedown" => page,
+        "home" => -end,
+        "end" => end,
+        _ => return false,
+    };
+    let offset = scroll.offset();
+    let y = (offset.y - distance).clamp(-end, px(0.0));
+    scroll.set_offset(point(offset.x, y));
+    true
 }
 
 pub fn toolbar_button(id: &'static str, icon: IconName) -> IconButton {

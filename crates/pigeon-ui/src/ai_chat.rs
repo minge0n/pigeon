@@ -175,6 +175,8 @@ pub(crate) enum CardState {
 pub(crate) struct ActionCard {
     pub(crate) proposal: Proposal,
     pub(crate) state: CardState,
+    /// For a list that is longer than the card.
+    pub(crate) scroll: ScrollHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,6 +436,7 @@ impl AiChat {
             exchange.cards.push(ActionCard {
                 proposal,
                 state: CardState::Open,
+                scroll: ScrollHandle::new(),
             });
         }
     }

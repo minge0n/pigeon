@@ -181,7 +181,13 @@ fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
     let is_headless_unix = cfg!(not(target_os = "windows"))
         && std::env::var_os("DISPLAY").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_none();
-    if std::env::var_os("PIGEON_QA_BACKGROUND").is_some() || is_headless_unix {
+    let is_qa_background = std::env::var("PIGEON_QA_BACKGROUND").is_ok_and(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no"
+        )
+    });
+    if is_qa_background || is_headless_unix {
         tracing::debug!(
             path = %path.display(),
             "headless or QA background session active; skipping external attachment viewer"

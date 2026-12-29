@@ -5,6 +5,7 @@ use pigeon_core::model::{Calendar, CalendarId, EmailAddress, RecurrenceScope};
 
 use crate::bridge::CalendarEventUpsertRequest;
 use crate::calendar_editor::new_event_calendar;
+use crate::local_time::local_time;
 use crate::recipient_field::{is_deliverable, parse_recipient};
 
 /// A new event that AI worked out. It is only a proposal until the user saves it.
@@ -54,7 +55,7 @@ impl Moment {
 
     fn first_day(self, tz: Tz) -> NaiveDate {
         match self {
-            Self::At(instant) => instant.with_timezone(&tz).date_naive(),
+            Self::At(instant) => local_time(instant, tz).date_naive(),
             Self::On(date) => date,
         }
     }
@@ -62,9 +63,7 @@ impl Moment {
     /// A date names the last day itself. A midnight is where the day before it ends.
     fn last_day(self, tz: Tz) -> NaiveDate {
         match self {
-            Self::At(instant) => (instant - Duration::seconds(1))
-                .with_timezone(&tz)
-                .date_naive(),
+            Self::At(instant) => local_time(instant - Duration::seconds(1), tz).date_naive(),
             Self::On(date) => date,
         }
     }
@@ -164,7 +163,7 @@ impl EventPrefill {
         // All-day events are stored between UTC midnights.
         let stored = |instant: DateTime<Utc>| match self.is_all_day {
             true => {
-                let date = instant.with_timezone(&tz).date_naive();
+                let date = local_time(instant, tz).date_naive();
                 date.and_time(NaiveTime::MIN).and_utc()
             }
             false => instant,

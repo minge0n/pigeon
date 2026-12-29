@@ -11,6 +11,7 @@ use pigeon_core::recurrence::{
 use pigeon_store::{CalendarSeriesKey, CalendarSeriesReceipt};
 
 use crate::bridge::{BackendError, CalendarEventCardVm, CalendarEventUpsertRequest};
+use crate::local_time::local_time;
 
 const FALLBACK_CALENDAR_COLOR: u32 = 0x3b82f6;
 
@@ -57,7 +58,7 @@ impl CalendarEventCardVm {
             return (self.start_utc, self.end_utc);
         }
         let midnight = |instant: DateTime<Utc>| {
-            let date = instant.with_timezone(&tz).date_naive();
+            let date = local_time(instant, tz).date_naive();
             date.and_time(NaiveTime::MIN).and_utc()
         };
         (midnight(self.start_utc), midnight(self.end_utc))

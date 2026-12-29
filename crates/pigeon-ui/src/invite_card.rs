@@ -12,6 +12,7 @@ use crate::account_identity::person_label;
 use crate::bridge::{BackendError, CalendarRsvpAction, CorrelatedInviteVm, InviteRsvpAction};
 use crate::calendar_layout::{format_event_span, format_time_range};
 use crate::external_urls::open_external_web_url;
+use crate::local_time::local_time;
 use crate::rsvp::{RsvpControl, answer_sentence, rsvp_badge};
 use crate::sync_problem::known_problem;
 use crate::workspace::PigeonWorkspace;
@@ -333,9 +334,7 @@ impl PigeonWorkspace {
                     .items_start()
                     .gap(px(14.0))
                     .min_w_0()
-                    .child(
-                        self.render_date_leaf(invite.start_utc.with_timezone(&tz).date_naive(), cx),
-                    )
+                    .child(self.render_date_leaf(local_time(invite.start_utc, tz).date_naive(), cx))
                     .child(
                         div()
                             .flex_1()

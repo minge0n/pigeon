@@ -15,6 +15,7 @@ use crate::calendar_menu::invited_status;
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::CalendarUndoReceipt;
 use crate::event_reminders::ReminderChoice;
+use crate::local_time::local_time;
 
 /// Something the user asked to do to an event, before it is known how much of a series it
 /// covers.
@@ -191,7 +192,7 @@ impl ScopePicker {
         let tz = self.tz;
         let event = self.change.event();
         let day = event.map(|event| {
-            let start = event.start_utc.with_timezone(&tz);
+            let start = local_time(event.start_utc, tz);
             start.format("%A, %B %-d").to_string()
         });
         let (selector, title, detail) = match self.scopes[index] {

@@ -13,6 +13,7 @@ use pigeon_core::model::{EmailAddress, Message, MessageId};
 use super::display_name;
 use crate::account_identity::{visible_name, visible_text};
 use crate::actions::{OpenThread, QuickLookAttachment};
+use crate::local_time::local_time;
 use crate::workspace::PigeonWorkspace;
 
 const RECIPIENT_PREVIEW_LIMIT: usize = 2;
@@ -96,9 +97,7 @@ fn fields<'a, const N: usize>(
 }
 
 fn format_full_time(at: DateTime<Utc>, tz: Tz) -> String {
-    at.with_timezone(&tz)
-        .format("%b %-d, %Y at %H:%M")
-        .to_string()
+    local_time(at, tz).format("%b %-d, %Y at %H:%M").to_string()
 }
 
 /// `None` when the name is missing or only repeats the email address.

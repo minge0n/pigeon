@@ -52,6 +52,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::calendar_layout::event_dates;
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
     CalendarEventRef, CalendarUndoReceipt, delete_in_scope, edit_in_scope, event_draft,
@@ -1041,13 +1042,8 @@ pub trait MailUiBackend: Send + Sync + 'static {
         let events = self.list_calendar_occurrences(window_start, window_end, true);
         let mut indicators: BTreeMap<NaiveDate, Vec<u32>> = BTreeMap::new();
         for event in events {
-            let last_instant = (event.end_utc - Duration::seconds(1)).max(event.start_utc);
-            let first = event
-                .start_utc
-                .with_timezone(&tz)
-                .date_naive()
-                .max(start_date);
-            let last = last_instant.with_timezone(&tz).date_naive().min(end_date);
+            let (first, last) = event_dates(&event, tz);
+            let (first, last) = (first.max(start_date), last.min(end_date));
             if last < first {
                 continue;
             }

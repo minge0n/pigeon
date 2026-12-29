@@ -12,7 +12,7 @@ use noon::{
     IconName, MotionDuration, MotionExt, NoonAppExt, PopoverSurface, ProjectHue, Radius,
     SETTLE_RISE_PX, Switch, TypeScale, shift_year_month, tabular_nums,
 };
-use pigeon_core::ical::{Tz, extract_conference_url, local_date_time_to_utc};
+use pigeon_core::ical::{Tz, clamp_calendar_range, extract_conference_url, local_date_time_to_utc};
 use pigeon_core::itip::normalize_calendar_address;
 use pigeon_core::model::{
     Account, Calendar, CalendarId, ContactFrecency, EmailAddress, RecurrenceScope, RsvpStatus,
@@ -32,6 +32,7 @@ use crate::event_details::{note_own_answer, render_guest_rows};
 use crate::event_prefill::EventPrefill;
 use crate::event_reminders::ReminderChoice;
 use crate::external_urls::open_external_web_url;
+use crate::local_time::local_time;
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::preferences::WeekStart;
 use crate::recipient_field::{RecipientField, RecipientFieldEvent, is_deliverable};
@@ -204,8 +205,9 @@ impl EventEditor {
                 (Some(*card), texts, start, end, is_all_day)
             }
         };
-        let local_start = start.with_timezone(&tz).naive_local();
-        let local_end = end.with_timezone(&tz).naive_local();
+        let (start, end) = clamp_calendar_range(start, end);
+        let local_start = local_time(start, tz).naive_local();
+        let local_end = local_time(end, tz).naive_local();
         let last_day = if all_day {
             local_end.date() - Duration::days(1)
         } else {

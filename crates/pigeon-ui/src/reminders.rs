@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use pigeon_core::ical::{AlarmTrigger, Tz, local_day_bounds};
+use pigeon_core::ical::{AlarmTrigger, Tz, clamp_calendar_range, local_day_bounds};
 use pigeon_core::model::{EventId, RsvpStatus};
 
 use crate::bridge::CalendarEventCardVm;
+use crate::local_time::local_time;
 
 /// How far ahead events are read. An alarm that is set earlier goes off once its event is this
 /// close.
@@ -53,14 +54,12 @@ pub struct ReminderSchedule {
 }
 
 fn local_bounds(event: &CalendarEventCardVm, tz: Tz) -> (DateTime<Utc>, DateTime<Utc>) {
+    let (start, end) = clamp_calendar_range(event.start_utc, event.end_utc);
     if !event.is_all_day {
-        return (event.start_utc, event.end_utc);
+        return (start, end);
     }
     let midnight = |date: NaiveDate| local_day_bounds(date, tz).0;
-    (
-        midnight(event.start_utc.date_naive()),
-        midnight(event.end_utc.date_naive()),
-    )
+    (midnight(start.date_naive()), midnight(end.date_naive()))
 }
 
 impl ReminderSchedule {
@@ -173,7 +172,7 @@ impl ReminderSchedule {
 
 /// Says when the event of a reminder takes place, such as `Starts in 45m · 14:00 KST`.
 pub(crate) fn reminder_summary(reminder: &Reminder, now: DateTime<Utc>, tz: Tz) -> String {
-    let start = reminder.start.with_timezone(&tz);
+    let start = local_time(reminder.start, tz);
     if reminder.event.is_all_day {
         let days = (start.date_naive() - now.with_timezone(&tz).date_naive()).num_days();
         return match days {
@@ -185,7 +184,7 @@ pub(crate) fn reminder_summary(reminder: &Reminder, now: DateTime<Utc>, tz: Tz) 
     let clock = start.format("%H:%M %Z");
     let minutes = ((reminder.start - now).num_seconds() + 59).div_euclid(60);
     if minutes <= 0 {
-        let end = reminder.end.with_timezone(&tz).format("%H:%M %Z");
+        let end = local_time(reminder.end, tz).format("%H:%M %Z");
         return if now >= reminder.end {
             format!("Ended · {end}")
         } else if now - reminder.start <= LATE_AFTER_START {

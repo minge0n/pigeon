@@ -1,6 +1,8 @@
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Weekday};
 use pigeon_core::ical::Tz;
 
+use crate::local_time::local_time;
+
 const DATE: &str = "%Y%m%d";
 const DATE_TIME: &str = "%Y%m%dT%H%M%S";
 const WORKDAYS: [Weekday; 5] = [
@@ -264,7 +266,7 @@ fn local_until_date(until: &str, tz: Tz) -> Option<NaiveDate> {
     }
     let parsed = NaiveDateTime::parse_from_str(digits, DATE_TIME).ok()?;
     Some(if until.ends_with('Z') {
-        parsed.and_utc().with_timezone(&tz).date_naive()
+        local_time(parsed.and_utc(), tz).date_naive()
     } else {
         parsed.date()
     })

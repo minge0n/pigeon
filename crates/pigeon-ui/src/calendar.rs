@@ -13,7 +13,7 @@ use noon::{
     ProjectHue, Radius, SETTLE_RISE_PX, Segment, SegmentedControl, SegmentedSize, ToastTone,
     TypeScale, tabular_nums,
 };
-use pigeon_core::ical::Tz;
+use pigeon_core::ical::{Tz, clamp_calendar_timestamp};
 use pigeon_core::model::{Calendar, CalendarId, EventId, WorkSchedule};
 
 use crate::actions::*;
@@ -28,6 +28,7 @@ use crate::calendar_week::DAY_HEADER_HEIGHT;
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::event_editor_window::{close_event_editors, next_slot, open_event_editor};
 use crate::event_viewer::open_event_viewer;
+use crate::local_time::local_time;
 use crate::preferences::{Preferences, WeekStart};
 use crate::window_frame::content_size;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
@@ -300,6 +301,7 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) {
         let tz = self.calendar.tz;
+        let start_utc = clamp_calendar_timestamp(start_utc);
         let nearby = MOVED_EVENT_SEARCH;
         let occurrence = self
             .backend
@@ -309,7 +311,7 @@ impl PigeonWorkspace {
             .min_by_key(|event| (event.start_utc - start_utc).abs());
         let date = match &occurrence {
             Some(event) => event_dates(event, tz).0,
-            None => start_utc.with_timezone(&tz).date_naive(),
+            None => local_time(start_utc, tz).date_naive(),
         };
         self.show_calendar_range(self.calendar.view, date, cx);
         if let Some(event) = occurrence {
@@ -443,7 +445,7 @@ impl PigeonWorkspace {
             .iter()
             .filter(|event| !fills_whole_days(event))
             .map(|event| {
-                let date = event.start_utc.with_timezone(&tz).date_naive();
+                let date = local_time(event.start_utc, tz).date_naive();
                 day_minute(event.start_utc, date, tz)
             })
             .min();

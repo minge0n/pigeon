@@ -21,6 +21,7 @@ use crate::calendar_layout::{
     place_timed_events,
 };
 use crate::calendar_menu::join_button;
+use crate::local_time::local_time;
 use crate::workspace::PigeonWorkspace;
 
 pub(crate) const DAY_HEADER_HEIGHT: f32 = 48.0;
@@ -562,7 +563,7 @@ impl PigeonWorkspace {
                 .child(text)
         };
         let inline_time = (!is_tight && !has_time_line && placement.lane_count == 1).then(|| {
-            let start = event.start_utc.with_timezone(&tz).format("%H:%M");
+            let start = local_time(event.start_utc, tz).format("%H:%M");
             detail_line(start.to_string()).flex_shrink_0()
         });
 

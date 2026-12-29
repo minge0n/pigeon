@@ -14,6 +14,7 @@ use crate::bridge::CalendarEventCardVm;
 use crate::calendar_drag::EventDragKind;
 use crate::calendar_lanes::{DayRange, Stretch, pack_lanes};
 use crate::calendar_layout::{covers_several_days, event_dates, fills_whole_days};
+use crate::local_time::local_time;
 use crate::workspace::PigeonWorkspace;
 
 pub(crate) const EVENT_ROW_HEIGHT: f32 = 20.0;
@@ -57,7 +58,7 @@ impl EventRow<'_> {
             return None;
         }
         let clock = |instant: chrono::DateTime<chrono::Utc>| {
-            instant.with_timezone(&tz).format("%H:%M").to_string()
+            local_time(instant, tz).format("%H:%M").to_string()
         };
         match (self.starts_before, self.ends_after) {
             (false, _) => Some(clock(self.event.start_utc)),

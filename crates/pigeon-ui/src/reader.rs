@@ -25,6 +25,7 @@ use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group}
 use crate::composer::{ComposeRequest, draft_from_saved_message};
 use crate::conversation_summary::{ConversationSummary, EventExtraction};
 use crate::invite_card::FailedReply;
+use crate::local_time::local_time;
 use crate::preferences::Preferences;
 use crate::reader_attachments::AttachmentDownloads;
 use crate::reader_body::{BodyRenderer, QuoteKey};
@@ -152,7 +153,7 @@ pub(crate) fn sender_label(from: &[EmailAddress]) -> String {
 }
 
 pub(crate) fn format_message_time(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
-    let local = at.with_timezone(&tz);
+    let local = local_time(at, tz);
     let local_now = now.with_timezone(&tz);
     if local.date_naive() == local_now.date_naive() {
         local.format("Today · %H:%M").to_string()
@@ -775,7 +776,7 @@ impl PigeonWorkspace {
             );
         }
         if let Some(until) = summary.snoozed_until {
-            let label = until.with_timezone(&tz).format("Snoozed · %a %H:%M");
+            let label = local_time(until, tz).format("Snoozed · %a %H:%M");
             badges.push(
                 Badge::new(label.to_string())
                     .icon(IconName::Clock)

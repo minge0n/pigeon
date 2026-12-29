@@ -16,6 +16,7 @@ use crate::composer_draft::{blank_draft, default_sender, response_draft};
 use crate::event_prefill::{EventPrefill, EventTime, guests_from};
 use crate::folder_picker::takes_mail;
 use crate::folder_tree::folder_name;
+use crate::local_time::local_time;
 use crate::preferences::Preferences;
 use crate::recipient_field::parse_recipient;
 use crate::thread_list_triage::conversations;
@@ -70,7 +71,7 @@ impl TriageChange {
         match self {
             Self::Done => format!("Mark {count} as done"),
             Self::Snooze(until) => {
-                let until = until.with_timezone(&tz).format("%a, %b %-d, %H:%M");
+                let until = local_time(*until, tz).format("%a, %b %-d, %H:%M");
                 format!("Snooze {count} until {until}")
             }
             Self::Star(true) => format!("Star {count}"),

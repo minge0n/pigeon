@@ -26,6 +26,7 @@ use crate::bridge::{MailboxScope, MessageSummary, ThreadDetail, ThreadListQuery}
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::folder_actions::drag_label;
 use crate::folder_tree::folder_name;
+use crate::local_time::local_time;
 use crate::preferences::{MarkAsRead, Preferences};
 use crate::rsvp::answer_badge;
 use crate::text_input::{TextInput, TextInputEvent};
@@ -254,7 +255,7 @@ impl ThreadRowVm {
 }
 
 pub fn format_thread_timestamp(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
-    let local = at.with_timezone(&tz);
+    let local = local_time(at, tz);
     let local_now = now.with_timezone(&tz);
     if local.date_naive() == local_now.date_naive() {
         local.format("%H:%M").to_string()

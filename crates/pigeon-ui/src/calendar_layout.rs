@@ -2,11 +2,12 @@ use std::cmp::Ordering;
 
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveTime, Timelike, Utc};
 use noon::{TimeInterval, layout_intervals};
-use pigeon_core::ical::{Tz, local_date_time_to_utc, local_day_bounds};
+use pigeon_core::ical::{Tz, clamp_calendar_range, local_date_time_to_utc, local_day_bounds};
 use pigeon_core::model::WorkSchedule;
 
 use crate::bridge::CalendarEventCardVm;
 use crate::calendar::CalendarViewMode;
+use crate::local_time::local_time;
 use crate::preferences::WeekStart;
 
 pub const DAY_MINUTES: i64 = 24 * 60;
@@ -80,7 +81,7 @@ pub struct TimedPlacement {
 /// Where an instant sits on the wall clock of `date`: 0 before that day, [`DAY_MINUTES`] after
 /// it. The hour labels show wall-clock hours, so this holds on daylight-saving days too.
 pub fn day_minute(instant: DateTime<Utc>, date: NaiveDate, tz: Tz) -> i64 {
-    let local = instant.with_timezone(&tz);
+    let local = local_time(instant, tz);
     match local.date_naive().cmp(&date) {
         Ordering::Less => 0,
         Ordering::Greater => DAY_MINUTES,
@@ -195,8 +196,8 @@ pub fn moved_span(
     step: i64,
     tz: Tz,
 ) -> EventSpan {
-    let (start, end) = span;
-    let start_date = start.with_timezone(&tz).date_naive();
+    let (start, end) = clamp_calendar_range(span.0, span.1);
+    let start_date = local_time(start, tz).date_naive();
     let day_delta = (pointer_date - grabbed_date).num_days();
     let mut start_min = dragged_minute(day_minute(start, start_date, tz), delta_min, step);
     if start_date == grabbed_date {
@@ -214,7 +215,7 @@ pub fn resized_span(
     step: i64,
     tz: Tz,
 ) -> EventSpan {
-    let (start, end) = span;
+    let (start, end) = clamp_calendar_range(span.0, span.1);
     let end_min = dragged_minute(day_minute(end, date, tz), delta_min, step).min(DAY_MINUTES);
     let earliest_end = start + Duration::minutes(MIN_EVENT_MINUTES);
     (start, instant_at(date, end_min, tz).max(earliest_end))
@@ -259,10 +260,11 @@ pub fn conflict_partners(spans: &[EventSpan]) -> Vec<Option<usize>> {
 
 /// First and last local dates the event touches.
 pub fn event_dates(event: &CalendarEventCardVm, tz: Tz) -> (NaiveDate, NaiveDate) {
-    let last_instant = (event.end_utc - Duration::seconds(1)).max(event.start_utc);
+    let (start, end) = clamp_calendar_range(event.start_utc, event.end_utc);
+    let last_instant = (end - Duration::seconds(1)).max(start);
     (
-        event.start_utc.with_timezone(&tz).date_naive(),
-        last_instant.with_timezone(&tz).date_naive(),
+        local_time(start, tz).date_naive(),
+        local_time(last_instant, tz).date_naive(),
     )
 }
 
@@ -279,8 +281,8 @@ pub fn covers_several_days(event: &CalendarEventCardVm, tz: Tz) -> bool {
 pub fn format_time_range(start: DateTime<Utc>, end: DateTime<Utc>, tz: Tz) -> String {
     format!(
         "{} – {}",
-        start.with_timezone(&tz).format("%H:%M"),
-        end.with_timezone(&tz).format("%H:%M")
+        local_time(start, tz).format("%H:%M"),
+        local_time(end, tz).format("%H:%M")
     )
 }
 
@@ -290,8 +292,8 @@ pub fn format_event_span(
     is_all_day: bool,
     tz: Tz,
 ) -> String {
-    let local_start = start.with_timezone(&tz);
-    let local_end = end.with_timezone(&tz);
+    let local_start = local_time(start, tz);
+    let local_end = local_time(end, tz);
     if is_all_day {
         let last_day = (local_end - Duration::seconds(1)).date_naive();
         let first = local_start.format("%a, %b %-d");
@@ -525,6 +527,26 @@ mod tests {
             first(CalendarViewMode::WorkWeek, sunday),
             date(2026, 12, 21)
         );
+    }
+
+    #[test]
+    fn times_beyond_the_calendar_stay_on_its_last_day_and_keep_their_order() {
+        let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        let today = date(2026, 12, 30);
+        for tz in [Tz::Asia__Seoul, Tz::Pacific__Kiritimati, Tz::Etc__GMTPlus12] {
+            assert_eq!(
+                day_segment((first, last), today, tz),
+                Some((0, DAY_MINUTES))
+            );
+            let (start, end) = moved_span((first, last), (today, today), 60, 15, tz);
+            assert!(start <= end, "{tz}");
+            let (start, end) = resized_span((first, last), today, 60, 15, tz);
+            assert!(start <= end, "{tz}");
+            for is_all_day in [false, true] {
+                let span = format_event_span(first, last, is_all_day, tz);
+                assert!(span.contains(" – "), "{tz}: {span}");
+            }
+        }
     }
 
     #[test]

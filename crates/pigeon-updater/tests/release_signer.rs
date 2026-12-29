@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use pigeon_updater::{
-    DEFAULT_UPDATER_PUBLIC_KEY, UpdateManifest, UpdatePublicKey, UpdateTarget,
-    format_embedded_release_metadata, schema_signing_payload, signing_payload,
+    DEFAULT_UPDATER_PUBLIC_KEY, UpdateManifest, format_embedded_release_metadata,
 };
 #[cfg(target_os = "macos")]
-use pigeon_updater::{UpdateChannel, UpdateCheck, Updater, UpdaterConfig};
+use pigeon_updater::{
+    UpdateChannel, UpdateCheck, UpdatePublicKey, UpdateTarget, Updater, UpdaterConfig,
+    schema_signing_payload, signing_payload,
+};
 use semver::Version;
 #[cfg(target_os = "macos")]
 use support::Fixture;

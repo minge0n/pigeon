@@ -81,6 +81,12 @@ fn load_pigeon_env() -> PigeonEnv {
     if let Err(err) = env.merge_file(&data_dir_env) {
         eprintln!("pigeon: could not read {}: {err}", data_dir_env.display());
     }
+    let config_dir_env = env.config_dir_env_path();
+    if config_dir_env != data_dir_env
+        && let Err(err) = env.merge_file(&config_dir_env)
+    {
+        eprintln!("pigeon: could not read {}: {err}", config_dir_env.display());
+    }
     env
 }
 

@@ -1,4 +1,10 @@
+#[cfg(any(not(target_os = "macos"), test))]
+use std::ffi::OsString;
+#[cfg(any(not(target_os = "macos"), test))]
+use std::path::Path;
 use std::path::PathBuf;
+#[cfg(not(target_os = "macos"))]
+use std::process::{Command, Stdio};
 
 use pigeon_core::model::normalize_filename_nfc;
 use pigeon_ui::{QuickLookPresenter, StagedAttachmentPreview};
@@ -6,7 +12,18 @@ use pigeon_ui::{QuickLookPresenter, StagedAttachmentPreview};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickLookOutcome {
     PresentedNative,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    OpenedExternal,
     HeadlessSkipped,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn external_viewer_spec(os: &str, path: &Path) -> Option<(&'static str, Vec<OsString>)> {
+    match os {
+        "windows" => Some(("explorer.exe", vec![path.as_os_str().to_os_string()])),
+        "linux" | "freebsd" => Some(("xdg-open", vec![path.as_os_str().to_os_string()])),
+        _ => None,
+    }
 }
 
 const QUICKLOOK_USER_ERROR: &str = "Couldn't open the attachment. Try again.";
@@ -77,10 +94,37 @@ impl MacOsQuickLookPresenter {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (paths, clamped_index);
-            Ok(QuickLookOutcome::HeadlessSkipped)
+            open_in_external_viewer(&paths[clamped_index])
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
+    #[cfg(not(target_os = "windows"))]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        tracing::debug!(
+            path = %path.display(),
+            "no GUI display session active; skipping external attachment viewer"
+        );
+        return Ok(QuickLookOutcome::HeadlessSkipped);
+    }
+
+    let Some((program, args)) = external_viewer_spec(std::env::consts::OS, path) else {
+        return Ok(QuickLookOutcome::HeadlessSkipped);
+    };
+
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| {
+            tracing::warn!(program, path = %path.display(), error = %err, "failed launching OS attachment viewer");
+            QUICKLOOK_USER_ERROR.to_string()
+        })?;
+    Ok(QuickLookOutcome::OpenedExternal)
 }
 
 impl QuickLookPresenter for MacOsQuickLookPresenter {
@@ -224,7 +268,9 @@ mod tests {
     use tempfile::TempDir;
     use unicode_normalization::UnicodeNormalization;
 
-    use super::{MacOsQuickLookPresenter, QuickLookOutcome, prepare_quicklook_paths};
+    use super::{
+        MacOsQuickLookPresenter, QuickLookOutcome, external_viewer_spec, prepare_quicklook_paths,
+    };
 
     #[test]
     fn quicklook_validates_nfc_korean_attachment_paths_and_skips_headless_safely() {
@@ -276,5 +322,19 @@ mod tests {
             prepare_quicklook_paths(&[missing]),
             Err("Couldn't open the attachment. Try again.".to_string())
         );
+    }
+
+    #[test]
+    fn external_viewer_spec_uses_os_default_opener_for_windows_and_linux() {
+        let sample = std::path::Path::new("report.pdf");
+        assert_eq!(
+            external_viewer_spec("windows", sample),
+            Some(("explorer.exe", vec![sample.as_os_str().to_os_string()]))
+        );
+        assert_eq!(
+            external_viewer_spec("linux", sample),
+            Some(("xdg-open", vec![sample.as_os_str().to_os_string()]))
+        );
+        assert_eq!(external_viewer_spec("macos", sample), None);
     }
 }

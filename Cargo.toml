@@ -46,9 +46,10 @@ pigeon-connector = { path = "crates/pigeon-connector" }
 pigeon-updater = { path = "crates/pigeon-updater" }
 pigeon-ui = { path = "crates/pigeon-ui" }
 
-# GPUI Core & macOS Platform
+# GPUI Core & Desktop Platforms (macOS, Windows, Linux Wayland).
+# Upstream gpui_platform_linux 0.3.0's `x11` feature pins unpublished `zed-xim = "=0.3.0"`.
 gpui = "=0.3.0"
-gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland"] }
 
 # Async Runtime & Bridge
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }

@@ -1,13 +1,33 @@
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
 
 use pigeon_ui::notifications::{DesktopNotification, NotificationSink};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationDeliveryOutcome {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     DeliveredNative,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SkippedUnbundled,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    DelegatedToToast,
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn desktop_notification_summary_and_body(notification: &DesktopNotification) -> (String, String) {
+    let title = notification.title().trim();
+    let subtitle = notification.subtitle().trim();
+    let summary = if subtitle.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} — {subtitle}")
+    };
+    (summary, notification.body().to_string())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn has_macos_bundle_identifier() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -23,6 +43,7 @@ pub fn has_macos_bundle_identifier() -> bool {
 
 #[derive(Debug, Default)]
 pub struct MacOsNotificationSink {
+    #[cfg(target_os = "macos")]
     authorization_requested: AtomicBool,
     is_badge_only: bool,
 }
@@ -45,18 +66,17 @@ impl MacOsNotificationSink {
         notification: &DesktopNotification,
         plays_sound: bool,
     ) -> Result<NotificationDeliveryOutcome, String> {
-        if !has_macos_bundle_identifier() {
-            tracing::info!(
-                tag = %notification.tag(),
-                title = %notification.title(),
-                subtitle = %notification.subtitle(),
-                "skipping UNUserNotificationCenter delivery: running as unbundled binary without CFBundleIdentifier"
-            );
-            return Ok(NotificationDeliveryOutcome::SkippedUnbundled);
-        }
-
         #[cfg(target_os = "macos")]
         {
+            if !has_macos_bundle_identifier() {
+                tracing::info!(
+                    tag = %notification.tag(),
+                    title = %notification.title(),
+                    subtitle = %notification.subtitle(),
+                    "skipping UNUserNotificationCenter delivery: running as unbundled binary without CFBundleIdentifier"
+                );
+                return Ok(NotificationDeliveryOutcome::SkippedUnbundled);
+            }
             macos_un::deliver_native(
                 &self.authorization_requested,
                 notification.tag(),
@@ -69,10 +89,40 @@ impl MacOsNotificationSink {
             Ok(NotificationDeliveryOutcome::DeliveredNative)
         }
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
-            let _ = (&self.authorization_requested, plays_sound);
-            Ok(NotificationDeliveryOutcome::SkippedUnbundled)
+            let _ = plays_sound;
+            let has_session = std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+            if !has_session {
+                return Ok(NotificationDeliveryOutcome::DelegatedToToast);
+            }
+            let (summary, body) = desktop_notification_summary_and_body(notification);
+            match Command::new("notify-send")
+                .args(["--app-name=Pigeon", "--"])
+                .arg(&summary)
+                .arg(&body)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => Ok(NotificationDeliveryOutcome::DeliveredNative),
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "notify-send unavailable; relying on Pigeon built-in toast notifications"
+                    );
+                    Ok(NotificationDeliveryOutcome::DelegatedToToast)
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (notification, plays_sound);
+            Ok(NotificationDeliveryOutcome::DelegatedToToast)
         }
     }
 }
@@ -192,7 +242,10 @@ mod tests {
         DesktopNotification, MailNotificationCandidate, NotificationCoordinator,
     };
 
-    use super::{MacOsNotificationSink, NotificationDeliveryOutcome, has_macos_bundle_identifier};
+    use super::{
+        MacOsNotificationSink, NotificationDeliveryOutcome, desktop_notification_summary_and_body,
+        has_macos_bundle_identifier,
+    };
 
     #[test]
     fn unbundled_binary_guard_prevents_ns_internal_inconsistency_exception() {
@@ -214,7 +267,14 @@ mod tests {
         let outcome = sink
             .deliver_with_outcome(&notification, true)
             .expect("unbundled guard must log cleanly instead of throwing");
+        #[cfg(target_os = "macos")]
         assert_eq!(outcome, NotificationDeliveryOutcome::SkippedUnbundled);
+        #[cfg(not(target_os = "macos"))]
+        assert!(matches!(
+            outcome,
+            NotificationDeliveryOutcome::DelegatedToToast
+                | NotificationDeliveryOutcome::DeliveredNative
+        ));
     }
 
     #[test]
@@ -247,7 +307,46 @@ mod tests {
             let outcome = sink
                 .deliver_with_outcome(alert, true)
                 .expect("guarded delivery succeeds");
+            #[cfg(target_os = "macos")]
             assert_eq!(outcome, NotificationDeliveryOutcome::SkippedUnbundled);
+            #[cfg(not(target_os = "macos"))]
+            assert!(matches!(
+                outcome,
+                NotificationDeliveryOutcome::DelegatedToToast
+                    | NotificationDeliveryOutcome::DeliveredNative
+            ));
         }
+    }
+
+    #[test]
+    fn desktop_notification_summary_combines_title_and_subtitle_cleanly() {
+        let notification = DesktopNotification::NewActiveMail {
+            tag: "mail-msg:test-2".to_string(),
+            title: "Alice Chen".to_string(),
+            subtitle: "Q4 Review".to_string(),
+            body: "Ready for merge".to_string(),
+            thread_id: ThreadId::new_v7(),
+            message_id: MessageId::new_v7(),
+        };
+        assert_eq!(
+            desktop_notification_summary_and_body(&notification),
+            (
+                "Alice Chen — Q4 Review".to_string(),
+                "Ready for merge".to_string()
+            )
+        );
+
+        let no_subtitle = DesktopNotification::NewActiveMail {
+            tag: "mail-msg:test-3".to_string(),
+            title: "Alice Chen".to_string(),
+            subtitle: "  ".to_string(),
+            body: "Ping".to_string(),
+            thread_id: ThreadId::new_v7(),
+            message_id: MessageId::new_v7(),
+        };
+        assert_eq!(
+            desktop_notification_summary_and_body(&no_subtitle),
+            ("Alice Chen".to_string(), "Ping".to_string())
+        );
     }
 }

@@ -28,13 +28,24 @@ qa = [
   {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
 ]
 references = [
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/bridge.rs",
+  "crates/pigeon-ui/src/conversation_attachments.rs",
+  "crates/pigeon-ui/src/lib.rs",
+  "crates/pigeon-ui/src/palette.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/settings.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
   "crates/pigeon-ui/src/thread_list.rs",
   "crates/pigeon-ui/src/thread_list_exit.rs",
   "crates/pigeon-ui/src/thread_list_messages.rs",
   "crates/pigeon-ui/src/thread_list_selection.rs",
+  "crates/pigeon-ui/src/thread_list_triage.rs",
   "crates/pigeon-ui/src/thread_pages.rs",
-  "crates/pigeon-ui/tests/thread_list_messages.rs",
+  "crates/pigeon-ui/src/workspace.rs",
   "crates/pigeon-ui/tests/painted_colors.rs",
+  "crates/pigeon-ui/tests/support/mod.rs",
+  "crates/pigeon-ui/tests/thread_list_messages.rs",
 ]
 
 [[relations]]

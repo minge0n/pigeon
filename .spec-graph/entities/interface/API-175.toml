@@ -15,11 +15,13 @@ paths = [
   "crates/pigeon-ui/src/lib.rs",
   "crates/pigeon-ui/src/palette.rs",
   "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/settings.rs",
   "crates/pigeon-ui/src/sqlite_backend.rs",
   "crates/pigeon-ui/src/thread_list.rs",
   "crates/pigeon-ui/src/thread_list_exit.rs",
   "crates/pigeon-ui/src/thread_list_messages.rs",
   "crates/pigeon-ui/src/thread_list_selection.rs",
+  "crates/pigeon-ui/src/thread_list_triage.rs",
   "crates/pigeon-ui/src/thread_pages.rs",
   "crates/pigeon-ui/src/workspace.rs",
 ]

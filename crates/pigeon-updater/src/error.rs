@@ -6,11 +6,11 @@ use thiserror::Error;
 
 use crate::bundle::InstallBlocker;
 
-/// A release that could not open the mailbox on this Mac, because a newer build already migrated it.
+/// A release that could not open the local mailbox, because a newer build already migrated it.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error(
-    "Pigeon {version} opens mailbox schema {supported} at most, but the mailbox on this Mac has \
-     schema {found}. This build stays until a release supports it"
+    "Pigeon {version} opens mailbox schema {supported} at most, but the mailbox on this device \
+     has schema {found}. This build stays until a release supports it"
 )]
 pub struct IncompatibleMailbox {
     pub version: Version,
@@ -36,7 +36,7 @@ pub enum UpdateError {
     Transport(String),
     #[error("invalid update manifest: {0}")]
     InvalidManifest(String),
-    #[error("version {0} has no download for this Mac")]
+    #[error("version {0} has no download for this platform")]
     NoArtifact(Version),
     #[error("invalid signing key: {0}")]
     InvalidKey(String),

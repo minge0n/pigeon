@@ -13,18 +13,16 @@ use url::{Host, Url};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::bundle::failure_text;
-use crate::bundle::{AppBundle, CODESIGN, InstallBlocker, TrustPolicy};
+use crate::bundle::{AppBundle, CODESIGN, COMPILED_APP_VERSION, InstallBlocker, TrustPolicy};
 use crate::channel::UpdateChannel;
 use crate::download::{DownloadProgress, SignedArchive};
 use crate::error::{IncompatibleMailbox, IoContext, UpdateError};
 use crate::install::{StagedUpdate, create_staging_dir};
-#[cfg(target_os = "macos")]
-use crate::manifest::MacOsVersion;
 #[cfg(target_os = "linux")]
 use crate::manifest::parse_linux_os_release;
 #[cfg(target_os = "windows")]
 use crate::manifest::parse_windows_ver_output;
-use crate::manifest::{UpdateManifest, UpdateTarget, signing_payload};
+use crate::manifest::{MacOsVersion, UpdateManifest, UpdateTarget, signing_payload};
 use crate::signature::UpdatePublicKey;
 
 pub const DEFAULT_FEED_URL: &str =
@@ -83,7 +81,7 @@ pub fn resolve_current_version(
     match (version_override, bundle) {
         (Some(version), _) => parse_version(version),
         (None, Some(bundle)) => bundle.version(),
-        (None, None) => parse_version(env!("CARGO_PKG_VERSION")),
+        (None, None) => parse_version(COMPILED_APP_VERSION),
     }
 }
 
@@ -164,12 +162,12 @@ pub enum UpdateCheck {
         version: Version,
         minimum: MacOsVersion,
     },
-    /// The running build stays, because the release could not open the mailbox on this Mac.
+    /// The running build stays, because the release could not open the local mailbox.
     IncompatibleMailbox(IncompatibleMailbox),
     Available(AvailableUpdate),
 }
 
-/// A manifest and its archive for this Mac, signed with the trusted key.
+/// A manifest and its archive for this platform, signed with the trusted key.
 struct SignedRelease {
     manifest: UpdateManifest,
     archive: SignedArchive,
@@ -234,7 +232,7 @@ impl Updater {
         self.installed.remove_leftovers()
     }
 
-    /// Offers the highest version of `channel` that this Mac can install.
+    /// Offers the highest version of `channel` that this platform can install.
     pub async fn check(&self, channel: UpdateChannel) -> Result<UpdateCheck, UpdateError> {
         let mut releases = self.fetch_releases(channel).await?;
         releases.sort_by(|a, b| b.manifest.version.cmp_precedence(&a.manifest.version));
@@ -384,6 +382,9 @@ impl Updater {
             .await?;
 
         let version = update.version.clone();
+        let current_version = self.config.current_version.clone();
+        let is_channel_switch = update.is_channel_switch;
+        let expected_archive_sha256 = update.archive.sha256;
         let mailbox_schema_version = self.config.mailbox_schema_version;
         let installed = self.installed.clone();
         let codesign = self.config.codesign.clone();
@@ -395,11 +396,15 @@ impl Updater {
                 codesign,
                 bundle_ids,
                 pinned_team_ids,
+                expected_staged_sha256: None,
             };
             StagedUpdate::unpack(
                 &archive,
+                expected_archive_sha256,
                 staging_dir,
                 &version,
+                &current_version,
+                is_channel_switch,
                 mailbox_schema_version,
                 installed,
                 trust,

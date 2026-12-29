@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -16,11 +17,18 @@ use semver::Version;
 use serde::Deserialize;
 #[cfg(target_os = "macos")]
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::error::{IoContext, UpdateError};
+use crate::manifest::Sha256Digest;
 #[cfg(target_os = "macos")]
 use crate::manifest::unmarked_max_schema_version;
+
+pub const COMPILED_APP_VERSION: &str = match option_env!("PIGEON_BUILD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 
 pub(crate) const CODESIGN: &str = "/usr/bin/codesign";
 #[cfg(target_os = "macos")]
@@ -73,6 +81,9 @@ impl AppBundle {
         {
             let executable =
                 fs::canonicalize(executable).map_err(|_| InstallBlocker::NotBundled)?;
+            if is_cargo_build_artifact(&executable) {
+                return Err(InstallBlocker::NotBundled);
+            }
             let is_exe = executable.is_file()
                 && executable
                     .extension()
@@ -86,11 +97,17 @@ impl AppBundle {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let candidate = std::env::var_os("APPIMAGE")
-                .map(PathBuf::from)
-                .filter(|path| path.is_file())
-                .unwrap_or_else(|| executable.to_path_buf());
-            let resolved = fs::canonicalize(candidate).map_err(|_| InstallBlocker::NotBundled)?;
+            let canonical_executable =
+                fs::canonicalize(executable).map_err(|_| InstallBlocker::NotBundled)?;
+            if !canonical_executable.is_file() || is_cargo_build_artifact(&canonical_executable) {
+                return Err(InstallBlocker::NotBundled);
+            }
+            let resolved = resolve_linux_appimage_target(
+                &canonical_executable,
+                std::env::var_os("APPIMAGE").as_deref(),
+                std::env::var_os("APPDIR").as_deref(),
+            )
+            .unwrap_or(canonical_executable);
             if resolved.is_file() {
                 Ok(Self::at(resolved))
             } else {
@@ -166,7 +183,7 @@ impl AppBundle {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Version::parse(env!("CARGO_PKG_VERSION"))
+            Version::parse(COMPILED_APP_VERSION)
                 .map_err(|err| UpdateError::InvalidBundle(format!("package version: {err}")))
         }
     }
@@ -374,6 +391,8 @@ pub(crate) struct TrustPolicy {
     /// When not empty, only these Apple teams may sign an update.
     pub pinned_team_ids: Vec<String>,
     pub running: CodeIdentity,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub expected_staged_sha256: Option<Sha256Digest>,
 }
 
 impl TrustPolicy {
@@ -407,10 +426,100 @@ impl TrustPolicy {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = candidate;
-            Ok(())
+            let expected = self
+                .expected_staged_sha256
+                .ok_or(UpdateError::ChecksumMismatch)?;
+            verify_regular_file_sha256(candidate.path(), expected)
         }
     }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn hash_regular_file(path: &Path) -> Result<Sha256Digest, UpdateError> {
+    let meta = fs::symlink_metadata(path).while_doing("could not inspect the update file")?;
+    if !meta.file_type().is_file() {
+        return Err(UpdateError::InvalidBundle(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut file = fs::File::open(path).while_doing("could not read the update file")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .while_doing("could not read the update file")?;
+        if read == 0 {
+            return Ok(Sha256Digest::finish(hasher));
+        }
+        hasher.update(&buffer[..read]);
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn verify_regular_file_sha256(
+    path: &Path,
+    expected: Sha256Digest,
+) -> Result<(), UpdateError> {
+    if hash_regular_file(path)? != expected {
+        return Err(UpdateError::ChecksumMismatch);
+    }
+    Ok(())
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn is_cargo_profile_dir(dir: &Path) -> bool {
+    let has_cargo_markers = dir.join(".cargo-lock").is_file()
+        || (dir.join("deps").is_dir() && dir.join("incremental").is_dir())
+        || (dir.join("deps").is_dir() && dir.join("build").is_dir());
+    if has_cargo_markers {
+        return true;
+    }
+    let is_profile_name = dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name == "debug" || name == "release");
+    is_profile_name
+        && (dir.join("deps").is_dir()
+            || dir
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == OsStr::new("target")))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn is_cargo_build_artifact(executable: &Path) -> bool {
+    let Some(parent) = executable.parent() else {
+        return false;
+    };
+    if is_cargo_profile_dir(parent) {
+        return true;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return false;
+    };
+    let in_cargo_subdir = parent
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name == "deps" || name == "examples");
+    in_cargo_subdir && is_cargo_profile_dir(grandparent)
+}
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn resolve_linux_appimage_target(
+    canonical_executable: &Path,
+    appimage: Option<&OsStr>,
+    appdir: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let appimage = appimage.filter(|value| !value.is_empty())?;
+    let appdir = appdir.filter(|value| !value.is_empty())?;
+    let canonical_appdir = fs::canonicalize(appdir).ok()?;
+    if !canonical_appdir.is_dir() || !canonical_executable.starts_with(&canonical_appdir) {
+        return None;
+    }
+    let canonical_appimage = fs::canonicalize(appimage).ok()?;
+    canonical_appimage.is_file().then_some(canonical_appimage)
 }
 
 pub(crate) fn failure_text(output: &Output) -> String {
@@ -418,5 +527,112 @@ pub(crate) fn failure_text(output: &Output) -> String {
     match stderr.trim() {
         "" => output.status.to_string(),
         text => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn linux_appimage_is_only_trusted_when_executable_resides_inside_appdir() {
+        let root = TempDir::new().expect("root");
+        let appdir = root.path().join("mount_pigeon");
+        let mounted_bin = appdir.join("usr/bin/pigeon");
+        fs::create_dir_all(mounted_bin.parent().expect("parent")).expect("mount dirs");
+        fs::write(&mounted_bin, b"elf").expect("mounted bin");
+
+        let external_bin = root.path().join("local/bin/pigeon");
+        fs::create_dir_all(external_bin.parent().expect("parent")).expect("local dirs");
+        fs::write(&external_bin, b"elf").expect("local bin");
+
+        let appimage_file = root.path().join("Pigeon.AppImage");
+        fs::write(&appimage_file, b"appimage").expect("appimage");
+        let appimage_dir = root.path().join("not-a-file.AppImage");
+        fs::create_dir_all(&appimage_dir).expect("appimage dir");
+
+        let canon_mounted = fs::canonicalize(&mounted_bin).expect("canon mounted");
+        let canon_external = fs::canonicalize(&external_bin).expect("canon external");
+        let canon_appimage = fs::canonicalize(&appimage_file).expect("canon appimage");
+
+        assert_eq!(
+            resolve_linux_appimage_target(
+                &canon_mounted,
+                Some(appimage_file.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            Some(canon_appimage)
+        );
+        // Inherited $APPIMAGE from a parent IDE/terminal must never hijack an external binary.
+        assert_eq!(
+            resolve_linux_appimage_target(
+                &canon_external,
+                Some(appimage_file.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_linux_appimage_target(&canon_mounted, Some(appimage_file.as_os_str()), None),
+            None
+        );
+        assert_eq!(
+            resolve_linux_appimage_target(
+                &canon_mounted,
+                Some(appimage_file.as_os_str()),
+                Some(OsStr::new("")),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_linux_appimage_target(
+                &canon_mounted,
+                Some(appimage_dir.as_os_str()),
+                Some(appdir.as_os_str()),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cargo_build_directory_detection_blocks_dev_binaries_and_allows_installs() {
+        let root = TempDir::new().expect("root");
+        let target_debug = root.path().join("repo/target/debug");
+        fs::create_dir_all(target_debug.join("deps")).expect("debug deps");
+        let debug_bin = target_debug.join("pigeon");
+        fs::write(&debug_bin, b"bin").expect("debug bin");
+        assert!(is_cargo_build_artifact(&debug_bin));
+
+        let deps_bin = target_debug.join("deps/pigeon-abc123");
+        fs::write(&deps_bin, b"bin").expect("deps bin");
+        assert!(is_cargo_build_artifact(&deps_bin));
+
+        let triple_release = root
+            .path()
+            .join("repo/target/x86_64-pc-windows-msvc/release");
+        fs::create_dir_all(&triple_release).expect("triple release");
+        fs::write(triple_release.join(".cargo-lock"), b"").expect("lock");
+        let release_exe = triple_release.join("pigeon.exe");
+        fs::write(&release_exe, b"exe").expect("exe");
+        assert!(is_cargo_build_artifact(&release_exe));
+
+        let installed = root.path().join("Applications/Pigeon/pigeon.exe");
+        fs::create_dir_all(installed.parent().expect("parent")).expect("install dir");
+        fs::write(&installed, b"exe").expect("installed exe");
+        assert!(!is_cargo_build_artifact(&installed));
+    }
+
+    #[test]
+    fn verify_regular_file_sha256_detects_tampering() {
+        let root = TempDir::new().expect("root");
+        let bin = root.path().join("pigeon");
+        fs::write(&bin, b"signed-binary").expect("write");
+        let digest = hash_regular_file(&bin).expect("hash");
+        verify_regular_file_sha256(&bin, digest).expect("matches");
+
+        fs::write(&bin, b"tampered-binary").expect("tamper");
+        let err = verify_regular_file_sha256(&bin, digest).expect_err("must reject");
+        assert!(matches!(err, UpdateError::ChecksumMismatch), "{err}");
     }
 }

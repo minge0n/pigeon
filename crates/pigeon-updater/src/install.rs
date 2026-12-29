@@ -1,11 +1,8 @@
 use std::fs;
-#[cfg(not(target_os = "macos"))]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-#[cfg(not(target_os = "macos"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use semver::Version;
@@ -14,9 +11,80 @@ use tempfile::TempDir;
 #[cfg(target_os = "macos")]
 use crate::bundle::BundleRelease;
 use crate::bundle::{AppBundle, TrustPolicy, failure_text};
-#[cfg(target_os = "macos")]
-use crate::error::IncompatibleMailbox;
-use crate::error::{IoContext, UpdateError};
+#[cfg(not(target_os = "macos"))]
+use crate::bundle::{hash_regular_file, verify_regular_file_sha256};
+use crate::error::{IncompatibleMailbox, IoContext, UpdateError};
+use crate::manifest::{Sha256Digest, UNMARKED_MAX_SCHEMA_VERSION};
+#[cfg(target_os = "windows")]
+use crate::relaunch::strip_windows_verbatim_prefix;
+
+pub const EMBEDDED_RELEASE_META_PREFIX: &[u8] = b"PIGEON_RELEASE_META_V1\0";
+const MAX_EMBEDDED_META_BYTES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedReleaseMetadata {
+    pub version: Version,
+    pub max_schema_version: i32,
+}
+
+pub fn format_embedded_release_metadata(version: &Version, max_schema_version: i32) -> Vec<u8> {
+    format!("PIGEON_RELEASE_META_V1\0version={version}\0max_schema_version={max_schema_version}\0")
+        .into_bytes()
+}
+
+pub fn read_embedded_release_metadata(
+    binary: &Path,
+) -> Result<Option<EmbeddedReleaseMetadata>, UpdateError> {
+    let mut file = fs::File::open(binary).while_doing("could not inspect the staged binary")?;
+    let mut buffer = vec![0u8; 64 * 1024 + MAX_EMBEDDED_META_BYTES];
+    let mut carry = 0usize;
+    loop {
+        let read = file
+            .read(&mut buffer[carry..])
+            .while_doing("could not inspect the staged binary")?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let valid_len = carry + read;
+        if let Some(meta) = find_embedded_release_metadata(&buffer[..valid_len]) {
+            return Ok(Some(meta));
+        }
+        let keep = valid_len.min(MAX_EMBEDDED_META_BYTES);
+        buffer.copy_within(valid_len - keep..valid_len, 0);
+        carry = keep;
+    }
+}
+
+fn find_embedded_release_metadata(bytes: &[u8]) -> Option<EmbeddedReleaseMetadata> {
+    let prefix = EMBEDDED_RELEASE_META_PREFIX;
+    let mut offset = 0usize;
+    while offset + prefix.len() <= bytes.len() {
+        let pos = bytes[offset..]
+            .windows(prefix.len())
+            .position(|window| window == prefix)?;
+        let body_start = offset + pos + prefix.len();
+        let body_end = (body_start + MAX_EMBEDDED_META_BYTES).min(bytes.len());
+        let body = &bytes[body_start..body_end];
+        let mut fields = body.split(|&b| b == 0);
+        let version_field = fields.next().and_then(|s| std::str::from_utf8(s).ok());
+        let schema_field = fields.next().and_then(|s| std::str::from_utf8(s).ok());
+        if let (Some(ver_raw), Some(schema_raw)) = (version_field, schema_field)
+            && let (Some(ver_str), Some(schema_str)) = (
+                ver_raw.strip_prefix("version="),
+                schema_raw.strip_prefix("max_schema_version="),
+            )
+            && let (Ok(version), Ok(max_schema_version)) =
+                (Version::parse(ver_str), schema_str.parse::<i32>())
+        {
+            return Some(EmbeddedReleaseMetadata {
+                version,
+                max_schema_version,
+            });
+        }
+        offset = body_start;
+    }
+    None
+}
 
 #[cfg(target_os = "macos")]
 const DITTO: &str = "/usr/bin/ditto";
@@ -65,21 +133,26 @@ pub(crate) fn create_staging_dir(installed: &AppBundle) -> Result<TempDir, Updat
 pub struct StagedUpdate {
     staged: AppBundle,
     installed: AppBundle,
-    trust: TrustPolicy,
+    trust: Box<TrustPolicy>,
     _staging_dir: TempDir,
 }
 
 impl StagedUpdate {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn unpack(
         archive: &Path,
+        expected_archive_sha256: Sha256Digest,
         staging_dir: TempDir,
         version: &Version,
+        current_version: &Version,
+        is_channel_switch: bool,
         mailbox_schema_version: i32,
         installed: AppBundle,
         trust: TrustPolicy,
     ) -> Result<Self, UpdateError> {
         #[cfg(target_os = "macos")]
         {
+            let _ = (expected_archive_sha256, current_version, is_channel_switch);
             let unpacked = staging_dir.path().join("unpacked");
             let output = Command::new(DITTO)
                 .args(["-x", "-k"])
@@ -102,13 +175,14 @@ impl StagedUpdate {
             Ok(Self {
                 staged,
                 installed,
-                trust,
+                trust: Box::new(trust),
                 _staging_dir: staging_dir,
             })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (version, mailbox_schema_version);
+            let mut trust = trust;
+            verify_regular_file_sha256(archive, expected_archive_sha256)?;
             let unpacked = staging_dir.path().join("unpacked");
             fs::create_dir_all(&unpacked)
                 .while_doing("could not create the unpacked update directory")?;
@@ -116,12 +190,22 @@ impl StagedUpdate {
             let staged_path = unpack_portable_binary(archive, &unpacked, installed_name)?;
             fs::remove_file(archive).while_doing("could not delete the unpacked archive")?;
 
+            let staged_sha256 = hash_regular_file(&staged_path)?;
+            trust.expected_staged_sha256 = Some(staged_sha256);
+
             let staged = AppBundle::at(staged_path);
+            verify_portable_release(
+                staged.path(),
+                version,
+                current_version,
+                is_channel_switch,
+                mailbox_schema_version,
+            )?;
             trust.verify(&staged)?;
             Ok(Self {
                 staged,
                 installed,
-                trust,
+                trust: Box::new(trust),
                 _staging_dir: staging_dir,
             })
         }
@@ -162,11 +246,13 @@ fn unpack_portable_binary(
         }
         #[cfg(target_os = "windows")]
         Some(ArchiveKind::Zip) => {
+            let clean_archive = strip_windows_verbatim_prefix(archive);
+            let clean_unpacked = strip_windows_verbatim_prefix(unpacked);
             let output = Command::new("tar")
                 .args(["-xf"])
-                .arg(archive)
+                .arg(&clean_archive)
                 .arg("-C")
-                .arg(unpacked)
+                .arg(&clean_unpacked)
                 .output()
                 .while_doing("could not run tar to unpack the update")?;
             if !output.status.success() {
@@ -237,10 +323,15 @@ fn unpack_portable_binary(
     Ok(staged_binary)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn find_staged_binary(root: &Path, installed_name: &str) -> Result<PathBuf, UpdateError> {
     let direct = root.join(installed_name);
-    if direct.is_file() {
+    if is_regular_non_symlink_file(&direct) {
         return Ok(direct);
     }
     let fallback_name = if cfg!(windows) {
@@ -249,18 +340,18 @@ fn find_staged_binary(root: &Path, installed_name: &str) -> Result<PathBuf, Upda
         AppBundle::EXECUTABLE_NAME
     };
     let fallback = root.join(fallback_name);
-    if fallback.is_file() {
+    if is_regular_non_symlink_file(&fallback) {
         return Ok(fallback);
     }
     for entry in fs::read_dir(root).while_doing("could not inspect unpacked update")? {
         let entry = entry.while_doing("could not inspect unpacked update")?;
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             let nested = entry.path().join(installed_name);
-            if nested.is_file() {
+            if is_regular_non_symlink_file(&nested) {
                 return Ok(nested);
             }
             let nested_fallback = entry.path().join(fallback_name);
-            if nested_fallback.is_file() {
+            if is_regular_non_symlink_file(&nested_fallback) {
                 return Ok(nested_fallback);
             }
         }
@@ -268,6 +359,42 @@ fn find_staged_binary(root: &Path, installed_name: &str) -> Result<PathBuf, Upda
     Err(UpdateError::InvalidBundle(format!(
         "the archive has no {installed_name} binary"
     )))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn verify_portable_release(
+    staged_binary: &Path,
+    expected: &Version,
+    current: &Version,
+    is_channel_switch: bool,
+    mailbox_schema_version: i32,
+) -> Result<(), UpdateError> {
+    if !is_channel_switch && !expected.cmp_precedence(current).is_gt() {
+        return Err(UpdateError::InvalidBundle(format!(
+            "refusing non-monotonic update from {current} to {expected}"
+        )));
+    }
+    let max_schema_version = match read_embedded_release_metadata(staged_binary)? {
+        Some(meta) => {
+            if meta.version != *expected {
+                return Err(UpdateError::InvalidBundle(format!(
+                    "the release is {expected}, but the app inside is {}",
+                    meta.version
+                )));
+            }
+            meta.max_schema_version
+        }
+        None => UNMARKED_MAX_SCHEMA_VERSION,
+    };
+    if max_schema_version < mailbox_schema_version {
+        return Err(IncompatibleMailbox {
+            version: expected.clone(),
+            supported: max_schema_version,
+            found: mailbox_schema_version,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -416,6 +543,82 @@ mod tests {
                 .filter(|e| e.file_name().to_string_lossy().contains(".backup-"))
                 .count(),
             0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_staged_binary_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().expect("root");
+        let real_target = root.path().join("other.bin");
+        fs::write(&real_target, b"\x7fELF").expect("real target");
+        symlink(&real_target, root.path().join("pigeon")).expect("symlink");
+
+        let err = find_staged_binary(root.path(), "pigeon").expect_err("symlink must be rejected");
+        assert!(matches!(err, UpdateError::InvalidBundle(_)), "{err}");
+
+        let nested = root.path().join("pkg");
+        fs::create_dir_all(&nested).expect("nested");
+        symlink(&real_target, nested.join("pigeon")).expect("nested symlink");
+        let err =
+            find_staged_binary(root.path(), "pigeon").expect_err("nested symlink must be rejected");
+        assert!(matches!(err, UpdateError::InvalidBundle(_)), "{err}");
+    }
+
+    #[test]
+    fn verify_portable_release_enforces_monotonicity_version_and_schema() {
+        let folder = TempDir::new().expect("folder");
+        let v1_0 = Version::parse("1.0.0").expect("v1.0");
+        let v1_1 = Version::parse("1.1.0").expect("v1.1");
+        let v1_1_alpha = Version::parse("1.1.0-alpha.1").expect("alpha");
+
+        let marked = folder.path().join("pigeon-marked");
+        let mut payload = vec![0x7f, b'E', b'L', b'F'];
+        payload.extend_from_slice(&vec![0u8; 70_000]);
+        payload.extend_from_slice(&format_embedded_release_metadata(&v1_1, 5));
+        payload.extend_from_slice(b"trailing");
+        fs::write(&marked, &payload).expect("write marked");
+
+        verify_portable_release(&marked, &v1_1, &v1_0, false, 5).expect("valid upgrade");
+
+        let non_monotonic = verify_portable_release(&marked, &v1_0, &v1_1, false, 5)
+            .expect_err("downgrade without channel switch must fail");
+        assert!(
+            matches!(non_monotonic, UpdateError::InvalidBundle(_)),
+            "{non_monotonic}"
+        );
+
+        let wrong_version = verify_portable_release(&marked, &v1_1_alpha, &v1_0, false, 5)
+            .expect_err("embedded version mismatch must fail");
+        assert!(
+            matches!(wrong_version, UpdateError::InvalidBundle(_)),
+            "{wrong_version}"
+        );
+
+        let incompatible = verify_portable_release(&marked, &v1_1, &v1_0, false, 6)
+            .expect_err("schema 5 binary cannot open schema 6 mailbox");
+        assert!(
+            matches!(incompatible, UpdateError::IncompatibleMailbox(_)),
+            "{incompatible}"
+        );
+
+        let unmarked = folder.path().join("pigeon-unmarked");
+        fs::write(&unmarked, b"\x7fELFplain-old-binary").expect("write unmarked");
+        verify_portable_release(&unmarked, &v1_1, &v1_0, false, UNMARKED_MAX_SCHEMA_VERSION)
+            .expect("unmarked binary opens schema 3");
+        let unmarked_err = verify_portable_release(
+            &unmarked,
+            &v1_1,
+            &v1_0,
+            false,
+            UNMARKED_MAX_SCHEMA_VERSION + 1,
+        )
+        .expect_err("unmarked binary cannot open schema > 3");
+        assert!(
+            matches!(unmarked_err, UpdateError::IncompatibleMailbox(_)),
+            "{unmarked_err}"
         );
     }
 }

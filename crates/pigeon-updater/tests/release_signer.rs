@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+#[cfg(target_os = "macos")]
 mod support;
 
 use std::fs;
@@ -7,10 +8,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use pigeon_updater::{
-    DEFAULT_UPDATER_PUBLIC_KEY, UpdateChannel, UpdateCheck, UpdateManifest, Updater, UpdaterConfig,
-};
+use pigeon_updater::{DEFAULT_UPDATER_PUBLIC_KEY, UpdateManifest};
+#[cfg(target_os = "macos")]
+use pigeon_updater::{UpdateChannel, UpdateCheck, Updater, UpdaterConfig};
 use semver::Version;
+#[cfg(target_os = "macos")]
 use support::Fixture;
 use tempfile::TempDir;
 
@@ -99,6 +101,7 @@ fn keygen_protects_the_private_key_and_never_replaces_one() {
     assert_eq!(fs::read(&release.key_file).expect("key"), key);
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_signed_manifest_is_offered_by_the_updater() {
     let release = Release::new();
@@ -158,6 +161,7 @@ fn signer_merges_macos_windows_and_linux_targets_into_one_manifest() {
 /// The fixture was signed once with the production key. Version 0.0.0 is older than every release,
 /// so no installed app can be offered it. When this fails, the public key in the source no longer
 /// belongs to the private key, and installed apps would refuse every later release.
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_default_public_key_accepts_releases_signed_with_the_production_key() {
     let fixture = Fixture::new().await;
@@ -250,14 +254,17 @@ fn ci_can_pass_the_key_in_the_environment() {
 }
 
 const RELEASE_VERSION: &str = include_str!("../../../scripts/release-version.sh");
+#[cfg(target_os = "macos")]
 const PACKAGE_MACOS_DMG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/package-macos-dmg.sh"
 );
+#[cfg(target_os = "macos")]
 const PACKAGE_UPDATE_RELEASE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/package-update-release.sh"
 );
+#[cfg(target_os = "macos")]
 const NOTARIZE_MACOS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/notarize-macos.sh"
@@ -1455,6 +1462,7 @@ fn package_update_release_produces_headless_udzo_dmg_alongside_zip_and_manifest(
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn notarize_helper_supports_app_store_connect_api_key_and_apple_id_fallback() {
     let dir = TempDir::new().expect("dir");

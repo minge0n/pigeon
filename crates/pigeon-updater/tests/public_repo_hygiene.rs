@@ -705,6 +705,7 @@ fn workflow_supply_chain_guard_catches_every_forbidden_pattern() {
     );
 }
 
+#[cfg(unix)]
 fn run_commit_msg_script(cwd: &Path, args: &[&str]) -> std::process::Output {
     Command::new(repository_root().join("scripts/check-commit-msg.sh"))
         .args(args)
@@ -713,6 +714,7 @@ fn run_commit_msg_script(cwd: &Path, args: &[&str]) -> std::process::Output {
         .expect("run scripts/check-commit-msg.sh")
 }
 
+#[cfg(unix)]
 #[test]
 fn commit_msg_linter_accepts_valid_conventional_and_merge_messages() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -796,6 +798,7 @@ fn commit_msg_linter_accepts_valid_conventional_and_merge_messages() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn commit_msg_linter_rejects_invalid_messages_with_diagnostics() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -869,6 +872,7 @@ fn commit_msg_linter_rejects_invalid_messages_with_diagnostics() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn commit_msg_linter_validates_git_ranges_and_repo_baseline() {
     let root = repository_root();

@@ -72,17 +72,18 @@ pub enum UpdateTarget {
 impl UpdateTarget {
     /// The targets this build can install, best first.
     pub fn for_this_build() -> &'static [Self] {
-        Self::for_platform(std::env::consts::OS, std::env::consts::ARCH)
+        Self::for_platform(std::env::consts::OS, std::env::consts::ARCH).unwrap_or(&[])
     }
 
-    pub fn for_platform(os: &str, arch: &str) -> &'static [Self] {
+    pub fn for_platform(os: &str, arch: &str) -> Option<&'static [Self]> {
         match (os, arch) {
-            ("macos", "aarch64") => &[Self::MacosAarch64, Self::MacosUniversal],
-            ("macos", _) => &[Self::MacosX8664, Self::MacosUniversal],
-            ("windows", "aarch64") => &[Self::WindowsAarch64],
-            ("windows", _) => &[Self::WindowsX8664],
-            (_, "aarch64") => &[Self::LinuxAarch64],
-            _ => &[Self::LinuxX8664],
+            ("macos", "aarch64") => Some(&[Self::MacosAarch64, Self::MacosUniversal]),
+            ("macos", "x86_64") => Some(&[Self::MacosX8664, Self::MacosUniversal]),
+            ("windows", "aarch64") => Some(&[Self::WindowsAarch64]),
+            ("windows", "x86_64") => Some(&[Self::WindowsX8664]),
+            ("linux", "aarch64") => Some(&[Self::LinuxAarch64]),
+            ("linux", "x86_64") => Some(&[Self::LinuxX8664]),
+            _ => None,
         }
     }
 
@@ -256,20 +257,31 @@ mod tests {
 
         assert_eq!(
             UpdateTarget::for_platform("macos", "aarch64"),
-            &[UpdateTarget::MacosAarch64, UpdateTarget::MacosUniversal]
+            Some(&[UpdateTarget::MacosAarch64, UpdateTarget::MacosUniversal][..])
+        );
+        assert_eq!(
+            UpdateTarget::for_platform("macos", "x86_64"),
+            Some(&[UpdateTarget::MacosX8664, UpdateTarget::MacosUniversal][..])
         );
         assert_eq!(
             UpdateTarget::for_platform("windows", "x86_64"),
-            &[UpdateTarget::WindowsX8664]
+            Some(&[UpdateTarget::WindowsX8664][..])
+        );
+        assert_eq!(
+            UpdateTarget::for_platform("windows", "aarch64"),
+            Some(&[UpdateTarget::WindowsAarch64][..])
         );
         assert_eq!(
             UpdateTarget::for_platform("linux", "x86_64"),
-            &[UpdateTarget::LinuxX8664]
+            Some(&[UpdateTarget::LinuxX8664][..])
         );
         assert_eq!(
             UpdateTarget::for_platform("linux", "aarch64"),
-            &[UpdateTarget::LinuxAarch64]
+            Some(&[UpdateTarget::LinuxAarch64][..])
         );
+        assert_eq!(UpdateTarget::for_platform("linux", "riscv64"), None);
+        assert_eq!(UpdateTarget::for_platform("windows", "i686"), None);
+        assert_eq!(UpdateTarget::for_platform("freebsd", "x86_64"), None);
     }
 
     #[test]

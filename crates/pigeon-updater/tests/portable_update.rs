@@ -1,0 +1,227 @@
+use std::fs;
+#[cfg(not(target_os = "macos"))]
+use std::path::PathBuf;
+
+use pigeon_updater::{
+    COMPILED_APP_VERSION, EmbeddedReleaseMetadata, ReleaseSigningKey, Sha256Digest, UpdateTarget,
+    format_embedded_release_metadata, read_embedded_release_metadata, resolve_current_version,
+    signing_payload,
+};
+use semver::Version;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+#[cfg(not(target_os = "macos"))]
+use pigeon_core::app_identity::TRUSTED_BUNDLE_IDS;
+#[cfg(not(target_os = "macos"))]
+use pigeon_updater::{
+    AppBundle, InstallBlocker, UpdateChannel, UpdateCheck, UpdateError, Updater, UpdaterConfig,
+};
+#[cfg(not(target_os = "macos"))]
+use serde_json::json;
+#[cfg(not(target_os = "macos"))]
+use wiremock::matchers::path;
+#[cfg(not(target_os = "macos"))]
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn digest(bytes: &[u8]) -> Sha256Digest {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    Sha256Digest::finish(hasher)
+}
+
+#[test]
+fn compiled_version_and_override_resolution_work_on_every_platform() {
+    assert_eq!(
+        resolve_current_version(None, None)
+            .expect("default compiled version")
+            .to_string(),
+        COMPILED_APP_VERSION
+    );
+    assert_eq!(
+        resolve_current_version(Some("0.3.0-alpha.7"), None)
+            .expect("override")
+            .to_string(),
+        "0.3.0-alpha.7"
+    );
+}
+
+#[test]
+fn embedded_release_metadata_round_trips_across_chunk_boundaries() {
+    let dir = TempDir::new().expect("dir");
+    let bin = dir.path().join("pigeon-bin");
+    let version = Version::parse("0.3.0-alpha.42").expect("version");
+
+    // Place the record right across the 64 KiB read-chunk boundary.
+    let mut bytes = vec![0x7f, b'E', b'L', b'F'];
+    bytes.resize(65_530, 0x90);
+    bytes.extend_from_slice(&format_embedded_release_metadata(&version, 5));
+    bytes.extend_from_slice(b"trailing-data");
+    fs::write(&bin, &bytes).expect("write binary");
+
+    assert_eq!(
+        read_embedded_release_metadata(&bin).expect("read metadata"),
+        Some(EmbeddedReleaseMetadata {
+            version,
+            max_schema_version: 5,
+        })
+    );
+}
+
+#[test]
+fn signing_payload_covers_every_platform_target_without_unknown_fallback() {
+    let key = ReleaseSigningKey::generate().expect("key");
+    let pubkey = key.public_key().expect("pubkey");
+    let version = Version::parse("0.3.0").expect("version");
+    let archive = b"portable-release-payload";
+    let sha = digest(archive);
+
+    for target in [
+        UpdateTarget::MacosAarch64,
+        UpdateTarget::MacosX8664,
+        UpdateTarget::MacosUniversal,
+        UpdateTarget::WindowsX8664,
+        UpdateTarget::WindowsAarch64,
+        UpdateTarget::LinuxX8664,
+        UpdateTarget::LinuxAarch64,
+    ] {
+        let payload = signing_payload(&version, target, sha, archive.len() as u64);
+        let sig = key.sign(&payload);
+        pubkey.verify(&payload, &sig).expect("valid signature");
+    }
+
+    assert_eq!(UpdateTarget::for_platform("linux", "riscv64"), None);
+    assert_eq!(UpdateTarget::for_platform("solaris", "x86_64"), None);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn portable_binary_bytes(version: &str, max_schema_version: i32) -> Vec<u8> {
+    let mut bytes = if cfg!(windows) {
+        b"MZ\x90\x00portable-pe-payload".to_vec()
+    } else {
+        b"\x7fELF\x02\x01portable-elf-payload".to_vec()
+    };
+    let parsed = Version::parse(version).expect("semver");
+    bytes.extend_from_slice(&format_embedded_release_metadata(
+        &parsed,
+        max_schema_version,
+    ));
+    bytes
+}
+
+#[cfg(not(target_os = "macos"))]
+fn installed_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "pigeon.exe"
+    } else {
+        "pigeon"
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn portable_containing_refuses_cargo_target_builds_and_accepts_installed_binary() {
+    let dir = TempDir::new().expect("dir");
+    let cargo_bin = dir
+        .path()
+        .join("repo/target/debug")
+        .join(installed_binary_name());
+    fs::create_dir_all(cargo_bin.parent().expect("parent")).expect("cargo dir");
+    fs::write(cargo_bin.parent().expect("parent").join(".cargo-lock"), b"").expect("lock");
+    fs::write(&cargo_bin, portable_binary_bytes("0.3.0", 5)).expect("write cargo bin");
+    assert_eq!(
+        AppBundle::containing(&cargo_bin),
+        Err(InstallBlocker::NotBundled)
+    );
+
+    let installed = dir.path().join("install").join(installed_binary_name());
+    fs::create_dir_all(installed.parent().expect("parent")).expect("install dir");
+    fs::write(&installed, portable_binary_bytes("0.3.0", 5)).expect("write installed");
+    let bundle = AppBundle::containing(&installed).expect("installed bundle");
+    assert_eq!(bundle.path(), fs::canonicalize(&installed).expect("canon"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn portable_updater_verifies_sha256_on_stage_and_rechecks_on_install() {
+    let dir = TempDir::new().expect("dir");
+    let installed_path = dir.path().join("app").join(installed_binary_name());
+    fs::create_dir_all(installed_path.parent().expect("parent")).expect("app dir");
+    let initial = portable_binary_bytes("1.0.0", 5);
+    fs::write(&installed_path, &initial).expect("write initial");
+
+    let bundle = AppBundle::containing(&installed_path).expect("bundle");
+    let server = MockServer::start().await;
+    let key = ReleaseSigningKey::generate().expect("key");
+    let target = UpdateTarget::for_this_build()[0];
+    let next_binary = portable_binary_bytes("1.1.0", 5);
+    let next_sha = digest(&next_binary);
+    let next_version = Version::parse("1.1.0").expect("version");
+    let payload = signing_payload(&next_version, target, next_sha, next_binary.len() as u64);
+    let manifest = json!({
+        "version": "1.1.0",
+        "pub_date": "2026-12-24T09:00:00Z",
+        "notes": "Portable update.",
+        "max_schema_version": 5,
+        "artifacts": {
+            target.name(): {
+                "url": format!("{}/pigeon-bin", server.uri()),
+                "sha256": next_sha.to_string(),
+                "size_bytes": next_binary.len() as u64,
+                "ed25519_signature": key.sign(&payload),
+            }
+        }
+    });
+
+    Mock::given(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&manifest))
+        .mount(&server)
+        .await;
+    Mock::given(path("/pigeon-bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(next_binary.clone()))
+        .mount(&server)
+        .await;
+
+    let config = UpdaterConfig {
+        stable_feed_url: format!("{}/latest.json", server.uri()),
+        alpha_feed_url: format!("{}/alpha/latest.json", server.uri()),
+        public_key: key.public_key().expect("pubkey"),
+        current_version: Version::parse("1.0.0").expect("current"),
+        mailbox_schema_version: 5,
+        trusted_bundle_ids: TRUSTED_BUNDLE_IDS.iter().map(ToString::to_string).collect(),
+        pinned_team_ids: Vec::new(),
+        codesign: PathBuf::from("/usr/bin/codesign"),
+        allow_http_loopback: true,
+    };
+    let updater = Updater::new(config, bundle).expect("updater");
+    let UpdateCheck::Available(update) = updater.check(UpdateChannel::Stable).await.expect("check")
+    else {
+        panic!("expected update to be available");
+    };
+
+    // Tampering between stage and install must be caught by install-time SHA-256 re-verification.
+    let tampered_stage = updater
+        .download_and_stage(&update, |_| {})
+        .await
+        .expect("stage");
+    let staging_dir = fs::read_dir(installed_path.parent().expect("parent"))
+        .expect("list")
+        .map(|entry| entry.expect("entry").path())
+        .find(|entry| entry.is_dir())
+        .expect("staging dir");
+    let staged_file = staging_dir.join("unpacked").join(installed_binary_name());
+    fs::write(&staged_file, b"tampered-after-stage").expect("tamper staged binary");
+    let err = tampered_stage
+        .install()
+        .expect_err("tampered staged binary must fail install");
+    assert!(matches!(err, UpdateError::ChecksumMismatch), "{err}");
+    assert_eq!(fs::read(&installed_path).expect("unchanged"), initial);
+
+    // Untampered stage installs and replaces the running binary cleanly.
+    let staged = updater
+        .download_and_stage(&update, |_| {})
+        .await
+        .expect("stage clean");
+    staged.install().expect("install");
+    assert_eq!(fs::read(&installed_path).expect("updated"), next_binary);
+}

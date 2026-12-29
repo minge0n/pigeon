@@ -10,11 +10,14 @@ mod relaunch;
 mod signature;
 mod updater;
 
-pub use bundle::{AppBundle, InstallBlocker};
+pub use bundle::{AppBundle, COMPILED_APP_VERSION, InstallBlocker};
 pub use channel::UpdateChannel;
 pub use download::DownloadProgress;
 pub use error::{IncompatibleMailbox, UpdateError};
-pub use install::StagedUpdate;
+pub use install::{
+    EMBEDDED_RELEASE_META_PREFIX, EmbeddedReleaseMetadata, StagedUpdate,
+    format_embedded_release_metadata, read_embedded_release_metadata,
+};
 pub use manifest::{
     MacOsVersion, Sha256Digest, UNMARKED_MAX_SCHEMA_VERSION, UpdateArtifact, UpdateManifest,
     UpdateTarget, parse_linux_os_release, parse_windows_ver_output, signing_payload,

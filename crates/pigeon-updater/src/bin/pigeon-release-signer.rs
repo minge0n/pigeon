@@ -264,10 +264,6 @@ fn sign(args: SignArgs) -> Result<(), Box<dyn Error>> {
 
     let draft = args.manifest.with_extension("json.tmp");
     fs::write(&draft, serde_json::to_vec_pretty(&manifest)?)?;
-    #[cfg(windows)]
-    if args.manifest.exists() {
-        fs::remove_file(&args.manifest)?;
-    }
     fs::rename(&draft, &args.manifest)?;
     println!(
         "signed {} {} ({size_bytes} bytes) in {}",

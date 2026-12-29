@@ -197,8 +197,8 @@ const FEATURES: [(&str, &str, &str, FeatureFlip); 5] = [
     ),
     (
         "ai-feature-search",
-        "Natural-language search",
-        "Turns a phrase into a search filter",
+        "Search with AI",
+        "Turns your words into a search filter",
         |settings| &mut settings.nl_search,
     ),
     (

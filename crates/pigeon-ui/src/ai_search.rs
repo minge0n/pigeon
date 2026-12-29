@@ -1,5 +1,5 @@
 use gpui::{AnyElement, Context, Focusable, Window, prelude::*};
-use noon::{Button, ToastTone};
+use noon::{Button, ToastTone, tooltip_view};
 use pigeon_ai::{AiCapability, AiError};
 
 use crate::ai;
@@ -52,10 +52,14 @@ impl PigeonWorkspace {
 
     pub(crate) fn render_ai_search_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         ai::offers(AiCapability::NaturalLanguageSearch, cx).then(|| {
-            let button = Button::outline("ai-search", "AI Search")
+            let button = Button::outline("ai-search", "Search with AI")
                 .loading(self.mail.ai_search.is_some())
                 .disabled(self.mail.search_query.trim().is_empty());
-            mail_button("ai-search", button, Self::search_with_ai, cx).into_any_element()
+            mail_button("ai-search", button, Self::search_with_ai, cx)
+                .tooltip(|_, cx| {
+                    tooltip_view("Search with AI turns your words into a filter", None, cx)
+                })
+                .into_any_element()
         })
     }
 }

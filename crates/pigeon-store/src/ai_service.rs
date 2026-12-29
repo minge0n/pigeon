@@ -13,14 +13,17 @@ use pigeon_ai::tasks::{
 use pigeon_ai::{
     AiCapability, AiChatSession, AiError, AiModelInfo, AiProviderConfig, AiProviderKind, AiRuntime,
     AiSettings, ChatTurnEvent, ChatTurnOutcome, DEFAULT_CHATGPT_API_BASE_URL,
-    DEFAULT_CHATGPT_AUTH_BASE_URL, ProviderAvailability, SecretString, SiwcAuthConfig,
-    SiwcAuthFlow,
+    DEFAULT_CHATGPT_AUTH_BASE_URL, DefaultProviderFactory, ProviderAvailability, ProviderFactory,
+    SecretString, SiwcAuthConfig, SiwcAuthFlow,
 };
 use pigeon_core::model::{EmailAddress, MessageId, ThreadId};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::ai_credentials::{AI_CHATGPT_OAUTH_SLOT, VaultAiCredentialStore};
+use crate::ai_credentials::{
+    AI_CHATGPT_OAUTH_SLOT, AI_CREDENTIAL_SLOTS, AI_SIWC_CLIENT_ID_META_KEY,
+    AI_SIWC_HOST_ID_META_KEY, VaultAiCredentialStore,
+};
 use crate::ai_tools::{
     AiWorkspaceContext, MAX_MESSAGE_BODY_CHARS, StorePigeonToolExecutor, compute_free_slots,
     extract_message_plain_text,
@@ -120,23 +123,53 @@ impl PimAiService {
 
     pub fn with_vault(store: PimStore, vault: Arc<dyn CredentialVault>) -> StoreResult<Self> {
         let settings = store.get_ai_settings()?;
+        Ok(Self::with_providers(
+            store,
+            vault,
+            settings,
+            Arc::new(DefaultProviderFactory),
+        ))
+    }
+
+    pub fn with_providers(
+        store: PimStore,
+        vault: Arc<dyn CredentialVault>,
+        settings: AiSettings,
+        providers: Arc<dyn ProviderFactory>,
+    ) -> Self {
         let credentials = Arc::new(VaultAiCredentialStore::new(vault));
-        let runtime = Arc::new(AiRuntime::new(settings, credentials.clone()));
-        Ok(Self {
+        let runtime = AiRuntime::with_factory(settings, credentials.clone(), providers);
+        Self {
             store,
             credentials,
-            runtime,
-        })
+            runtime: Arc::new(runtime),
+        }
     }
 
     pub fn settings(&self) -> AiSettings {
         self.runtime.settings()
     }
 
+    /// Turning AI off takes effect even when the choice cannot be saved.
     pub fn update_settings(&self, next: &AiSettings) -> StoreResult<()> {
-        self.store.set_ai_settings(next)?;
-        self.runtime.update_settings(next.clone());
-        Ok(())
+        let saved = self.store.set_ai_settings(next);
+        if saved.is_ok() || !next.enabled {
+            self.runtime.update_settings(next.clone());
+        }
+        saved
+    }
+
+    /// Forgets every AI secret and choice, for a factory reset.
+    pub fn reset(&self) -> StoreResult<()> {
+        let settings = self.settings();
+        let slots = AI_CREDENTIAL_SLOTS.into_iter();
+        for slot in slots.chain(settings.provider.credential_key()) {
+            self.credentials.delete_secret(slot)?;
+        }
+        for key in [AI_SIWC_CLIENT_ID_META_KEY, AI_SIWC_HOST_ID_META_KEY] {
+            self.store.set_meta(key, "")?;
+        }
+        self.update_settings(&AiSettings::default())
     }
 
     pub fn save_api_key(&self, slot: &str, secret: SecretString) -> StoreResult<()> {
@@ -153,6 +186,9 @@ impl PimAiService {
 
     pub async fn begin_chatgpt_sign_in(&self) -> Result<PendingChatGptSignIn, AiError> {
         let settings = self.settings();
+        if !settings.enabled {
+            return Err(AiError::Disabled);
+        }
         let (auth_base_url, api_base_url, credential_slot) = match settings.provider {
             AiProviderConfig::ChatGptOAuth {
                 auth_base_url,

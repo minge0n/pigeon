@@ -1449,6 +1449,49 @@ async fn chatgpt_siwc_sign_in_persists_credentials_and_host_id_calls_responses_r
     assert!(!service.chatgpt_account_status().expect("status").signed_in);
 }
 
+#[test]
+fn a_reset_forgets_every_ai_secret_and_turns_ai_off() {
+    let dir = tempdir().expect("tempdir");
+    let vault = Arc::new(MemoryCredentialVault::new());
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+    let store = PimStore::open(config, vault).expect("open store");
+    let service = PimAiService::new(store.clone()).expect("service");
+    let custom = AiProviderConfig::OpenAiCompatible {
+        base_url: "https://llm.example.com/v1".to_owned(),
+        model: "local".to_owned(),
+        credential_key: Some("my_server".to_owned()),
+        requires_api_key: true,
+    };
+    let settings = AiSettings {
+        enabled: true,
+        provider: custom,
+        ..AiSettings::default()
+    };
+    service.update_settings(&settings).expect("turn on");
+    let slots = ["anthropic", "openai", "gemini", "my_server"];
+    for slot in slots {
+        let key = SecretString::new("sk-secret");
+        service.save_api_key(slot, key).expect("save key");
+    }
+    let oauth = SecretString::new("{}");
+    service
+        .save_api_key(AI_CHATGPT_OAUTH_SLOT, oauth)
+        .expect("save sign-in");
+    store.set_siwc_client_id("oaiapp_1").expect("client id");
+
+    service.reset().expect("reset");
+
+    assert_eq!(service.settings(), AiSettings::default());
+    assert_eq!(
+        store.get_ai_settings().expect("saved"),
+        AiSettings::default()
+    );
+    for slot in slots.into_iter().chain([AI_CHATGPT_OAUTH_SLOT]) {
+        assert!(!service.has_credential(slot).expect("read"), "{slot}");
+    }
+    assert_eq!(store.get_siwc_client_id().expect("read"), None);
+}
+
 /// At half past eight on Tuesday in Seoul it is still Monday in UTC.
 #[tokio::test]
 async fn a_search_counts_days_on_the_calendar_of_the_user() {

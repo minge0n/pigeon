@@ -20,7 +20,7 @@ pub mod search;
 pub mod writer;
 
 pub use ai_credentials::{
-    AI_CHATGPT_OAUTH_SLOT, AI_SETTINGS_META_KEY, AI_SIWC_CLIENT_ID_META_KEY,
+    AI_CHATGPT_OAUTH_SLOT, AI_CUSTOM_SERVER_SLOT, AI_SETTINGS_META_KEY, AI_SIWC_CLIENT_ID_META_KEY,
     AI_SIWC_HOST_ID_META_KEY, VaultAiCredentialStore, ai_credential_key,
 };
 pub use ai_service::{ChatGptAccountStatus, ChatTurnStream, PendingChatGptSignIn, PimAiService};

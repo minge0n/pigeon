@@ -14,6 +14,15 @@ pub const AI_SETTINGS_META_KEY: &str = "ai_settings_v1";
 pub const AI_SIWC_HOST_ID_META_KEY: &str = "ai_siwc_ext_agent_host_id";
 pub const AI_SIWC_CLIENT_ID_META_KEY: &str = "ai_siwc_client_id";
 pub const AI_CHATGPT_OAUTH_SLOT: &str = "chatgpt_oauth";
+/// For the key of a server that the user named, so that it never gets the key for OpenAI.
+pub const AI_CUSTOM_SERVER_SLOT: &str = "openai_compatible";
+pub(crate) const AI_CREDENTIAL_SLOTS: [&str; 5] = [
+    "anthropic",
+    "openai",
+    "gemini",
+    AI_CUSTOM_SERVER_SLOT,
+    AI_CHATGPT_OAUTH_SLOT,
+];
 
 pub fn ai_credential_key(slot: &str) -> StoreResult<String> {
     let trimmed = slot.trim();

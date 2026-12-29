@@ -331,16 +331,38 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
 /// The commands of the AI features that the user left on.
 fn ai_commands(cx: &App) -> impl Iterator<Item = PaletteCommand> {
     use PaletteCommand as C;
-    let commands = [(
-        AiCapability::SidebarChat,
-        C::new(
-            "Toggle AI Chat",
-            "show hide ask assistant panel 채팅 대화 질문",
-            IconName::Chat,
-            Some("⌘J"),
-            ToggleAiChat,
+    let commands = [
+        (
+            AiCapability::SidebarChat,
+            C::new(
+                "Toggle AI Chat",
+                "show hide ask assistant panel 채팅 대화 질문",
+                IconName::Chat,
+                Some("⌘J"),
+                ToggleAiChat,
+            ),
         ),
-    )];
+        (
+            AiCapability::ThreadSummary,
+            C::new(
+                "Summarize conversation",
+                "ai summary catch up thread 요약 정리",
+                IconName::FileText,
+                None,
+                SummarizeConversation,
+            ),
+        ),
+        (
+            AiCapability::EventExtraction,
+            C::new(
+                "Extract event from message",
+                "ai calendar meeting invite 일정 추출 등록",
+                IconName::CalendarClock,
+                None,
+                ExtractEvent,
+            ),
+        ),
+    ];
     let offered =
         commands.map(|(capability, command)| ai::offers(capability, cx).then_some(command));
     offered.into_iter().flatten()

@@ -1,4 +1,5 @@
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use pigeon_ai::tasks::ExtractedCalendarDraft;
 use pigeon_core::ical::{Tz, local_date_time_to_utc};
 use pigeon_core::model::{Calendar, CalendarId, EmailAddress, RecurrenceScope};
 
@@ -112,6 +113,44 @@ pub(crate) fn guests_from(addresses: &[String]) -> Vec<EmailAddress> {
 }
 
 impl EventPrefill {
+    /// The event that a message is about. Without a time in the message it gets `fallback`.
+    pub(crate) fn from_message(
+        draft: ExtractedCalendarDraft,
+        own_addresses: &[String],
+        fallback: EventTime,
+        tz: Tz,
+    ) -> Self {
+        let length = fallback.end - fallback.start;
+        let time = draft
+            .start
+            .as_deref()
+            .and_then(|start| {
+                EventTime::parse(start, draft.end.as_deref(), draft.all_day, length, tz)
+            })
+            .unwrap_or(fallback);
+        let (location, notes) = match (draft.location, draft.conference_url) {
+            (Some(place), Some(link)) if !place.contains(&link) => (Some(place), link),
+            (Some(place), _) => (Some(place), String::new()),
+            (None, link) => (link, String::new()),
+        };
+        let is_own = |guest: &EmailAddress| {
+            let mut own = own_addresses.iter();
+            own.any(|address| address.eq_ignore_ascii_case(&guest.email))
+        };
+        let mut guests = guests_from(&draft.attendees);
+        guests.retain(|guest| !is_own(guest));
+        Self {
+            title: draft.title.unwrap_or_default(),
+            start: time.start,
+            end: time.end,
+            is_all_day: time.is_all_day,
+            location,
+            notes,
+            guests,
+            calendar_id: None,
+        }
+    }
+
     /// The calendar this goes to. `None` when the user has none that takes events.
     pub(crate) fn calendar<'a>(
         &self,
@@ -212,6 +251,36 @@ mod tests {
             days(9),
             "a midnight closes the day before it"
         );
+    }
+
+    #[test]
+    fn a_message_fills_in_only_what_it_says() {
+        let fallback = EventTime {
+            start: local(1, 9),
+            end: local(1, 10),
+            is_all_day: false,
+        };
+        let draft = ExtractedCalendarDraft {
+            found: true,
+            title: Some("Kickoff".to_string()),
+            start: None,
+            end: None,
+            all_day: false,
+            location: Some("Room 4".to_string()),
+            conference_url: Some("https://meet.example.com/abc".to_string()),
+            attendees: ["ME@acme.dev", "Ana <ana@acme.dev>", "the design team"]
+                .map(str::to_string)
+                .to_vec(),
+            confidence: 0.5,
+            source_quote: None,
+        };
+        let own = ["me@acme.dev".to_string()];
+        let event = EventPrefill::from_message(draft, &own, fallback, SEOUL);
+        assert_eq!((event.start, event.end), (fallback.start, fallback.end));
+        assert_eq!(event.location.as_deref(), Some("Room 4"));
+        assert_eq!(event.notes, "https://meet.example.com/abc");
+        let guests: Vec<&str> = event.guests.iter().map(|it| it.email.as_str()).collect();
+        assert_eq!(guests, ["ana@acme.dev"], "neither the user nor a mere name");
     }
 
     #[test]

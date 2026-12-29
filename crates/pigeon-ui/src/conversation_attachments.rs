@@ -184,7 +184,8 @@ impl PigeonWorkspace {
         self.save_attachments(files, window, cx);
     }
 
-    fn jump_to_message(
+    /// Opens a message of the conversation and brings it into view.
+    pub(crate) fn jump_to_message(
         &mut self,
         message_id: MessageId,
         window: &mut Window,

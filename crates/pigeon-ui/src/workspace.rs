@@ -531,6 +531,12 @@ impl PigeonWorkspace {
         if !ai::offers(AiCapability::SidebarChat, cx) {
             self.drop_ai_chat(window, cx);
         }
+        if !ai::offers(AiCapability::ThreadSummary, cx) {
+            self.reader.summary = None;
+        }
+        if !ai::offers(AiCapability::EventExtraction, cx) {
+            self.reader.extraction = None;
+        }
         cx.notify();
     }
 
@@ -1208,9 +1214,19 @@ impl PigeonWorkspace {
         let root = message_action!(root, ReplyAllThread, |this, _, cx| {
             this.open_reply(ComposeMode::ReplyAll, cx)
         });
-        message_action!(root, ForwardThread, |this, _, cx| {
+        let root = message_action!(root, ForwardThread, |this, _, cx| {
             this.open_reply(ComposeMode::Forward, cx)
-        })
+        });
+        let root = if ai::offers(AiCapability::ThreadSummary, cx) {
+            message_action!(root, SummarizeConversation, Self::summarize_conversation)
+        } else {
+            root
+        };
+        if ai::offers(AiCapability::EventExtraction, cx) {
+            message_action!(root, ExtractEvent, Self::extract_event)
+        } else {
+            root
+        }
     }
 
     pub(crate) fn open_reply(&mut self, mode: ComposeMode, cx: &mut Context<Self>) {

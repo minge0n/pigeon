@@ -22,6 +22,7 @@ use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
 use crate::bridge::{MessageDetail, ThreadDetail};
 use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group};
 use crate::composer::{ComposeRequest, draft_from_saved_message};
+use crate::conversation_summary::{ConversationSummary, EventExtraction};
 use crate::invite_card::FailedReply;
 use crate::preferences::{MessageView, Preferences};
 use crate::reader_attachments::AttachmentDownloads;
@@ -44,6 +45,8 @@ const TOOLBAR_INSET_PX: f32 = 8.0;
 const ACTION_GAP_PX: f32 = 2.0;
 const CONVERSATION_BAR_HEIGHT_PX: f32 = 40.0;
 const PARTICIPANT_PREVIEW_LIMIT: usize = 6;
+/// Below this the buttons beside the names go to a line of their own.
+const PARTICIPANTS_MIN_WIDTH_PX: f32 = 160.0;
 
 #[derive(Debug, Default)]
 pub struct ReaderState {
@@ -76,6 +79,8 @@ pub struct ReaderState {
     /// Where the list of all attachments hangs from.
     pub(crate) attachments_place: Rc<Cell<Bounds<Pixels>>>,
     pub(crate) attachment_list: ScrollHandle,
+    pub(crate) summary: Option<ConversationSummary>,
+    pub(crate) extraction: Option<EventExtraction>,
 }
 
 impl ReaderState {
@@ -620,6 +625,9 @@ impl PigeonWorkspace {
             .min_w_0()
             .flex()
             .flex_col();
+        if let Some(summary) = self.render_conversation_summary(detail, cx) {
+            column = column.child(div().pt(px(16.0)).child(summary));
+        }
         if let Some(invite) = &detail.correlated_invite {
             column = column.child(
                 div()
@@ -683,6 +691,8 @@ impl PigeonWorkspace {
         let people = participants(detail);
         let hidden = people.len().saturating_sub(PARTICIPANT_PREVIEW_LIMIT);
         let listed = &people[..people.len() - hidden];
+        let mut actions = self.render_ai_reader_actions(cx);
+        actions.extend(self.render_attachments_button(detail, cx));
         div()
             .px(px(READER_INSET_PX))
             .pt(px(14.0))
@@ -704,12 +714,14 @@ impl PigeonWorkspace {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_start()
-                    .gap(px(12.0))
+                    .gap_x(px(12.0))
+                    .gap_y(px(8.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(PARTICIPANTS_MIN_WIDTH_PX))
                             .flex()
                             .flex_wrap()
                             .gap_x(px(4.0))
@@ -722,7 +734,16 @@ impl PigeonWorkspace {
                             ))
                             .when(hidden > 0, |el| el.child(format!("+{hidden}"))),
                     )
-                    .children(self.render_attachments_button(detail, cx)),
+                    .when(!actions.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(actions),
+                        )
+                    }),
             )
             .children(
                 self.render_thread_status(detail)
@@ -1322,6 +1343,8 @@ impl PigeonWorkspace {
         self.reader.focused_message = None;
         self.reader.open_quotes.clear();
         self.reader.failed_reply = None;
+        self.reader.summary = None;
+        self.reader.extraction = None;
         self.reader.text.start_over();
         self.reader.images.clear(cx);
         self.reader.shows_light_page = false;

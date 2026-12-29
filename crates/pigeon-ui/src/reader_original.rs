@@ -346,6 +346,7 @@ impl PigeonWorkspace {
             .filter_map(|message| self.render_attachments(detail, message.message.id, cx));
         let attachments: Vec<AnyElement> = attachments.collect();
         let extras: Vec<AnyElement> = [
+            self.render_conversation_summary(detail, cx),
             invite.map(|invite| self.render_invite_card(invite, cx)),
             draft.and_then(|message| self.render_draft_button(message, cx)),
             self.render_image_banner(&with_remote_images, cx),

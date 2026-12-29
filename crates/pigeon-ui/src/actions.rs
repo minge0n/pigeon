@@ -72,6 +72,8 @@ actions!(
         ToggleSidebar,
         ToggleMyDayDrawer,
         ToggleAiChat,
+        SummarizeConversation,
+        ExtractEvent,
         ToggleThreadListDensity,
         FocusSearch,
         SyncNow,

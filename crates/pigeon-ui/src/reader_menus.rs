@@ -1,8 +1,10 @@
 use gpui::{Context, Pixels, Point, Window};
 use noon::{IconName, ToastTone};
+use pigeon_ai::AiCapability;
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
 
+use crate::ai;
 use crate::bridge::MessageDetail;
 use crate::composer::{ComposeRequest, blocks_to_plain_text};
 use crate::link_tracking::open_message_link;
@@ -129,6 +131,16 @@ impl PigeonWorkspace {
             }),
             MenuSpec::Separator,
         ];
+        if ai::offers(AiCapability::EventExtraction, cx) {
+            entries.extend([
+                MenuSpec::item(
+                    "Extract Event",
+                    IconName::CalendarClock,
+                    move |this, window, cx| this.extract_event_from(message_id, window, cx),
+                ),
+                MenuSpec::Separator,
+            ]);
+        }
         entries.extend(
             sender_of(message)
                 .map(Self::address_entries)

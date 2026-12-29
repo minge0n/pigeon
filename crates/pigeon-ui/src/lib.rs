@@ -38,6 +38,7 @@ mod composer_view;
 pub mod composer_window;
 mod conversation_attachments;
 pub mod conversation_page;
+mod conversation_summary;
 mod dark_rules;
 mod developer_settings;
 pub mod env_file;

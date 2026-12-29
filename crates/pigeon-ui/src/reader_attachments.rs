@@ -84,6 +84,32 @@ fn is_offline(message: &str) -> bool {
     .any(|sign| lowercase.contains(sign))
 }
 
+pub(crate) const SERVER_OUT_OF_REACH: &str =
+    "Couldn't reach the server. Check your connection and try again.";
+
+pub(crate) fn is_out_of_reach(err: &BackendError) -> bool {
+    matches!(err, BackendError::Failed(reason) if is_offline(reason))
+}
+
+/// What to say when none of these downloads worked.
+pub(crate) fn download_failure(errors: &[&BackendError]) -> &'static str {
+    let is_one = errors.len() == 1;
+    let is_gone = |err: &&BackendError| matches!(err, BackendError::NotFound(_));
+    if errors.iter().any(|err| is_out_of_reach(err)) {
+        SERVER_OUT_OF_REACH
+    } else if errors.iter().all(is_gone) {
+        if is_one {
+            "This attachment is no longer on the server"
+        } else {
+            "These attachments are no longer on the server"
+        }
+    } else if is_one {
+        "Couldn't download the attachment. Try again."
+    } else {
+        "Couldn't download the attachments. Try again."
+    }
+}
+
 impl PigeonWorkspace {
     pub(crate) fn availability(&self, attachment: &AttachmentMeta) -> Availability {
         if self.reader.downloads.0.contains(&attachment.id) {
@@ -129,16 +155,8 @@ impl PigeonWorkspace {
     }
 
     pub(crate) fn report_missing_attachment(&mut self, err: &BackendError, cx: &mut Context<Self>) {
-        let message = match err {
-            BackendError::NotFound(_) => "This attachment is no longer on the server".to_string(),
-            BackendError::Failed(reason) if is_offline(reason) => {
-                "Couldn't reach the server. Check your connection and try again.".to_string()
-            }
-            BackendError::Failed(reason) => {
-                tracing::warn!(reason, "could not download an attachment");
-                "Couldn't download the attachment. Try again.".to_string()
-            }
-        };
+        tracing::warn!(error = %err, "could not download an attachment");
+        let message = download_failure(&[err]);
         self.push_toast(message, ToastTone::Error, false, cx);
     }
 
@@ -322,5 +340,27 @@ mod tests {
         assert!(!is_offline(
             "The attachment was removed by an administrator"
         ));
+    }
+
+    #[test]
+    fn a_failed_download_names_its_reason_for_one_file_or_several() {
+        let gone = &BackendError::NotFound("no such part".to_string());
+        let refused = &BackendError::Failed("NO server error".to_string());
+        let offline = &BackendError::Failed("connection refused".to_string());
+        for (errors, message) in [
+            (&[gone][..], "This attachment is no longer on the server"),
+            (
+                &[gone, gone],
+                "These attachments are no longer on the server",
+            ),
+            (&[refused], "Couldn't download the attachment. Try again."),
+            (
+                &[gone, refused],
+                "Couldn't download the attachments. Try again.",
+            ),
+            (&[gone, refused, offline], SERVER_OUT_OF_REACH),
+        ] {
+            assert_eq!(download_failure(errors), message, "{errors:?}");
+        }
     }
 }

@@ -256,6 +256,62 @@ fn a_file_that_cannot_be_downloaded_does_not_stop_the_others(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn saving_all_files_blames_the_folder_only_when_it_is_at_fault(cx: &mut TestAppContext) {
+    const OFFLINE: &str = "Couldn't reach the server. Check your connection and try again.";
+    const NOT_WRITTEN: &str = "Couldn't save the file. Try again, or choose another folder.";
+    let mailbox = Mailbox::open();
+    let deliver = |from, sent_at| {
+        mailbox.deliver_conversation(vec![letter(from, hour(sent_at)), letter(from, hour(5))])
+    };
+    let on_server = deliver("Alice", 1);
+    let lost = ["lost.pdf", "gone.pdf"].map(StoredFile::on_server);
+    mailbox.attach_to(on_server, 0, lost.into());
+    let on_this_mac = deliver("Bob", 2);
+    let kept = ["kept.pdf", "here.pdf"].map(|name| StoredFile::downloaded(name, b"kept"));
+    mailbox.attach_to(on_this_mac, 0, kept.into());
+    let mixed = deliver("Carol", 3);
+    let one_of_each = vec![
+        StoredFile::downloaded("kept.pdf", b"kept"),
+        StoredFile::on_server("lost.pdf"),
+    ];
+    mailbox.attach_to(mixed, 0, one_of_each);
+
+    let folder = TempDir::new().expect("tempdir");
+    let missing = folder.path().join("missing");
+    let (workspace, cx) = open(&mailbox, cx);
+    let mut expected = Vec::new();
+    for (thread_id, folder, message) in [
+        (on_server, folder.path(), OFFLINE),
+        (on_this_mac, missing.as_path(), NOT_WRITTEN),
+        (mixed, missing.as_path(), NOT_WRITTEN),
+    ] {
+        click(cx, &format!("thread-row-{thread_id}"));
+        click(cx, BUTTON);
+        save_all_into(folder, cx);
+        expected.push(message);
+        assert_eq!(toasts(&workspace, cx), expected);
+        cx.simulate_keystrokes("escape");
+    }
+}
+
+#[gpui::test]
+fn saving_one_file_that_cannot_be_downloaded_does_not_blame_the_folder(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let thread_id =
+        mailbox.deliver_conversation(vec![letter("Alice", hour(1)), letter("Bob", hour(2))]);
+    mailbox.attach_to(thread_id, 0, vec![StoredFile::on_server("lost.pdf")]);
+    let folder = TempDir::new().expect("tempdir");
+    let (workspace, cx) = open(&mailbox, cx);
+    click(cx, BUTTON);
+    click(cx, "save-conversation-attachment-0");
+    cx.simulate_new_path_selection(|_| Some(folder.path().join("lost.pdf")));
+    assert_eq!(
+        toasts(&workspace, cx),
+        ["Couldn't reach the server. Check your connection and try again."]
+    );
+}
+
+#[gpui::test]
 fn the_button_stays_away_where_it_has_nothing_to_add(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();
     let now = Utc::now();

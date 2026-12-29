@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use gpui::{Context, PathPromptOptions, SharedString, Window};
@@ -7,25 +8,57 @@ use pigeon_core::model::{AttachmentId, AttachmentMeta, MessageId};
 use crate::attachment_files::{downloads_directory, filename_label, safe_filename, unused_path};
 use crate::bridge::{BackendError, MailUiBackend, QuickLookHost};
 use crate::reader::{newest_message_id, previewable_attachments};
+use crate::reader_attachments::{SERVER_OUT_OF_REACH, download_failure, is_out_of_reach};
 use crate::workspace::PigeonWorkspace;
+
+/// Why a file was not saved.
+#[derive(Debug)]
+enum SaveError {
+    /// The attachment did not arrive.
+    Attachment(BackendError),
+    /// The message did not arrive.
+    Message(BackendError),
+    /// This Mac could not write the file.
+    File(String),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Attachment(err) | Self::Message(err) => err.fmt(f),
+            Self::File(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// What to say when none of the files were saved. The folder is only at fault when a file arrived
+/// and could not be written there.
+fn save_failure(problems: &[SaveError]) -> &'static str {
+    let mut attachments = Vec::new();
+    for problem in problems {
+        match problem {
+            SaveError::Attachment(err) => attachments.push(err),
+            SaveError::Message(err) if is_out_of_reach(err) => return SERVER_OUT_OF_REACH,
+            SaveError::Message(_) => return "Couldn't download the message. Try again.",
+            SaveError::File(_) => {
+                return "Couldn't save the file. Try again, or choose another folder.";
+            }
+        }
+    }
+    download_failure(&attachments)
+}
 
 fn copy_attachment(
     backend: &dyn MailUiBackend,
     attachment_id: AttachmentId,
     destination: &Path,
-) -> Result<(), String> {
+) -> Result<(), SaveError> {
     let staged = backend
         .stage_attachment_for_preview(attachment_id)
-        .map_err(describe)?;
+        .map_err(SaveError::Attachment)?;
     std::fs::copy(&staged.local_path, destination)
         .map(|_| ())
-        .map_err(|err| err.to_string())
-}
-
-fn describe(err: BackendError) -> String {
-    match err {
-        BackendError::NotFound(message) | BackendError::Failed(message) => message,
-    }
+        .map_err(|err| SaveError::File(err.to_string()))
 }
 
 fn saved_name(path: &Path) -> String {
@@ -125,7 +158,7 @@ impl PigeonWorkspace {
                     copy_attachment(backend.as_ref(), file.id, &unused_path(&folder, &name))
                 };
                 let results = files.iter().map(save);
-                results.filter_map(Result::err).collect::<Vec<String>>()
+                results.filter_map(Result::err).collect::<Vec<SaveError>>()
             });
             let problems = saving.await;
             this.update(cx, |this, cx| {
@@ -141,25 +174,27 @@ impl PigeonWorkspace {
     fn report_saved_files(
         &mut self,
         count: usize,
-        mut problems: Vec<String>,
+        problems: Vec<SaveError>,
         cx: &mut Context<Self>,
     ) {
-        let saved = count - problems.len();
-        match problems.pop() {
-            None => self.report_save(Ok(format!("Saved {count} attachments")), cx),
-            Some(problem) if saved == 0 => self.report_save(Err(problem), cx),
-            Some(problem) => {
-                tracing::warn!(error = %problem, saved, count, "some files were not saved");
-                self.push_toast(
-                    format!(
-                        "Saved {saved} of {count} attachments. Try saving the rest one by one."
-                    ),
-                    ToastTone::Error,
-                    false,
-                    cx,
-                );
-            }
+        for problem in &problems {
+            tracing::warn!(error = %problem, "a file was not saved");
         }
+        let saved = count - problems.len();
+        if problems.is_empty() {
+            self.report_save(Ok(format!("Saved {count} attachments")), cx);
+            return;
+        }
+        if saved == 0 {
+            self.report_save(Err(problems), cx);
+            return;
+        }
+        self.push_toast(
+            format!("Saved {saved} of {count} attachments. Try saving the rest one by one."),
+            ToastTone::Error,
+            false,
+            cx,
+        );
     }
 
     pub(crate) fn export_message(
@@ -183,8 +218,10 @@ impl PigeonWorkspace {
         self.save_as(
             &suggested,
             move |destination| {
-                let raw = backend.load_raw_message(message_id).map_err(describe)?;
-                std::fs::write(destination, raw).map_err(|err| err.to_string())
+                let raw = backend
+                    .load_raw_message(message_id)
+                    .map_err(SaveError::Message)?;
+                std::fs::write(destination, raw).map_err(|err| SaveError::File(err.to_string()))
             },
             window,
             cx,
@@ -202,7 +239,7 @@ impl PigeonWorkspace {
     fn save_as(
         &mut self,
         suggested_name: &str,
-        write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        write: impl FnOnce(&Path) -> Result<(), SaveError> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -211,7 +248,8 @@ impl PigeonWorkspace {
             let destination: PathBuf = match selection.await {
                 Ok(Ok(Some(destination))) => destination,
                 Ok(Err(err)) => {
-                    let failure = Err(err.to_string());
+                    tracing::warn!(error = %err, "could not ask where to save a file");
+                    let failure = Err(vec![SaveError::File(err.to_string())]);
                     this.update(cx, |this, cx| this.report_save(failure, cx))
                         .ok();
                     return;
@@ -223,7 +261,11 @@ impl PigeonWorkspace {
                 .background_executor()
                 .spawn(async move { write(&destination) })
                 .await
-                .map(|()| format!("Saved \"{name}\""));
+                .map(|()| format!("Saved \"{name}\""))
+                .map_err(|problem| {
+                    tracing::warn!(error = %problem, "a file was not saved");
+                    vec![problem]
+                });
             this.update(cx, |this, cx| {
                 this.refresh_detail(cx);
                 this.report_save(saved, cx);
@@ -233,17 +275,29 @@ impl PigeonWorkspace {
         .detach();
     }
 
-    fn report_save(&mut self, saved: Result<String, String>, cx: &mut Context<Self>) {
+    fn report_save(&mut self, saved: Result<String, Vec<SaveError>>, cx: &mut Context<Self>) {
         let (message, tone): (SharedString, _) = match saved {
             Ok(message) => (message.into(), ToastTone::Success),
-            Err(err) => {
-                tracing::warn!(error = %err, "a file was not saved");
-                (
-                    "Couldn't save the file. Try again, or choose another folder.".into(),
-                    ToastTone::Error,
-                )
-            }
+            Err(problems) => (save_failure(&problems).into(), ToastTone::Error),
         };
         self.push_toast(message, tone, false, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_that_did_not_arrive_is_not_the_fault_of_the_folder() {
+        let failure = |reason: &str| {
+            let err = BackendError::Failed(reason.to_string());
+            save_failure(&[SaveError::Message(err)])
+        };
+        assert_eq!(failure("connection refused"), SERVER_OUT_OF_REACH);
+        assert_eq!(
+            failure("NO server error"),
+            "Couldn't download the message. Try again."
+        );
     }
 }

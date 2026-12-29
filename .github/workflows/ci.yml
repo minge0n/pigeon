@@ -73,7 +73,9 @@ jobs:
             libxkbcommon-x11-dev \
             libfontconfig1-dev \
             libdbus-1-dev \
-            libvulkan-dev
+            libvulkan-dev \
+            fonts-noto-core \
+            fonts-noto-cjk
 
       - name: Install the pinned Rust toolchain
         run: |
@@ -93,15 +95,15 @@ jobs:
           cache-workspace-crates: false
           cache-on-failure: true
 
-      # Scoped to Track-2A ported crates; Track 2B expands to --workspace --all-targets
-      # once pigeon-ui and pigeon integration tests are ported.
       - name: Clippy
-        run: |
-          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --all-targets --locked -- -D warnings
-          cargo clippy -p pigeon --bins --no-deps --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Core, store, connector, updater, and AI tests
-        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --locked
+      # GPUI draws the windows of these tests in memory, so no display server is needed.
+      - name: Workspace tests
+        run: cargo nextest run --workspace --locked
+
+      - name: Text rendering
+        run: cargo test --workspace --test platform_text_rendering --locked
 
   check-windows:
     runs-on: windows-latest
@@ -134,14 +136,11 @@ jobs:
           cache-workspace-crates: false
           cache-on-failure: true
 
-      # Scoped to Track-2A ported crates; Track 2B expands to --workspace --all-targets
-      # once pigeon-ui and pigeon integration tests are ported.
       - name: Clippy
         shell: bash
-        run: |
-          cargo clippy -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --all-targets --locked -- -D warnings
-          cargo clippy -p pigeon --bins --no-deps --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Core, store, connector, updater, and AI tests
+      # GPUI draws the windows of these tests in memory, so no desktop session is needed.
+      - name: Workspace tests
         shell: bash
-        run: cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-connector -p pigeon-updater -p pigeon-ai --locked
+        run: cargo nextest run --workspace --locked

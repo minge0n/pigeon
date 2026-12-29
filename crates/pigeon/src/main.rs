@@ -19,7 +19,7 @@ use pigeon_connector::coordinator::CoordinatorConfig;
 use pigeon_core::app_identity::ACTIVE_BUNDLE_ID;
 use pigeon_core::ical::resolve_display_timezone;
 use pigeon_core::model::SyncState;
-use pigeon_store::schema::DATABASE_FILE_NAME;
+use pigeon_store::schema::{DATABASE_FILE_NAME, SCHEMA_VERSION};
 use pigeon_store::{
     CredentialVault, MemoryCredentialVault, PimStore, StoreConfig, StoreError,
     open_native_credential_vault,
@@ -51,6 +51,57 @@ use crate::quicklook::MacOsQuickLookPresenter;
 
 #[cfg(target_os = "macos")]
 use pigeon_ui::{DesktopHost, reopen_main_window};
+
+const COMPILED_VERSION: &str = match option_env!("PIGEON_BUILD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+const fn push_bytes(buf: &mut [u8; 128], mut idx: usize, src: &[u8]) -> usize {
+    let mut i = 0;
+    while i < src.len() && idx < buf.len() {
+        buf[idx] = src[i];
+        idx += 1;
+        i += 1;
+    }
+    idx
+}
+
+const fn push_u32_decimal(buf: &mut [u8; 128], idx: usize, mut value: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let mut len = 0;
+    if value == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while value > 0 {
+            digits[len] = b'0' + (value % 10) as u8;
+            value /= 10;
+            len += 1;
+        }
+    }
+    let mut out_idx = idx;
+    while len > 0 && out_idx < buf.len() {
+        len -= 1;
+        buf[out_idx] = digits[len];
+        out_idx += 1;
+    }
+    out_idx
+}
+
+const fn build_embedded_release_metadata() -> [u8; 128] {
+    let mut buf = [0u8; 128];
+    let mut idx = 0;
+    idx = push_bytes(&mut buf, idx, b"PIGEON_RELEASE_META_V1\0version=");
+    idx = push_bytes(&mut buf, idx, COMPILED_VERSION.as_bytes());
+    idx = push_bytes(&mut buf, idx, b"\0max_schema_version=");
+    idx = push_u32_decimal(&mut buf, idx, SCHEMA_VERSION as u32);
+    let _ = push_bytes(&mut buf, idx, b"\0");
+    buf
+}
+
+#[used]
+static EMBEDDED_RELEASE_METADATA: [u8; 128] = build_embedded_release_metadata();
 
 fn init_tracing(env: &PigeonEnv) {
     let filter = env
@@ -396,9 +447,11 @@ fn main() {
             }
         };
         let bundle_id = current_bundle_identifier();
+        let _ = std::hint::black_box(&EMBEDDED_RELEASE_METADATA);
         println!("Pigeon {version}");
         println!("bundle_id = {bundle_id:?}");
         println!("data_identity = {ACTIVE_BUNDLE_ID:?}");
+        println!("max_schema_version = {SCHEMA_VERSION}");
         return;
     }
 
@@ -456,4 +509,17 @@ fn main() {
         }
         receive_external_urls(external_urls, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_release_metadata_encodes_version_and_schema() {
+        let expected = format!(
+            "PIGEON_RELEASE_META_V1\0version={COMPILED_VERSION}\0max_schema_version={SCHEMA_VERSION}\0"
+        );
+        assert!(EMBEDDED_RELEASE_METADATA.starts_with(expected.as_bytes()));
+    }
 }

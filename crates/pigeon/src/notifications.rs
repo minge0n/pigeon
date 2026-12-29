@@ -16,6 +16,20 @@ pub enum NotificationDeliveryOutcome {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn escape_notify_send_markup(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn desktop_notification_summary_and_body(notification: &DesktopNotification) -> (String, String) {
     let title = notification.title().trim();
     let subtitle = notification.subtitle().trim();
@@ -24,7 +38,10 @@ fn desktop_notification_summary_and_body(notification: &DesktopNotification) -> 
     } else {
         format!("{title} — {subtitle}")
     };
-    (summary, notification.body().to_string())
+    (
+        escape_notify_send_markup(&summary),
+        escape_notify_send_markup(notification.body()),
+    )
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -56,8 +73,9 @@ impl MacOsNotificationSink {
     /// Keeps made-up demo mail out of Notification Center.
     pub fn badge_only() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            authorization_requested: AtomicBool::new(false),
             is_badge_only: true,
-            ..Self::default()
         }
     }
 
@@ -100,7 +118,11 @@ impl MacOsNotificationSink {
             }
             let (summary, body) = desktop_notification_summary_and_body(notification);
             match Command::new("notify-send")
-                .args(["--app-name=Pigeon", "--"])
+                .args([
+                    "--app-name=Pigeon",
+                    "--hint=string:desktop-entry:pigeon",
+                    "--",
+                ])
                 .arg(&summary)
                 .arg(&body)
                 .stdin(Stdio::null())
@@ -108,7 +130,14 @@ impl MacOsNotificationSink {
                 .stderr(Stdio::null())
                 .spawn()
             {
-                Ok(_) => Ok(NotificationDeliveryOutcome::DeliveredNative),
+                Ok(mut child) => {
+                    let _ = std::thread::Builder::new()
+                        .name("pigeon-notify-reaper".to_string())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    Ok(NotificationDeliveryOutcome::DeliveredNative)
+                }
                 Err(err) => {
                     tracing::debug!(
                         error = %err,
@@ -347,6 +376,23 @@ mod tests {
         assert_eq!(
             desktop_notification_summary_and_body(&no_subtitle),
             ("Alice Chen".to_string(), "Ping".to_string())
+        );
+
+        let markup = DesktopNotification::NewActiveMail {
+            tag: "mail-msg:test-4".to_string(),
+            title: "Bob <bob@example.com> & Co".to_string(),
+            subtitle: "<b>Urgent</b>".to_string(),
+            body: r#"<a href="https://evil.test">Verify</a> & confirm > now"#.to_string(),
+            thread_id: ThreadId::new_v7(),
+            message_id: MessageId::new_v7(),
+        };
+        assert_eq!(
+            desktop_notification_summary_and_body(&markup),
+            (
+                "Bob &lt;bob@example.com&gt; &amp; Co — &lt;b&gt;Urgent&lt;/b&gt;".to_string(),
+                r#"&lt;a href="https://evil.test"&gt;Verify&lt;/a&gt; &amp; confirm &gt; now"#
+                    .to_string(),
+            )
         );
     }
 }

@@ -11,22 +11,77 @@ use pigeon_ui::{QuickLookPresenter, StagedAttachmentPreview};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickLookOutcome {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     PresentedNative,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     OpenedExternal,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    RevealedParentDir,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     HeadlessSkipped,
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn external_viewer_spec(os: &str, path: &Path) -> Option<(&'static str, Vec<OsString>)> {
+const SAFE_EXTERNAL_PREVIEW_EXTENSIONS: &[&str] = &[
+    "pdf", "png", "jpg", "jpeg", "gif", "webp", "bmp", "txt", "csv", "tsv", "md", "log", "json",
+];
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn is_safe_external_preview_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            SAFE_EXTERNAL_PREVIEW_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn external_viewer_spec(
+    os: &str,
+    path: &Path,
+) -> Option<(&'static str, Vec<OsString>, QuickLookOutcome)> {
+    if is_safe_external_preview_path(path) {
+        return match os {
+            "windows" => Some((
+                "explorer.exe",
+                vec![path.as_os_str().to_os_string()],
+                QuickLookOutcome::OpenedExternal,
+            )),
+            "linux" | "freebsd" => Some((
+                "xdg-open",
+                vec![path.as_os_str().to_os_string()],
+                QuickLookOutcome::OpenedExternal,
+            )),
+            _ => None,
+        };
+    }
+
     match os {
-        "windows" => Some(("explorer.exe", vec![path.as_os_str().to_os_string()])),
-        "linux" | "freebsd" => Some(("xdg-open", vec![path.as_os_str().to_os_string()])),
+        "windows" => Some((
+            "explorer.exe",
+            vec![OsString::from("/select,"), path.as_os_str().to_os_string()],
+            QuickLookOutcome::RevealedParentDir,
+        )),
+        "linux" | "freebsd" => path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| {
+                (
+                    "xdg-open",
+                    vec![parent.as_os_str().to_os_string()],
+                    QuickLookOutcome::RevealedParentDir,
+                )
+            }),
         _ => None,
     }
 }
 
 const QUICKLOOK_USER_ERROR: &str = "Couldn't open the attachment. Try again.";
+#[cfg(not(target_os = "macos"))]
+const QUICKLOOK_UNSAFE_PREVIEW_ERROR: &str =
+    "Preview isn't available for this file type. Save the attachment to open it.";
 
 pub fn prepare_quicklook_paths(items: &[StagedAttachmentPreview]) -> Result<Vec<PathBuf>, String> {
     if items.is_empty() {
@@ -100,6 +155,18 @@ impl MacOsQuickLookPresenter {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn reap_child_in_background(mut child: std::process::Child, program: &'static str) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("pigeon-quicklook-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+    {
+        tracing::warn!(program, error = %err, "failed spawning child reaper thread");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
     #[cfg(not(target_os = "windows"))]
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -110,11 +177,18 @@ fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
         return Ok(QuickLookOutcome::HeadlessSkipped);
     }
 
-    let Some((program, args)) = external_viewer_spec(std::env::consts::OS, path) else {
-        return Ok(QuickLookOutcome::HeadlessSkipped);
+    let Some((program, args, outcome)) = external_viewer_spec(std::env::consts::OS, path) else {
+        return Err(QUICKLOOK_UNSAFE_PREVIEW_ERROR.to_string());
     };
 
-    Command::new(program)
+    #[cfg(not(target_os = "windows"))]
+    if outcome == QuickLookOutcome::RevealedParentDir
+        && !args.first().is_some_and(|dir| Path::new(dir).is_dir())
+    {
+        return Err(QUICKLOOK_UNSAFE_PREVIEW_ERROR.to_string());
+    }
+
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -124,7 +198,8 @@ fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
             tracing::warn!(program, path = %path.display(), error = %err, "failed launching OS attachment viewer");
             QUICKLOOK_USER_ERROR.to_string()
         })?;
-    Ok(QuickLookOutcome::OpenedExternal)
+    reap_child_in_background(child, program);
+    Ok(outcome)
 }
 
 impl QuickLookPresenter for MacOsQuickLookPresenter {
@@ -325,16 +400,74 @@ mod tests {
     }
 
     #[test]
-    fn external_viewer_spec_uses_os_default_opener_for_windows_and_linux() {
-        let sample = std::path::Path::new("report.pdf");
+    fn external_viewer_spec_allows_safe_previews_and_reveals_unsafe_files_instead_of_executing() {
+        let safe_pdf = std::path::Path::new("/tmp/stage/report.PDF");
         assert_eq!(
-            external_viewer_spec("windows", sample),
-            Some(("explorer.exe", vec![sample.as_os_str().to_os_string()]))
+            external_viewer_spec("windows", safe_pdf),
+            Some((
+                "explorer.exe",
+                vec![safe_pdf.as_os_str().to_os_string()],
+                QuickLookOutcome::OpenedExternal,
+            ))
         );
         assert_eq!(
-            external_viewer_spec("linux", sample),
-            Some(("xdg-open", vec![sample.as_os_str().to_os_string()]))
+            external_viewer_spec("linux", safe_pdf),
+            Some((
+                "xdg-open",
+                vec![safe_pdf.as_os_str().to_os_string()],
+                QuickLookOutcome::OpenedExternal,
+            ))
         );
-        assert_eq!(external_viewer_spec("macos", sample), None);
+        assert_eq!(external_viewer_spec("macos", safe_pdf), None);
+
+        for name in [
+            "invoice.exe",
+            "invoice.pdf.exe",
+            "run.bat",
+            "run.cmd",
+            "setup.msi",
+            "script.ps1",
+            "macro.vbs",
+            "payload.js",
+            "dropper.hta",
+            "shortcut.lnk",
+            "saver.scr",
+            "launcher.desktop",
+            "bundle.AppImage",
+            "install.sh",
+            "phish.html",
+            "phish.htm",
+            "xss.svg",
+            "extensionless",
+        ] {
+            let unsafe_path = std::path::Path::new("/tmp/stage").join(name);
+            assert_eq!(
+                external_viewer_spec("windows", &unsafe_path),
+                Some((
+                    "explorer.exe",
+                    vec![
+                        std::ffi::OsString::from("/select,"),
+                        unsafe_path.as_os_str().to_os_string(),
+                    ],
+                    QuickLookOutcome::RevealedParentDir,
+                )),
+                "windows must never execute {name}"
+            );
+            assert_eq!(
+                external_viewer_spec("linux", &unsafe_path),
+                Some((
+                    "xdg-open",
+                    vec![std::ffi::OsString::from("/tmp/stage")],
+                    QuickLookOutcome::RevealedParentDir,
+                )),
+                "linux must only reveal parent directory for {name}"
+            );
+        }
+
+        // Unsafe file without a parent directory refuses instead of executing on Linux.
+        assert_eq!(
+            external_viewer_spec("linux", std::path::Path::new("payload.sh")),
+            None
+        );
     }
 }

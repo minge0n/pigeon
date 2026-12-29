@@ -8,6 +8,11 @@ cd "$REPO_ROOT"
 # build-script caches for C crates between shell runs and git hooks.
 unset SDKROOT CPATH LIBRARY_PATH
 
+# Clear git hook repo-location vars so workspace tests that spawn temporary git
+# repos do not inherit GIT_DIR and commit onto the caller's branch.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+
 PIGEON_QA_BACKGROUND=1 "$REPO_ROOT/scripts/check.sh"
 
 if command -v shellcheck >/dev/null 2>&1; then

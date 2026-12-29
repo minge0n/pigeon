@@ -6,6 +6,7 @@ use futures::future::{Either, select};
 use gpui::{App, AppContext, Context, Entity, Global, Subscription, Task};
 use pigeon_core::model::{DirtyEvent, EventId, Message, MessageId, ThreadId, ThreadSummary};
 
+use crate::account_identity::person_label;
 use crate::bridge::{MailUiBackend, ThreadListQuery};
 use crate::event_reminders::EventReminders;
 use crate::notification_toast::show_notification_toast;
@@ -357,7 +358,7 @@ impl Watcher {
             tag: format!("{SNOOZE_TAG}:{}:{}", thread.id, now.timestamp_millis()),
             title: sender.map_or_else(
                 || "Snoozed mail".to_string(),
-                |sender| sender.display_label().to_string(),
+                |sender| person_label(&sender),
             ),
             subtitle: subject_or_placeholder(&thread.subject),
             body: "Back in your inbox".to_string(),
@@ -381,13 +382,7 @@ impl Watcher {
         };
         let (title, message_id) = match self.newest_message(thread_id) {
             Some(message) if !message.is_unread => return None,
-            Some(message) => (
-                message
-                    .from
-                    .first()
-                    .map_or(title, |sender| sender.display_label().to_string()),
-                message.id,
-            ),
+            Some(message) => (message.from.first().map_or(title, person_label), message.id),
             None => (title, message_id),
         };
         Some(DesktopNotification::NewActiveMail {
@@ -718,7 +713,7 @@ impl NotificationCoordinator {
             let sender_display = thread
                 .participants_preview
                 .first()
-                .map(|p| p.display_label().to_string())
+                .map(person_label)
                 .unwrap_or_else(|| "New message".to_string());
 
             emitted.push(DesktopNotification::NewActiveMail {

@@ -8,6 +8,7 @@ use noon::{
 };
 use pigeon_core::model::{RecurrenceScope, RsvpStatus};
 
+use crate::account_identity::person_label;
 use crate::bridge::{BackendError, CalendarRsvpAction, CorrelatedInviteVm, InviteRsvpAction};
 use crate::calendar_layout::{format_event_span, format_time_range};
 use crate::rsvp::{RsvpControl, answer_sentence, rsvp_badge};
@@ -244,7 +245,7 @@ impl PigeonWorkspace {
         let organizer = invite
             .organizer
             .as_ref()
-            .map(|organizer| format!("Invitation from {}", organizer.display_label()))
+            .map(|organizer| format!("Invitation from {}", person_label(organizer)))
             .unwrap_or_else(|| "Invitation".to_string());
         let guests = invite.attendees.len();
         let meta = if guests > 1 {

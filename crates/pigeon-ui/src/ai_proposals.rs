@@ -7,6 +7,7 @@ use pigeon_core::model::{
     AccountId, CalendarId, CollectionId, EmailAddress, MessageId, ThreadId, ThreadSummary,
 };
 
+use crate::account_identity::{visible_name, visible_text};
 use crate::bridge::{ComposerDraftPayload, MailUiBackend};
 use crate::calendar::default_event_minutes;
 use crate::calendar_layout::format_event_span;
@@ -92,9 +93,18 @@ impl TriageChange {
 }
 
 fn recipients(addresses: &[String]) -> Vec<EmailAddress> {
-    let parsed = addresses.iter();
-    parsed
+    let shown = shown_people(addresses);
+    shown
+        .iter()
         .filter_map(|address| parse_recipient(address))
+        .collect()
+}
+
+/// People as the card shows them, so that nobody else gets the message or the invitation.
+fn shown_people(addresses: &[String]) -> Vec<String> {
+    addresses
+        .iter()
+        .map(|address| visible_text(address))
         .collect()
 }
 
@@ -129,13 +139,13 @@ impl Proposal {
                 EventTime::parse(&start_iso, Some(&end_iso), all_day, length, tz)
                     .map(|time| {
                         let event = EventPrefill {
-                            title: title.trim().to_string(),
+                            title: visible_text(&title),
                             start: time.start,
                             end: time.end,
                             is_all_day: time.is_all_day,
-                            location: location.filter(|place| !place.trim().is_empty()),
+                            location: visible_name(location.as_deref()),
                             notes: notes.unwrap_or_default(),
-                            guests: guests_from(&guests),
+                            guests: guests_from(&shown_people(&guests)),
                             calendar_id: calendar_id.and_then(|id| id.parse::<CalendarId>().ok()),
                         };
                         let default = Preferences::global(cx).default_calendar;
@@ -191,7 +201,7 @@ fn new_message(
     let draft = ComposerDraftPayload {
         to: recipients(to),
         cc: recipients(cc),
-        subject,
+        subject: visible_text(&subject),
         ..blank_draft(sender, ComposeMode::New, cx)
     };
     Ok(message(draft, body))

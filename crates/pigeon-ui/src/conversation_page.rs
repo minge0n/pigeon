@@ -4,6 +4,7 @@ use std::sync::Arc;
 use pigeon_core::email_ast::{EmailBlock, InlineSpan, OriginalHtml};
 use pigeon_core::model::{EmailAddress, MessageId};
 
+use crate::account_identity::visible_text;
 use crate::composer_draft::blocks_to_plain_text;
 use crate::reader::envelope::{HIDE_DETAILS, MessageEnvelope, SHOW_DETAILS, distinct_name};
 use crate::reader_body::{MAX_READER_NESTING_DEPTH, all_blocks, holds_blocks};
@@ -129,7 +130,7 @@ impl ConversationMessage {
             .first()
             .filter(|it| distinct_name(it).is_some());
         let email = named.map_or_else(String::new, |address| {
-            escape_html_text(&format!("<{}>", address.email))
+            escape_html_text(&format!("<{}>", visible_text(&address.email)))
         });
         let envelope = envelope_html(envelope);
         // A shadow tree has no root element, so `:root` would match nothing there.
@@ -182,10 +183,10 @@ fn envelope_html(envelope: &MessageEnvelope) -> String {
 }
 
 fn person_html(address: &EmailAddress, has_next: bool) -> String {
-    let email = escape_html_text(&address.email);
+    let email = escape_html_text(&visible_text(&address.email));
     let person = distinct_name(address).map_or_else(
         || email.clone(),
-        |name| format!("{} <span>&lt;{email}&gt;</span>", escape_html_text(name)),
+        |name| format!("{} <span>&lt;{email}&gt;</span>", escape_html_text(&name)),
     );
     let separator = if has_next { "," } else { "" };
     format!("<bdi>{person}{separator}</bdi>")

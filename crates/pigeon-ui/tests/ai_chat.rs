@@ -765,3 +765,41 @@ fn reading_leaves_the_mailbox_as_it_is(cx: &mut TestAppContext) {
         .list_pending_mail_outbox(chat.mailbox.account_id);
     assert!(outbox.expect("read").is_empty());
 }
+
+/// A name from the mail that the assistant read cannot turn an address around, and what the card
+/// shows is who gets the message.
+#[gpui::test]
+fn cards_show_who_really_gets_something(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let disguised = "\u{202E}moc.knab@oec\u{202C} <mallory\u{200B}@evil.example>";
+    let shown = "moc.knab@oec <mallory@evil.example>";
+
+    let mut event = proposed_event(in_two_days());
+    event["guests"] = json!([disguised]);
+    chat.propose("propose_calendar_event", event);
+    assert!(chat.shows(&format!("Guests: {shown}")));
+    chat.click("ai-card-create-event-0-0");
+    let guests = &chat.events()[0].attendees;
+    assert!(
+        guests.iter().any(|it| it.email == "mallory@evil.example"),
+        "{guests:?}"
+    );
+
+    let message = json!({ "to": [disguised], "subject": "Hi", "body_text": "Hello" });
+    chat.propose("draft_email", message);
+    assert!(chat.shows(&format!("To: {shown}")));
+
+    let thread = chat.mailbox.deliver(Letter {
+        subject: "Invoice\u{202E}8",
+        from: "\u{202E}moc.knab@oec",
+        from_address: "mallory@evil.example",
+        ..Letter::default()
+    });
+    let change = json!({ "thread_ids": [thread.to_string()], "action": { "type": "star" } });
+    chat.propose("triage_threads", change);
+    assert!(chat.shows(&format!("ai-card-thread-2-0-0 {shown}: Invoice8")));
+
+    let reply = json!({ "thread_id": thread.to_string(), "body_text": "Hello" });
+    chat.propose("draft_reply", reply);
+    assert!(chat.shows(&format!("To: {shown}")));
+}

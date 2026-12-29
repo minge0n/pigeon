@@ -10,7 +10,7 @@ use pigeon_core::email_ast::ImageSource;
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{EmailAddress, ThreadSummary};
 
-use crate::account_identity::mailbox_text;
+use crate::account_identity::{mailbox_text, visible_text};
 use crate::actions::{CTX_AI_CHAT, NextControl, PrevControl};
 use crate::ai_chat::{
     AiChat, CardPlace, CardState, ChatContext, ChatEvent, ContextSubject, Ending, Exchange,
@@ -388,7 +388,7 @@ impl AiChat {
             .when(!draft.cc.is_empty(), |el| {
                 el.child(people_line("Cc", &draft.cc, cx))
             })
-            .child(card_line("Subject", draft.subject.clone(), cx))
+            .child(card_line("Subject", visible_text(&draft.subject), cx))
             .child(
                 div()
                     .pt(px(6.0))
@@ -515,9 +515,9 @@ impl AiChat {
             true => "Unknown sender".into(),
             false => people.join(", ").into(),
         };
-        let subject: SharedString = match thread.subject.trim() {
-            "" => "(no subject)".into(),
-            subject => subject.to_string().into(),
+        let subject: SharedString = match visible_text(&thread.subject) {
+            subject if subject.is_empty() => "(no subject)".into(),
+            subject => subject.into(),
         };
         let name = SharedString::from(format!("{people}: {subject}"));
         let id = format!("ai-card-thread-{}-{}-{index}", place.0, place.1);

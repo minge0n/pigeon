@@ -4,6 +4,7 @@ use pigeon_ai::AiCapability;
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
 
+use crate::account_identity::{person_label, visible_name, visible_text};
 use crate::ai;
 use crate::bridge::MessageDetail;
 use crate::composer::{ComposeRequest, blocks_to_plain_text};
@@ -17,11 +18,10 @@ use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::{MenuPlacement, MenuSpec};
 
 fn formatted_address(address: &EmailAddress) -> String {
-    match address.name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => {
-            format!("\"{}\" <{}>", name.replace('"', ""), address.email)
-        }
-        _ => address.email.clone(),
+    let email = visible_text(&address.email);
+    match visible_name(address.name.as_deref()) {
+        Some(name) => format!("\"{}\" <{email}>", name.replace('"', "")),
+        None => email,
     }
 }
 
@@ -80,7 +80,7 @@ impl PigeonWorkspace {
                 this.copy_text(email.clone(), "Copied email address", cx)
             }),
             MenuSpec::item(
-                format!("New Message to {}", address.display_label()),
+                format!("New Message to {}", person_label(address)),
                 IconName::SquarePen,
                 move |this, _, cx| this.compose_to(&recipient, cx),
             ),

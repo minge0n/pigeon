@@ -11,6 +11,7 @@ use pigeon_core::ical::Tz;
 use pigeon_core::model::{EmailAddress, Message, MessageId};
 
 use super::display_name;
+use crate::account_identity::{visible_name, visible_text};
 use crate::actions::{OpenThread, QuickLookAttachment};
 use crate::workspace::PigeonWorkspace;
 
@@ -101,9 +102,9 @@ fn format_full_time(at: DateTime<Utc>, tz: Tz) -> String {
 }
 
 /// `None` when the name is missing or only repeats the email address.
-pub(crate) fn distinct_name(address: &EmailAddress) -> Option<&str> {
-    let name = address.name.as_deref()?.trim();
-    (!name.is_empty() && !name.eq_ignore_ascii_case(address.email.trim())).then_some(name)
+pub(crate) fn distinct_name(address: &EmailAddress) -> Option<String> {
+    visible_name(address.name.as_deref())
+        .filter(|name| !name.eq_ignore_ascii_case(&visible_text(&address.email)))
 }
 
 impl PigeonWorkspace {
@@ -237,14 +238,15 @@ impl PigeonWorkspace {
     ) -> AnyElement {
         let colors = cx.noon().colors;
         let (clicked, right_clicked) = (address.clone(), address.clone());
+        let shown_email = visible_text(&address.email);
         let text = match distinct_name(address) {
             Some(name) => {
-                let text = format!("{name} <{}>{separator}", address.email);
+                let text = format!("{name} <{shown_email}>{separator}");
                 let note = HighlightStyle::color(colors.text_2);
                 let email = name.len() + 1..text.len();
                 StyledText::new(text).with_highlights([(email, note)])
             }
-            None => StyledText::new(format!("{}{separator}", address.email)),
+            None => StyledText::new(format!("{shown_email}{separator}")),
         };
         div()
             .id(SharedString::from(format!("envelope-{message_id}-{place}")))

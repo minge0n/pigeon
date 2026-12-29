@@ -19,6 +19,7 @@ use pigeon_core::ical::Tz;
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
 
+use crate::account_identity::visible_text;
 use crate::bridge::{MessageDetail, ThreadDetail};
 use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group};
 use crate::composer::{ComposeRequest, draft_from_saved_message};
@@ -136,7 +137,7 @@ struct BarAction {
 }
 
 fn display_name(address: &EmailAddress) -> String {
-    distinct_name(address).unwrap_or(&address.email).to_string()
+    distinct_name(address).unwrap_or_else(|| visible_text(&address.email))
 }
 
 pub(crate) fn sender_name(detail: &MessageDetail) -> String {
@@ -1097,7 +1098,7 @@ impl PigeonWorkspace {
                         .truncate()
                         .text_size(px(TypeScale::XS))
                         .text_color(colors.text_3)
-                        .child(format!("<{}>", address.email)),
+                        .child(format!("<{}>", visible_text(&address.email))),
                 )
             });
         div()
@@ -1186,7 +1187,7 @@ impl PigeonWorkspace {
             let person = (*address).clone();
             let name = display_name(address);
             let separator = if index < last { "," } else { "" };
-            let email: SharedString = address.email.clone().into();
+            let email: SharedString = visible_text(&address.email).into();
             div()
                 .id(SharedString::from(format!("{id}-{index}")))
                 .tooltip(move |_, cx| noon::tooltip_view(email.clone(), None, cx))

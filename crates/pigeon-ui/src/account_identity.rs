@@ -12,11 +12,46 @@ use crate::windows::{AccountChange, announce_account_change};
 pub(crate) const ACCOUNT_LABEL_PLACEHOLDER: &str = "Work";
 pub(crate) const SEND_AS_PLACEHOLDER: &str = "Alex Kim";
 
+/// `text` without the characters that turn it around, hide in it, or break its line. With them, a
+/// sender can make one address look like another.
+pub(crate) fn visible_text(text: &str) -> String {
+    let is_disguise = |ch: char| {
+        matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+    };
+    let breaks_line =
+        |ch: char| ch.is_control() && ch.is_whitespace() || matches!(ch, '\u{2028}' | '\u{2029}');
+    let shown: String = text
+        .chars()
+        .map(|ch| if breaks_line(ch) { ' ' } else { ch })
+        .filter(|ch| !ch.is_control() && !is_disguise(*ch))
+        .collect();
+    shown.trim().to_string()
+}
+
+/// What is left of a name once it is [`visible_text`].
+pub(crate) fn visible_name(name: Option<&str>) -> Option<String> {
+    name.map(visible_text).filter(|name| !name.is_empty())
+}
+
+/// `Alex Kim`, or the address of someone without a name.
+pub(crate) fn person_label(address: &EmailAddress) -> String {
+    visible_name(address.name.as_deref()).unwrap_or_else(|| visible_text(&address.email))
+}
+
 /// `Alex Kim <alex@example.com>`, or the address alone.
 pub(crate) fn mailbox_text(address: &EmailAddress) -> String {
-    match address.name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() => format!("{name} <{}>", address.email),
-        _ => address.email.clone(),
+    let email = visible_text(&address.email);
+    match visible_name(address.name.as_deref()) {
+        Some(name) => format!("{name} <{email}>"),
+        None => email,
     }
 }
 
@@ -272,5 +307,54 @@ impl SettingsWindow {
                 .children(footer)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disguised_person_shows_the_real_address() {
+        let person = |name: &str, email: &str| EmailAddress::new(Some(name), email);
+        for (address, mailbox, label) in [
+            (
+                person("\u{202E}moc.knab@oec\u{202C}", "mallory@evil.example"),
+                "moc.knab@oec <mallory@evil.example>",
+                "moc.knab@oec",
+            ),
+            (
+                person(
+                    "Ana\r\nBcc:\tall\u{85}\u{0}",
+                    "ana\u{200B}@\u{2066}acme.dev\u{7F}",
+                ),
+                "Ana  Bcc: all <ana@acme.dev>",
+                "Ana  Bcc: all",
+            ),
+            (
+                person("\u{200B}\u{FEFF}\u{2060}\u{200D}", "mallory@evil.example"),
+                "mallory@evil.example",
+                "mallory@evil.example",
+            ),
+            (
+                person("김민지 · Ünal", "minji@example.com"),
+                "김민지 · Ünal <minji@example.com>",
+                "김민지 · Ünal",
+            ),
+        ] {
+            assert_eq!(mailbox_text(&address), mailbox);
+            assert_eq!(person_label(&address), label);
+        }
+    }
+
+    #[test]
+    fn every_direction_mark_is_removed() {
+        let marks = ('\u{202A}'..='\u{202E}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain('\u{200B}'..='\u{200F}')
+            .chain(['\u{061C}', '\u{2060}', '\u{FEFF}']);
+        for mark in marks {
+            assert_eq!(visible_text(&format!("a{mark}b")), "ab", "{mark:?}");
+        }
     }
 }

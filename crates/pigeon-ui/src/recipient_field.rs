@@ -12,6 +12,7 @@ use noon::{
 };
 use pigeon_core::model::{ContactFrecency, EmailAddress, RsvpStatus};
 
+use crate::account_identity::{person_label, visible_text};
 use crate::actions::{CTX_RECIPIENT_FIELD, SelectNextItem, SelectPrevItem};
 use crate::text_input::{TextInput, TextInputEvent};
 
@@ -337,8 +338,8 @@ impl RecipientField {
     ) -> impl IntoElement {
         let colors = cx.noon().colors;
         let deliverable = is_deliverable(address);
-        let label: SharedString = address.display_label().to_string().into();
-        let email: SharedString = address.email.clone().into();
+        let label: SharedString = person_label(address).into();
+        let email: SharedString = visible_text(&address.email).into();
         let reply = self.replies.get(&address.normalized_email()).copied();
         let reply_mark = reply.and_then(|reply| match reply {
             RsvpStatus::Accepted => Some((IconName::Check, colors.ok.text)),
@@ -430,7 +431,7 @@ impl RecipientField {
                         this.accept(choice.clone(), window, cx);
                     }),
                 )
-                .child(Avatar::new(address.display_label().to_string()).size(AvatarSize::Sm))
+                .child(Avatar::new(person_label(address)).size(AvatarSize::Sm))
                 .child(
                     div()
                         .flex_1()
@@ -441,14 +442,14 @@ impl RecipientField {
                             div()
                                 .truncate()
                                 .text_size(px(TypeScale::SM))
-                                .child(address.display_label().to_string()),
+                                .child(person_label(address)),
                         )
                         .child(
                             div()
                                 .truncate()
                                 .text_size(px(TypeScale::XS2))
                                 .text_color(colors.text_3)
-                                .child(address.email.clone()),
+                                .child(visible_text(&address.email)),
                         ),
                 )
         });

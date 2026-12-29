@@ -19,6 +19,7 @@ use pigeon_core::model::{
 };
 use pigeon_core::recurrence::guests_of;
 
+use crate::account_identity::person_label;
 use crate::actions::{
     CTX_EVENT_EDITOR, CTX_POPOVER, ConfirmItem, InputBackTab, InputTab, NextControl, PrevControl,
     SaveEvent, SelectNextItem, SelectPrevItem,
@@ -1540,7 +1541,7 @@ impl EventEditor {
         let colors = cx.noon().colors;
         let organizer = self
             .foreign_organizer()
-            .map(|organizer| format!("Invitation from {}", organizer.display_label()));
+            .map(|organizer| format!("Invitation from {}", person_label(organizer)));
         let editor = cx.entity();
         let control = RsvpControl {
             ids: ["rsvp-accept", "rsvp-maybe", "rsvp-decline"],

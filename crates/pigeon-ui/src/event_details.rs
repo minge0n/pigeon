@@ -13,6 +13,7 @@ use noon::{
 };
 use pigeon_core::model::{EventAttendee, EventId, RecurrenceScope, RsvpStatus};
 
+use crate::account_identity::{person_label, visible_name, visible_text};
 use crate::bridge::{BackendError, CalendarEventCardVm, CalendarRsvpAction, MailUiBackend};
 use crate::calendar_layout::format_event_span;
 use crate::calendar_menu::invited_status;
@@ -74,11 +75,8 @@ pub(crate) fn render_guest_rows(attendees: &[EventAttendee], cx: &App) -> gpui::
     let (organizers, guests): (Vec<_>, Vec<_>) =
         attendees.iter().partition(|attendee| attendee.is_organizer);
     let rows = organizers.into_iter().chain(guests).map(|attendee| {
-        let name = attendee
-            .display_name
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| attendee.email.clone());
+        let name = visible_name(attendee.display_name.as_deref())
+            .unwrap_or_else(|| visible_text(&attendee.email));
         let badge = if attendee.is_organizer {
             Badge::new("Organizer").tone(BadgeTone::Outline)
         } else {
@@ -283,7 +281,7 @@ impl EventDetails {
     fn describe_guests(&self) -> Option<String> {
         let event = &self.event;
         let organizer = event.organizer.as_ref();
-        let organizer = organizer.map(|organizer| organizer.display_label().to_string());
+        let organizer = organizer.map(person_label);
         let guests = event.attendees.iter();
         let count = guests.filter(|attendee| !attendee.is_organizer).count();
         let guests = match count {

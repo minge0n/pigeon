@@ -20,6 +20,7 @@ use pigeon_core::model::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::account_identity::person_label;
 use crate::ai;
 use crate::bridge::{MailboxScope, MessageSummary, ThreadDetail, ThreadListQuery};
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
@@ -215,13 +216,7 @@ impl ThreadRowVm {
         let sender = summary
             .participants_preview
             .iter()
-            .map(|address| {
-                address
-                    .name
-                    .clone()
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| address.email.clone())
-            })
+            .map(person_label)
             .collect::<Vec<_>>()
             .join(", ");
         let subject = if summary.subject.trim().is_empty() {

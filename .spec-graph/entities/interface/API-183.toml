@@ -2,10 +2,10 @@ schema = 1
 id = "API-183"
 type = "interface"
 title = "Guards for Untrusted Content in pigeon-ui"
-description = "reader_image_decode::decode_image turns the bytes of a mail image into pixels within a fixed memory budget and refuses SVG; reader_body::BodyRenderer nests at most MAX_READER_NESTING_DEPTH blocks and lays out deeper ones flat; account_identity::visible_text removes characters that disguise a name; external_urls::open_external_web_url is the only way to the browser, which clippy.toml enforces; ai_chat_link asks before a link of an AI answer opens; attachment_files::is_program tells which files get no preview; and AccountSetup asks before a calendar host outside the domain of the address gets a password."
+description = "reader_image_decode::decode_image turns the bytes of a mail image into pixels within a fixed memory budget, makes large still images smaller, and refuses SVG; reader::listed_attachments adds the pictures that could not be drawn to the files of a message; local_time::local_time is the wall clock of any instant in any time zone; reader_body::BodyRenderer nests at most MAX_READER_NESTING_DEPTH blocks and lays out deeper ones flat; account_identity::visible_text removes characters that disguise an address, and visible_name keeps the joiners of a name; attachment_files::safe_filename cuts a name in front of its extension; external_urls::open_external_web_url is the only way to the browser, which clippy.toml enforces; ai_chat_link asks before a link of an AI answer opens; attachment_files::is_program tells which files get no preview; and AccountSetup asks before a calendar host outside the domain of the address gets a password."
 status = "active"
 created_at = 2026-12-30T04:22:53+09:00
-updated_at = 2026-12-30T04:22:53+09:00
+updated_at = 2026-12-30T06:49:00+09:00
 
 [metadata]
 paths = [
@@ -17,11 +17,14 @@ paths = [
   "crates/pigeon-ui/src/ai_chat_view.rs",
   "crates/pigeon-ui/src/ai_proposals.rs",
   "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/src/calendar_layout.rs",
   "crates/pigeon-ui/src/external_urls.rs",
   "crates/pigeon-ui/src/link_tracking.rs",
+  "crates/pigeon-ui/src/local_time.rs",
   "crates/pigeon-ui/src/mail_provider.rs",
   "crates/pigeon-ui/src/notifications.rs",
   "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/reader.rs",
   "crates/pigeon-ui/src/reader_body.rs",
   "crates/pigeon-ui/src/reader_files.rs",
   "crates/pigeon-ui/src/reader_image_decode.rs",

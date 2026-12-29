@@ -2,21 +2,25 @@ schema = 1
 id = "TSK-062"
 type = "task"
 title = "0.3.x Security Wave S2: Untrusted Content in the UI"
-description = "Close the UI findings of the Pre-Release Security Audit (P1-8, P1-9, P2-14, P2-15, P2-17, P2-18, P2-21, P2-22, P2-23) on macOS, Windows, and Linux."
+description = "Close the UI findings of the Pre-Release Security Audit (P1-8, P1-9, P2-14, P2-15, P2-17, P2-18, P2-21, P2-22, P2-23) and of the Final Pre-Release Gate (P0-1, P2-8, P2-10, and two P3) on macOS, Windows, and Linux."
 status = "active"
 created_at = 2026-12-30T04:22:53+09:00
-updated_at = 2026-12-30T04:22:53+09:00
+updated_at = 2026-12-30T06:49:00+09:00
 
 [metadata]
 acceptance = [
-  "SVG is refused, and every other mail image is decoded within 8192 by 8192 pixels and 64 MiB over all frames, before GPUI sees it.",
+  "SVG is refused, and every other mail image is decoded within 8192 by 8192 pixels before GPUI sees it: a still image within 256 MiB, and an animation within 64 MiB over all frames.",
+  "A still image that is wider than 2048 pixels or takes more than 16 MiB is made smaller before it is kept, and one conversation decodes one image at a time.",
+  "A picture in the text that Pigeon cannot draw is listed with the attachments of its message, so that it can be saved.",
+  "No time in memory, however far from today, stops the calendar, the reader, or a reminder in any time zone.",
+  "A long file name keeps its extension when it is cut, and never ends in one that its sender put before the last. The name on disk decides too whether a file is a program.",
   "Reader blocks nest at most 32 deep. Deeper ones are laid out flat, and none of their text is lost.",
-  "Names and addresses of people lose direction, invisible, and control characters in the reader, the composer, notifications, and the cards of AI Chat.",
+  "Names and addresses of people lose direction, invisible, and control characters in the reader, the composer, notifications, and the cards of AI Chat. Names keep the two joiners that Persian, Indic scripts, and emoji need.",
   "clippy forbids App::open_url outside open_external_web_url, which takes only http and https.",
   "A link in an AI answer opens only from a confirmation that shows its full address.",
   "Saved attachments and messages are marked as downloaded. A program or a script is not previewed and never revealed on its own.",
   "A CalDAV host from DNS is shown. One outside the domain of the address stays out of the request until the user turns it on.",
-  "Linux starts with system notifications, and a notification that the system cannot show appears as a toast.",
+  "Linux starts with system notifications, and a notification that the system cannot show appears as a toast, also when notify-send starts and then fails.",
 ]
 instructions = [
   "Hand GPUI decoded frames, so that what was checked is what is drawn.",
@@ -37,11 +41,15 @@ references = [
   "crates/pigeon-ui/src/account_identity.rs",
   "crates/pigeon-ui/src/account_setup.rs",
   "crates/pigeon-ui/src/ai_chat.rs",
+  "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/src/calendar_layout.rs",
   "crates/pigeon-ui/src/external_urls.rs",
+  "crates/pigeon-ui/src/local_time.rs",
   "crates/pigeon-ui/src/notifications.rs",
   "crates/pigeon-ui/src/preferences.rs",
   "crates/pigeon-ui/src/reader_body.rs",
   "crates/pigeon-ui/src/reader_files.rs",
+  "crates/pigeon-ui/src/reader_image_decode.rs",
   "crates/pigeon-ui/src/reader_images.rs",
   "crates/pigeon/src/notifications.rs",
   "crates/pigeon/src/quicklook.rs",

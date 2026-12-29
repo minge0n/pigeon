@@ -2,16 +2,17 @@ schema = 1
 id = "TST-183"
 type = "test"
 title = "Guards for Untrusted Content in pigeon-ui — Tests"
-description = "Hostile images, deep nesting on a small stack, disguised names, links of AI answers and other schemes, saved and previewed files, calendar hosts from DNS, and notifications that the system does not show."
+description = "Hostile images, large photos, pictures that cannot be drawn, times at the ends of the calendar, long file names, deep nesting on a small stack, disguised names, links of AI answers and other schemes, saved and previewed files, calendar hosts from DNS, and notifications that the system does not show."
 status = "active"
 created_at = 2026-12-30T04:22:53+09:00
-updated_at = 2026-12-30T04:22:53+09:00
+updated_at = 2026-12-30T06:49:00+09:00
 
 [metadata]
 command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-ui -p pigeon --locked"
 paths = [
   "crates/pigeon-ui/src/account_identity.rs",
   "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/src/calendar_layout.rs",
   "crates/pigeon-ui/src/external_urls.rs",
   "crates/pigeon-ui/src/mail_provider.rs",
   "crates/pigeon-ui/src/reader_body.rs",
@@ -19,10 +20,12 @@ paths = [
   "crates/pigeon-ui/tests/ai_chat.rs",
   "crates/pigeon-ui/tests/app_windows.rs",
   "crates/pigeon-ui/tests/attachment_downloads.rs",
+  "crates/pigeon-ui/tests/calendar_extremes.rs",
   "crates/pigeon-ui/tests/mail_triage.rs",
   "crates/pigeon-ui/tests/notification_toasts.rs",
   "crates/pigeon-ui/tests/remote_images.rs",
   "crates/pigeon-ui/tests/support/origin.rs",
+  "crates/pigeon/src/notifications.rs",
   "crates/pigeon/src/quicklook.rs",
 ]
 

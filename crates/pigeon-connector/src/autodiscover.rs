@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -385,11 +385,120 @@ impl DnsResolver for SystemDnsResolver {
     }
 }
 
-fn load_system_nameservers() -> Vec<SocketAddr> {
-    let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") else {
+fn fallback_nameservers() -> Vec<SocketAddr> {
+    vec![
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+    ]
+}
+
+fn resolve_nameservers_or_fallback(discovered: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if discovered.is_empty() {
+        fallback_nameservers()
+    } else {
+        discovered
+    }
+}
+
+fn push_unique_nameserver(servers: &mut Vec<SocketAddr>, ip: IpAddr) {
+    let addr = SocketAddr::new(ip, 53);
+    if !servers.contains(&addr) {
+        servers.push(addr);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_dns_ip_candidate(raw: &str) -> Option<IpAddr> {
+    let candidate = raw.split('%').next()?.trim();
+    candidate.parse::<IpAddr>().ok()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_usable_dns_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            let is_site_local = (first & 0xffc0) == 0xfec0;
+            !v6.is_unspecified() && !is_link_local && !is_site_local
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_ipconfig_dns_servers(output: &str) -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    let mut in_dns_section = false;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            in_dns_section = false;
+            continue;
+        }
+
+        if let Some((label, value)) = line.split_once(':') {
+            let label_lower = label.to_ascii_lowercase();
+            let is_dns_header = label_lower.contains("dns") && label.contains('.');
+            if is_dns_header {
+                if let Some(ip) = parse_dns_ip_candidate(value.trim()) {
+                    if is_usable_dns_ip(ip) {
+                        push_unique_nameserver(&mut servers, ip);
+                    }
+                    in_dns_section = true;
+                } else {
+                    in_dns_section = false;
+                }
+                continue;
+            }
+            if !in_dns_section {
+                continue;
+            }
+        }
+
+        if in_dns_section {
+            if let Some(ip) = parse_dns_ip_candidate(trimmed) {
+                if is_usable_dns_ip(ip) {
+                    push_unique_nameserver(&mut servers, ip);
+                }
+            } else {
+                in_dns_section = false;
+            }
+        }
+    }
+
+    servers
+}
+
+#[cfg(target_os = "windows")]
+fn load_windows_nameservers() -> Vec<SocketAddr> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(output) = Command::new("ipconfig")
+        .arg("/all")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
         return Vec::new();
     };
-    parse_resolv_conf(&contents)
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_windows_ipconfig_dns_servers(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn load_system_nameservers() -> Vec<SocketAddr> {
+    #[cfg(target_os = "windows")]
+    let discovered = load_windows_nameservers();
+    #[cfg(not(target_os = "windows"))]
+    let discovered = std::fs::read_to_string("/etc/resolv.conf")
+        .map(|contents| parse_resolv_conf(&contents))
+        .unwrap_or_default();
+
+    resolve_nameservers_or_fallback(discovered)
 }
 
 pub fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
@@ -401,10 +510,7 @@ pub fn parse_resolv_conf(contents: &str) -> Vec<SocketAddr> {
             && let Some(raw_ip) = parts.next()
             && let Ok(ip) = raw_ip.parse::<IpAddr>()
         {
-            let addr = SocketAddr::new(ip, 53);
-            if !servers.contains(&addr) {
-                servers.push(addr);
-            }
+            push_unique_nameserver(&mut servers, ip);
         }
     }
     servers
@@ -693,4 +799,56 @@ pub fn parse_srv_response(packet: &[u8]) -> Result<Vec<SrvRecord>, DnsError> {
         });
     }
     Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_system_nameservers_fall_back_to_public_resolvers() {
+        let fallback = resolve_nameservers_or_fallback(Vec::new());
+        assert_eq!(
+            fallback,
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+            ]
+        );
+
+        let configured = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 53)];
+        assert_eq!(
+            resolve_nameservers_or_fallback(configured.clone()),
+            configured
+        );
+    }
+
+    #[test]
+    fn parses_windows_ipconfig_dns_servers_and_skips_placeholders() {
+        let sample = "\
+Ethernet adapter Ethernet:
+
+   Connection-specific DNS Suffix  . : corp.example
+   IPv4 Address. . . . . . . . . . . : 192.168.1.50
+   DNS Servers . . . . . . . . . . . : fec0:0:0:ffff::1%1
+                                       192.168.1.1
+                                       2001:4860:4860::8888
+                                       fe80::1%12
+   NetBIOS over Tcpip. . . . . . . . : Enabled
+
+무선 LAN 어댑터 Wi-Fi:
+
+   DNS 서버 . . . . . . . . . . . . : 168.126.63.1
+                                      192.168.1.1
+";
+        let servers = parse_windows_ipconfig_dns_servers(sample);
+        assert_eq!(
+            servers,
+            vec![
+                "192.168.1.1:53".parse().expect("ipv4"),
+                "[2001:4860:4860::8888]:53".parse().expect("ipv6"),
+                "168.126.63.1:53".parse().expect("kor dns"),
+            ]
+        );
+    }
 }

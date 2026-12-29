@@ -1157,3 +1157,107 @@ async fn siwc_enforces_all_four_wire_invariants_across_responses_and_reauth() {
     validate_siwc_authorize_url(initial_flow.authorize_url())
         .expect("initial dynamic_agent_client flow sends agent_name_hint and ext_agent_host_id");
 }
+
+#[tokio::test]
+async fn chatgpt_oauth_rejects_truncated_sse_and_malformed_function_call_arguments() {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Sse {
+            status: 200,
+            chunks: vec![
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n".to_owned(),
+            ],
+            delay_per_chunk: Duration::ZERO,
+        },
+        MockResponse::Sse {
+            status: 200,
+            chunks: vec![
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial\"}\n\n".to_owned(),
+            ],
+            delay_per_chunk: Duration::ZERO,
+        },
+        MockResponse::Sse {
+            status: 200,
+            chunks: vec![
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bad_args\",\"model\":\"gpt-5\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_bad_1\",\"name\":\"search_mail\",\"arguments\":\"{\\\"query\\\":\"}]}}\n\n".to_owned(),
+            ],
+            delay_per_chunk: Duration::ZERO,
+        },
+    ])
+    .await;
+
+    let provider = ChatGptOAuthProvider::new(
+        server.base_url.clone(),
+        format!("{}/v1", server.base_url),
+        "gpt-5",
+        ChatGptOAuthCredentials {
+            access_token: SecretString::new("tok_truncated_test"),
+            refresh_token: None,
+            client_id: "oaiapp_truncated_test".to_owned(),
+            expires_at: None,
+            account_email: None,
+        },
+    )
+    .expect("build provider");
+
+    let complete_err = provider
+        .complete(&AiRequest::new(
+            AiCapability::ThreadSummary,
+            vec![AiMessage::user("truncated complete")],
+        ))
+        .await
+        .expect_err("truncated SSE without response.completed must fail");
+    assert!(matches!(
+        complete_err,
+        AiError::Transport {
+            provider: AiProviderKind::ChatGptOAuth,
+            ..
+        }
+    ));
+
+    let mut stream = provider
+        .stream(&AiRequest::new(
+            AiCapability::ThreadSummary,
+            vec![AiMessage::user("truncated stream")],
+        ))
+        .await
+        .expect("stream opens");
+    let mut saw_error = false;
+    let mut saw_done = false;
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            AiStreamEvent::Delta(_) => {}
+            AiStreamEvent::Error(AiError::Transport {
+                provider: AiProviderKind::ChatGptOAuth,
+                ..
+            }) => saw_error = true,
+            AiStreamEvent::Error(other) => panic!("unexpected error variant: {other:?}"),
+            AiStreamEvent::Done(_) => saw_done = true,
+        }
+    }
+    assert!(saw_error, "truncated stream must emit Transport error");
+    assert!(!saw_done, "truncated stream must never emit Done");
+
+    let bad_args_err = provider
+        .complete_tool_turn(&ProviderToolTurnRequest {
+            capability: AiCapability::SidebarChat,
+            system_prompt: None,
+            messages: vec![ChatTranscriptMessage::User {
+                content: "trigger bad tool args".to_owned(),
+            }],
+            tools: vec![ToolDefinition {
+                name: "search_mail".to_owned(),
+                description: "Search mail".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+                safety: ToolSafety::ReadOnly,
+            }],
+            max_tokens: None,
+            temperature: None,
+            timeout_ms: Some(10_000),
+        })
+        .await
+        .expect_err("malformed function_call JSON arguments must return StructuredOutputInvalid");
+    assert!(matches!(
+        bad_args_err,
+        AiError::StructuredOutputInvalid { .. }
+    ));
+}

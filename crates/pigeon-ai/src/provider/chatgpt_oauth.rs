@@ -873,6 +873,7 @@ impl AiProvider for ChatGptOAuthProvider {
             let mut model = default_model;
             let mut usage = TokenUsage::default();
             let mut finish_reason = None;
+            let mut saw_completed = false;
 
             while let Some(chunk_res) = bytes_stream.next().await {
                 let bytes = match chunk_res {
@@ -898,6 +899,7 @@ impl AiProvider for ChatGptOAuthProvider {
                         &mut model,
                         &mut usage,
                         &mut finish_reason,
+                        &mut saw_completed,
                         &tx,
                     )
                     .await
@@ -916,10 +918,22 @@ impl AiProvider for ChatGptOAuthProvider {
                     &mut model,
                     &mut usage,
                     &mut finish_reason,
+                    &mut saw_completed,
                     &tx,
                 )
                 .await
             {
+                return;
+            }
+
+            if !saw_completed {
+                let _ = tx
+                    .send(AiStreamEvent::Error(AiError::Transport {
+                        provider: AiProviderKind::ChatGptOAuth,
+                        detail: "ChatGPT Responses SSE stream ended before response.completed"
+                            .to_owned(),
+                    }))
+                    .await;
                 return;
             }
 
@@ -1111,6 +1125,7 @@ fn extract_email_from_id_token(id_token: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_responses_sse_event(
     event_name: Option<&str>,
     data: &str,
@@ -1118,6 +1133,7 @@ async fn handle_responses_sse_event(
     model: &mut String,
     usage: &mut TokenUsage,
     finish_reason: &mut Option<String>,
+    saw_completed: &mut bool,
     tx: &mpsc::Sender<AiStreamEvent>,
 ) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -1140,7 +1156,8 @@ async fn handle_responses_sse_event(
                 }
             }
         }
-        Some("response.completed") | Some("response.incomplete") => {
+        Some("response.completed") => {
+            *saw_completed = true;
             if let Some(resp) = val.get("response") {
                 if let Some(m) = resp.get("model").and_then(|v| v.as_str()) {
                     *model = m.to_owned();
@@ -1157,6 +1174,15 @@ async fn handle_responses_sse_event(
                     }
                 }
             }
+        }
+        Some("response.incomplete") => {
+            let _ = tx
+                .send(AiStreamEvent::Error(AiError::Transport {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: "ChatGPT Responses stream ended with response.incomplete".to_owned(),
+                }))
+                .await;
+            return true;
         }
         Some("response.failed") | Some("error") => {
             let detail = extract_sse_error_detail(&val);
@@ -1196,6 +1222,7 @@ struct ResponsesStreamAccumulator {
     accumulated_text: String,
     partial_calls: Vec<PartialFunctionCall>,
     completed: Option<ResponsesApiResponse>,
+    saw_completed: bool,
     model: String,
     usage: TokenUsage,
     finish_reason: Option<String>,
@@ -1281,7 +1308,8 @@ impl ResponsesStreamAccumulator {
                     entry.arguments = args.to_owned();
                 }
             }
-            Some("response.completed") | Some("response.incomplete") => {
+            Some("response.completed") => {
+                self.saw_completed = true;
                 if let Some(resp) = val.get("response") {
                     if let Some(m) = resp.get("model").and_then(|v| v.as_str()) {
                         self.model = m.to_owned();
@@ -1302,6 +1330,12 @@ impl ResponsesStreamAccumulator {
                         self.completed = Some(parsed);
                     }
                 }
+            }
+            Some("response.incomplete") => {
+                return Err(AiError::Transport {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: "ChatGPT Responses stream ended with response.incomplete".to_owned(),
+                });
             }
             Some("response.failed") | Some("error") => {
                 return Err(AiError::ProviderHttp {
@@ -1358,12 +1392,18 @@ impl ResponsesStreamAccumulator {
         &mut self.partial_calls[last]
     }
 
-    fn finish(mut self) -> CollectedResponsesStream {
-        let (completed_text, completed_calls) = self
-            .completed
-            .as_ref()
-            .map(extract_responses_output)
-            .unwrap_or_default();
+    fn finish(mut self) -> Result<CollectedResponsesStream, AiError> {
+        if !self.saw_completed {
+            return Err(AiError::Transport {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "ChatGPT Responses SSE stream ended before response.completed".to_owned(),
+            });
+        }
+
+        let (completed_text, completed_calls) = match self.completed.as_ref() {
+            Some(resp) => extract_responses_output(resp)?,
+            None => (String::new(), Vec::new()),
+        };
 
         let text = if !self.accumulated_text.is_empty() {
             self.accumulated_text
@@ -1376,34 +1416,37 @@ impl ResponsesStreamAccumulator {
         } else {
             self.partial_calls
                 .sort_by_key(|c| c.output_index.unwrap_or(usize::MAX));
-            self.partial_calls
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, call)| {
-                    let name = call.name?;
-                    let call_id = call
-                        .call_id
-                        .or(call.item_id)
-                        .unwrap_or_else(|| format!("call_{idx}"));
-                    let arguments = serde_json::from_str::<serde_json::Value>(&call.arguments)
-                        .unwrap_or_else(|_| json!({}));
-                    Some(ToolCallRequest {
-                        call_id,
-                        name,
-                        arguments,
-                        thought_signature: None,
-                    })
-                })
-                .collect()
+            let mut calls = Vec::new();
+            for (idx, call) in self.partial_calls.into_iter().enumerate() {
+                let Some(name) = call.name else {
+                    continue;
+                };
+                let call_id = call
+                    .call_id
+                    .or(call.item_id)
+                    .unwrap_or_else(|| format!("call_{idx}"));
+                let arguments = serde_json::from_str::<serde_json::Value>(&call.arguments)
+                    .map_err(|err| AiError::StructuredOutputInvalid {
+                        detail: format!("invalid JSON arguments for tool call '{name}': {err}"),
+                        raw_output: call.arguments,
+                    })?;
+                calls.push(ToolCallRequest {
+                    call_id,
+                    name,
+                    arguments,
+                    thought_signature: None,
+                });
+            }
+            calls
         };
 
-        CollectedResponsesStream {
+        Ok(CollectedResponsesStream {
             text,
             tool_calls,
             model: self.model,
             usage: self.usage,
             finish_reason: self.finish_reason,
-        }
+        })
     }
 }
 
@@ -1427,7 +1470,7 @@ async fn collect_responses_sse(
         accumulator.apply_event(ev.event.as_deref(), &ev.data)?;
     }
 
-    Ok(accumulator.finish())
+    accumulator.finish()
 }
 
 fn extract_sse_error_detail(val: &serde_json::Value) -> String {
@@ -1439,7 +1482,9 @@ fn extract_sse_error_detail(val: &serde_json::Value) -> String {
         .to_owned()
 }
 
-fn extract_responses_output(parsed: &ResponsesApiResponse) -> (String, Vec<ToolCallRequest>) {
+fn extract_responses_output(
+    parsed: &ResponsesApiResponse,
+) -> Result<(String, Vec<ToolCallRequest>), AiError> {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
 
@@ -1463,11 +1508,19 @@ fn extract_responses_output(parsed: &ResponsesApiResponse) -> (String, Vec<ToolC
                         .clone()
                         .or_else(|| item.id.clone())
                         .unwrap_or_else(|| format!("call_{idx}"));
-                    let arguments = item
-                        .arguments
-                        .as_deref()
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                        .unwrap_or_else(|| json!({}));
+                    let arguments = match item.arguments.as_deref() {
+                        None => json!({}),
+                        Some(raw) => {
+                            serde_json::from_str::<serde_json::Value>(raw).map_err(|err| {
+                                AiError::StructuredOutputInvalid {
+                                    detail: format!(
+                                        "invalid JSON arguments for tool call '{name}': {err}"
+                                    ),
+                                    raw_output: raw.to_owned(),
+                                }
+                            })?
+                        }
+                    };
                     tool_calls.push(ToolCallRequest {
                         call_id,
                         name: name.clone(),
@@ -1486,7 +1539,7 @@ fn extract_responses_output(parsed: &ResponsesApiResponse) -> (String, Vec<ToolC
         text.push_str(fallback);
     }
 
-    (text, tool_calls)
+    Ok((text, tool_calls))
 }
 
 fn is_valid_persisted_client_id(client_id: &str) -> bool {

@@ -1107,3 +1107,182 @@ fn legacy_colon_attachments_read_and_purge_and_batch_delete_continues_on_error()
         "batch file deletion must continue past errors and delete remaining valid files, left: {remaining:?}"
     );
 }
+
+#[test]
+fn record_attachment_file_cleans_up_unreferenced_previous_blob() {
+    use chrono::{TimeZone, Utc};
+    use pigeon_core::model::{
+        Account, AccountSettings, AttachmentId, AttachmentMeta, BodyCacheState,
+        CalendarCapabilities, Collection, CollectionId, CollectionKind, Message,
+        ProviderCapabilities, ProviderKind, SystemRole, ThreadId,
+    };
+    use pigeon_store::writer::{IngestMessage, MailSyncBatch, PimStore, StoreConfig};
+
+    let dir = tempdir().expect("tempdir");
+    let store = PimStore::open(
+        StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+        Arc::new(MemoryCredentialVault::new()),
+    )
+    .expect("open store");
+
+    let account_id = AccountId::new_v7();
+    let ts = Utc.timestamp_millis_opt(1_700_000_000_000).unwrap();
+    store
+        .upsert_account(&Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "cleanup@example.com".to_string(),
+            display_name: "Cleanup".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: Default::default(),
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: ts,
+        })
+        .expect("upsert account");
+
+    let inbox = CollectionId::new_v7();
+    store
+        .upsert_collection(&Collection {
+            id: inbox,
+            account_id,
+            remote_id: "INBOX".to_string(),
+            display_name: "Inbox".to_string(),
+            kind: CollectionKind::ImapFolder,
+            system_role: Some(SystemRole::Inbox),
+            unread_threads: 0,
+            total_threads: 0,
+            imap_uid_validity: None,
+            imap_uid_next: None,
+            imap_highest_modseq: None,
+            imap_min_synced_uid: None,
+            path: Default::default(),
+        })
+        .expect("upsert inbox");
+
+    let old_blob = store
+        .blobs()
+        .write_attachment(account_id, "old-name.pdf", b"same-content")
+        .expect("write old blob");
+    let new_blob = store
+        .blobs()
+        .write_attachment(account_id, "new-name.pdf", b"same-content")
+        .expect("write new blob");
+    let shared_blob = store
+        .blobs()
+        .write_attachment(account_id, "shared.pdf", b"shared-content")
+        .expect("write shared blob");
+
+    let att_solo_id = AttachmentId::new_v7();
+    let att_shared_a_id = AttachmentId::new_v7();
+    let att_shared_b_id = AttachmentId::new_v7();
+    let make_msg = |uid: u32, att_id: AttachmentId, filename: &str, relpath: String| {
+        let (msg_id, thread_id) = (MessageId::new_v7(), ThreadId::new_v7());
+        IngestMessage {
+            message: Message {
+                id: msg_id,
+                thread_id,
+                account_id,
+                remote_id: format!("r-{uid}"),
+                rfc_message_id: Some(format!("<cleanup-{uid}@example.com>")),
+                header_fingerprint: format!("fp-{uid}"),
+                orphaned_at: None,
+                in_reply_to: None,
+                references: Vec::new(),
+                from: Vec::new(),
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                subject: format!("Msg {uid}"),
+                novel_snippet: "s".to_string(),
+                plain_search_text: "body".to_string(),
+                sent_at: ts,
+                received_at: ts,
+                is_unread: false,
+                is_starred: false,
+                is_draft: false,
+                is_optimistic_send: false,
+                body_cache_state: BodyCacheState::BodyCached,
+                sanitized_html_relpath: None,
+                quoted_html_relpath: None,
+                raw_eml_relpath: None,
+            },
+            remote_thread_id: None,
+            collection_ids: vec![(inbox, Some(uid))],
+            attachments: vec![AttachmentMeta {
+                id: att_id,
+                message_id: msg_id,
+                thread_id,
+                remote_part_id: "1".to_string(),
+                filename: filename.to_string(),
+                mime_type: "application/pdf".to_string(),
+                byte_size: 12,
+                content_id: None,
+                is_inline: false,
+                is_calendar_invite: false,
+                sha256_hex: None,
+                local_cache_relpath: Some(relpath),
+            }],
+            invite_links: Vec::new(),
+        }
+    };
+
+    store
+        .apply_mail_sync_batch(
+            account_id,
+            MailSyncBatch {
+                upserted_messages: vec![
+                    make_msg(1, att_solo_id, "old-name.pdf", old_blob.relpath.clone()),
+                    make_msg(
+                        2,
+                        att_shared_a_id,
+                        "shared.pdf",
+                        shared_blob.relpath.clone(),
+                    ),
+                    make_msg(
+                        3,
+                        att_shared_b_id,
+                        "shared.pdf",
+                        shared_blob.relpath.clone(),
+                    ),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("ingest messages");
+
+    let old_path = store
+        .blobs()
+        .resolve_path(&old_blob.relpath)
+        .expect("resolve old");
+    let new_path = store
+        .blobs()
+        .resolve_path(&new_blob.relpath)
+        .expect("resolve new");
+    let shared_path = store
+        .blobs()
+        .resolve_path(&shared_blob.relpath)
+        .expect("resolve shared");
+    assert!(old_path.exists());
+    assert!(new_path.exists());
+    assert!(shared_path.exists());
+
+    store
+        .record_attachment_file(att_solo_id, &new_blob.relpath)
+        .expect("repoint solo attachment");
+    assert!(
+        !old_path.exists(),
+        "unreferenced previous attachment blob must be removed"
+    );
+    assert!(new_path.exists(), "new attachment blob must remain");
+
+    store
+        .record_attachment_file(att_shared_a_id, &new_blob.relpath)
+        .expect("repoint one shared attachment");
+    assert!(
+        shared_path.exists(),
+        "shared blob still referenced by att_shared_b_id must remain"
+    );
+}

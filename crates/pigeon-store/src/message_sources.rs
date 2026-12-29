@@ -45,14 +45,34 @@ impl PimStore {
         attachment_id: AttachmentId,
         relpath: &str,
     ) -> StoreResult<()> {
-        let relpath = relpath.to_string();
-        self.writer().transact(move |tx| {
+        let new_relpath = relpath.to_string();
+        let previous_relpath = self.writer().transact(move |tx| {
+            let id = attachment_id.to_string();
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT local_cache_relpath FROM attachments WHERE id = ?1",
+                    [&id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
             tx.execute(
                 "UPDATE attachments SET local_cache_relpath = ?2 WHERE id = ?1",
-                params![attachment_id.to_string(), relpath],
+                params![id, new_relpath],
             )?;
-            Ok(((), Vec::new()))
-        })
+            Ok((previous, Vec::new()))
+        })?;
+        if let Some(previous) = previous_relpath
+            && previous != relpath
+            && let Err(err) = self.delete_unreferenced_attachment(&previous)
+        {
+            tracing::warn!(
+                previous_relpath = %previous,
+                error = %err,
+                "failed removing previous cached attachment blob"
+            );
+        }
+        Ok(())
     }
 
     /// Deletes a raw message that nothing refers to any more: no message, no queued upload, and

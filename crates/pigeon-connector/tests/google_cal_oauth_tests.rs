@@ -15,7 +15,8 @@ use pigeon_connector::google_cal_oauth::{
     GOOGLE_GMAIL_SEND_SCOPE, GOOGLE_GMAIL_SETTINGS_BASIC_SCOPE, GOOGLE_MAIL_OAUTH_SCOPE,
     GoogleOAuthClientConfig, GoogleOAuthScopes, GoogleOAuthTokenSource, fetch_google_userinfo_from,
     google_caldav_v2_principal_url, pkce_s256_challenge, resolve_google_oauth_client_with_dotenv,
-    start_loopback_flow, start_loopback_flow_with_scopes, validate_granted_scopes,
+    resolve_google_oauth_client_with_dotenv_paths, start_loopback_flow,
+    start_loopback_flow_with_scopes, validate_granted_scopes,
 };
 use pigeon_connector::imap_smtp::{ImapAuth, ImapSmtpConfig, send_raw_smtp};
 use pigeon_connector::{
@@ -685,6 +686,54 @@ fn oauth_client_resolution_precedence_and_unconfigured_none() {
         .expect("resolve override");
     assert_eq!(resolved.client_id, "override-client-id");
     assert_eq!(resolved.client_secret.as_deref(), Some("override-secret"));
+}
+
+#[test]
+fn google_and_microsoft_oauth_resolve_from_data_dir_dotenv_paths() {
+    if std::env::var_os("PIGEON_GOOGLE_CLIENT_ID").is_some()
+        || std::env::var_os("PIGEON_GOOGLE_CALENDAR_CLIENT_ID").is_some()
+        || std::env::var_os("PIGEON_MICROSOFT_CLIENT_ID").is_some()
+    {
+        return;
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let fake_home = dir.path().join("home");
+    let data_dir = pigeon_core::app_identity::locate_data_dir(
+        &fake_home,
+        pigeon_core::app_identity::ACTIVE_BUNDLE_ID,
+    );
+    fs::create_dir_all(&data_dir).expect("mkdir data dir");
+    fs::write(
+        data_dir.join(".env"),
+        "PIGEON_GOOGLE_CLIENT_ID=\"g-data-dir-id\"\n\
+         PIGEON_GOOGLE_CLIENT_SECRET=\"g-sec\\\"ret\"\n\
+         PIGEON_MICROSOFT_CLIENT_ID=\"ms-data-dir-id\"\n\
+         PIGEON_MICROSOFT_CLIENT_SECRET=\"ms-sec\\\\ret\"\n",
+    )
+    .expect("write data_dir .env");
+
+    let absent_cwd_dotenv = dir.path().join("absent-cwd.env");
+    let paths = pigeon_core::dotenv::default_dotenv_paths_for(&absent_cwd_dotenv, |key| {
+        if key == "HOME" {
+            Some(fake_home.to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    });
+
+    let google = resolve_google_oauth_client_with_dotenv_paths(None, &paths)
+        .expect("google oauth resolves from data_dir .env");
+    assert_eq!(google.client_id, "g-data-dir-id");
+    assert_eq!(google.client_secret.as_deref(), Some("g-sec\"ret"));
+
+    let microsoft =
+        pigeon_connector::microsoft_graph::resolve_microsoft_oauth_client_with_dotenv_paths(
+            None, &paths,
+        )
+        .expect("microsoft oauth resolves from data_dir .env");
+    assert_eq!(microsoft.client_id, "ms-data-dir-id");
+    assert_eq!(microsoft.client_secret.as_deref(), Some(r"ms-sec\ret"));
 }
 
 #[tokio::test]

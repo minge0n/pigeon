@@ -2,6 +2,7 @@ mod alarms;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use calcard_next::common::PartialDateTime;
@@ -233,8 +234,19 @@ pub fn normalize_timezone_iana(tzid: Option<&str>, fallback: &str) -> String {
 }
 
 pub fn detect_system_timezone() -> Option<Tz> {
+    detect_system_timezone_with_dotenv_paths(&crate::dotenv::default_dotenv_paths())
+}
+
+pub fn detect_system_timezone_with_dotenv_paths(dotenv_paths: &[PathBuf]) -> Option<Tz> {
     if let Ok(env_tz) = std::env::var("TZ") {
         let trimmed = env_tz.trim().trim_start_matches(':');
+        if let Some(tz) = resolve_timezone(trimmed) {
+            return Some(tz);
+        }
+    }
+
+    if let Some(dotenv_tz) = crate::dotenv::resolve_env_key_from_dotenv_paths("TZ", dotenv_paths) {
+        let trimmed = dotenv_tz.trim().trim_start_matches(':');
         if let Some(tz) = resolve_timezone(trimmed) {
             return Some(tz);
         }
@@ -253,7 +265,17 @@ pub fn detect_system_timezone() -> Option<Tz> {
 }
 
 pub fn resolve_display_timezone(primary_calendar_tz: Option<&str>) -> Tz {
-    detect_system_timezone()
+    resolve_display_timezone_with_override(None, primary_calendar_tz)
+}
+
+pub fn resolve_display_timezone_with_override(
+    tz_override: Option<&str>,
+    primary_calendar_tz: Option<&str>,
+) -> Tz {
+    tz_override
+        .map(|raw| raw.trim().trim_start_matches(':'))
+        .and_then(resolve_timezone)
+        .or_else(detect_system_timezone)
         .or_else(|| primary_calendar_tz.and_then(resolve_timezone))
         .unwrap_or(Tz::UTC)
 }

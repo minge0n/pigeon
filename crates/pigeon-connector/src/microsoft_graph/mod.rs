@@ -26,7 +26,8 @@ pub use oauth::{
     MicrosoftOAuthScopes, MicrosoftOAuthTokenSource, MicrosoftOAuthTokens,
     MicrosoftPendingLoopbackFlow, MicrosoftUserInfo, fetch_microsoft_userinfo,
     fetch_microsoft_userinfo_from, resolve_microsoft_oauth_client,
-    resolve_microsoft_oauth_client_with_dotenv, start_microsoft_loopback_flow,
+    resolve_microsoft_oauth_client_from_lookup, resolve_microsoft_oauth_client_with_dotenv,
+    resolve_microsoft_oauth_client_with_dotenv_paths, start_microsoft_loopback_flow,
 };
 
 const GRAPH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);

@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -218,46 +217,82 @@ impl fmt::Debug for MicrosoftOAuthCredentials {
 pub fn resolve_microsoft_oauth_client(
     override_config: Option<MicrosoftOAuthClientConfig>,
 ) -> Option<MicrosoftOAuthClientConfig> {
-    resolve_microsoft_oauth_client_with_dotenv(override_config, Path::new(".env"))
+    let dotenv_paths = pigeon_core::dotenv::default_dotenv_paths();
+    resolve_microsoft_oauth_client_with_dotenv_paths(override_config, &dotenv_paths)
 }
 
 pub fn resolve_microsoft_oauth_client_with_dotenv(
     override_config: Option<MicrosoftOAuthClientConfig>,
     dotenv_path: &Path,
 ) -> Option<MicrosoftOAuthClientConfig> {
-    if let Some(config) = override_config
-        && !config.client_id.trim().is_empty()
-    {
-        return Some(MicrosoftOAuthClientConfig {
-            client_id: config.client_id.trim().to_string(),
-            client_secret: non_empty(config.client_secret),
-            auth_endpoint: config.auth_endpoint,
-            token_endpoint: config.token_endpoint,
-            graph_base_url: config.graph_base_url,
-        });
+    resolve_microsoft_oauth_client_with_dotenv_paths(override_config, &[dotenv_path.to_path_buf()])
+}
+
+pub fn resolve_microsoft_oauth_client_with_dotenv_paths(
+    override_config: Option<MicrosoftOAuthClientConfig>,
+    dotenv_paths: &[PathBuf],
+) -> Option<MicrosoftOAuthClientConfig> {
+    if let Some(config) = normalize_override_config(override_config) {
+        return Some(config);
     }
 
-    if let Some(client_id) = non_empty(std::env::var(MICROSOFT_CLIENT_ID_ENV).ok()) {
-        let client_secret = non_empty(std::env::var(MICROSOFT_CLIENT_SECRET_ENV).ok());
-        return Some(MicrosoftOAuthClientConfig::new(client_id, client_secret));
+    if let Some(config) = resolve_microsoft_oauth_from_lookup(|key| std::env::var(key).ok()) {
+        return Some(config);
     }
 
-    if let Some(dotenv) = parse_dotenv_file(dotenv_path)
-        && let Some(client_id) = non_empty(dotenv.get(MICROSOFT_CLIENT_ID_ENV).cloned())
-    {
-        let client_secret = non_empty(dotenv.get(MICROSOFT_CLIENT_SECRET_ENV).cloned());
-        return Some(MicrosoftOAuthClientConfig::new(client_id, client_secret));
+    for dotenv_path in dotenv_paths {
+        if let Some(dotenv) = parse_dotenv_map(dotenv_path)
+            && let Some(config) =
+                resolve_microsoft_oauth_from_lookup(|key| dotenv.get(key).cloned())
+        {
+            return Some(config);
+        }
     }
 
-    if let Some(client_id) =
-        non_empty(option_env!("PIGEON_MICROSOFT_CLIENT_ID").map(ToString::to_string))
-    {
-        let client_secret =
-            non_empty(option_env!("PIGEON_MICROSOFT_CLIENT_SECRET").map(ToString::to_string));
-        return Some(MicrosoftOAuthClientConfig::new(client_id, client_secret));
-    }
+    resolve_microsoft_oauth_from_compiled_defaults()
+}
 
-    None
+pub fn resolve_microsoft_oauth_client_from_lookup(
+    override_config: Option<MicrosoftOAuthClientConfig>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<MicrosoftOAuthClientConfig> {
+    if let Some(config) = normalize_override_config(override_config) {
+        return Some(config);
+    }
+    resolve_microsoft_oauth_from_lookup(lookup)
+        .or_else(resolve_microsoft_oauth_from_compiled_defaults)
+}
+
+fn normalize_override_config(
+    override_config: Option<MicrosoftOAuthClientConfig>,
+) -> Option<MicrosoftOAuthClientConfig> {
+    let config = override_config?;
+    let client_id = config.client_id.trim();
+    if client_id.is_empty() {
+        return None;
+    }
+    Some(MicrosoftOAuthClientConfig {
+        client_id: client_id.to_string(),
+        client_secret: non_empty(config.client_secret),
+        auth_endpoint: config.auth_endpoint,
+        token_endpoint: config.token_endpoint,
+        graph_base_url: config.graph_base_url,
+    })
+}
+
+fn resolve_microsoft_oauth_from_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<MicrosoftOAuthClientConfig> {
+    let client_id = non_empty(lookup(MICROSOFT_CLIENT_ID_ENV))?;
+    let client_secret = non_empty(lookup(MICROSOFT_CLIENT_SECRET_ENV));
+    Some(MicrosoftOAuthClientConfig::new(client_id, client_secret))
+}
+
+fn resolve_microsoft_oauth_from_compiled_defaults() -> Option<MicrosoftOAuthClientConfig> {
+    let client_id = non_empty(option_env!("PIGEON_MICROSOFT_CLIENT_ID").map(ToString::to_string))?;
+    let client_secret =
+        non_empty(option_env!("PIGEON_MICROSOFT_CLIENT_SECRET").map(ToString::to_string));
+    Some(MicrosoftOAuthClientConfig::new(client_id, client_secret))
 }
 
 pub async fn fetch_microsoft_userinfo(
@@ -1140,28 +1175,11 @@ fn non_empty(value: Option<String>) -> Option<String> {
     })
 }
 
-fn parse_dotenv_file(path: &Path) -> Option<HashMap<String, String>> {
-    let raw = fs::read_to_string(path).ok()?;
+fn parse_dotenv_map(path: &Path) -> Option<HashMap<String, String>> {
+    let pairs = pigeon_core::dotenv::read_dotenv_file(path).ok()??;
     let mut vars = HashMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let mut value = value.trim();
-        if (value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
-            || (value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2)
-        {
-            value = &value[1..value.len() - 1];
-        }
-        if !key.is_empty() {
-            vars.insert(key.to_string(), value.to_string());
-        }
+    for (key, value) in pairs {
+        vars.insert(key, value);
     }
     Some(vars)
 }

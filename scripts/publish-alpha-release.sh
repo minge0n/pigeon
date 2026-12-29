@@ -27,9 +27,30 @@ fail() {
     exit 1
 }
 
+extract_manifest_version() {
+    local manifest="$1"
+    if command -v jq >/dev/null 2>&1; then
+        jq -er '.version | strings | select(length > 0)' "$manifest"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+version = data.get("version")
+if not isinstance(version, str) or not version:
+    sys.exit(1)
+print(version)
+' "$manifest"
+    elif command -v plutil >/dev/null 2>&1; then
+        plutil -extract version raw -o - "$manifest"
+    else
+        fail "Need jq, python3, or plutil to read $manifest."
+    fi
+}
+
 : "${GH_REPO:?}" "${PIGEON_RELEASE_COMMIT:?}"
 
-VERSION="$(plutil -extract version raw -o - "$MANIFEST")"
+VERSION="$(extract_manifest_version "$MANIFEST")"
 [[ "$VERSION" == *-alpha.* ]] || fail "$VERSION is not an alpha version."
 VERSION_TAG="alpha-${VERSION}"
 

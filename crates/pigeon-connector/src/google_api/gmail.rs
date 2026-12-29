@@ -2958,20 +2958,64 @@ fn parse_gmail_attachment_locator(part_id: &str) -> Option<GmailAttachmentLocato
     })
 }
 
-fn collect_gmail_attachment_parts<'a>(
+struct GmailAttachmentCandidate<'a> {
+    attachment_id: Option<&'a str>,
+    inline_data: Option<&'a str>,
+    explicit_filename: Option<String>,
+    mime_type: String,
+    disposition: PartDisposition,
+    content_id: Option<String>,
+    is_calendar: bool,
+}
+
+fn normalize_gmail_mime_type(mime_type: &str) -> String {
+    mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_ignored_gmail_attachment_mime(mime_lower: &str) -> bool {
+    mime_lower.starts_with("multipart/")
+        || matches!(
+            mime_lower,
+            "message/delivery-status"
+                | "message/disposition-notification"
+                | "application/pgp-signature"
+                | "application/pkcs7-signature"
+                | "application/x-pkcs7-signature"
+        )
+}
+
+fn is_calendar_gmail_part(mime_lower: &str, explicit_filename: Option<&str>) -> bool {
+    mime_lower == "text/calendar"
+        || mime_lower == "application/ics"
+        || explicit_filename.is_some_and(|name| name.to_ascii_lowercase().ends_with(".ics"))
+}
+
+fn classify_gmail_attachment_part<'a>(
     part: &'a GmailMessagePart,
-    out: &mut Vec<GmailAttachmentPart<'a>>,
-) {
-    if !part.parts.is_empty() {
-        for child in &part.parts {
-            collect_gmail_attachment_parts(child, out);
-        }
-        return;
+) -> Option<GmailAttachmentCandidate<'a>> {
+    let mime_lower = normalize_gmail_mime_type(&part.mime_type);
+    if is_ignored_gmail_attachment_mime(&mime_lower) {
+        return None;
     }
 
-    let mime_lower = part.mime_type.trim().to_ascii_lowercase();
+    let disposition = PartDisposition::from_header(gmail_part_header(part, "Content-Disposition"));
     let content_id = gmail_part_header(part, "Content-ID").and_then(normalize_content_id);
-    let is_calendar = mime_lower == "text/calendar" || mime_lower == "application/ics";
+    let explicit_filename =
+        (!part.filename.trim().is_empty()).then(|| normalize_filename_nfc(part.filename.trim()));
+    let is_attachment_disp = disposition == PartDisposition::Attachment;
+    if matches!(mime_lower.as_str(), "text/plain" | "text/html")
+        && !is_attachment_disp
+        && explicit_filename.is_none()
+    {
+        return None;
+    }
+
+    let is_calendar = is_calendar_gmail_part(&mime_lower, explicit_filename.as_deref());
     let attachment_id = part
         .body
         .as_ref()
@@ -2983,43 +3027,74 @@ fn collect_gmail_attachment_parts<'a>(
         .and_then(|b| b.data.as_deref())
         .filter(|d| !d.is_empty());
 
-    let disposition = PartDisposition::from_header(gmail_part_header(part, "Content-Disposition"));
-    let is_attachment_like = attachment_id.is_some()
-        || disposition == PartDisposition::Attachment
-        || !part.filename.trim().is_empty()
-        || content_id.is_some();
-    if !is_attachment_like {
-        return;
+    let is_eligible = if attachment_id.is_some() {
+        true
+    } else if is_calendar {
+        false
+    } else {
+        inline_data.is_some()
+            && (is_attachment_disp || explicit_filename.is_some() || content_id.is_some())
+    };
+    if !is_eligible {
+        return None;
     }
 
-    let filename = if !part.filename.trim().is_empty() {
-        normalize_filename_nfc(part.filename.trim())
-    } else if is_calendar {
-        "invite.ics".to_string()
-    } else {
-        fallback_attachment_filename(
-            &part.part_id,
-            &part.mime_type,
-            disposition == PartDisposition::Inline,
-            false,
-        )
-    };
     let mime_type = if part.mime_type.trim().is_empty() {
         "application/octet-stream".to_string()
     } else {
         part.mime_type.trim().to_string()
     };
-    let byte_size = part.body.as_ref().map_or(0, |b| b.size);
+
+    Some(GmailAttachmentCandidate {
+        attachment_id,
+        inline_data,
+        explicit_filename,
+        mime_type,
+        disposition,
+        content_id,
+        is_calendar,
+    })
+}
+
+fn collect_gmail_attachment_parts<'a>(
+    part: &'a GmailMessagePart,
+    out: &mut Vec<GmailAttachmentPart<'a>>,
+) {
+    if !part.parts.is_empty() {
+        for child in &part.parts {
+            collect_gmail_attachment_parts(child, out);
+        }
+        return;
+    }
+
+    let Some(candidate) = classify_gmail_attachment_part(part) else {
+        return;
+    };
+
     let ordinal = out.len();
+    let filename = candidate.explicit_filename.unwrap_or_else(|| {
+        let label = if part.part_id.trim().is_empty() {
+            (ordinal + 1).to_string()
+        } else {
+            part.part_id.clone()
+        };
+        fallback_attachment_filename(
+            &label,
+            &candidate.mime_type,
+            candidate.disposition == PartDisposition::Inline,
+            candidate.is_calendar,
+        )
+    });
+    let byte_size = part.body.as_ref().map_or(0, |b| b.size);
     out.push(GmailAttachmentPart {
         mime_part_id: part.part_id.as_str(),
         ordinal,
-        attachment_id,
-        inline_data,
+        attachment_id: candidate.attachment_id,
+        inline_data: candidate.inline_data,
         filename,
-        mime_type,
+        mime_type: candidate.mime_type,
         byte_size,
-        content_id,
+        content_id: candidate.content_id,
     });
 }
 
@@ -3028,6 +3103,13 @@ fn match_refreshed_gmail_attachment<'a>(
     locator: &GmailAttachmentLocator<'_>,
     requested_filename: &str,
 ) -> Option<&'a GmailAttachmentPart<'a>> {
+    if locator.att_id == GMAIL_INLINE_PART_ATTACHMENT_ID {
+        let mp = locator.mime_part_id?;
+        return parts.iter().find(|p| {
+            p.mime_part_id == mp && p.attachment_id.is_none() && p.inline_data.is_some()
+        });
+    }
+
     if let Some(cid) = locator.content_id
         && let Some(found) = parts.iter().find(|p| {
             p.content_id
@@ -3139,40 +3221,39 @@ fn walk_gmail_parts(
         return;
     }
 
-    let mime_lower = part.mime_type.trim().to_ascii_lowercase();
-    let disposition = PartDisposition::from_header(gmail_part_header(part, "Content-Disposition"));
-    let content_id = gmail_part_header(part, "Content-ID").and_then(normalize_content_id);
-    let is_attachment_disp = disposition == PartDisposition::Attachment;
-    let explicit_filename =
-        (!part.filename.trim().is_empty()).then(|| normalize_filename_nfc(part.filename.trim()));
-    let is_calendar = mime_lower == "text/calendar"
-        || mime_lower == "application/ics"
-        || explicit_filename
-            .as_deref()
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ics"));
-    let attachment_id = part
-        .body
-        .as_ref()
-        .and_then(|b| b.attachment_id.as_deref())
-        .filter(|id| !id.is_empty());
-    let mime_type = if part.mime_type.trim().is_empty() {
-        "application/octet-stream".to_string()
-    } else {
-        part.mime_type.trim().to_string()
-    };
-
-    if let Some(att_id) = attachment_id {
-        let byte_size = part.body.as_ref().map_or(0, |b| b.size);
+    if let Some(candidate) = classify_gmail_attachment_part(part) {
+        let (att_id, byte_size) = match candidate.attachment_id {
+            Some(id) => (id.to_string(), part.body.as_ref().map_or(0, |b| b.size)),
+            None => {
+                let size = part
+                    .body
+                    .as_ref()
+                    .map(|b| b.size)
+                    .filter(|&size| size > 0)
+                    .unwrap_or_else(|| {
+                        candidate
+                            .inline_data
+                            .and_then(|d| decode_gmail_base64url(d).ok())
+                            .map_or(0, |bytes| bytes.len() as u64)
+                    });
+                (GMAIL_INLINE_PART_ATTACHMENT_ID.to_string(), size)
+            }
+        };
         out.pending_attachments.push(PendingGmailAttachment {
             mime_part_id: part.part_id.clone(),
-            att_id: att_id.to_string(),
-            explicit_filename,
-            mime_type,
+            att_id,
+            explicit_filename: candidate.explicit_filename,
+            mime_type: candidate.mime_type,
             byte_size,
-            content_id,
-            disposition,
-            is_calendar,
+            content_id: candidate.content_id,
+            disposition: candidate.disposition,
+            is_calendar: candidate.is_calendar,
         });
+        return;
+    }
+
+    let mime_lower = normalize_gmail_mime_type(&part.mime_type);
+    if is_ignored_gmail_attachment_mime(&mime_lower) {
         return;
     }
 
@@ -3185,7 +3266,9 @@ fn walk_gmail_parts(
         .filter(|d| !d.is_empty())
         .and_then(|d| decode_gmail_base64url(d).ok());
 
-    if is_calendar {
+    let explicit_filename =
+        (!part.filename.trim().is_empty()).then(|| normalize_filename_nfc(part.filename.trim()));
+    if is_calendar_gmail_part(&mime_lower, explicit_filename.as_deref()) {
         if let Some(bytes) = inline_bytes {
             out.calendar_ics.push(decode_text_bytes(
                 &bytes,
@@ -3197,53 +3280,25 @@ fn walk_gmail_parts(
         return;
     }
 
-    if !is_attachment_disp && explicit_filename.is_none() {
-        if mime_lower == "text/plain" && out.text_plain.is_none() {
-            if let Some(bytes) = inline_bytes {
-                out.text_plain = Some(decode_text_bytes(
-                    &bytes,
-                    declared_charset.as_deref(),
-                    false,
-                    body_charset_hint,
-                ));
-            }
-            return;
+    if mime_lower == "text/plain" && out.text_plain.is_none() {
+        if let Some(bytes) = inline_bytes {
+            out.text_plain = Some(decode_text_bytes(
+                &bytes,
+                declared_charset.as_deref(),
+                false,
+                body_charset_hint,
+            ));
         }
-        if mime_lower == "text/html" && out.text_html.is_none() {
-            if let Some(bytes) = inline_bytes {
-                out.text_html = Some(decode_text_bytes(
-                    &bytes,
-                    declared_charset.as_deref(),
-                    true,
-                    body_charset_hint,
-                ));
-            }
-            return;
-        }
-    }
-
-    if let Some(bytes) = inline_bytes
-        && (is_attachment_disp
-            || explicit_filename.is_some()
-            || content_id.is_some()
-            || !mime_lower.starts_with("text/"))
+    } else if mime_lower == "text/html"
+        && out.text_html.is_none()
+        && let Some(bytes) = inline_bytes
     {
-        let byte_size = part
-            .body
-            .as_ref()
-            .map(|b| b.size)
-            .filter(|&size| size > 0)
-            .unwrap_or(bytes.len() as u64);
-        out.pending_attachments.push(PendingGmailAttachment {
-            mime_part_id: part.part_id.clone(),
-            att_id: GMAIL_INLINE_PART_ATTACHMENT_ID.to_string(),
-            explicit_filename,
-            mime_type,
-            byte_size,
-            content_id,
-            disposition,
-            is_calendar: false,
-        });
+        out.text_html = Some(decode_text_bytes(
+            &bytes,
+            declared_charset.as_deref(),
+            true,
+            body_charset_hint,
+        ));
     }
 }
 

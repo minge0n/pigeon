@@ -7278,3 +7278,360 @@ async fn gmail_format_full_classifies_cid_attachments_vs_referenced_inline_image
     handle.shutdown().await.expect("shutdown");
     join.await.expect("join");
 }
+
+#[tokio::test]
+async fn gmail_skips_protocol_and_unnamed_inline_parts_without_shifting_attachment_downloads() {
+    use pigeon_connector::driver::RemoteAttachmentRef;
+    use pigeon_core::model::{HydrationMode, RemoteMessageRef};
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.bounce".to_string()));
+    let pdf_bytes = b"%PDF-1.7 real report bytes".to_vec();
+    let full_calls = Arc::new(AtomicUsize::new(0));
+    let full_calls_bg = Arc::clone(&full_calls);
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-bounce"))
+        .and(query_param("format", "full"))
+        .respond_with(move |_req: &Request| {
+            let n = full_calls_bg.fetch_add(1, Ordering::SeqCst);
+            let att_id = if n == 0 {
+                "att-stale-pdf"
+            } else {
+                "att-fresh-pdf"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "m-bounce",
+                "threadId": "t-bounce",
+                "labelIds": ["INBOX"],
+                "payload": {
+                    "partId": "",
+                    "mimeType": "multipart/mixed",
+                    "headers": [
+                        { "name": "From", "value": "mailer-daemon@example.test" },
+                        { "name": "To", "value": "alice@example.test" },
+                        { "name": "Subject", "value": "Delivery Status Notification" },
+                        { "name": "Message-ID", "value": "<m-bounce@example.test>" }
+                    ],
+                    "parts": [
+                        {
+                            "partId": "0",
+                            "mimeType": "text/plain",
+                            "body": { "size": 12, "data": URL_SAFE_NO_PAD.encode(b"Bounce body.") }
+                        },
+                        {
+                            "partId": "1",
+                            "mimeType": "message/delivery-status",
+                            "filename": "",
+                            "body": { "size": 24, "data": URL_SAFE_NO_PAD.encode(b"Action: failed\r\nStatus: 5") }
+                        },
+                        {
+                            "partId": "2",
+                            "mimeType": "application/pgp-signature",
+                            "filename": "signature.asc",
+                            "headers": [
+                                { "name": "Content-Disposition", "value": "attachment; filename=\"signature.asc\"" }
+                            ],
+                            "body": { "size": 18, "data": URL_SAFE_NO_PAD.encode(b"-----BEGIN PGP----") }
+                        },
+                        {
+                            "partId": "3",
+                            "mimeType": "image/png",
+                            "filename": "",
+                            "body": { "size": 16, "data": URL_SAFE_NO_PAD.encode(b"\x89PNG\r\n\x1a\nunnamed!") }
+                        },
+                        {
+                            "partId": "4",
+                            "mimeType": "application/pdf",
+                            "filename": "report.pdf",
+                            "headers": [
+                                { "name": "Content-Disposition", "value": "attachment; filename=\"report.pdf\"" }
+                            ],
+                            "body": { "size": 26, "attachmentId": att_id }
+                        }
+                    ]
+                }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/gmail/v1/users/me/messages/m-bounce/attachments/att-stale-pdf",
+        ))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": { "code": 404, "message": "Attachment not found" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/gmail/v1/users/me/messages/m-bounce/attachments/att-fresh-pdf",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "size": pdf_bytes.len(),
+            "data": URL_SAFE_NO_PAD.encode(&pdf_bytes)
+        })))
+        .mount(&server)
+        .await;
+
+    let mut driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+
+    let msg_ref = RemoteMessageRef {
+        remote_id: "m-bounce".to_string(),
+        remote_thread_id: None,
+        collection_remote_id: None,
+        imap_uid: None,
+    };
+    let payload = driver
+        .hydrate_message(&msg_ref, HydrationMode::FullRawMime)
+        .await
+        .expect("hydrate bounce message");
+
+    assert_eq!(payload.deferred_attachments.len(), 1);
+    let report = &payload.deferred_attachments[0];
+    assert_eq!(report.filename, "report.pdf");
+    assert!(
+        report.remote_part_id.contains("#4|0|"),
+        "expected unshifted ordinal 0 for part 4, got {}",
+        report.remote_part_id
+    );
+
+    let fetched = driver
+        .fetch_attachment(
+            &msg_ref,
+            &RemoteAttachmentRef {
+                part_id: report.remote_part_id.clone(),
+                filename: report.filename.clone(),
+            },
+        )
+        .await
+        .expect("refresh stale report.pdf attachment");
+
+    assert_eq!(fetched.bytes, pdf_bytes);
+    assert!(fetched.remote_attachment_id.contains("att-fresh-pdf"));
+    assert_eq!(full_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn gmail_inline_part_downloads_exact_bytes_and_fails_closed_when_missing() {
+    use pigeon_connector::driver::RemoteAttachmentRef;
+    use pigeon_core::model::{HydrationMode, RemoteMessageRef};
+
+    let server = MockServer::start().await;
+    let token: Arc<dyn BearerTokenProvider> = Arc::new(StaticToken("ya29.inline".to_string()));
+    let notes_bytes = b"inline note attachment bytes".to_vec();
+    let badge_bytes = b"\x89PNG\r\n\x1a\nbadge-bytes".to_vec();
+    let pdf_bytes = b"%PDF-1.7 separate report bytes".to_vec();
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-inline-parts"))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "m-inline-parts",
+            "threadId": "t-inline-parts",
+            "labelIds": ["INBOX"],
+            "payload": {
+                "partId": "",
+                "mimeType": "multipart/mixed",
+                "headers": [
+                    { "name": "From", "value": "sender@example.test" },
+                    { "name": "To", "value": "alice@example.test" },
+                    { "name": "Subject", "value": "Inline data parts" },
+                    { "name": "Message-ID", "value": "<m-inline-parts@example.test>" }
+                ],
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "text/html",
+                        "body": {
+                            "size": 36,
+                            "data": URL_SAFE_NO_PAD.encode(b"<p>Hi <img src=\"cid:badge-cid\"></p>")
+                        }
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "text/plain",
+                        "filename": "notes.txt",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "attachment; filename=\"notes.txt\"" }
+                        ],
+                        "body": {
+                            "size": notes_bytes.len(),
+                            "data": URL_SAFE_NO_PAD.encode(&notes_bytes)
+                        }
+                    },
+                    {
+                        "partId": "2",
+                        "mimeType": "image/png",
+                        "filename": "",
+                        "headers": [
+                            { "name": "Content-ID", "value": "<badge-cid>" }
+                        ],
+                        "body": {
+                            "size": badge_bytes.len(),
+                            "data": URL_SAFE_NO_PAD.encode(&badge_bytes)
+                        }
+                    },
+                    {
+                        "partId": "3",
+                        "mimeType": "application/pdf",
+                        "filename": "report.pdf",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "attachment; filename=\"report.pdf\"" }
+                        ],
+                        "body": { "size": pdf_bytes.len(), "attachmentId": "att-pdf" }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/m-pdf-only"))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "m-pdf-only",
+            "threadId": "t-pdf-only",
+            "labelIds": ["INBOX"],
+            "payload": {
+                "partId": "",
+                "mimeType": "multipart/mixed",
+                "headers": [
+                    { "name": "From", "value": "sender@example.test" },
+                    { "name": "To", "value": "alice@example.test" },
+                    { "name": "Subject", "value": "Only PDF" },
+                    { "name": "Message-ID", "value": "<m-pdf-only@example.test>" }
+                ],
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "text/plain",
+                        "body": { "size": 5, "data": URL_SAFE_NO_PAD.encode(b"Hello") }
+                    },
+                    {
+                        "partId": "2",
+                        "mimeType": "application/pdf",
+                        "filename": "report.pdf",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "attachment; filename=\"report.pdf\"" }
+                        ],
+                        "body": { "size": pdf_bytes.len(), "attachmentId": "att-only-pdf" }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/gmail/v1/users/me/messages/m-pdf-only/attachments/att-only-pdf",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "size": pdf_bytes.len(),
+            "data": URL_SAFE_NO_PAD.encode(&pdf_bytes)
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut driver = GmailApiDriver::new(
+        token,
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("driver");
+
+    let msg_ref = RemoteMessageRef {
+        remote_id: "m-inline-parts".to_string(),
+        remote_thread_id: None,
+        collection_remote_id: None,
+        imap_uid: None,
+    };
+    let payload = driver
+        .hydrate_message(&msg_ref, HydrationMode::FullRawMime)
+        .await
+        .expect("hydrate inline parts message");
+    assert_eq!(payload.deferred_attachments.len(), 3);
+
+    let notes = payload
+        .deferred_attachments
+        .iter()
+        .find(|a| a.filename == "notes.txt")
+        .expect("named body.data attachment");
+    assert!(!notes.is_inline);
+    assert!(notes.remote_part_id.contains(":__inline_part__#1|0|"));
+
+    let badge = payload
+        .deferred_attachments
+        .iter()
+        .find(|a| a.content_id.as_deref() == Some("badge-cid"))
+        .expect("cid body.data inline image");
+    assert!(badge.is_inline);
+    assert!(badge.remote_part_id.contains(":__inline_part__#2|1|"));
+
+    let notes_fetched = driver
+        .fetch_attachment(
+            &msg_ref,
+            &RemoteAttachmentRef {
+                part_id: notes.remote_part_id.clone(),
+                filename: notes.filename.clone(),
+            },
+        )
+        .await
+        .expect("fetch named inline part");
+    assert_eq!(notes_fetched.bytes, notes_bytes);
+
+    let badge_fetched = driver
+        .fetch_attachment(
+            &msg_ref,
+            &RemoteAttachmentRef {
+                part_id: badge.remote_part_id.clone(),
+                filename: badge.filename.clone(),
+            },
+        )
+        .await
+        .expect("fetch cid inline part");
+    assert_eq!(badge_fetched.bytes, badge_bytes);
+
+    let missing_err = driver
+        .fetch_attachment(
+            &msg_ref,
+            &RemoteAttachmentRef {
+                part_id: "gmail:m-inline-parts:__inline_part__#99|0|128|image/png|".to_string(),
+                filename: "attachment-99.png".to_string(),
+            },
+        )
+        .await
+        .expect_err("missing inline part id must fail closed");
+    assert!(matches!(missing_err, ConnectorError::Refused(_)));
+
+    let pdf_only_ref = RemoteMessageRef {
+        remote_id: "m-pdf-only".to_string(),
+        remote_thread_id: None,
+        collection_remote_id: None,
+        imap_uid: None,
+    };
+    let wrong_file_err = driver
+        .fetch_attachment(
+            &pdf_only_ref,
+            &RemoteAttachmentRef {
+                part_id: "gmail:m-pdf-only:__inline_part__#1|0|16|image/png|".to_string(),
+                filename: "attachment-1.png".to_string(),
+            },
+        )
+        .await
+        .expect_err("stale inline part must not fall back to the only other attachment");
+    assert!(matches!(wrong_file_err, ConnectorError::Refused(_)));
+}

@@ -1,13 +1,20 @@
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use pigeon_ai::{
-    AGY_DENY_ALL_SETTINGS, AgyCliProvider, AgyEffort, AiCapability, AiError, AiMessage, AiProvider,
-    AiProviderConfig, AiProviderKind, AiRequest, AiRuntime, AiSettings, AiStreamEvent,
-    JsonSchemaSpec, NoCredentials,
+    AGY_DENY_ALL_SETTINGS, AgyEffort, AiProviderConfig, AiProviderKind, AiRuntime, AiSettings,
+    AiStreamEvent, JsonSchemaSpec, NoCredentials,
 };
+use pigeon_ai::{AgyCliProvider, AiCapability, AiError, AiMessage, AiProvider, AiRequest};
+#[cfg(unix)]
 use serde::Deserialize;
+#[cfg(unix)]
 use tempfile::TempDir;
 
 #[cfg(unix)]

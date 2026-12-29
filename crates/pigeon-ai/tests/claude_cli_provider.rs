@@ -1,12 +1,20 @@
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
+use pigeon_ai::{AiCapability, AiError, AiMessage, AiProvider, AiRequest, ClaudeAgentCliProvider};
+#[cfg(unix)]
 use pigeon_ai::{
-    AiCapability, AiError, AiMessage, AiProvider, AiProviderConfig, AiProviderKind, AiRequest,
-    AiRuntime, AiSettings, AiStreamEvent, ClaudeAgentCliProvider, JsonSchemaSpec, NoCredentials,
+    AiProviderConfig, AiProviderKind, AiRuntime, AiSettings, AiStreamEvent, JsonSchemaSpec,
+    NoCredentials,
 };
+#[cfg(unix)]
 use serde::Deserialize;
+#[cfg(unix)]
 use tempfile::TempDir;
 
 #[cfg(unix)]

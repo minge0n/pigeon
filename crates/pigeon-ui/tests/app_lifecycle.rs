@@ -407,13 +407,15 @@ fn alert(cx: &mut TestAppContext) -> Option<(String, Vec<String>)> {
 fn assert_buttons_fit(cx: &mut TestAppContext) {
     let alert = window::<AlertWindow>(cx).expect("an alert is open");
     let mut alert = VisualTestContext::from_window(alert.into(), cx);
-    let width = alert.update(|window, _| window.viewport_size().width);
+    let size = alert.update(|window, _| window.viewport_size());
+    let width = size.width;
     let first = alert.debug_bounds("alert-button-0").expect("a button");
     let last = alert.debug_bounds("alert-button-2").expect("a button");
     assert!(
         first.left() >= px(24.0) && last.right() <= width - px(24.0),
         "{first:?} {last:?} {width:?}"
     );
+    assert!(last.bottom() <= size.height - px(20.0), "{last:?} {size:?}");
 }
 
 fn press_in_alert(keystroke: &str, cx: &mut TestAppContext) {
@@ -605,7 +607,7 @@ fn passwords_stay_in_memory_only_after_the_user_agrees(cx: &mut TestAppContext) 
     let agreed = Rc::new(Cell::new(false));
     let show = |cx: &mut TestAppContext| {
         let agreed = agreed.clone();
-        let err = StoreError::Keychain("the login keychain is locked".to_string());
+        let err = StoreError::Keychain("the login keychain is locked. ".repeat(12));
         cx.update(|cx| show_keychain_failure(&err, move |_| agreed.set(true), |_| {}, cx).detach());
         cx.run_until_parked();
     };

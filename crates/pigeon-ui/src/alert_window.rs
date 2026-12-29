@@ -187,7 +187,11 @@ impl Render for AlertWindow {
                 Self::press(this.content.buttons.first(), window, cx)
             }))
             .child(
+                // A long reason scrolls, so the buttons stay in the window.
                 div()
+                    .id("alert-content")
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
                     .items_start()
                     .gap(px(14.0))

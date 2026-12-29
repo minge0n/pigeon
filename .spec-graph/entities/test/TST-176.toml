@@ -5,7 +5,7 @@ title = "AI Kill Switch Tests"
 description = "GPUI tests on the real store backend with a scripted provider: no AI chrome by default, all of it once on, and none again, with the running turn cancelled, once off."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T19:21:00+09:00
 
 [metadata]
 command = "cargo test -p pigeon-ui --test ai_kill_switch --locked"

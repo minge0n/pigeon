@@ -5,7 +5,7 @@ title = "AI Master Kill Switch Leaves Zero AI Chrome"
 description = "AI is off by default. While it is off Pigeon shows no AI button, icon, panel, badge, menu item, key binding or palette command anywhere, and makes no AI network, subprocess or Keychain call. Turning it off stops work in flight at once, closes the AI Chat panel and removes every AI control in every open window. Each feature also has a switch of its own with the same guarantee."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T19:21:00+09:00
 
 [metadata]
 source = "Ground rule of the user: every AI feature can be turned off with a toggle"

@@ -5,7 +5,7 @@ title = "Phase 14 — Optional AI Features (Pigeon 0.3.x)"
 description = "Deliver AI features that are off by default and leave no trace while they are off: a provider-neutral engine, provider settings, a tool-using chat panel whose actions need confirmation, and in-context help in the reader, search and composer."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T19:21:00+09:00
 
 [metadata]
 goal = "Users who want AI get a chat panel and in-context help with the provider of their choice; users who do not want it never see or run any of it."

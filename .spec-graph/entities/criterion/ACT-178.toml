@@ -2,12 +2,12 @@ schema = 1
 id = "ACT-178"
 type = "criterion"
 title = "Agentic AI Chat Panel With Confirmed Actions — Acceptance"
-description = "Given aI on, the chat panel open beside a conversation, when the user asks something, stops an answer, detaches the context, or uses the button of an action card, then steps and answer appear in the panel, stopping cancels the provider call, detached context is not sent, and cards act only on a click, through the composer, the event editor and undoable triage."
+description = "Given aI on, the chat panel open beside a conversation, when the user asks something, stops an answer, detaches the context, or uses the button of an action card, then steps and answer appear in the panel, stopping cancels the provider call, detached context is not sent, and cards show every address in full and act only on a click, through the composer, the event editor and undoable triage."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T19:21:00+09:00
 
 [metadata]
 given = "AI on, the chat panel open beside a conversation"
 when = "the user asks something, stops an answer, detaches the context, or uses the button of an action card"
-then = "steps and answer appear in the panel, stopping cancels the provider call, detached context is not sent, and cards act only on a click, through the composer, the event editor and undoable triage"
+then = "steps and answer appear in the panel, stopping cancels the provider call, detached context is not sent, and cards show every address in full and act only on a click, through the composer, the event editor and undoable triage"

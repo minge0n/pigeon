@@ -5,7 +5,7 @@ title = "AI Chat Panel and Action Proposals"
 description = "ai_chat.rs runs turns and keeps the transcript, ai_chat_view.rs draws it, and ai_proposals.rs turns a PendingChatAction into a checked proposal that the workspace carries out."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T19:21:00+09:00
 
 [metadata]
 paths = [
@@ -14,6 +14,8 @@ paths = [
   "crates/pigeon-ui/src/ai_proposals.rs",
   "crates/pigeon-ui/src/event_prefill.rs",
   "crates/pigeon-ui/src/multiline_input.rs",
+  "crates/pigeon-ui/src/calendar_editor.rs",
+  "crates/pigeon-core/src/markdown_mime.rs",
 ]
 
 [[relations]]

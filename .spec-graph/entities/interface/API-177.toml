@@ -5,7 +5,7 @@ title = "AI Backend Methods, AI Engine and AI Settings Tab"
 description = "MailUiBackend offers AI methods that report AI as off by default. SqliteMailUiBackend serves them from PimAiService, which runs the pigeon-ai runtime, providers, task contracts and chat tool loop. ai_settings.rs and ai_provider_settings.rs draw the tab."
 status = "active"
 created_at = 2026-12-29T18:45:00+09:00
-updated_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T19:21:00+09:00
 
 [metadata]
 paths = [

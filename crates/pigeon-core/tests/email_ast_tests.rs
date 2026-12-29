@@ -462,3 +462,42 @@ fn google_calendar_rsvp_email_strips_preheader_preserves_links_and_triggers_webv
     assert!(!original.body.contains("PixelsPerInch"));
     assert!(original.styles_colors);
 }
+
+#[test]
+fn multibyte_utf8_style_with_important_does_not_panic() {
+    let html = r#"<a href="https://example.com" style="font-family:굴림,Gulim !important;color:굴림;background:#fff;padding:8px">안녕하세요</a>"#;
+    let ast = build_email_ast(&EmailBodyInput {
+        html: Some(html),
+        plain_text: None,
+        known_cids: &BTreeSet::new(),
+        calendar_banner: None,
+    });
+    assert!(ast.plain_search_text.contains("안녕하세요"));
+}
+
+#[test]
+fn pathological_hr_quote_and_oversized_inline_css_stay_bounded_and_fast() {
+    let repeated_hr = "<hr>".repeat(25_000);
+    let html = format!("<div class=\"gmail_quote\">{repeated_hr}<p>Quoted line</p></div>");
+    let start = std::time::Instant::now();
+    let ast = build_email_ast(&EmailBodyInput {
+        html: Some(&html),
+        plain_text: None,
+        known_cids: &BTreeSet::new(),
+        calendar_banner: None,
+    });
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "repeated <hr> inside quote took {:?}",
+        start.elapsed()
+    );
+    assert!(ast.plain_search_text.contains("Quoted line"));
+
+    let huge_css = format!(
+        "<style>{}</style><p>Body</p>",
+        ".a{color:#111}".repeat(60_000)
+    );
+    let original = OriginalHtml::read(&huge_css);
+    assert!(original.css.len() <= 512 * 1024 + 64);
+    assert!(original.body.contains("Body"));
+}

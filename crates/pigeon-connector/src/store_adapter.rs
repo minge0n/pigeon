@@ -710,12 +710,24 @@ fn apply_delta_batch_blocking(
         .map_err(map_store_err)?;
 
     for inbound in inbound_itip {
-        if let Err(err) = follow_inbound_itip(store, account_id, &inbound, now) {
-            tracing::warn!(
-                account_id = %account_id,
-                error = %err,
-                "failed applying inbound iTIP update from email"
-            );
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            follow_inbound_itip(store, account_id, &inbound, now)
+        }));
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    account_id = %account_id,
+                    error = %err,
+                    "failed applying inbound iTIP update from email"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    account_id = %account_id,
+                    "recovered from panic while applying inbound iTIP update from email"
+                );
+            }
         }
     }
 
@@ -817,10 +829,23 @@ fn read_header_only_message(
     collection_ids: Vec<(CollectionId, Option<u32>)>,
 ) -> IngestMessage {
     let mut message = message_shell(account_id, message_id, payload);
-    let parsed = payload
-        .raw_headers
-        .as_deref()
-        .and_then(|headers| parse_mime_message(headers).ok());
+    let parsed =
+        payload.raw_headers.as_deref().and_then(|headers| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parse_mime_message(headers)
+            })) {
+                Ok(Ok(parsed)) => Some(parsed),
+                Ok(Err(_)) => None,
+                Err(_) => {
+                    tracing::warn!(
+                        account_id = %account_id,
+                        remote_id = %payload.remote_id,
+                        "recovered from panic while parsing inbound message headers"
+                    );
+                    None
+                }
+            }
+        });
     if let Some(parsed) = &parsed {
         adopt_headers(&mut message, parsed, payload);
         message.body_cache_state = BodyCacheState::HeadersOnly;
@@ -832,6 +857,77 @@ fn read_header_only_message(
         attachments: Vec::new(),
         invite_links: Vec::new(),
     }
+}
+
+struct ParsedMessageContent {
+    parsed: ParsedMimeMessage,
+    referenced_html_cids: HashSet<String>,
+    parsed_calendars: Vec<(String, pigeon_core::ical::ParsedIcalDocument, ItipMethod)>,
+    ast: pigeon_core::email_ast::EmailAst,
+}
+
+fn parse_untrusted_message_content(
+    raw: &[u8],
+    payload: &HydratedPayload,
+) -> Option<ParsedMessageContent> {
+    let parsed = parse_mime_message(raw).ok()?;
+    let referenced_html_cids = parsed
+        .text_html
+        .as_deref()
+        .map(extract_html_referenced_cids)
+        .unwrap_or_default();
+
+    let mut first_banner: Option<CalendarInviteBanner> = None;
+    let mut parsed_calendars = Vec::new();
+    for cal_part in &parsed.calendar_parts {
+        let Ok(ical_doc) = parse_icalendar(&cal_part.raw_ics) else {
+            continue;
+        };
+        let method = ical_doc
+            .method
+            .or(cal_part.method)
+            .unwrap_or(ItipMethod::Request);
+        if let Some(ev) = ical_doc.events.first() {
+            first_banner.get_or_insert_with(|| CalendarInviteBanner {
+                ical_uid: ev.uid.clone(),
+                summary: ev.summary.clone(),
+                start_utc: ev.start_utc,
+                end_utc: ev.end_utc,
+                organizer: ev.organizer.clone(),
+                location: ev.location.clone(),
+                conference_url: ev.conference_url.clone(),
+                method,
+                self_rsvp: None,
+            });
+        }
+        parsed_calendars.push((cal_part.raw_ics.clone(), ical_doc, method));
+    }
+
+    let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
+    for deferred in &payload.deferred_attachments {
+        if let Some(cid) = deferred.content_id.as_deref() {
+            let normalized = cid
+                .trim()
+                .trim_matches(|ch| ch == '<' || ch == '>')
+                .to_ascii_lowercase();
+            if !normalized.is_empty() {
+                known_cids.insert(normalized);
+            }
+        }
+    }
+    let ast = build_email_ast(&EmailBodyInput {
+        html: parsed.text_html.as_deref(),
+        plain_text: parsed.text_plain.as_deref(),
+        known_cids: &known_cids,
+        calendar_banner: first_banner,
+    });
+
+    Some(ParsedMessageContent {
+        parsed,
+        referenced_html_cids,
+        parsed_calendars,
+        ast,
+    })
 }
 
 /// Stores the source and the rendered body of a message. Its attachments are only listed: they
@@ -856,110 +952,105 @@ fn read_full_message(
     let mut attachments = Vec::new();
     let mut invite_links: Vec<InviteLink> = Vec::new();
     let mut referenced_html_cids: Option<HashSet<String>> = None;
-    if let Ok(parsed) = parse_mime_message(raw) {
-        referenced_html_cids = Some(
-            parsed
-                .text_html
-                .as_deref()
-                .map(extract_html_referenced_cids)
-                .unwrap_or_default(),
-        );
-        adopt_headers(&mut message, &parsed, payload);
-        let mut first_banner: Option<CalendarInviteBanner> = None;
-        for cal_part in &parsed.calendar_parts {
-            let Ok(ical_doc) = parse_icalendar(&cal_part.raw_ics) else {
-                continue;
-            };
-            inbound_itip.push(InboundItip {
-                raw_ics: cal_part.raw_ics.clone(),
-                senders: parsed.from.clone(),
-            });
-            let ics_relpath = store
-                .blobs()
-                .write_ics(account_id, &cal_part.raw_ics)
-                .map(|b| b.relpath)
-                .unwrap_or_default();
-            let method = ical_doc
-                .method
-                .or(cal_part.method)
-                .unwrap_or(ItipMethod::Request);
-            for ev in &ical_doc.events {
-                first_banner.get_or_insert_with(|| CalendarInviteBanner {
-                    ical_uid: ev.uid.clone(),
-                    summary: ev.summary.clone(),
-                    start_utc: ev.start_utc,
-                    end_utc: ev.end_utc,
-                    organizer: ev.organizer.clone(),
-                    location: ev.location.clone(),
-                    conference_url: ev.conference_url.clone(),
-                    method,
-                    self_rsvp: None,
+
+    let parsed_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parse_untrusted_message_content(raw, payload)
+    }));
+
+    match parsed_outcome {
+        Ok(Some(content)) => {
+            referenced_html_cids = Some(content.referenced_html_cids);
+            adopt_headers(&mut message, &content.parsed, payload);
+            for (raw_ics, ical_doc, method) in content.parsed_calendars {
+                inbound_itip.push(InboundItip {
+                    raw_ics: raw_ics.clone(),
+                    senders: content.parsed.from.clone(),
                 });
-                let is_part_of_series = ev.recurrence_id_utc.is_some()
-                    && ical_doc
-                        .events
-                        .iter()
-                        .any(|other| other.uid == ev.uid && other.recurrence_id_utc.is_none());
-                if is_part_of_series {
-                    continue;
+                let ics_relpath = store
+                    .blobs()
+                    .write_ics(account_id, &raw_ics)
+                    .map(|b| b.relpath)
+                    .unwrap_or_default();
+                for ev in &ical_doc.events {
+                    let is_part_of_series = ev.recurrence_id_utc.is_some()
+                        && ical_doc
+                            .events
+                            .iter()
+                            .any(|other| other.uid == ev.uid && other.recurrence_id_utc.is_none());
+                    if is_part_of_series {
+                        continue;
+                    }
+                    invite_links.push(ev.to_invite_link(
+                        method,
+                        message_id,
+                        message.thread_id,
+                        account_id,
+                        ics_relpath.clone(),
+                    ));
                 }
-                invite_links.push(ev.to_invite_link(
-                    method,
+            }
+
+            message.sanitized_html_relpath = Some(
+                store
+                    .blobs()
+                    .write_email_ast(account_id, message_id, &content.ast)
+                    .map_err(map_store_err)?,
+            );
+            if !content.ast.novel_snippet.is_empty() {
+                message.novel_snippet = content.ast.novel_snippet;
+            }
+            message.plain_search_text = content.ast.plain_search_text;
+
+            attachments = content
+                .parsed
+                .attachments
+                .into_iter()
+                .map(|attachment| AttachmentMeta {
+                    id: AttachmentId::new_v7(),
                     message_id,
-                    message.thread_id,
-                    account_id,
-                    ics_relpath.clone(),
-                ));
-            }
+                    thread_id: message.thread_id,
+                    remote_part_id: attachment.part_id,
+                    filename: attachment.filename,
+                    mime_type: attachment.mime_type,
+                    byte_size: attachment.byte_size,
+                    content_id: attachment.content_id,
+                    is_inline: attachment.is_inline,
+                    is_calendar_invite: attachment.is_calendar_invite,
+                    sha256_hex: Some(attachment.sha256_hex),
+                    local_cache_relpath: None,
+                })
+                .collect();
         }
-
-        let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
-        for deferred in &payload.deferred_attachments {
-            if let Some(cid) = deferred.content_id.as_deref() {
-                let normalized = cid
-                    .trim()
-                    .trim_matches(|ch| ch == '<' || ch == '>')
-                    .to_ascii_lowercase();
-                if !normalized.is_empty() {
-                    known_cids.insert(normalized);
-                }
-            }
-        }
-        let ast = build_email_ast(&EmailBodyInput {
-            html: parsed.text_html.as_deref(),
-            plain_text: parsed.text_plain.as_deref(),
-            known_cids: &known_cids,
-            calendar_banner: first_banner,
-        });
-        message.sanitized_html_relpath = Some(
-            store
+        Ok(None) => {}
+        Err(_) => {
+            tracing::warn!(
+                account_id = %account_id,
+                remote_id = %payload.remote_id,
+                "recovered from panic while parsing inbound message; storing safe fallback stub"
+            );
+            let fallback_text = if message.novel_snippet.is_empty() {
+                "This message could not be parsed safely."
+            } else {
+                message.novel_snippet.as_str()
+            };
+            let empty_cids = BTreeSet::new();
+            let fallback_ast = build_email_ast(&EmailBodyInput {
+                html: None,
+                plain_text: Some(fallback_text),
+                known_cids: &empty_cids,
+                calendar_banner: None,
+            });
+            message.sanitized_html_relpath = store
                 .blobs()
-                .write_email_ast(account_id, message_id, &ast)
-                .map_err(map_store_err)?,
-        );
-        if !ast.novel_snippet.is_empty() {
-            message.novel_snippet = ast.novel_snippet;
+                .write_email_ast(account_id, message_id, &fallback_ast)
+                .ok();
+            if message.novel_snippet.is_empty() {
+                message.novel_snippet = fallback_ast.novel_snippet;
+            }
+            if message.plain_search_text.is_empty() {
+                message.plain_search_text = fallback_ast.plain_search_text;
+            }
         }
-        message.plain_search_text = ast.plain_search_text;
-
-        attachments = parsed
-            .attachments
-            .into_iter()
-            .map(|attachment| AttachmentMeta {
-                id: AttachmentId::new_v7(),
-                message_id,
-                thread_id: message.thread_id,
-                remote_part_id: attachment.part_id,
-                filename: attachment.filename,
-                mime_type: attachment.mime_type,
-                byte_size: attachment.byte_size,
-                content_id: attachment.content_id,
-                is_inline: attachment.is_inline,
-                is_calendar_invite: attachment.is_calendar_invite,
-                sha256_hex: Some(attachment.sha256_hex),
-                local_cache_relpath: None,
-            })
-            .collect();
     }
 
     for deferred in &payload.deferred_attachments {

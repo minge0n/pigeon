@@ -451,3 +451,19 @@ fn referenced_cid_logo_stays_inline_while_unreferenced_cid_photo_is_regular_atta
     assert!(!pasted.is_inline);
     assert!(pasted.filename.ends_with(".png"), "{}", pasted.filename);
 }
+
+#[test]
+fn pathological_encoded_word_subject_decodes_in_linear_time_and_bounded_size() {
+    let raw_subject = "=?utf-8?q?".repeat(26_000);
+    let raw = format!(
+        "From: sender@example.com\r\nTo: recv@example.com\r\nSubject: {raw_subject}\r\n\r\nBody\r\n"
+    );
+    let start = std::time::Instant::now();
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse pathological subject");
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "pathological subject took {:?}",
+        start.elapsed()
+    );
+    assert!(parsed.subject.len() <= 16 * 1024);
+}

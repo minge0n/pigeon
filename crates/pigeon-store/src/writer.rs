@@ -1111,17 +1111,23 @@ impl PimStore {
             let Ok(raw_bytes) = self.inner.blobs.read_raw_eml(&raw_relpath, None) else {
                 continue;
             };
-            let Ok(parsed) = parse_mime_message(&raw_bytes) else {
+            let Ok(Ok(parsed)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parse_mime_message(&raw_bytes)
+            })) else {
                 continue;
             };
             let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
             known_cids.extend(self.load_message_attachment_cids(message_id));
-            let ast = build_email_ast(&EmailBodyInput {
-                html: parsed.text_html.as_deref(),
-                plain_text: parsed.text_plain.as_deref(),
-                known_cids: &known_cids,
-                calendar_banner: existing_banners.get(&message_id).cloned(),
-            });
+            let Ok(ast) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_email_ast(&EmailBodyInput {
+                    html: parsed.text_html.as_deref(),
+                    plain_text: parsed.text_plain.as_deref(),
+                    known_cids: &known_cids,
+                    calendar_banner: existing_banners.get(&message_id).cloned(),
+                })
+            })) else {
+                continue;
+            };
             if let Ok(relpath) = self
                 .inner
                 .blobs
@@ -1284,7 +1290,9 @@ impl PimStore {
             let Ok(raw_bytes) = self.inner.blobs.read_raw_eml(&item.raw_eml_relpath, None) else {
                 continue;
             };
-            let Ok(parsed) = parse_mime_message(&raw_bytes) else {
+            let Ok(Ok(parsed)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                parse_mime_message(&raw_bytes)
+            })) else {
                 continue;
             };
 
@@ -1299,12 +1307,16 @@ impl PimStore {
                 });
             let mut known_cids: BTreeSet<String> = parsed.cid_map.keys().cloned().collect();
             known_cids.extend(self.load_message_attachment_cids(item.message_id));
-            let ast = build_email_ast(&EmailBodyInput {
-                html: parsed.text_html.as_deref(),
-                plain_text: parsed.text_plain.as_deref(),
-                known_cids: &known_cids,
-                calendar_banner: existing_banner,
-            });
+            let Ok(ast) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                build_email_ast(&EmailBodyInput {
+                    html: parsed.text_html.as_deref(),
+                    plain_text: parsed.text_plain.as_deref(),
+                    known_cids: &known_cids,
+                    calendar_banner: existing_banner,
+                })
+            })) else {
+                continue;
+            };
             let new_ast_relpath = self
                 .inner
                 .blobs

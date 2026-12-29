@@ -7,6 +7,7 @@ const HTML_NAMESPACE: &str = "http://www.w3.org/1999/xhtml";
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 const DARK_COLOR_SCHEME_CSS: &str = ":root { color-scheme: light dark; }\n";
 const MAX_SVG_USE_ELEMENTS: usize = 32;
+const MAX_INLINE_STYLE_CSS_BYTES: usize = 512 * 1024;
 
 const ALLOWED_SVG_CHILD_ELEMENTS: [&str; 30] = [
     "path",
@@ -290,7 +291,9 @@ impl SvgUseIndex {
                 continue;
             }
             saw_local_target = true;
-            let target_id = &value.trim()[1..];
+            let Some(target_id) = value.trim().strip_prefix('#') else {
+                return false;
+            };
             let Some(target_nodes) = self.id_to_nodes.get(target_id) else {
                 return false;
             };
@@ -457,10 +460,17 @@ impl<'a> DomSanitizer<'a> {
                 return;
             }
             "style" => {
-                if self.collect_metadata {
+                if self.collect_metadata && self.page.css.len() < MAX_INLINE_STYLE_CSS_BYTES {
                     let before = self.page.css.len();
-                    collect_direct_text(self.dom, id, &mut self.page.css);
-                    if self.page.css.len() > before {
+                    collect_direct_text_bounded(
+                        self.dom,
+                        id,
+                        &mut self.page.css,
+                        MAX_INLINE_STYLE_CSS_BYTES,
+                    );
+                    if self.page.css.len() > before
+                        && self.page.css.len() < MAX_INLINE_STYLE_CSS_BYTES
+                    {
                         self.page.css.push('\n');
                     }
                 }
@@ -828,6 +838,24 @@ fn collect_direct_text(dom: &ArenaDom, id: usize, out: &mut String) {
     for &child in &dom.node(id).children {
         if let DomNodeKind::Text(text) = &dom.node(child).kind {
             out.push_str(text);
+        }
+    }
+}
+
+fn collect_direct_text_bounded(dom: &ArenaDom, id: usize, out: &mut String, max_bytes: usize) {
+    for &child in &dom.node(id).children {
+        if out.len() >= max_bytes {
+            break;
+        }
+        if let DomNodeKind::Text(text) = &dom.node(child).kind {
+            let remaining = max_bytes - out.len();
+            if text.len() <= remaining {
+                out.push_str(text);
+            } else {
+                let end = text.floor_char_boundary(remaining);
+                out.push_str(&text[..end]);
+                break;
+            }
         }
     }
 }

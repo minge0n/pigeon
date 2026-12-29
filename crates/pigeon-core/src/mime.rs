@@ -78,17 +78,17 @@ pub fn extract_html_referenced_cids(html: &str) -> HashSet<String> {
                 while end < bytes.len() && !is_cid_delimiter(bytes, end) {
                     end += 1;
                 }
-                if end > start {
-                    let token = &html[start..end];
-                    if let Some(norm) = normalize_content_id(token) {
-                        let lower = norm.to_ascii_lowercase();
-                        if let Some(decoded) = percent_decode_cid(&lower)
-                            && let Some(decoded_norm) = normalize_content_id(&decoded)
-                        {
-                            cids.insert(decoded_norm.to_ascii_lowercase());
-                        }
-                        cids.insert(lower);
+                if end > start
+                    && let Some(token) = html.get(start..end)
+                    && let Some(norm) = normalize_content_id(token)
+                {
+                    let lower = norm.to_ascii_lowercase();
+                    if let Some(decoded) = percent_decode_cid(&lower)
+                        && let Some(decoded_norm) = normalize_content_id(&decoded)
+                    {
+                        cids.insert(decoded_norm.to_ascii_lowercase());
                     }
+                    cids.insert(lower);
                 }
                 i = end;
                 continue;
@@ -1124,6 +1124,17 @@ fn extract_charset_param_bytes(slice: &[u8]) -> Option<String> {
     None
 }
 
+const MAX_DECODED_HEADER_BYTES: usize = 16 * 1024;
+const MAX_ENCODED_WORD_BYTES: usize = 2048;
+
+fn truncate_str_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        input
+    } else {
+        &input[..input.floor_char_boundary(max_bytes)]
+    }
+}
+
 fn extract_unfolded_headers(raw_headers: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
     for raw_line in raw_headers.split(|&b| b == b'\n') {
@@ -1132,13 +1143,16 @@ fn extract_unfolded_headers(raw_headers: &[u8]) -> Vec<(String, Vec<u8>)> {
             break;
         }
         if matches!(line[0], b' ' | b'\t') {
-            if let Some((_, val)) = headers.last_mut() {
+            if let Some((_, val)) = headers.last_mut()
+                && val.len() < MAX_DECODED_HEADER_BYTES
+            {
                 let trimmed = trim_ascii_ws(line);
                 if !trimmed.is_empty() {
                     if !val.is_empty() {
                         val.push(b' ');
                     }
-                    val.extend_from_slice(trimmed);
+                    let remaining = MAX_DECODED_HEADER_BYTES.saturating_sub(val.len());
+                    val.extend_from_slice(&trimmed[..trimmed.len().min(remaining)]);
                 }
             }
             continue;
@@ -1146,7 +1160,8 @@ fn extract_unfolded_headers(raw_headers: &[u8]) -> Vec<(String, Vec<u8>)> {
         if let Some(colon) = line.iter().position(|&b| b == b':')
             && let Ok(name) = std::str::from_utf8(&line[..colon])
         {
-            let value = trim_ascii_ws(&line[colon + 1..]).to_vec();
+            let trimmed = trim_ascii_ws(&line[colon + 1..]);
+            let value = trimmed[..trimmed.len().min(MAX_DECODED_HEADER_BYTES)].to_vec();
             headers.push((name.trim().to_ascii_lowercase(), value));
         }
     }
@@ -1180,7 +1195,7 @@ fn decode_subject_header(
     {
         return decode_header_bytes(raw_val, fallback_charset);
     }
-    parsed_subject.unwrap_or_default().to_string()
+    truncate_str_bytes(parsed_subject.unwrap_or_default(), MAX_DECODED_HEADER_BYTES).to_string()
 }
 
 fn decode_address_header(
@@ -1421,13 +1436,29 @@ enum HeaderSegment {
 }
 
 pub fn decode_header_bytes(raw: &[u8], fallback_charset: Option<&str>) -> String {
+    let raw = &raw[..raw.len().min(MAX_DECODED_HEADER_BYTES)];
     let mut segments: Vec<HeaderSegment> = Vec::new();
     let mut pos = 0usize;
+    let mut next_close_hint: Option<usize> = Some(0);
 
     while pos < raw.len() {
         if let Some(rel) = raw[pos..].windows(2).position(|w| w == b"=?") {
             let ew_start = pos + rel;
-            if let Some((charset, payload, ew_end)) = parse_encoded_word(&raw[ew_start..]) {
+            if let Some(close_hint) = next_close_hint
+                && close_hint < ew_start + 2
+            {
+                next_close_hint = raw[ew_start + 2..]
+                    .windows(2)
+                    .position(|w| w == b"?=")
+                    .map(|offset| ew_start + 2 + offset);
+            }
+            let Some(close_abs) = next_close_hint else {
+                push_raw_segment(&mut segments, &raw[pos..]);
+                break;
+            };
+            if close_abs.saturating_sub(ew_start) <= MAX_ENCODED_WORD_BYTES
+                && let Some((charset, payload, ew_end)) = parse_encoded_word(&raw[ew_start..])
+            {
                 let between = &raw[pos..ew_start];
                 let skip_ws = matches!(segments.last(), Some(HeaderSegment::EncodedWord { .. }))
                     && between.iter().all(|b| b.is_ascii_whitespace());
@@ -1497,8 +1528,9 @@ fn parse_encoded_word(slice: &[u8]) -> Option<(String, Vec<u8>, usize)> {
     if !slice.starts_with(b"=?") {
         return None;
     }
+    let slice = &slice[..slice.len().min(MAX_ENCODED_WORD_BYTES)];
     let rest = &slice[2..];
-    let q1 = rest.iter().position(|&b| b == b'?')?;
+    let q1 = rest.iter().take(128).position(|&b| b == b'?')?;
     let charset_raw = &rest[..q1];
     if charset_raw.is_empty() || charset_raw.iter().any(|b| b.is_ascii_whitespace()) {
         return None;
@@ -1515,11 +1547,21 @@ fn parse_encoded_word(slice: &[u8]) -> Option<(String, Vec<u8>, usize)> {
     }
     let encoding = after_q1[0];
     let text_start = &after_q1[2..];
-    let end_rel = text_start.windows(2).position(|w| w == b"?=")?;
-    let encoded_text = &text_start[..end_rel];
-    if encoded_text.iter().any(|b| b.is_ascii_whitespace()) {
-        return None;
+    let mut end_rel = None;
+    let mut idx = 0usize;
+    while idx + 1 < text_start.len() {
+        let b = text_start[idx];
+        if b.is_ascii_whitespace() {
+            return None;
+        }
+        if b == b'?' && text_start[idx + 1] == b'=' {
+            end_rel = Some(idx);
+            break;
+        }
+        idx += 1;
     }
+    let end_rel = end_rel?;
+    let encoded_text = &text_start[..end_rel];
 
     let payload = match encoding {
         b'B' | b'b' => STANDARD

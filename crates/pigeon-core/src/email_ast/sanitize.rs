@@ -334,8 +334,11 @@ fn is_cta_button_style(style: &str, is_anchor: bool) -> bool {
 
 fn strip_important(raw_val: &str) -> &str {
     let trimmed = raw_val.trim();
-    if trimmed.len() >= 10 && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case("!important") {
-        trimmed[..trimmed.len() - 10].trim()
+    if let Some(split) = trimmed.len().checked_sub(10)
+        && let Some((prefix, suffix)) = trimmed.split_at_checked(split)
+        && suffix.eq_ignore_ascii_case("!important")
+    {
+        prefix.trim()
     } else {
         trimmed
     }

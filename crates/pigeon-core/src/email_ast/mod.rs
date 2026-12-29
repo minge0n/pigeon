@@ -457,8 +457,12 @@ fn convert_children_to_blocks(
                 BlockFrameKind::Quote { prev_in_quote } => {
                     ctx.in_quote = prev_in_quote;
                     let mut quoted = finished.blocks;
-                    while matches!(quoted.first(), Some(EmailBlock::Divider)) {
-                        quoted.remove(0);
+                    let leading_dividers = quoted
+                        .iter()
+                        .take_while(|block| matches!(block, EmailBlock::Divider))
+                        .count();
+                    if leading_dividers > 0 {
+                        quoted.drain(..leading_dividers);
                     }
                     let attribution = extract_leading_attribution(&mut quoted);
                     if (!quoted.is_empty() || attribution.is_some())
@@ -1643,14 +1647,23 @@ fn flush_inline_paragraph(inline_buf: &mut Vec<InlineSpan>, blocks: &mut Vec<Ema
 }
 
 fn finalize_spans(mut spans: Vec<InlineSpan>) -> Vec<InlineSpan> {
-    while let Some(InlineSpan::Text { text, .. }) = spans.first_mut() {
-        let trimmed = text.trim_start_matches([' ', '\n']).to_string();
+    let mut leading_empty = 0usize;
+    for span in &mut spans {
+        let InlineSpan::Text { text, .. } = span else {
+            break;
+        };
+        let trimmed = text.trim_start_matches([' ', '\n']);
         if trimmed.is_empty() {
-            spans.remove(0);
+            leading_empty += 1;
             continue;
         }
-        *text = trimmed;
+        if trimmed.len() != text.len() {
+            *text = trimmed.to_string();
+        }
         break;
+    }
+    if leading_empty > 0 {
+        spans.drain(..leading_empty);
     }
     while let Some(InlineSpan::Text { text, .. }) = spans.last_mut() {
         let trimmed = text.trim_end_matches([' ', '\n']).to_string();

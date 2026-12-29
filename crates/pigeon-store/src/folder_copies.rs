@@ -1498,17 +1498,59 @@ impl PimStore {
         message_id: MessageId,
     ) -> StoreResult<Option<RemoteMessageRef>> {
         self.read_pool().with_conn(|conn| {
-            let remote_id: Option<String> = conn
+            let row: Option<(String, Option<String>)> = conn
                 .query_row(
-                    "SELECT remote_id FROM messages WHERE id = ?1",
+                    "SELECT m.remote_id, t.remote_thread_id
+                     FROM messages m JOIN threads t ON t.id = m.thread_id
+                     WHERE m.id = ?1",
                     [message_id.to_string()],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            match remote_id {
-                Some(remote_id) => server_message_ref(conn, message_id, remote_id, None),
+            match row {
+                Some((remote_id, remote_thread_id)) => {
+                    server_message_ref(conn, message_id, remote_id, remote_thread_id)
+                }
                 None => Ok(None),
             }
+        })
+    }
+
+    pub fn messages_missing_calendar_invites(
+        &self,
+        account_id: AccountId,
+        limit: usize,
+    ) -> StoreResult<Vec<MessageId>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read_pool().with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT m.id
+                 FROM messages m
+                 JOIN attachments a ON a.message_id = m.id
+                 LEFT JOIN invite_links il ON il.message_id = m.id
+                 WHERE m.account_id = ?1
+                   AND m.body_cache_state = ?2
+                   AND m.is_draft = 0
+                   AND m.orphaned_at_ms IS NULL
+                   AND a.is_calendar_invite = 1
+                   AND il.message_id IS NULL
+                 ORDER BY m.received_at_ms DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        account_id.to_string(),
+                        BodyCacheState::BodyCached.as_i64(),
+                        limit_i64,
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().map(parse_id).collect()
         })
     }
 }

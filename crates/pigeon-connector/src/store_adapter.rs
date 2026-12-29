@@ -156,6 +156,15 @@ impl MailStorePort for PimStoreMailAdapter {
             .await
     }
 
+    async fn messages_missing_calendar_invites(
+        &self,
+        account_id: AccountId,
+        limit: usize,
+    ) -> Result<Vec<MessageId>, PortError> {
+        self.blocking(move |store| store.messages_missing_calendar_invites(account_id, limit))
+            .await
+    }
+
     async fn threads_of_messages(
         &self,
         account_id: AccountId,

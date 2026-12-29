@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -249,6 +249,7 @@ pub enum CoordinatorCommand {
     SetPowerFocus(PowerFocusState),
     Backfill(BackfillRequest),
     Hydrate(MessageId, Reply<()>),
+    Rehydrate(MessageId, Reply<()>),
     FetchAttachment(MessageId, RemoteAttachmentRef, Reply<Vec<u8>>),
     Search(RemoteSearchQuery, usize, Reply<Vec<ThreadId>>),
     Reconfigure(CoordinatorConnection, oneshot::Sender<()>),
@@ -280,6 +281,13 @@ impl CoordinatorHandle {
     /// the body is stored already.
     pub async fn hydrate_message(&self, message_id: MessageId) -> Result<(), ConnectorError> {
         self.request(|reply| CoordinatorCommand::Hydrate(message_id, reply))
+            .await
+    }
+
+    /// Re-fetches the full body of an already-cached message once per coordinator session to
+    /// self-heal missing calendar invitation links.
+    pub async fn rehydrate_message(&self, message_id: MessageId) -> Result<(), ConnectorError> {
+        self.request(|reply| CoordinatorCommand::Rehydrate(message_id, reply))
             .await
     }
 
@@ -371,6 +379,7 @@ const LISTEN_END_GRACE: Duration = Duration::from_secs(6);
 /// The shortest wait for something that is overdue but could not be done just now.
 const OVERDUE_RETRY: Duration = Duration::from_secs(1);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(75);
+const INVITE_REPAIR_BATCH_LIMIT: usize = 50;
 
 enum Wake {
     Command(Option<CoordinatorCommand>),
@@ -569,6 +578,8 @@ pub struct AccountCoordinator {
     push_resumes_at: Option<Instant>,
     is_push_refused: bool,
     push_mode: Arc<AtomicU8>,
+    rehydrated_invite_messages: HashSet<MessageId>,
+    invite_repair_ran: bool,
 }
 
 impl AccountCoordinator {
@@ -649,6 +660,8 @@ impl AccountCoordinator {
             push_resumes_at: None,
             is_push_refused: false,
             push_mode: Arc::clone(&push_mode),
+            rehydrated_invite_messages: HashSet::new(),
+            invite_repair_ran: false,
         };
         let join = tokio::spawn(actor.run());
         (
@@ -855,6 +868,11 @@ impl AccountCoordinator {
                 self.look_again_after(&outcome);
                 let _ = reply.send(outcome);
             }
+            CoordinatorCommand::Rehydrate(message_id, reply) => {
+                let outcome = self.rehydrate(message_id).await;
+                self.look_again_after(&outcome);
+                let _ = reply.send(outcome);
+            }
             CoordinatorCommand::FetchAttachment(message_id, attachment, reply) => {
                 let outcome = self.fetch_attachment(message_id, &attachment).await;
                 self.look_again_after(&outcome);
@@ -889,6 +907,8 @@ impl AccountCoordinator {
             PushTransportMode::PollingFallback.as_u8(),
             Ordering::Relaxed,
         );
+        self.rehydrated_invite_messages.clear();
+        self.invite_repair_ran = false;
     }
 
     async fn forget_server(&mut self) -> Result<(), PortError> {
@@ -919,6 +939,96 @@ impl AccountCoordinator {
             .await?;
         announce_delta(&self.dirty_tx, self.account_id, report).await;
         Ok(())
+    }
+
+    async fn rehydrate(&mut self, message_id: MessageId) -> Result<(), ConnectorError> {
+        let Some(driver) = self.driver.as_mut() else {
+            return Err(ConnectorError::Refused(
+                "Mail is not connected for this account".to_string(),
+            ));
+        };
+        if !self.rehydrated_invite_messages.insert(message_id) {
+            return Ok(());
+        }
+        let target = match self.store.remote_message_ref(message_id).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                self.rehydrated_invite_messages.remove(&message_id);
+                return Err(err.into());
+            }
+        };
+        let payload = match driver
+            .hydrate_message(&target, HydrationMode::FullRawMime)
+            .await
+        {
+            Ok(payload) => payload,
+            Err(err) => {
+                if err.is_transient() || err.is_auth_revoked() {
+                    self.rehydrated_invite_messages.remove(&message_id);
+                }
+                return Err(err);
+            }
+        };
+        let report = match self
+            .store
+            .apply_delta_batch(
+                self.account_id,
+                vec![SyncDeltaItem::MessageUpserted(payload)],
+            )
+            .await
+        {
+            Ok(report) => report,
+            Err(err) => {
+                self.rehydrated_invite_messages.remove(&message_id);
+                return Err(err.into());
+            }
+        };
+        announce_delta(&self.dirty_tx, self.account_id, report).await;
+        Ok(())
+    }
+
+    async fn repair_missing_calendar_invites(&mut self) {
+        if self.invite_repair_ran || self.driver.is_none() {
+            return;
+        }
+        let candidates = match self
+            .store
+            .messages_missing_calendar_invites(self.account_id, INVITE_REPAIR_BATCH_LIMIT)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(err) => {
+                warn!(
+                    account_id = %self.account_id,
+                    error = %err,
+                    "failed querying stored messages missing calendar invites"
+                );
+                return;
+            }
+        };
+        let mut interrupted = false;
+        for message_id in candidates {
+            if self.yield_requested.load(Ordering::SeqCst) {
+                interrupted = true;
+                break;
+            }
+            if let Err(err) = self.rehydrate(message_id).await {
+                warn!(
+                    account_id = %self.account_id,
+                    %message_id,
+                    error = %err,
+                    "failed self-healing stored calendar invite"
+                );
+                if err.is_transient() || err.is_auth_revoked() {
+                    interrupted = true;
+                    break;
+                }
+            }
+        }
+        if !interrupted {
+            self.invite_repair_ran = true;
+        }
     }
 
     async fn fetch_attachment(
@@ -1105,6 +1215,7 @@ impl AccountCoordinator {
             if let Some(problem) = self.sync_calendars().await {
                 finished_state = problem;
             }
+            self.repair_missing_calendar_invites().await;
             if let Err(err) = self.store.purge_expired_orphans(Utc::now()).await {
                 warn!(account_id = %self.account_id, error = %err, "failed deleting old mail");
             }

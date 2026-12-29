@@ -1708,6 +1708,14 @@ impl SqliteMailUiBackend {
     }
 
     fn download_in_background(&self, account_id: AccountId, message_id: MessageId) {
+        self.hydrate_in_background(account_id, message_id, false);
+    }
+
+    fn rehydrate_in_background(&self, account_id: AccountId, message_id: MessageId) {
+        self.hydrate_in_background(account_id, message_id, true);
+    }
+
+    fn hydrate_in_background(&self, account_id: AccountId, message_id: MessageId, force: bool) {
         let Some(handle) = self.coordinator_handles(Some(account_id)).pop() else {
             return;
         };
@@ -1720,8 +1728,13 @@ impl SqliteMailUiBackend {
         }
         let downloads = Arc::clone(&self.downloads);
         self.tokio_handle.spawn(async move {
-            if let Err(err) = handle.hydrate_message(message_id).await {
-                tracing::warn!(%message_id, error = %err, "could not download a message");
+            let result = if force {
+                handle.rehydrate_message(message_id).await
+            } else {
+                handle.hydrate_message(message_id).await
+            };
+            if let Err(err) = result {
+                tracing::warn!(%message_id, force, error = %err, "could not download a message");
             }
             if let Ok(mut downloads) = downloads.lock() {
                 downloads.remove(&message_id);
@@ -2436,9 +2449,25 @@ impl MailUiBackend for SqliteMailUiBackend {
 
     fn load_thread_detail(&self, thread_id: ThreadId) -> Option<ThreadDetail> {
         let stored = self.store.get_thread_detail(thread_id).ok().flatten()?;
+        let invite_message_ids: HashSet<MessageId> = stored
+            .invite_links
+            .iter()
+            .map(|link| link.message_id)
+            .collect();
+        let calendar_attachment_messages: HashSet<MessageId> = stored
+            .attachments
+            .iter()
+            .filter(|att| att.is_calendar_invite)
+            .map(|att| att.message_id)
+            .collect();
         for message in &stored.messages {
             if message.body_cache_state != BodyCacheState::BodyCached {
                 self.download_in_background(message.account_id, message.id);
+            } else if !message.is_draft
+                && !invite_message_ids.contains(&message.id)
+                && calendar_attachment_messages.contains(&message.id)
+            {
+                self.rehydrate_in_background(message.account_id, message.id);
             }
         }
         let invite_by_msg: HashMap<MessageId, &InviteLink> = stored

@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-172"
+type = "criterion"
+title = "Toast Stack Reflow/Dedup and Writable Shared Calendar Guests — Acceptance"
+description = "Closing a toast in a stack reflows remaining toasts downward to eliminate gaps, bursts beyond the stack cap never open evicted toasts on top of newer ones, repeated notification IDs renew in place, and clicking any toast in a stack opens its target. Events whose organizer is a writable secondary/shared calendar keep their Guests field editable even when selecting another calendar in the form, while read-only calendars stay excluded from the event picker."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+given = "Multiple notification toasts arriving or repeating in a stack, and a calendar editor opened for an event on a writable secondary/shared calendar alongside read-only calendars"
+when = "A toast closes, overflows, repeats, or is clicked, or a user edits guests and switches target calendars in the event editor"
+then = "The toast stack reflows cleanly, deduplicates repeated IDs, and routes clicks accurately; the calendar editor unlocks Guests for writable owned/shared calendars and hides read-only calendars from the picker"

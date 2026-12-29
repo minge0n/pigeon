@@ -1,0 +1,70 @@
+schema = 1
+id = "TSK-054"
+type = "task"
+title = "Fix Notification Toast Stack Reflow/Dedup and Unlock Guests on Writable Secondary Calendars"
+description = "Reflow remaining desktop notification toasts downward to close gaps when one leaves, gate burst evictions before window creation, renew repeated notification IDs in place, and treat writable secondary/shared calendars as user-owned organizers in the calendar event editor while keeping read-only calendars out of the picker."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+acceptance = [
+  "Closing a toast in a stack slides remaining toasts down to close the gap and burst-evicted toasts never open over newer ones.",
+  "Repeated notifications with the same identifier renew the existing toast in place rather than duplicating it, and clicking any toast in a stack opens its target.",
+  "Events organized by a writable secondary or shared calendar keep the Guests invite list unlocked regardless of the calendar selected in the form, and read-only calendars are excluded from the event picker.",
+]
+instructions = [
+  "Coordinate toast stack lifecycle, reflow, and in-place renewal in crates/pigeon-ui/src/notification_toast.rs.",
+  "Recognize writable event-owning calendars as user-owned organizers in crates/pigeon-ui/src/calendar_editor.rs and cover read-only picker filtering in calendar_organizers.rs.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-054.md and keep TSK-054 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never violate Noon House Rules or steal macOS focus during tests.",
+]
+order = 21.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test notification_toasts --test calendar_organizers --locked", evidence = "", expected = "Notification toast stack and calendar organizer suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+]
+references = [
+  "crates/pigeon-ui/src/notification_toast.rs",
+  "crates/pigeon-ui/src/calendar_editor.rs",
+  "crates/pigeon-ui/tests/notification_toasts.rs",
+  "crates/pigeon-ui/tests/calendar_organizers.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-172"
+type = "covers"
+
+[[relations]]
+to = "ACT-172"
+type = "covers"
+
+[[relations]]
+to = "API-172"
+type = "covers"
+
+[[relations]]
+to = "TST-172"
+type = "covers"
+
+[[relations]]
+to = "REQ-172"
+type = "delivers"
+
+[[relations]]
+to = "ACT-172"
+type = "delivers"
+
+[[relations]]
+to = "API-172"
+type = "delivers"
+
+[[relations]]
+to = "TST-172"
+type = "delivers"

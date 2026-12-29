@@ -1,0 +1,31 @@
+schema = 1
+id = "API-171"
+type = "interface"
+title = "Conversation Attachments Panel, Resilient Save All, and Resizable Thread List"
+description = "conversation_attachments.rs and reader/reader_files/reader_attachments/reader_menus/webview integration deliver the conversation-wide attachment panel and resilient Save All. thread_list_width.rs, thread_list.rs, preferences.rs, workspace.rs, actions.rs, palette.rs, and noon::utils::motion deliver persisted expand/drag conversation list sizing with opaque width-only transitions."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+paths = [
+  "crates/noon/src/utils/motion.rs",
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/conversation_attachments.rs",
+  "crates/pigeon-ui/src/lib.rs",
+  "crates/pigeon-ui/src/palette.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_attachments.rs",
+  "crates/pigeon-ui/src/reader_files.rs",
+  "crates/pigeon-ui/src/reader_menus.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/thread_list_width.rs",
+  "crates/pigeon-ui/src/webview.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+]
+
+[[relations]]
+to = "REQ-171"
+type = "implements"

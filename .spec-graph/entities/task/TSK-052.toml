@@ -1,0 +1,84 @@
+schema = 1
+id = "TSK-052"
+type = "task"
+title = "Fix False-Inline Content-ID Attachment Classification and Add Startup Self-Heal"
+description = "Classify non-image Content-ID parts and HTML-unreferenced inline Content-ID parts as regular attachments across pigeon-core and the Gmail, IMAP, and Microsoft Graph connectors, and self-heal previously misclassified attachment rows idempotently on PimStore::open startup."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+acceptance = [
+  "pigeon-core classifies non-image Content-ID parts and inline parts not referenced via cid: in HTML as regular attachments while keeping referenced inline images inline.",
+  "Gmail, IMAP, and Microsoft Graph drivers apply consistent Content-ID attachment classification through driver and store_adapter ingestion.",
+  "PimStore::open idempotently repairs existing false-inline attachment rows on startup without altering SQLite SCHEMA_VERSION.",
+]
+instructions = [
+  "Update MIME attachment classification in pigeon-core and align Gmail, IMAP, and Microsoft Graph connector parsing.",
+  "Add idempotent false-inline startup self-heal in pigeon-store::writer.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-052.md and keep TSK-052 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never change SQLite SCHEMA_VERSION or touch the live user database.",
+  "Never steal macOS focus during tests.",
+]
+order = 19.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-core --test mime_tests --locked", evidence = "", expected = "MIME CID attachment classification tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test google_api_tests --test imap_smtp_tests --test microsoft_graph_tests --locked", evidence = "", expected = "Gmail, IMAP, and Microsoft Graph CID attachment tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-store --test charset_repair_and_ast_cache --locked", evidence = "", expected = "Startup false-inline attachment self-heal tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+]
+references = [
+  "crates/pigeon-core/src/mime.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/imap_smtp/connector.rs",
+  "crates/pigeon-connector/src/imap_smtp/protocol.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-store/src/message_sources.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-core/tests/mime_tests.rs",
+  "crates/pigeon-connector/tests/google_api_tests.rs",
+  "crates/pigeon-connector/tests/imap_smtp_tests.rs",
+  "crates/pigeon-connector/tests/microsoft_graph_tests.rs",
+  "crates/pigeon-store/tests/charset_repair_and_ast_cache.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-170"
+type = "covers"
+
+[[relations]]
+to = "ACT-170"
+type = "covers"
+
+[[relations]]
+to = "API-170"
+type = "covers"
+
+[[relations]]
+to = "TST-170"
+type = "covers"
+
+[[relations]]
+to = "REQ-170"
+type = "delivers"
+
+[[relations]]
+to = "ACT-170"
+type = "delivers"
+
+[[relations]]
+to = "API-170"
+type = "delivers"
+
+[[relations]]
+to = "TST-170"
+type = "delivers"

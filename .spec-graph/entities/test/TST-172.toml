@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-172"
+type = "test"
+title = "Toast Stack Reflow/Dedup and Writable Calendar Organizer — Tests"
+description = "GPUI UI integration tests verifying toast stack reflow, burst handling, in-place dedup, and stacked toast clicking in notification_toasts.rs, plus writable shared calendar guest editing and read-only calendar picker exclusion in calendar_organizers.rs."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+command = "cargo test -p pigeon-ui --test notification_toasts --test calendar_organizers --locked"
+paths = [
+  "crates/pigeon-ui/tests/notification_toasts.rs",
+  "crates/pigeon-ui/tests/calendar_organizers.rs",
+]
+
+[[relations]]
+to = "ACT-172"
+type = "verifies"
+
+[[relations]]
+to = "API-172"
+type = "verifies"

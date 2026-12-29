@@ -1,0 +1,26 @@
+schema = 1
+id = "API-170"
+type = "interface"
+title = "CID Attachment Classification and Startup Attachment Self-Heal"
+description = "Shared CID attachment classification logic in pigeon-core::mime, applied consistently across Gmail, IMAP, and Microsoft Graph drivers and store_adapter in pigeon-connector, plus startup self-heal in pigeon-store::writer (PimStore::open) and aligned attachment metadata handling in message_sources and outbox."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-core/src/mime.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/imap_smtp/connector.rs",
+  "crates/pigeon-connector/src/imap_smtp/protocol.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-store/src/message_sources.rs",
+  "crates/pigeon-store/src/outbox.rs",
+  "crates/pigeon-store/src/writer.rs",
+]
+
+[[relations]]
+to = "REQ-170"
+type = "implements"

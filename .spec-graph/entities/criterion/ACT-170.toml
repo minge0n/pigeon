@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-170"
+type = "criterion"
+title = "False-Inline Content-ID Classification and Startup Self-Heal — Acceptance"
+description = "pigeon-core MIME parsing and Gmail, IMAP, and Microsoft Graph connector adapters mark non-image cid parts and HTML-unreferenced inline parts as non-inline regular attachments while keeping HTML-referenced cid: images inline. PimStore::open idempotently repairs previously ingested false-inline attachment rows without bumping SCHEMA_VERSION."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+given = "A message with a non-image Content-ID part or an inline Content-ID image not referenced by cid: in the HTML body, or an existing SQLite database containing previously misclassified inline rows"
+when = "The message is parsed by pigeon-core, synced through Gmail, IMAP, or Microsoft Graph, or an existing database is opened via PimStore::open"
+then = "False-inline parts are exposed as regular attachments (is_inline = false) while genuinely cid:-referenced HTML images stay inline, and stored false-inline rows are healed idempotently on startup"

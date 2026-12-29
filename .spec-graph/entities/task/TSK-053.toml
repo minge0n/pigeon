@@ -1,0 +1,87 @@
+schema = 1
+id = "TSK-053"
+type = "task"
+title = "Add In-Conversation All Attachments Panel and Resizable Conversation List Width"
+description = "Add an in-conversation All Attachments panel accessible from the conversation header and command palette (with resilient Save All continuing past failed downloads), add conversation list width expand toggle and draggable divider with persistence and double-click reset, and keep width-only pane transitions opaque in noon."
+status = "active"
+created_at = 2026-12-29T17:25:00+09:00
+updated_at = 2026-12-29T17:25:00+09:00
+
+[metadata]
+acceptance = [
+  "Width-only pane transitions in noon::utils::motion keep the pane fully opaque and fade only when folding or unfolding.",
+  "Users can expand or drag the conversation list divider (double-clicking to reset), preferences persist, reader keeps at least 360 px, and narrow widths adapt header controls cleanly.",
+  "Save All continues saving remaining attachments when one download fails and reports exact saved and in-flight status.",
+  "The conversation header button and command palette open an All Attachments list with sender/time metadata, open/save/jump-to-message actions, and folder Save All.",
+]
+instructions = [
+  "Keep width-only transitions opaque in crates/noon/src/utils/motion.rs.",
+  "Implement thread_list_width.rs and conversation_attachments.rs with workspace, reader, preferences, actions, and command palette wiring.",
+  "Record redacted verification evidence in .spec-graph/evidence/TSK-053.md and keep TSK-053 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never violate Noon House Rules or steal macOS focus during tests.",
+]
+order = 20.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test conversation_attachments --test thread_list_width --locked", evidence = "", expected = "Conversation attachments and thread list width suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test webview_sandbox --locked -- -AppleShowScrollBars Always", evidence = "", expected = "Classic scrollbar WebView sandbox harness passes."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+]
+references = [
+  "crates/noon/src/utils/motion.rs",
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/conversation_attachments.rs",
+  "crates/pigeon-ui/src/lib.rs",
+  "crates/pigeon-ui/src/palette.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_attachments.rs",
+  "crates/pigeon-ui/src/reader_files.rs",
+  "crates/pigeon-ui/src/reader_menus.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/thread_list_width.rs",
+  "crates/pigeon-ui/src/webview.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+  "crates/pigeon-ui/tests/conversation_attachments.rs",
+  "crates/pigeon-ui/tests/thread_list_width.rs",
+  "crates/pigeon-ui/tests/webview_sandbox.rs",
+  "crates/pigeon-ui/tests/support/mod.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-171"
+type = "covers"
+
+[[relations]]
+to = "ACT-171"
+type = "covers"
+
+[[relations]]
+to = "API-171"
+type = "covers"
+
+[[relations]]
+to = "TST-171"
+type = "covers"
+
+[[relations]]
+to = "REQ-171"
+type = "delivers"
+
+[[relations]]
+to = "ACT-171"
+type = "delivers"
+
+[[relations]]
+to = "API-171"
+type = "delivers"
+
+[[relations]]
+to = "TST-171"
+type = "delivers"

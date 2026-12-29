@@ -104,7 +104,7 @@ impl PigeonWorkspace {
         }
     }
 
-    fn triage(
+    pub(crate) fn triage(
         &mut self,
         triage: Triage,
         targets: Vec<ThreadSummary>,

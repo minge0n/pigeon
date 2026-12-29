@@ -224,7 +224,7 @@ impl PigeonWorkspace {
                                 this.on_create_event(&CreateEvent, window, cx)
                             })),
                     )
-                    .child(self.render_my_day_toggle(cx)),
+                    .child(self.render_rail_toggles(cx)),
             );
         let body = if is_empty {
             div()

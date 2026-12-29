@@ -1,0 +1,725 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use chrono::{DateTime, NaiveDate, Utc};
+use gpui::{
+    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle,
+    SharedString, Subscription, Task, Window, prelude::*, px,
+};
+use noon::{IconName, ToastTone};
+use pigeon_ai::{
+    AiCapability, AiChatSession, AiError, ChatTurnEvent, ChatTurnOutcome, PendingChatAction,
+    PigeonToolId,
+};
+use pigeon_core::email_ast::EmailBlock;
+use pigeon_core::markdown_mime::markdown_to_blocks;
+use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
+use pigeon_store::AiWorkspaceContext;
+
+use crate::ai::{self, AiProblem};
+use crate::ai_proposals::{Proposal, TriageChange};
+use crate::bridge::{ComposerDraftPayload, MailUiBackend};
+use crate::calendar_change::note_applied_change;
+use crate::calendar_editor::EventEditorTarget;
+use crate::calendar_layout::instant_at;
+use crate::calendar_series::calendar_error_message;
+use crate::composer::ComposeRequest;
+use crate::event_editor_window::open_event_editor;
+use crate::event_prefill::EventPrefill;
+use crate::event_scope::{CalendarChange, SeriesScope};
+use crate::folder_actions::Destination;
+use crate::link_tracking::open_message_link;
+use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
+use crate::preferences::Preferences;
+use crate::reader_body::{MessageBodyHost, QuoteKey};
+use crate::right_rail::RailContent;
+use crate::settings::SettingsTab;
+use crate::thread_list_triage::Triage;
+use crate::webview::parse_mailto_url;
+use crate::windows::show_settings;
+use crate::workspace::{PigeonWorkspace, WorkspaceMode};
+
+const INPUT_MIN_HEIGHT: f32 = 22.0;
+const INPUT_MAX_HEIGHT: f32 = 132.0;
+
+/// What the user has open next to the chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextSubject {
+    Thread(ThreadId),
+    Dates(NaiveDate, NaiveDate),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatContext {
+    pub(crate) subject: ContextSubject,
+    pub(crate) label: SharedString,
+    workspace: AiWorkspaceContext,
+}
+
+impl ChatContext {
+    pub(crate) fn icon(&self) -> IconName {
+        match self.subject {
+            ContextSubject::Thread(_) => IconName::Mail,
+            ContextSubject::Dates(..) => IconName::Calendar,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// One look at the mailbox or the calendar on the way to an answer.
+#[derive(Debug, Clone)]
+pub(crate) struct ToolStep {
+    call_id: String,
+    tool: Option<PigeonToolId>,
+    /// What was searched for.
+    subject: Option<String>,
+    pub(crate) state: StepState,
+}
+
+impl ToolStep {
+    pub(crate) fn label(&self) -> String {
+        let words = |running: &str, done: &str, failed: &str| {
+            match self.state {
+                StepState::Running => running,
+                StepState::Done => done,
+                StepState::Failed => failed,
+            }
+            .to_string()
+        };
+        let label = match self.tool {
+            Some(PigeonToolId::GetWorkspaceContext) => words(
+                "Looking at what's open…",
+                "Looked at what's open",
+                "Couldn't see what's open",
+            ),
+            Some(PigeonToolId::SearchMail) => {
+                words("Searching mail…", "Searched mail", "Couldn't search mail")
+            }
+            Some(PigeonToolId::ReadThread) => words(
+                "Reading a conversation…",
+                "Read a conversation",
+                "Couldn't read the conversation",
+            ),
+            Some(PigeonToolId::ListThreadAttachments) => words(
+                "Checking attachments…",
+                "Checked attachments",
+                "Couldn't check attachments",
+            ),
+            Some(PigeonToolId::ListCalendars) => words(
+                "Checking calendars…",
+                "Checked calendars",
+                "Couldn't check calendars",
+            ),
+            Some(PigeonToolId::ListCalendarEvents) => words(
+                "Checking the calendar…",
+                "Checked the calendar",
+                "Couldn't check the calendar",
+            ),
+            Some(PigeonToolId::FindFreeSlots) => words(
+                "Looking for free time…",
+                "Checked free time",
+                "Couldn't check free time",
+            ),
+            Some(PigeonToolId::SearchContacts) => words(
+                "Searching contacts…",
+                "Searched contacts",
+                "Couldn't search contacts",
+            ),
+            Some(PigeonToolId::ListFolders) => words(
+                "Checking folders…",
+                "Checked folders",
+                "Couldn't check folders",
+            ),
+            Some(PigeonToolId::DraftEmail) => words(
+                "Writing a message…",
+                "Wrote a message",
+                "Couldn't write the message",
+            ),
+            Some(PigeonToolId::DraftReply) => words(
+                "Writing a reply…",
+                "Wrote a reply",
+                "Couldn't write the reply",
+            ),
+            Some(PigeonToolId::ProposeCalendarEvent) => words(
+                "Preparing an event…",
+                "Prepared an event",
+                "Couldn't prepare the event",
+            ),
+            Some(PigeonToolId::TriageThreads) => words(
+                "Preparing a change…",
+                "Prepared a change",
+                "Couldn't prepare the change",
+            ),
+            None => words("Working…", "Done", "That didn't work"),
+        };
+        match (&self.subject, self.state) {
+            (Some(subject), StepState::Done) => format!("{label} for “{subject}”"),
+            _ => label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardState {
+    Open,
+    Done,
+}
+
+#[derive(Debug)]
+pub(crate) struct ActionCard {
+    pub(crate) proposal: Proposal,
+    pub(crate) state: CardState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Running,
+    Answered,
+    /// The assistant used up its steps before it had an answer.
+    OutOfSteps,
+    Stopped,
+    Failed(AiProblem),
+}
+
+/// A question and all that came back.
+#[derive(Debug)]
+pub(crate) struct Exchange {
+    pub(crate) question: SharedString,
+    pub(crate) steps: Vec<ToolStep>,
+    answer: String,
+    pub(crate) blocks: Vec<EmailBlock>,
+    /// Names the answer for the text renderer.
+    pub(crate) id: MessageId,
+    pub(crate) cards: Vec<ActionCard>,
+    pub(crate) ending: Ending,
+}
+
+impl Exchange {
+    fn new(question: String) -> Self {
+        Self {
+            question: question.into(),
+            steps: Vec::new(),
+            answer: String::new(),
+            blocks: Vec::new(),
+            id: MessageId::new_v7(),
+            cards: Vec::new(),
+            ending: Ending::Running,
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        self.answer.push_str(text);
+        self.blocks = markdown_to_blocks(&self.answer);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.answer.trim().is_empty() && self.cards.is_empty()
+    }
+}
+
+/// Where a card is: the exchange, and its place in there.
+pub(crate) type CardPlace = (usize, usize);
+
+/// What a chat asks the window around it to do.
+#[derive(Debug, Clone)]
+pub(crate) enum ChatEvent {
+    /// Escape in the chat gives the keyboard back to the mail or the calendar.
+    Left,
+    Compose(ComposeRequest),
+    EditEvent(Box<EventPrefill>),
+    CreateEvent(CardPlace, Box<EventPrefill>),
+    Triage(CardPlace, Vec<ThreadId>, TriageChange),
+    OpenSettings,
+}
+
+pub struct AiChat {
+    pub(crate) backend: Arc<dyn MailUiBackend>,
+    session: AiChatSession,
+    pub(crate) exchanges: Vec<Exchange>,
+    pub(crate) input: Entity<MultilineTextInput>,
+    /// What the user has open.
+    pub(crate) context: Option<ChatContext>,
+    /// What the user took out of the chat. Opening something else brings the context back.
+    detached: Option<ContextSubject>,
+    /// The answer on its way. Dropping it stops the assistant.
+    running: Option<Task<()>>,
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) open_quotes: HashSet<QuoteKey>,
+    _typing: Subscription,
+}
+
+impl EventEmitter<ChatEvent> for AiChat {}
+
+impl AiChat {
+    fn new(backend: Arc<dyn MailUiBackend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            MultilineTextInput::new(
+                "Ask about mail or your calendar",
+                px(INPUT_MIN_HEIGHT),
+                px(INPUT_MAX_HEIGHT),
+                window,
+                cx,
+            )
+            .submitting_on_return()
+        });
+        let typing = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            MultilineInputEvent::Submitted => this.send(window, cx),
+            MultilineInputEvent::Cancelled => cx.emit(ChatEvent::Left),
+            MultilineInputEvent::TabPressed => window.focus_next(cx),
+            MultilineInputEvent::BackTabPressed => window.focus_prev(cx),
+            MultilineInputEvent::Changed => cx.notify(),
+            MultilineInputEvent::PastedFiles(_) => {}
+        });
+        Self {
+            backend,
+            session: AiChatSession::new(),
+            exchanges: Vec::new(),
+            input,
+            context: None,
+            detached: None,
+            running: None,
+            scroll: ScrollHandle::new(),
+            open_quotes: HashSet::new(),
+            _typing: typing,
+        }
+    }
+
+    pub fn input(&self) -> &Entity<MultilineTextInput> {
+        &self.input
+    }
+
+    pub fn is_answering(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Everything the assistant said, one text for each question.
+    pub fn answers(&self) -> Vec<&str> {
+        let exchanges = self.exchanges.iter();
+        exchanges.map(|exchange| exchange.answer.as_str()).collect()
+    }
+
+    /// The steps of the latest answer, as the user reads them.
+    pub fn step_labels(&self) -> Vec<String> {
+        let latest = self.exchanges.last();
+        let steps = latest.map(|exchange| exchange.steps.iter());
+        steps.into_iter().flatten().map(ToolStep::label).collect()
+    }
+
+    pub(crate) fn attached_context(&self) -> Option<&ChatContext> {
+        let context = self.context.as_ref()?;
+        (self.detached != Some(context.subject)).then_some(context)
+    }
+
+    /// The control that was just used goes away, and the keyboard belongs in the field then.
+    pub(crate) fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn detach_context(&mut self) {
+        self.detached = self.context.as_ref().map(|context| context.subject);
+    }
+
+    pub(crate) fn attach_context(&mut self) {
+        self.detached = None;
+    }
+
+    fn follow_context(&mut self, context: Option<ChatContext>) {
+        let subject = context.as_ref().map(|context| context.subject);
+        if self.detached.is_some() && self.detached != subject {
+            self.detached = None;
+        }
+        self.context = context;
+    }
+
+    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let question = self.input.read(cx).text().trim().to_string();
+        if question.is_empty() || self.is_answering() {
+            return;
+        }
+        self.input
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.ask(question, cx);
+    }
+
+    pub(crate) fn ask(&mut self, question: String, cx: &mut Context<Self>) {
+        if self.is_answering() {
+            return;
+        }
+        let mut context = self
+            .attached_context()
+            .map(|context| context.workspace.clone())
+            .unwrap_or_default();
+        context.user_timezone = Some(self.backend.display_timezone().name().to_string());
+        context.work_schedule = Some(Preferences::global(cx).work_schedule);
+        context.current_time = Some(Utc::now());
+        let session = self.session.clone();
+        let stream = self.backend.ask_ai(session, question.clone(), context);
+        let mut exchange = Exchange::new(question);
+        match stream {
+            Ok(mut stream) => {
+                self.running = Some(cx.spawn(async move |this, cx| {
+                    while let Some(event) = stream.recv().await {
+                        if this.update(cx, |this, cx| this.follow(event, cx)).is_err() {
+                            return;
+                        }
+                    }
+                    let outcome = stream.finish().await;
+                    this.update(cx, |this, cx| this.finish(outcome, cx)).ok();
+                }));
+            }
+            Err(err) => exchange.ending = Ending::Failed(AiProblem::from(&err)),
+        }
+        self.exchanges.push(exchange);
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn follow(&mut self, event: ChatTurnEvent, cx: &mut Context<Self>) {
+        let Some(exchange) = self.exchanges.last_mut() else {
+            return;
+        };
+        match event {
+            ChatTurnEvent::AssistantTextDelta(text) => exchange.write(&text),
+            ChatTurnEvent::ToolCallStarted {
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                let subject = arguments.get("query").and_then(|query| query.as_str());
+                exchange.steps.push(ToolStep {
+                    call_id,
+                    tool: PigeonToolId::from_name(&tool_name),
+                    subject: subject
+                        .map(str::trim)
+                        .filter(|subject| !subject.is_empty())
+                        .map(str::to_string),
+                    state: StepState::Running,
+                });
+            }
+            ChatTurnEvent::ToolCallFinished {
+                call_id, summary, ..
+            } => {
+                let is_failure =
+                    summary.starts_with("error:") || summary.starts_with("invalid arguments:");
+                let mut steps = exchange.steps.iter_mut();
+                if let Some(step) = steps.rfind(|step| step.call_id == call_id) {
+                    step.state = if is_failure {
+                        StepState::Failed
+                    } else {
+                        StepState::Done
+                    };
+                }
+            }
+            ChatTurnEvent::ActionProposed(action) => self.propose(action, cx),
+            ChatTurnEvent::Completed(outcome) => {
+                if exchange.answer.is_empty() {
+                    exchange.write(&outcome.assistant_text);
+                }
+            }
+        }
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn propose(&mut self, action: PendingChatAction, cx: &mut Context<Self>) {
+        let proposal = Proposal::of(action, self.backend.as_ref(), cx);
+        if let Some(exchange) = self.exchanges.last_mut() {
+            exchange.cards.push(ActionCard {
+                proposal,
+                state: CardState::Open,
+            });
+        }
+    }
+
+    fn finish(
+        &mut self,
+        outcome: Result<(AiChatSession, ChatTurnOutcome), AiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let ending = match outcome {
+            Ok((session, outcome)) => {
+                self.session = session;
+                match outcome.hit_max_tool_rounds {
+                    true => Ending::OutOfSteps,
+                    false => Ending::Answered,
+                }
+            }
+            Err(err) => Ending::Failed(AiProblem::from(&err)),
+        };
+        self.end_with(ending, cx);
+    }
+
+    fn end_with(&mut self, ending: Ending, cx: &mut Context<Self>) {
+        self.running = None;
+        if let Some(exchange) = self.exchanges.last_mut() {
+            exchange
+                .steps
+                .retain(|step| step.state != StepState::Running);
+            exchange.ending = ending;
+        }
+        cx.notify();
+    }
+
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.is_answering() {
+            self.end_with(Ending::Stopped, cx);
+        }
+    }
+
+    /// Asks the last question again after it was stopped or failed.
+    pub(crate) fn try_again(&mut self, cx: &mut Context<Self>) {
+        if self.is_answering() {
+            return;
+        }
+        if let Some(exchange) = self.exchanges.pop() {
+            self.ask(exchange.question.to_string(), cx);
+        }
+    }
+
+    pub(crate) fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.running = None;
+        self.session = AiChatSession::new();
+        self.exchanges.clear();
+        self.detached = None;
+        self.focus_input(window, cx);
+    }
+
+    pub(crate) fn copy_answer(&self, exchange: usize, cx: &mut Context<Self>) {
+        if let Some(exchange) = self.exchanges.get(exchange) {
+            cx.write_to_clipboard(ClipboardItem::new_string(exchange.answer.clone()));
+        }
+    }
+
+    fn close_card(&mut self, (exchange, card): CardPlace, cx: &mut Context<Self>) {
+        let exchange = self.exchanges.get_mut(exchange);
+        if let Some(card) = exchange.and_then(|exchange| exchange.cards.get_mut(card)) {
+            card.state = CardState::Done;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_message(&self, draft: &ComposerDraftPayload, cx: &mut Context<Self>) {
+        let draft = Box::new(draft.clone());
+        cx.emit(ChatEvent::Compose(ComposeRequest::Restore(draft)));
+    }
+}
+
+impl MessageBodyHost for AiChat {
+    fn toggle_quote(&mut self, key: QuoteKey, cx: &mut Context<Self>) {
+        if !self.open_quotes.remove(&key) {
+            self.open_quotes.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn open_link(&mut self, href: &str, _: &mut Window, cx: &mut Context<Self>) {
+        match parse_mailto_url(href) {
+            Some(target) => cx.emit(ChatEvent::Compose(ComposeRequest::Mailto(target))),
+            None => open_message_link(href, cx),
+        }
+    }
+}
+
+impl Focusable for AiChat {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
+impl PigeonWorkspace {
+    pub(crate) fn toggle_ai_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rail.shows(RailContent::AiChat) {
+            self.show_in_rail(None, window, cx);
+            self.focus_primary(window, cx);
+            return;
+        }
+        if !ai::offers(AiCapability::SidebarChat, cx) {
+            return;
+        }
+        let chat = match &self.ai_chat {
+            Some(chat) => chat.clone(),
+            None => {
+                let backend = self.backend.clone();
+                let chat = cx.new(|cx| AiChat::new(backend, window, cx));
+                let events = cx.subscribe_in(&chat, window, Self::on_chat_event);
+                self.subscriptions.push(events);
+                self.ai_chat = Some(chat.clone());
+                chat
+            }
+        };
+        self.show_in_rail(Some(RailContent::AiChat), window, cx);
+        chat.focus_handle(cx).focus(window, cx);
+    }
+
+    /// What the chat can tell the assistant about the main window.
+    fn chat_context(&self) -> Option<ChatContext> {
+        match self.mode {
+            WorkspaceMode::Mail => {
+                let thread = self.mail.selected_summary()?;
+                let label = match thread.subject.trim() {
+                    "" => "(no subject)".to_string(),
+                    subject => subject.to_string(),
+                };
+                Some(ChatContext {
+                    subject: ContextSubject::Thread(thread.id),
+                    label: label.into(),
+                    workspace: AiWorkspaceContext {
+                        active_thread_id: Some(thread.id),
+                        active_account_id: Some(thread.account_id),
+                        active_folder_name: Some(self.folder_title().to_string()),
+                        ..AiWorkspaceContext::default()
+                    },
+                })
+            }
+            WorkspaceMode::Calendar => {
+                let dates = self.calendar.dates();
+                let (first, last) = (*dates.first()?, *dates.last()?);
+                let label = if first == last {
+                    first.format("%a, %b %-d").to_string()
+                } else {
+                    format!("{} – {}", first.format("%b %-d"), last.format("%b %-d"))
+                };
+                let tz = self.calendar.tz;
+                let midnight = |date: NaiveDate| -> DateTime<Utc> { instant_at(date, 0, tz) };
+                Some(ChatContext {
+                    subject: ContextSubject::Dates(first, last),
+                    label: label.into(),
+                    workspace: AiWorkspaceContext {
+                        calendar_range_start: Some(midnight(first)),
+                        calendar_range_end: last.succ_opt().map(midnight),
+                        ..AiWorkspaceContext::default()
+                    },
+                })
+            }
+        }
+    }
+
+    pub(crate) fn update_chat_context(&self, chat: &Entity<AiChat>, cx: &mut Context<Self>) {
+        let context = self.chat_context();
+        if chat.read(cx).context != context {
+            chat.update(cx, |chat, _| chat.follow_context(context));
+        }
+    }
+
+    fn on_chat_event(
+        &mut self,
+        chat: &Entity<AiChat>,
+        event: &ChatEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_applied = match event.clone() {
+            ChatEvent::Left => {
+                self.focus_primary(window, cx);
+                None
+            }
+            ChatEvent::Compose(request) => {
+                self.open_composer(request, cx);
+                None
+            }
+            ChatEvent::EditEvent(event) => {
+                let target = EventEditorTarget::Prefilled(event);
+                open_event_editor(self.backend.clone(), target, cx);
+                None
+            }
+            ChatEvent::OpenSettings => {
+                show_settings(self.backend.clone(), SettingsTab::Ai, cx);
+                None
+            }
+            ChatEvent::CreateEvent(place, event) => {
+                self.create_proposed_event(&event, cx).then_some(place)
+            }
+            ChatEvent::Triage(place, threads, change) => self
+                .apply_proposed_triage(&threads, change, window, cx)
+                .then_some(place),
+        };
+        if let Some(place) = is_applied {
+            chat.update(cx, |chat, cx| {
+                chat.close_card(place, cx);
+                chat.focus_input(window, cx);
+            });
+        }
+    }
+
+    fn create_proposed_event(&mut self, event: &EventPrefill, cx: &mut Context<Self>) -> bool {
+        let calendars = self.backend.calendars();
+        let default = Preferences::global(cx).default_calendar;
+        let Some(calendar) = event.calendar(&calendars, default) else {
+            self.push_toast(
+                "To add events, connect a calendar you can edit",
+                ToastTone::Default,
+                false,
+                cx,
+            );
+            return false;
+        };
+        let request = event.save_request(calendar, self.backend.display_timezone());
+        let change = CalendarChange::Save {
+            event: None,
+            request: Box::new(request),
+            label: "Event created".into(),
+            reminder: None,
+        };
+        match change.apply(SeriesScope::AllEvents, self.backend.as_ref()) {
+            Ok(applied) => {
+                note_applied_change(applied, cx);
+                true
+            }
+            Err(err) => {
+                self.push_toast(calendar_error_message(err), ToastTone::Error, false, cx);
+                false
+            }
+        }
+    }
+
+    /// Runs the same commands as the list and the reader, so Undo takes them back. The
+    /// conversations are looked up again, because they can have changed since the proposal.
+    fn apply_proposed_triage(
+        &mut self,
+        threads: &[ThreadId],
+        change: TriageChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let threads: Vec<ThreadSummary> = threads
+            .iter()
+            .filter_map(|id| self.backend.thread_summary(*id))
+            .filter(|thread| change.changes(thread))
+            .collect();
+        if threads.is_empty() {
+            self.push_toast(
+                "There is nothing left to change",
+                ToastTone::Default,
+                false,
+                cx,
+            );
+            return true;
+        }
+        let undo_steps = self.undo_stack.len();
+        match change {
+            TriageChange::Done => self.triage(Triage::Done, threads, window, cx),
+            TriageChange::Star(_) => self.triage(Triage::Star, threads, window, cx),
+            TriageChange::Pin(_) => self.triage(Triage::Pin, threads, window, cx),
+            TriageChange::Snooze(until) => {
+                let ids: Vec<ThreadId> = threads.iter().map(|thread| thread.id).collect();
+                self.snooze_until(&ids, until, window, cx);
+            }
+            TriageChange::Move {
+                account_id,
+                folder_id,
+                ..
+            } => {
+                let destination = Destination::Folder(account_id, folder_id);
+                self.file_threads(threads, destination, window, cx);
+            }
+        }
+        self.undo_stack.len() > undo_steps
+    }
+}

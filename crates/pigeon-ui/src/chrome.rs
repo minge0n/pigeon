@@ -16,7 +16,7 @@ use crate::settings::SettingsTab;
 use crate::theme::{ThemeMode, toggle_appearance};
 use crate::updater_ui::render_update_banner;
 use crate::windows::show_settings;
-use crate::workspace::{MY_DAY_WIDTH, PigeonWorkspace, SIDEBAR_WIDTH, WorkspaceMode};
+use crate::workspace::{PigeonWorkspace, SIDEBAR_WIDTH, WorkspaceMode};
 
 /// Every pane starts with a toolbar of this height, so one hairline runs across the window.
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
@@ -193,10 +193,7 @@ impl PigeonWorkspace {
         if self.sidebar.open {
             width -= SIDEBAR_WIDTH;
         }
-        if self.my_day.open {
-            width -= MY_DAY_WIDTH;
-        }
-        width.max(0.0)
+        (width - self.rail_width(window)).max(0.0)
     }
 
     fn render_mode_switch(&self, full_width: bool, cx: &mut Context<Self>) -> SegmentedControl {
@@ -316,8 +313,7 @@ impl PigeonWorkspace {
         items
     }
 
-    /// Goes last in the rightmost content toolbar. My Day's own toolbar carries the toggle while
-    /// the drawer is open, so the button never moves.
+    /// Goes last in the rightmost content toolbar.
     pub(crate) fn render_trailing_toolbar(
         &self,
         toolbar_width: f32,
@@ -338,21 +334,9 @@ impl PigeonWorkspace {
                     )
                     .into_any_element()
             })
-            .when(!self.my_day.open, |el| {
-                el.child(
-                    div()
-                        .debug_selector(|| "toggle-my-day".to_string())
-                        .child(self.render_my_day_toggle(cx)),
-                )
+            .when(!self.rail.is_open(), |el| {
+                el.child(self.render_rail_toggles(cx))
             })
-    }
-
-    pub(crate) fn render_my_day_toggle(&self, cx: &mut Context<Self>) -> IconButton {
-        toolbar_button("toggle-my-day", IconName::CalendarClock)
-            .active(self.my_day.open)
-            .tooltip("My Day")
-            .shortcut("⇧⌘D")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_my_day(cx)))
     }
 
     fn render_palette_pill(&self, cx: &mut Context<Self>) -> AnyElement {

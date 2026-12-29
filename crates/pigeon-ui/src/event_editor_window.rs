@@ -74,7 +74,7 @@ pub(crate) fn open_event_editor(
     cx: &mut App,
 ) {
     let existing = match &target {
-        EventEditorTarget::Create { .. } => None,
+        EventEditorTarget::Create { .. } | EventEditorTarget::Prefilled(_) => None,
         EventEditorTarget::Edit(event) => Some(event.as_ref()),
     };
     if let Some(event) = existing.filter(|event| !event.is_writable) {

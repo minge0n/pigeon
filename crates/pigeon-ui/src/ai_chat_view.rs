@@ -1,0 +1,848 @@
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Focusable, Render, Role, SharedString, Window, div,
+    prelude::*, px, relative,
+};
+use noon::{
+    Button, ButtonSize, Dot, FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt,
+    NoonAppExt, ProjectHue, Radius, SETTLE_RISE_PX, Spinner, TypeScale,
+};
+use pigeon_core::email_ast::ImageSource;
+use pigeon_core::markdown_mime::ComposeMode;
+use pigeon_core::model::{EmailAddress, ThreadSummary};
+
+use crate::account_identity::mailbox_text;
+use crate::actions::{CTX_AI_CHAT, NextControl, PrevControl};
+use crate::ai_chat::{
+    AiChat, CardPlace, CardState, ChatContext, ChatEvent, ContextSubject, Ending, Exchange,
+    StepState,
+};
+use crate::ai_proposals::{Proposal, ProposedCalendar, TriageChange};
+use crate::bridge::ComposerDraftPayload;
+use crate::chrome::{toolbar, toolbar_button, toolbar_group};
+use crate::event_prefill::EventPrefill;
+use crate::reader_body::{BodyImage, BodyRenderer};
+use crate::workspace::PigeonWorkspace;
+
+const PANEL_PADDING: f32 = 14.0;
+const CARD_LABEL_WIDTH: f32 = 60.0;
+const BODY_PREVIEW_LINES: usize = 8;
+/// The rest of a long list is only counted.
+const LISTED_CONVERSATIONS: usize = 5;
+
+const MAIL_SUGGESTIONS: [&str; 3] = [
+    "What do I need to do here?",
+    "Draft a reply to this",
+    "Find an hour to meet this week",
+];
+const CALENDAR_SUGGESTIONS: [&str; 3] = [
+    "What needs preparing on these days?",
+    "Find two free hours to focus",
+    "Which mail is about these meetings?",
+];
+const GENERAL_SUGGESTIONS: [&str; 3] = [
+    "What came in today that needs an answer?",
+    "What is on my calendar tomorrow?",
+    "Find the latest invoice",
+];
+
+/// Names come from the model, and it from the mail it read. Only the address tells who gets this.
+fn people_line(label: &'static str, people: &[EmailAddress], cx: &App) -> gpui::Div {
+    let people: Vec<String> = people.iter().map(mailbox_text).collect();
+    let people = people.join(", ");
+    let selector = format!("{label}: {people}");
+    card_line(label, people, cx).debug_selector(move || selector)
+}
+
+/// One line of a card: what it is, and the value in full.
+fn card_line(label: &'static str, value: impl IntoElement, cx: &App) -> gpui::Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(8.0))
+        .min_w_0()
+        .child(
+            div()
+                .w(px(CARD_LABEL_WIDTH))
+                .flex_shrink_0()
+                .text_color(cx.noon().colors.text_3)
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+}
+
+impl PigeonWorkspace {
+    pub(crate) fn render_ai_chat(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(chat) = self.ai_chat.clone() else {
+            return div().into_any_element();
+        };
+        self.update_chat_context(&chat, cx);
+        let colors = cx.noon().colors;
+        let started = chat.clone();
+        let new_chat = toolbar_button("ai-chat-new", IconName::Plus)
+            .tooltip("New chat")
+            .disabled(chat.read(cx).exchanges.is_empty())
+            .on_click(move |_, window, cx| {
+                started.update(cx, |chat, cx| chat.start_over(window, cx))
+            });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                toolbar("ai-chat-toolbar", colors)
+                    .pl(px(16.0))
+                    .pr(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(TypeScale::BASE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("AI Chat"),
+                    )
+                    .child(
+                        toolbar_group()
+                            .child(
+                                div()
+                                    .debug_selector(|| "ai-chat-new".to_string())
+                                    .child(new_chat),
+                            )
+                            .child(self.render_rail_toggles(cx)),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(chat))
+            .into_any_element()
+    }
+}
+
+impl AiChat {
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let focus_ring = cx.noon().shadows.focus_ring;
+        let subject = self.attached_context().map(|context| context.subject);
+        let suggestions = match subject {
+            Some(ContextSubject::Thread(_)) => MAIL_SUGGESTIONS,
+            Some(ContextSubject::Dates(..)) => CALENDAR_SUGGESTIONS,
+            None => GENERAL_SUGGESTIONS,
+        };
+        let suggestions = suggestions.into_iter().enumerate().map(|(index, text)| {
+            let focus_ring = focus_ring.clone();
+            div()
+                .id(("ai-chat-suggestion", index))
+                .debug_selector(move || format!("ai-chat-suggestion-{index}"))
+                .role(Role::Button)
+                .aria_label(text)
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(Radius::MD))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.card_bg)
+                .text_color(colors.text_1)
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(move |style| style.shadow(focus_ring))
+                .hover(|style| style.bg(colors.surface_2))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.ask(text.to_string(), cx);
+                    this.focus_input(window, cx);
+                }))
+                .child(text)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(div().pb(px(4.0)).text_color(colors.text_2).child(
+                "AI Chat reads your mail and calendars to answer. You confirm every change.",
+            ))
+            .children(suggestions)
+            .into_any_element()
+    }
+
+    fn render_steps(&self, exchange: &Exchange, cx: &App) -> Option<AnyElement> {
+        if exchange.steps.is_empty() {
+            return None;
+        }
+        let colors = cx.noon().colors;
+        let steps = exchange.steps.iter().enumerate().map(|(index, step)| {
+            let mark = match step.state {
+                StepState::Running => Spinner::new().size(12.0).into_any_element(),
+                StepState::Done => Icon::new(IconName::Check)
+                    .size(12.0)
+                    .color(colors.text_3)
+                    .into_any_element(),
+                StepState::Failed => Icon::new(IconName::Alert)
+                    .size(12.0)
+                    .color(colors.warn.text)
+                    .into_any_element(),
+            };
+            div()
+                .debug_selector(move || format!("ai-chat-step-{index}"))
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(div().flex_shrink_0().pt(px(3.0)).child(mark))
+                .child(div().flex_1().min_w_0().child(step.label()))
+        });
+        Some(
+            div()
+                .id(SharedString::from(format!("ai-chat-steps-{}", exchange.id)))
+                .role(Role::Status)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .text_size(px(TypeScale::XS))
+                .text_color(colors.text_3)
+                .children(steps)
+                .into_any_element(),
+        )
+    }
+
+    fn render_answer(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if exchange.blocks.is_empty() {
+            return None;
+        }
+        let colors = cx.noon().colors;
+        // An answer never makes Pigeon fetch an image, because its address could carry mail out.
+        let image_for = |_: &ImageSource| BodyImage::Blocked;
+        let mut renderer = BodyRenderer::new(exchange.id, colors, &self.open_quotes, &image_for);
+        let blocks = renderer.blocks(&exchange.blocks, cx);
+        let copy = (exchange.ending != Ending::Running).then(|| {
+            let button = IconButton::new(("ai-chat-copy", index), IconName::Copy)
+                .size(24.0)
+                .icon_size(13.0)
+                .tooltip("Copy answer")
+                .tab_stop(true)
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.copy_answer(index, cx)),
+                );
+            div().flex().ml(px(-5.0)).child(button)
+        });
+        Some(
+            div()
+                .debug_selector(move || format!("ai-chat-answer-{index}"))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .min_w_0()
+                .line_height(relative(1.55))
+                .children(blocks)
+                .children(copy)
+                .into_any_element(),
+        )
+    }
+
+    fn render_ending(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let colors = cx.noon().colors;
+        let is_latest = index + 1 == self.exchanges.len();
+        let retry = is_latest.then(|| {
+            div().debug_selector(|| "ai-chat-retry".to_string()).child(
+                Button::outline("ai-chat-retry", "Try Again")
+                    .size(ButtonSize::Xs)
+                    .tab_stop(true)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.try_again(cx);
+                        this.focus_input(window, cx);
+                    })),
+            )
+        });
+        let note = |text: SharedString| div().text_color(colors.text_3).child(text);
+        let content = match &exchange.ending {
+            Ending::Running
+                if exchange
+                    .steps
+                    .iter()
+                    .any(|it| it.state == StepState::Running) =>
+            {
+                return None;
+            }
+            Ending::Running => div()
+                .id("ai-chat-thinking")
+                .role(Role::Status)
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(TypeScale::XS))
+                .text_color(colors.text_3)
+                .child(Spinner::new().size(12.0))
+                .child("Thinking…")
+                .into_any_element(),
+            Ending::Answered if exchange.is_empty() => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.0))
+                .child(note("No answer came back.".into()))
+                .children(retry)
+                .into_any_element(),
+            Ending::Answered => return None,
+            Ending::OutOfSteps => {
+                note("AI stopped before it was done. Ask it to go on.".into()).into_any_element()
+            }
+            Ending::Stopped => div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(note("Stopped".into()))
+                .children(retry)
+                .into_any_element(),
+            Ending::Failed(problem) => {
+                let settings = problem.is_setup.then(|| {
+                    div()
+                        .debug_selector(|| "ai-chat-settings".to_string())
+                        .child(
+                            Button::outline("ai-chat-settings", "AI Settings…")
+                                .size(ButtonSize::Xs)
+                                .tab_stop(true)
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.emit(ChatEvent::OpenSettings)
+                                })),
+                        )
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id(("ai-chat-problem", index))
+                            .debug_selector(|| "ai-chat-problem".to_string())
+                            .role(Role::Alert)
+                            .text_color(colors.danger.text)
+                            .child(problem.message.clone()),
+                    )
+                    .child(div().flex().gap(px(6.0)).children(retry).children(settings))
+                    .into_any_element()
+            }
+        };
+        Some(content)
+    }
+
+    fn card_button(
+        &self,
+        (exchange, card): CardPlace,
+        name: &'static str,
+        button: fn(SharedString, SharedString) -> Button,
+        label: &'static str,
+        event: ChatEvent,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = SharedString::from(format!("{name}-{exchange}-{card}"));
+        let selector = id.clone();
+        div().debug_selector(move || selector.to_string()).child(
+            button(id, label.into())
+                .size(ButtonSize::Xs)
+                .tab_stop(true)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(event.clone()))),
+        )
+    }
+
+    fn render_message_card(
+        &self,
+        place: CardPlace,
+        draft: &ComposerDraftPayload,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> (IconName, &'static str, AnyElement, AnyElement) {
+        let colors = cx.noon().colors;
+        let (icon, title) = match draft.mode {
+            ComposeMode::New => (IconName::SquarePen, "New message"),
+            ComposeMode::Reply => (IconName::Reply, "Reply"),
+            ComposeMode::ReplyAll => (IconName::ReplyAll, "Reply to all"),
+            ComposeMode::Forward => (IconName::Forward, "Forward"),
+        };
+        let to = match draft.to.is_empty() {
+            true => card_line("To", "Nobody yet", cx),
+            false => people_line("To", &draft.to, cx),
+        };
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .min_w_0()
+            .child(to)
+            .when(!draft.cc.is_empty(), |el| {
+                el.child(people_line("Cc", &draft.cc, cx))
+            })
+            .child(card_line("Subject", draft.subject.clone(), cx))
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .mt(px(4.0))
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .line_clamp(BODY_PREVIEW_LINES)
+                    .text_ellipsis()
+                    .child(text.to_string()),
+            );
+        let compose =
+            {
+                let draft = draft.clone();
+                div()
+                    .debug_selector(move || format!("ai-card-compose-{}-{}", place.0, place.1))
+                    .child(
+                        Button::primary(
+                            SharedString::from(format!("ai-card-compose-{}-{}", place.0, place.1)),
+                            "Open in Composer",
+                        )
+                        .size(ButtonSize::Xs)
+                        .tab_stop(true)
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| this.open_message(&draft, cx),
+                        )),
+                    )
+            };
+        (
+            icon,
+            title,
+            content.into_any_element(),
+            compose.into_any_element(),
+        )
+    }
+
+    fn render_event_card(
+        &self,
+        place: CardPlace,
+        event: &EventPrefill,
+        when: &str,
+        calendar: Option<&ProposedCalendar>,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement) {
+        let colors = cx.noon().colors;
+        let calendar = calendar.map(|calendar| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(Dot::project(ProjectHue::from_hex(calendar.color_hex)).size(8.0))
+                .child(div().min_w_0().truncate().child(calendar.name.clone()))
+        });
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .min_w_0()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(event.title.clone()),
+            )
+            .child(card_line("When", when.to_string(), cx))
+            .children(calendar.map(|calendar| card_line("Calendar", calendar, cx)))
+            .children(
+                event
+                    .location
+                    .clone()
+                    .map(|location| card_line("Where", location, cx)),
+            )
+            .when(!event.guests.is_empty(), |el| {
+                el.child(people_line("Guests", &event.guests, cx)).child(
+                    div()
+                        .text_size(px(TypeScale::XS))
+                        .text_color(colors.text_3)
+                        .child("Creating this event invites the guests."),
+                )
+            })
+            .when(!event.notes.trim().is_empty(), |el| {
+                el.child(card_line("Notes", event.notes.trim().to_string(), cx))
+            });
+        let boxed = Box::new(event.clone());
+        let edit = self.card_button(
+            place,
+            "ai-card-edit-event",
+            Button::outline,
+            "Edit in Calendar",
+            ChatEvent::EditEvent(boxed.clone()),
+            cx,
+        );
+        let create = self.card_button(
+            place,
+            "ai-card-create-event",
+            Button::primary,
+            "Create Event",
+            ChatEvent::CreateEvent(place, boxed),
+            cx,
+        );
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.0))
+            .child(create)
+            .child(edit);
+        (content.into_any_element(), actions.into_any_element())
+    }
+
+    fn render_triage_card(
+        &self,
+        place: CardPlace,
+        threads: &[ThreadSummary],
+        change: &TriageChange,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, AnyElement) {
+        let colors = cx.noon().colors;
+        let rest = threads.len().saturating_sub(LISTED_CONVERSATIONS);
+        let subjects = threads.iter().take(LISTED_CONVERSATIONS).map(|thread| {
+            let subject = match thread.subject.trim() {
+                "" => "(no subject)".to_string(),
+                subject => subject.to_string(),
+            };
+            div().min_w_0().truncate().child(subject)
+        });
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .min_w_0()
+            .children(subjects)
+            .when(rest > 0, |el| {
+                el.child(
+                    div()
+                        .text_color(colors.text_3)
+                        .child(format!("and {rest} more")),
+                )
+            });
+        let ids = threads.iter().map(|thread| thread.id).collect();
+        let apply = self.card_button(
+            place,
+            "ai-card-apply",
+            Button::primary,
+            "Apply",
+            ChatEvent::Triage(place, ids, change.clone()),
+            cx,
+        );
+        (content.into_any_element(), apply.into_any_element())
+    }
+
+    fn render_card(
+        &self,
+        place: CardPlace,
+        exchange: &Exchange,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.noon().colors;
+        let card = &exchange.cards[place.1];
+        let (icon, title, content, actions, done): (_, SharedString, _, _, _) = match &card.proposal
+        {
+            Proposal::Message { draft, text } => {
+                let (icon, title, content, actions) =
+                    self.render_message_card(place, draft, text, cx);
+                (icon, title.into(), content, Some(actions), "")
+            }
+            Proposal::Event {
+                event,
+                when,
+                calendar,
+            } => {
+                let (content, actions) =
+                    self.render_event_card(place, event, when, calendar.as_ref(), cx);
+                let icon = IconName::CalendarClock;
+                (
+                    icon,
+                    "New event".into(),
+                    content,
+                    Some(actions),
+                    "Event created",
+                )
+            }
+            Proposal::Triage {
+                title,
+                threads,
+                change,
+            } => {
+                let (content, actions) = self.render_triage_card(place, threads, change, cx);
+                let icon = match change {
+                    TriageChange::Done => IconName::Check,
+                    TriageChange::Snooze(_) => IconName::Clock,
+                    TriageChange::Star(_) => IconName::Star,
+                    TriageChange::Pin(_) => IconName::Pin,
+                    TriageChange::Move { .. } => IconName::Folder,
+                };
+                (
+                    icon,
+                    title.clone().into(),
+                    content,
+                    Some(actions),
+                    "Applied",
+                )
+            }
+            Proposal::Unusable(reason) => {
+                let reason = div().child(reason.clone()).into_any_element();
+                (IconName::Info, "Not possible".into(), reason, None, "")
+            }
+        };
+        let footer = match card.state {
+            CardState::Open => actions,
+            CardState::Done => Some(
+                div()
+                    .id(SharedString::from(format!(
+                        "ai-card-done-{}-{}",
+                        place.0, place.1
+                    )))
+                    .debug_selector(move || format!("ai-card-done-{}-{}", place.0, place.1))
+                    .role(Role::Status)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(TypeScale::XS))
+                    .text_color(colors.text_2)
+                    .child(Icon::new(IconName::Check).size(12.0).color(colors.ok.text))
+                    .child(done)
+                    .into_any_element(),
+            ),
+        };
+        div()
+            .id(SharedString::from(format!(
+                "ai-card-{}-{}",
+                place.0, place.1
+            )))
+            .debug_selector(move || format!("ai-card-{}-{}", place.0, place.1))
+            .role(Role::Group)
+            .aria_label(title.clone())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .min_w_0()
+            .p(px(12.0))
+            .rounded(px(Radius::LG))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.card_bg)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(2.0))
+                            .child(Icon::new(icon).size(14.0).color(colors.text_2)),
+                    )
+                    .child(div().flex_1().min_w_0().child(title)),
+            )
+            .child(content)
+            .children(footer.map(|footer| div().flex().child(footer)))
+            .rise_in(
+                SharedString::from(format!("ai-card-{}-{}", exchange.id, place.1)),
+                SETTLE_RISE_PX,
+                MotionDuration::SETTLE,
+            )
+            .into_any_element()
+    }
+
+    fn render_exchange(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let exchange = &self.exchanges[index];
+        let cards: Vec<AnyElement> = (0..exchange.cards.len())
+            .map(|card| self.render_card((index, card), exchange, cx))
+            .collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .min_w_0()
+            .child(
+                div()
+                    .debug_selector(move || format!("ai-chat-question-{index}"))
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(Radius::LG))
+                    .bg(colors.surface_2)
+                    .child(exchange.question.clone()),
+            )
+            .children(self.render_steps(exchange, cx))
+            .children(self.render_answer(index, exchange, cx))
+            .children(cards)
+            .children(self.render_ending(index, exchange, cx))
+            .into_any_element()
+    }
+
+    /// Says what the assistant knows is open, or offers to tell it.
+    fn render_context(&self, context: &ChatContext, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.noon().colors;
+        let row = div().flex().min_w_0();
+        if self.attached_context().is_none() {
+            let label = match context.subject {
+                ContextSubject::Thread(_) => "Use Open Conversation",
+                ContextSubject::Dates(..) => "Use Open Calendar",
+            };
+            return row
+                .child(
+                    div()
+                        .debug_selector(|| "ai-chat-attach".to_string())
+                        .ml(px(-8.0))
+                        .child(
+                            Button::ghost("ai-chat-attach", label)
+                                .size(ButtonSize::Xs)
+                                .leading_icon(IconName::Plus)
+                                .tab_stop(true)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.attach_context();
+                                    this.focus_input(window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
+        let label = context.label.clone();
+        let detach = IconButton::new("ai-chat-detach", IconName::X)
+            .size(20.0)
+            .icon_size(12.0)
+            .tooltip("Ask without this")
+            .tab_stop(true)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.detach_context();
+                this.focus_input(window, cx);
+            }));
+        row.child(
+            div()
+                .id("ai-chat-context")
+                .debug_selector(|| "ai-chat-context".to_string())
+                .tooltip(move |_, cx| noon::tooltip_view(label.clone(), None, cx))
+                .min_w_0()
+                .max_w_full()
+                .h(px(24.0))
+                .pl(px(8.0))
+                .pr(px(2.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .rounded(px(Radius::SM))
+                .bg(colors.surface_2)
+                .text_size(px(TypeScale::XS))
+                .text_color(colors.text_2)
+                .child(Icon::new(context.icon()).size(12.0).color(colors.text_3))
+                .child(div().min_w_0().truncate().child(context.label.clone()))
+                .child(
+                    div()
+                        .debug_selector(|| "ai-chat-detach".to_string())
+                        .flex_shrink_0()
+                        .child(detach),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_question_field(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = cx.noon();
+        let colors = tokens.colors;
+        let ring = tokens.shadows.ring;
+        let is_focused = self.input.focus_handle(cx).is_focused(window);
+        let is_blank = self.input.read(cx).text().trim().is_empty();
+        let button = if self.is_answering() {
+            div().debug_selector(|| "ai-chat-stop".to_string()).child(
+                Button::outline("ai-chat-stop", "Stop")
+                    .size(ButtonSize::Xs)
+                    .leading_icon(IconName::Stop)
+                    .tab_stop(true)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.stop(cx);
+                        this.focus_input(window, cx);
+                    })),
+            )
+        } else {
+            div().debug_selector(|| "ai-chat-send".to_string()).child(
+                Button::primary("ai-chat-send", "Send")
+                    .size(ButtonSize::Xs)
+                    .kbd("↵")
+                    .disabled(is_blank)
+                    .tab_stop(true)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.send(window, cx);
+                        this.focus_input(window, cx);
+                    })),
+            )
+        };
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(PANEL_PADDING))
+            .py(px(12.0))
+            .border_t_1()
+            .border_color(colors.border)
+            .children(
+                self.context
+                    .as_ref()
+                    .map(|context| self.render_context(context, cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "ai-chat-input".to_string())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .pl(px(12.0))
+                    .pr(px(6.0))
+                    .pt(px(8.0))
+                    .pb(px(6.0))
+                    .rounded(px(Radius::LG))
+                    .border_1()
+                    .border_color(if is_focused {
+                        colors.ring_color
+                    } else {
+                        colors.input
+                    })
+                    .bg(colors.field)
+                    .when(is_focused, |el| el.shadow(ring))
+                    .child(self.input.clone())
+                    .child(div().flex().justify_end().child(button)),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for AiChat {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.noon().colors;
+        let exchanges: Vec<AnyElement> = (0..self.exchanges.len())
+            .map(|index| self.render_exchange(index, cx))
+            .collect();
+        let welcome = exchanges.is_empty().then(|| self.render_welcome(cx));
+        div()
+            .key_context(CTX_AI_CHAT)
+            .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &PrevControl, window, cx| window.focus_prev(cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_size(px(TypeScale::SM))
+            .text_color(colors.text_1)
+            .child(
+                div()
+                    .id("ai-chat-transcript")
+                    .role(Role::Log)
+                    .aria_label("Conversation with AI")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(24.0))
+                            .p(px(PANEL_PADDING))
+                            .children(welcome)
+                            .children(exchanges),
+                    ),
+            )
+            .child(self.render_question_field(window, cx))
+    }
+}

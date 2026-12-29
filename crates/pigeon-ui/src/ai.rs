@@ -1,6 +1,7 @@
 use gpui::{App, Global, SharedString};
 use pigeon_ai::{AiCapability, AiError, AiProviderKind, AiSettings};
 
+use crate::actions::{offer_ai_chat_in_menus, rebind_keys};
 use crate::bridge::{BackendError, MailUiBackend};
 
 const DETAIL_MAX_CHARS: usize = 160;
@@ -45,7 +46,13 @@ fn adopt(next: AiSettings, cx: &mut App) {
     if settings(cx) == next {
         return;
     }
+    let had_chat = offers(AiCapability::SidebarChat, cx);
     cx.set_global(AiFeatures(next));
+    let has_chat = offers(AiCapability::SidebarChat, cx);
+    if had_chat != has_chat {
+        rebind_keys(cx);
+        offer_ai_chat_in_menus(has_chat, cx);
+    }
 }
 
 pub(crate) fn provider_name(kind: AiProviderKind) -> &'static str {

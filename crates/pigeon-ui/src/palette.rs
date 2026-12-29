@@ -5,8 +5,10 @@ use gpui::{
 };
 use noon::utils::choseong::match_score;
 use noon::{Icon, IconName, Kbd, ModalSurface, NoonAppExt, TypeScale};
+use pigeon_ai::AiCapability;
 
 use crate::actions::*;
+use crate::ai;
 use crate::text_input::{TextInput, TextInputEvent};
 
 const LABEL_MATCH_BONUS: u32 = 10;
@@ -326,6 +328,24 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
     ]
 }
 
+/// The commands of the AI features that the user left on.
+fn ai_commands(cx: &App) -> impl Iterator<Item = PaletteCommand> {
+    use PaletteCommand as C;
+    let commands = [(
+        AiCapability::SidebarChat,
+        C::new(
+            "Toggle AI Chat",
+            "show hide ask assistant panel 채팅 대화 질문",
+            IconName::Chat,
+            Some("⌘J"),
+            ToggleAiChat,
+        ),
+    )];
+    let offered =
+        commands.map(|(capability, command)| ai::offers(capability, cx).then_some(command));
+    offered.into_iter().flatten()
+}
+
 pub enum PaletteEvent {
     Dismissed,
     Run(Box<dyn Action>),
@@ -346,7 +366,8 @@ impl CommandPalette {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new("Type a command", window, cx).with_borderless(true));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
-        let commands = palette_commands();
+        let mut commands = palette_commands();
+        commands.extend(ai_commands(cx));
         let matches = (0..commands.len()).collect();
         Self {
             input,

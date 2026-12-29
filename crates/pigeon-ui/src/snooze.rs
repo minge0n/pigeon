@@ -192,7 +192,7 @@ impl PigeonWorkspace {
         cx.notify();
     }
 
-    fn snooze_until(
+    pub(crate) fn snooze_until(
         &mut self,
         thread_ids: &[ThreadId],
         wake_at: DateTime<Utc>,

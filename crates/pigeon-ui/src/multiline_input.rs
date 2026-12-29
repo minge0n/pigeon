@@ -15,10 +15,10 @@ use pigeon_core::text_buffer::{
 use unicode_normalization::UnicodeNormalization;
 
 use crate::actions::{
-    CTX_IME_COMPOSING, CTX_MULTILINE_INPUT, CTX_TEXT_INPUT, InputBackTab, InputCancel,
-    InputLineDown, InputLineUp, InputNewline, InputPageDown, InputPageUp, InputParagraphDown,
-    InputParagraphUp, InputSelectLineDown, InputSelectLineUp, InputSelectParagraphDown,
-    InputSelectParagraphUp, InputTab,
+    CTX_IME_COMPOSING, CTX_MULTILINE_INPUT, CTX_SUBMITS_ON_RETURN, CTX_TEXT_INPUT, InputBackTab,
+    InputCancel, InputLineDown, InputLineUp, InputNewline, InputPageDown, InputPageUp,
+    InputParagraphDown, InputParagraphUp, InputSelectLineDown, InputSelectLineUp,
+    InputSelectParagraphDown, InputSelectParagraphUp, InputSubmit, InputTab,
 };
 use crate::text_editing::{
     FieldCore, TextField, bind_input, caret_at_x, character_at_x, discard_macos_marked_text,
@@ -41,6 +41,8 @@ pub enum MultilineInputEvent {
     BackTabPressed,
     /// A paste of files from Finder, or of an image that has no text form.
     PastedFiles(ClipboardItem),
+    /// Return, in a field where it sends the text.
+    Submitted,
 }
 
 pub struct MultilineTextInput {
@@ -54,6 +56,7 @@ pub struct MultilineTextInput {
     /// Takes the room its parent has left, so a click below the text still lands in the field.
     fills: bool,
     newline_rule: Option<NewlineRule>,
+    submits_on_return: bool,
     scroll_handle: ScrollHandle,
     viewport_height: Pixels,
     layout: Option<MultilineLayout>,
@@ -261,6 +264,7 @@ impl MultilineTextInput {
             max_height,
             fills: false,
             newline_rule: None,
+            submits_on_return: false,
             scroll_handle: ScrollHandle::new(),
             viewport_height: px(0.0),
             layout: None,
@@ -283,6 +287,12 @@ impl MultilineTextInput {
 
     pub fn with_newline_rule(mut self, rule: NewlineRule) -> Self {
         self.newline_rule = Some(rule);
+        self
+    }
+
+    /// Return sends the text, and Shift-Return starts a new line.
+    pub fn submitting_on_return(mut self) -> Self {
+        self.submits_on_return = true;
         self
     }
 
@@ -346,6 +356,9 @@ impl MultilineTextInput {
         let mut context = KeyContext::default();
         context.add(CTX_TEXT_INPUT);
         context.add(CTX_MULTILINE_INPUT);
+        if self.submits_on_return {
+            context.add(CTX_SUBMITS_ON_RETURN);
+        }
         if self.core.buffer.has_marked_text() {
             context.add(CTX_IME_COMPOSING);
         }
@@ -958,6 +971,13 @@ impl Render for MultilineTextInput {
         let field = with_field_actions(field, cx);
         bind_input!(field, cx,
             InputNewline => Self::insert_newline,
+            InputSubmit => |this: &mut Self, window, cx| {
+                if this.defers_to_ime(cx) {
+                    return;
+                }
+                this.commit_preedit(window, cx);
+                cx.emit(MultilineInputEvent::Submitted);
+            },
             InputLineUp => |this: &mut Self, window, cx| this.move_vertically(-1.0, false, window, cx),
             InputLineDown => |this: &mut Self, window, cx| this.move_vertically(1.0, false, window, cx),
             InputSelectLineUp => |this: &mut Self, window, cx| this.move_vertically(-1.0, true, window, cx),

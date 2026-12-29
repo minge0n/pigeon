@@ -500,6 +500,7 @@ impl Composer {
                 }
             }
             MultilineInputEvent::PastedFiles(item) => self.attach_pasted(item.clone(), window, cx),
+            MultilineInputEvent::Submitted => {}
         }
     }
 
@@ -1220,7 +1221,7 @@ pub(crate) fn invalid_recipient_message(email: &str) -> String {
     format!("\"{email}\" isn't a complete email address")
 }
 
-fn answered_message(
+pub(crate) fn answered_message(
     thread: &ThreadDetail,
     message_id: Option<MessageId>,
 ) -> Option<&MessageDetail> {

@@ -28,6 +28,7 @@ use crate::calendar_menu::invited_status;
 use crate::calendar_recurrence::{RepeatPreset, repeat_label};
 use crate::chrome::window_titlebar;
 use crate::event_details::{note_own_answer, render_guest_rows};
+use crate::event_prefill::EventPrefill;
 use crate::event_reminders::ReminderChoice;
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::preferences::WeekStart;
@@ -52,7 +53,18 @@ pub enum EventEditorTarget {
         end: DateTime<Utc>,
         is_all_day: bool,
     },
+    /// A new event that AI filled in.
+    Prefilled(Box<EventPrefill>),
     Edit(Box<CalendarEventCardVm>),
+}
+
+/// The text that the fields start with.
+#[derive(Default)]
+struct FirstTexts {
+    title: String,
+    location: String,
+    notes: String,
+    guests: Vec<EmailAddress>,
 }
 
 pub enum EventEditorEvent {
@@ -162,15 +174,32 @@ impl EventEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let tz = context.tz;
-        let (existing, start, end, all_day) = match target {
+        let mut proposed_calendar = None;
+        let (existing, texts, start, end, all_day) = match target {
             EventEditorTarget::Create {
                 start,
                 end,
                 is_all_day,
-            } => (None, start, end, is_all_day),
+            } => (None, FirstTexts::default(), start, end, is_all_day),
+            EventEditorTarget::Prefilled(event) => {
+                proposed_calendar = event.calendar_id;
+                let texts = FirstTexts {
+                    title: event.title,
+                    location: event.location.unwrap_or_default(),
+                    notes: event.notes,
+                    guests: event.guests,
+                };
+                (None, texts, event.start, event.end, event.is_all_day)
+            }
             EventEditorTarget::Edit(card) => {
+                let texts = FirstTexts {
+                    title: card.summary.clone(),
+                    location: card.location.clone().unwrap_or_default(),
+                    notes: card.description.clone(),
+                    guests: guests_of(&card.attendees),
+                };
                 let (start, end, is_all_day) = (card.start_utc, card.end_utc, card.is_all_day);
-                (Some(*card), start, end, is_all_day)
+                (Some(*card), texts, start, end, is_all_day)
             }
         };
         let local_start = start.with_timezone(&tz).naive_local();
@@ -189,12 +218,9 @@ impl EventEditor {
             )
         };
 
-        let text_of = |read: fn(&CalendarEventCardVm) -> String| {
-            existing.as_ref().map(read).unwrap_or_default()
-        };
         let title = cx.new(|cx| {
             let mut input = TextInput::new("Add a title", window, cx).with_title_look();
-            input.set_text(text_of(|card| single_line(&card.summary)), window, cx);
+            input.set_text(single_line(&texts.title), window, cx);
             input
         });
         let mut input = |placeholder: &str, text: String, cx: &mut Context<Self>| {
@@ -211,19 +237,14 @@ impl EventEditor {
         let end_time = input("10:00", end_clock, cx);
         let location = input(
             "Add a location or meeting link",
-            text_of(|card| single_line(card.location.as_deref().unwrap_or_default())),
+            single_line(&texts.location),
             cx,
         );
-        let description = text_of(|card| card.description.clone());
         let notes = cx.new(|cx| {
             let mut input = MultilineTextInput::new("Add notes", px(66.0), px(154.0), window, cx);
-            input.set_text(&description, window, cx);
+            input.set_text(&texts.notes, window, cx);
             input
         });
-        let guest_list = existing
-            .as_ref()
-            .map(|card| guests_of(&card.attendees))
-            .unwrap_or_default();
         let replies = existing
             .iter()
             .flat_map(|card| &card.attendees)
@@ -231,7 +252,7 @@ impl EventEditor {
             .collect();
         let contacts = context.contacts.clone();
         let guests = cx.new(|cx| {
-            RecipientField::new("", contacts, guest_list, window, cx).with_replies(replies)
+            RecipientField::new("", contacts, texts.guests, window, cx).with_replies(replies)
         });
 
         let mut subscriptions: Vec<Subscription> = [
@@ -250,7 +271,8 @@ impl EventEditor {
 
         let calendar_id = existing.as_ref().map(|card| card.calendar_id).or_else(|| {
             let calendars = &context.calendars;
-            new_event_calendar(calendars, context.default_calendar).map(|calendar| calendar.id)
+            let chosen = proposed_calendar.or(context.default_calendar);
+            new_event_calendar(calendars, chosen).map(|calendar| calendar.id)
         });
         let rrule = existing.as_ref().and_then(|card| card.rrule_text.clone());
 
@@ -552,7 +574,7 @@ impl EventEditor {
             MultilineInputEvent::Cancelled => self.request_close(window, cx),
             MultilineInputEvent::TabPressed => self.focus_neighbor(1, window, cx),
             MultilineInputEvent::BackTabPressed => self.focus_neighbor(-1, window, cx),
-            MultilineInputEvent::PastedFiles(_) => {}
+            MultilineInputEvent::PastedFiles(_) | MultilineInputEvent::Submitted => {}
         }
     }
 

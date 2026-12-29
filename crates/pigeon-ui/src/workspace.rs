@@ -10,6 +10,7 @@ use noon::{
     Alert, AlertTone, Button, ButtonSize, MotionDuration, MotionExt, NoonAppExt, SETTLE_RISE_PX,
     Toast, ToastAction, ToastStack, ToastTone, TypeScale,
 };
+use pigeon_ai::AiCapability;
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{
     Account, AccountId, Collection, DirtyEvent, InboxFilterMode, MessageId, ProviderKind,
@@ -20,6 +21,8 @@ use pigeon_store::MailboxFolderCounts;
 use crate::LaunchOptions;
 use crate::account_card::needs_google;
 use crate::actions::*;
+use crate::ai::{self, AiFeatures};
+use crate::ai_chat::AiChat;
 use crate::bridge::{
     ComposerDraftPayload, MailUiBackend, OAuthProviderKind, SendQueuedReceipt, UndoReceipt,
 };
@@ -42,6 +45,7 @@ use crate::outbox_status::{OUTBOX_STRIP_HEIGHT, OutboxWatch};
 use crate::palette::{CommandPalette, PaletteEvent};
 use crate::preferences::{MessageView, PreferenceStore, Preferences};
 use crate::reader::ReaderState;
+use crate::right_rail::{RailContent, RightRail};
 use crate::secondary_windows::follow_mailbox;
 use crate::settings::SettingsTab;
 use crate::signatures;
@@ -174,7 +178,9 @@ pub struct PigeonWorkspace {
     pub(crate) mode: WorkspaceMode,
     pub(crate) mode_generation: u64,
     pub(crate) sidebar: PanelState,
-    pub(crate) my_day: PanelState,
+    pub(crate) rail: RightRail,
+    /// Lives on while the rail shows something else, and goes when the user turns AI off.
+    pub(crate) ai_chat: Option<Entity<AiChat>>,
     pub(crate) density: ThreadListDensity,
     preferred_inbox_filter: InboxFilterMode,
     reading_choices: ReadingChoices,
@@ -241,6 +247,7 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) -> Self {
         signatures::prepare(backend.as_ref(), cx);
+        ai::prepare(backend.as_ref(), cx);
         apply_recent_body_count(backend.as_ref(), cx);
         let mode = if backend.mail_accounts().is_empty() {
             WorkspaceMode::Calendar
@@ -252,7 +259,9 @@ impl PigeonWorkspace {
             false
         });
         let mut workspace = Self::with_state(backend, mode, None, window, cx);
-        workspace.my_day.open |= options.open_my_day;
+        if options.open_my_day {
+            workspace.rail = RightRail::new(Some(RailContent::MyDay));
+        }
         workspace.subscriptions.extend([
             cx.observe_window_bounds(window, Self::on_window_bounds_change),
             cx.on_app_quit(|this, cx| {
@@ -305,6 +314,7 @@ impl PigeonWorkspace {
         let subscriptions = vec![
             cx.subscribe_in(&mail.search_input, window, Self::on_search_input_event),
             cx.observe_global_in::<PreferenceStore>(window, Self::on_preferences_change),
+            cx.observe_global_in::<AiFeatures>(window, Self::on_ai_change),
         ];
         follow_activation(window, cx);
         Self {
@@ -318,7 +328,8 @@ impl PigeonWorkspace {
             mode,
             mode_generation: 0,
             sidebar: PanelState::new(preferences.sidebar_open),
-            my_day: PanelState::new(preferences.my_day_open),
+            rail: RightRail::new(preferences.my_day_open.then_some(RailContent::MyDay)),
+            ai_chat: None,
             density: preferences.density,
             preferred_inbox_filter: preferences.inbox_filter,
             reading_choices: ReadingChoices::of(&preferences),
@@ -487,15 +498,9 @@ impl PigeonWorkspace {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar.toggle();
+        self.rail.forget_sidebar();
         let is_open = self.sidebar.open;
         Preferences::update(cx, |preferences| preferences.sidebar_open = is_open);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_my_day(&mut self, cx: &mut Context<Self>) {
-        self.my_day.toggle();
-        let is_open = self.my_day.open;
-        Preferences::update(cx, |preferences| preferences.my_day_open = is_open);
         cx.notify();
     }
 
@@ -516,6 +521,17 @@ impl PigeonWorkspace {
             cx.notify();
         }
         self.follow_reading_choices(&preferences, cx);
+    }
+
+    /// Takes away what the user turned off, and stops what of it still runs.
+    fn on_ai_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Palette(_) | Overlay::Menu(_))) {
+            self.close_overlay(window, cx);
+        }
+        if !ai::offers(AiCapability::SidebarChat, cx) {
+            self.drop_ai_chat(window, cx);
+        }
+        cx.notify();
     }
 
     /// Shows the open conversation the way it was just chosen in Settings.
@@ -632,7 +648,9 @@ impl PigeonWorkspace {
         let is = |check: fn(&ThreadSummary) -> bool| thread.is_some_and(check);
         let state = MenuState {
             is_sidebar_open: self.sidebar.open,
-            is_my_day_open: self.my_day.open,
+            is_my_day_open: self.rail.shows(RailContent::MyDay),
+            is_ai_chat_open: ai::offers(AiCapability::SidebarChat, cx)
+                .then(|| self.rail.shows(RailContent::AiChat)),
             is_list_dense: self.density == ThreadListDensity::UltraDense,
             is_simplified: !self.reader.html_view,
             is_dark: ThemeMode::current(cx).is_dark(),
@@ -660,7 +678,15 @@ impl PigeonWorkspace {
     }
 
     pub fn is_my_day_open(&self) -> bool {
-        self.my_day.open
+        self.rail.shows(RailContent::MyDay)
+    }
+
+    pub fn is_ai_chat_open(&self) -> bool {
+        self.rail.shows(RailContent::AiChat)
+    }
+
+    pub fn ai_chat(&self) -> Option<&Entity<AiChat>> {
+        self.ai_chat.as_ref()
     }
 
     pub fn density(&self) -> ThreadListDensity {
@@ -1037,7 +1063,12 @@ impl PigeonWorkspace {
         root: gpui::Stateful<gpui::Div>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        root.on_action(
+        root.when(ai::offers(AiCapability::SidebarChat, cx), |root| {
+            root.on_action(
+                cx.listener(|this, _: &ToggleAiChat, window, cx| this.toggle_ai_chat(window, cx)),
+            )
+        })
+        .on_action(
             cx.listener(|this, _: &ComposeNew, _, cx| this.open_composer(ComposeRequest::New, cx)),
         )
         .on_action(
@@ -1066,7 +1097,9 @@ impl PigeonWorkspace {
             this.set_mode(WorkspaceMode::Calendar, window, cx)
         }))
         .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-        .on_action(cx.listener(|this, _: &ToggleMyDayDrawer, _, cx| this.toggle_my_day(cx)))
+        .on_action(
+            cx.listener(|this, _: &ToggleMyDayDrawer, window, cx| this.toggle_my_day(window, cx)),
+        )
         .on_action(
             cx.listener(|this, _: &ToggleThreadListDensity, window, cx| {
                 this.toggle_density(window, cx)
@@ -1343,7 +1376,7 @@ impl PigeonWorkspace {
             WorkspaceMode::Calendar => self.render_calendar(window, cx),
         };
         let sidebar_content = self.render_sidebar(window, cx);
-        let my_day_content = self.render_my_day(window, cx);
+        let right_rail = self.render_right_rail(window, cx);
         let sign_in_alert = self.render_sign_in_alert(cx);
         let outbox_strip = self.render_outbox_strip(cx);
         let colors = cx.noon().colors;
@@ -1377,21 +1410,7 @@ impl PigeonWorkspace {
                     .children(outbox_strip)
                     .children(sign_in_alert),
             )
-            .child(
-                div()
-                    .h_full()
-                    .flex_shrink_0()
-                    .when(self.my_day.open, |el| {
-                        el.border_l_1().border_color(colors.border)
-                    })
-                    .child(self.render_panel(
-                        "my-day",
-                        self.my_day,
-                        MY_DAY_WIDTH,
-                        my_day_content,
-                        cx,
-                    )),
-            )
+            .child(right_rail)
             .into_any_element()
     }
 

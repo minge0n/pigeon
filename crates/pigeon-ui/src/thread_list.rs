@@ -425,7 +425,7 @@ impl PigeonWorkspace {
         self.load_reader_images(cx);
     }
 
-    fn folder_title(&self) -> SharedString {
+    pub(crate) fn folder_title(&self) -> SharedString {
         match self.mail.folder {
             MailFolder::Collection(_, collection_id) => self
                 .collections

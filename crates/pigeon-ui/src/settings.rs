@@ -9,6 +9,7 @@ use noon::{
     Button, ButtonSize, DarkStyle, FontWeight, Kbd, NoonAppExt, Radius, Segment, SegmentedControl,
     SegmentedSize, SettingRow, Switch, ThemePreference, TypeScale,
 };
+use pigeon_ai::AiCapability;
 use pigeon_core::model::{Account, AccountId, Collection, InboxFilterMode, SyncState};
 
 use crate::account_card::AccountMenu;
@@ -91,6 +92,10 @@ type ShortcutGroup = (
     &'static [(&'static str, &'static [&'static str])],
 );
 
+/// Listed only while the user has what they are for.
+const AI_SHORTCUTS: [(&str, AiCapability); 1] =
+    [("Show or hide AI Chat", AiCapability::SidebarChat)];
+
 const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
     &[
         (
@@ -102,6 +107,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
                 ("Find in mail", &["⌘F", "/"]),
                 ("Show or hide sidebar", &["⌘\\"]),
                 ("Show or hide My Day", &["⇧⌘D"]),
+                ("Show or hide AI Chat", &["⌘J"]),
                 ("Comfortable or compact list", &["⇧⌘L"]),
                 ("Light or dark appearance", &["⇧⌘T"]),
                 ("Sync all accounts", &["⌘R"]),
@@ -560,7 +566,12 @@ impl SettingsWindow {
                 .flex_col()
                 .gap(px(20.0))
                 .children(groups.iter().map(|(title, shortcuts)| {
-                    let rows = shortcuts.iter().map(|(label, keys)| {
+                    let shortcuts = shortcuts.iter().filter(|(label, _)| {
+                        let mut ai_shortcuts = AI_SHORTCUTS.iter();
+                        let needs = ai_shortcuts.find(|(it, _)| it == label);
+                        needs.is_none_or(|(_, capability)| ai::offers(*capability, cx))
+                    });
+                    let rows = shortcuts.map(|(label, keys)| {
                         div()
                             .min_h(px(28.0))
                             .flex()

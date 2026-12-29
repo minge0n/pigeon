@@ -506,11 +506,10 @@ impl PigeonWorkspace {
         let icon_slots = if shows_labels {
             usize::MAX
         } else {
-            // Open in new window, the palette and My Day, which has the last one while it is open.
-            let trailing_buttons = match (self.viewed_thread, self.my_day.open) {
-                (Some(_), _) => 0.0,
-                (None, true) => 2.0,
-                (None, false) => 3.0,
+            // Open in new window, the palette, and the buttons of the rail while it is closed.
+            let trailing_buttons = match self.viewed_thread {
+                Some(_) => 0.0,
+                None => 2.0 + self.rail_toggle_count(cx) as f32,
             };
             let room = width - TOOLBAR_INSET_PX * 2.0 - trailing_buttons * (slot + 4.0);
             (room / slot).max(0.0) as usize

@@ -32,6 +32,7 @@ mod calendar_split;
 mod calendar_week;
 pub mod chrome;
 pub mod composer;
+mod composer_assist;
 mod composer_autosave;
 mod composer_draft;
 pub mod composer_format;

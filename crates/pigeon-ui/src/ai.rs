@@ -46,12 +46,14 @@ fn adopt(next: AiSettings, cx: &mut App) {
     if settings(cx) == next {
         return;
     }
-    let had_chat = offers(AiCapability::SidebarChat, cx);
+    let with_keys = |cx: &App| {
+        [AiCapability::SidebarChat, AiCapability::ComposeAssist].map(|it| offers(it, cx))
+    };
+    let before = with_keys(cx);
     cx.set_global(AiFeatures(next));
-    let has_chat = offers(AiCapability::SidebarChat, cx);
-    if had_chat != has_chat {
+    if with_keys(cx) != before {
         rebind_keys(cx);
-        offer_ai_chat_in_menus(has_chat, cx);
+        offer_ai_chat_in_menus(offers(AiCapability::SidebarChat, cx), cx);
     }
 }
 

@@ -93,8 +93,10 @@ type ShortcutGroup = (
 );
 
 /// Listed only while the user has what they are for.
-const AI_SHORTCUTS: [(&str, AiCapability); 1] =
-    [("Show or hide AI Chat", AiCapability::SidebarChat)];
+const AI_SHORTCUTS: [(&str, AiCapability); 2] = [
+    ("Show or hide AI Chat", AiCapability::SidebarChat),
+    ("Writing help", AiCapability::ComposeAssist),
+];
 
 const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
     &[
@@ -172,6 +174,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
                 ("Forward", &["F"]),
                 ("Send", &["⌘↵"]),
                 ("Attach files", &["⇧⌘U"]),
+                ("Writing help", &["⌘J"]),
                 ("Save draft and close", &["esc"]),
             ],
         ),

@@ -204,6 +204,7 @@ actions!(
         FormatQuote,
         AttachFiles,
         TogglePreview,
+        ShowWritingHelp,
     ]
 );
 
@@ -370,6 +371,13 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("tab", NextControl, controls),
             KeyBinding::new("shift-tab", PrevControl, controls),
         ]);
+    }
+    if ai::offers(AiCapability::ComposeAssist, cx) {
+        cx.bind_keys([KeyBinding::new(
+            "cmd-j",
+            ShowWritingHelp,
+            Some(CTX_COMPOSER),
+        )]);
     }
 }
 

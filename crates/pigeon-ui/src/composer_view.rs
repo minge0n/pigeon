@@ -8,14 +8,16 @@ use noon::{
     IconName, MenuEntry, MenuEntryItem, NoonAppExt, Radius, Segment, SegmentedControl,
     SegmentedSize, Spinner, TypeScale, tabular_nums,
 };
+use pigeon_ai::AiCapability;
 use pigeon_core::markdown_mime::ComposeMode;
 
 use crate::account_identity::{distinct_label, mailbox_text};
 use crate::actions::{
     AttachFiles, CTX_COMPOSER, CTX_POPOVER, ConfirmItem, Dismiss, FormatBold, FormatBulletedList,
     FormatCode, FormatItalic, FormatNumberedList, FormatQuote, FormatStrikethrough, InsertLink,
-    SelectNextItem, SelectPrevItem, SendMessage, TogglePreview,
+    SelectNextItem, SelectPrevItem, SendMessage, ShowWritingHelp, TogglePreview,
 };
+use crate::ai;
 use crate::attachment_files::human_size;
 use crate::chrome::{TRAFFIC_LIGHT_SAFE_ZONE, toolbar, toolbar_group};
 use crate::composer::{
@@ -432,7 +434,11 @@ impl Composer {
         rows
     }
 
-    fn render_format_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_format_strip(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let colors = cx.noon().colors;
         let is_disabled = self.pane == ComposerPane::Preview;
         let mut button = |action: FormatButton| {
@@ -464,6 +470,8 @@ impl Composer {
                     .bg(colors.border_strong),
             )
             .children(BLOCK_FORMATS.map(&mut button))
+            .child(div().flex_1())
+            .children(self.render_assist(window, cx))
     }
 
     fn render_preview(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -713,7 +721,7 @@ impl Render for Composer {
             .flex()
             .flex_col()
             .children(self.render_envelope(window, cx))
-            .child(self.render_format_strip(cx))
+            .child(self.render_format_strip(window, cx))
             .child(
                 div()
                     .flex()
@@ -741,6 +749,11 @@ impl Render for Composer {
             .when(self.pane == ComposerPane::Preview, |el| {
                 el.on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                     this.set_pane(ComposerPane::Write, window, cx)
+                }))
+            })
+            .when(ai::offers(AiCapability::ComposeAssist, cx), |el| {
+                el.on_action(cx.listener(|this, _: &ShowWritingHelp, window, cx| {
+                    this.show_writing_help(window, cx)
                 }))
             })
             .drag_over::<ExternalPaths>(|style, _, _, _| style.opacity(0.75))

@@ -19,6 +19,7 @@ use pigeon_core::model::{
 };
 use pigeon_core::text_buffer::TextEdit;
 
+use crate::ai::AiFeatures;
 use crate::attachment_files::{
     AttachmentBatch, MAX_TOTAL_ATTACHMENT_BYTES, pasted_images, pasted_paths, read_attachments,
 };
@@ -26,6 +27,7 @@ use crate::bridge::{
     BackendError, ComposerDraftPayload, MailUiBackend, MessageDetail, SendQueuedReceipt,
     ThreadDetail,
 };
+use crate::composer_assist::ComposerAssist;
 use crate::composer_autosave::DraftSlot;
 use crate::composer_draft::{
     blank_draft, default_sender, mailto_draft, response_draft, signature_block, signature_html,
@@ -174,6 +176,7 @@ pub struct Composer {
     pub(crate) preview_focus: FocusHandle,
     pub(crate) from_menu: Option<usize>,
     pub(crate) from_menu_focus: FocusHandle,
+    pub(crate) assist: ComposerAssist,
     pub(crate) loading_attachments: usize,
     pub(crate) is_sending: bool,
     pub(crate) error: Option<SharedString>,
@@ -259,6 +262,7 @@ impl Composer {
             cx.subscribe_in(&body, window, Self::on_body_event),
             cx.subscribe_in(&signature_picker, window, Self::on_signature_picked),
             cx.observe_global::<PreferenceStore>(|this, cx| this.refresh_signature_choices(cx)),
+            cx.observe_global::<AiFeatures>(Self::follow_ai),
         ];
         for field in [&to, &cc, &bcc] {
             subscriptions.push(cx.subscribe_in(field, window, Self::on_recipient_event));
@@ -309,6 +313,7 @@ impl Composer {
             preview_focus: cx.focus_handle(),
             from_menu: None,
             from_menu_focus: cx.focus_handle(),
+            assist: ComposerAssist::new(cx),
             loading_attachments: 0,
             is_sending: false,
             error: None,
@@ -1013,9 +1018,22 @@ impl Composer {
         .detach();
     }
 
-    fn show_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub(crate) fn show_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.error = Some(message.into());
         cx.notify();
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    pub(crate) fn backend(&self) -> &dyn MailUiBackend {
+        self.backend.as_ref()
+    }
+
+    /// The signature under the message, as Pigeon put it there.
+    pub(crate) fn placed_signature(&self) -> Option<&str> {
+        self.placed_signature.as_deref()
     }
 
     pub(crate) fn prompt_for_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1260,6 +1278,7 @@ impl Focusable for Composer {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         match self.pane {
             _ if self.from_menu.is_some() => self.from_menu_focus.clone(),
+            _ if let Some(menu) = self.assist.open_menu_focus() => menu.clone(),
             ComposerPane::Preview => self.preview_focus.clone(),
             ComposerPane::Write => self.active_input.clone(),
         }

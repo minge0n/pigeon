@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use pigeon_core::ical::{clamp_calendar_date, clamp_calendar_ms, clamp_calendar_range};
 use pigeon_core::model::{
     Account, AccountId, AttachmentId, AttachmentMeta, BodyCacheState, Calendar,
     CalendarCapabilities, CalendarEvent, CalendarId, CalendarOccurrence, CalendarOutboxMutation,
@@ -286,10 +287,12 @@ pub(crate) fn row_to_invite_link(row: &Row<'_>) -> StoreResult<InviteLink> {
     let account_id: AccountId = parse_id(row.get::<_, String>(2)?)?;
     let itip_method: ItipMethod = parse_id(row.get::<_, String>(3)?)?;
     let ical_uid: String = row.get(4)?;
-    let recurrence_id_utc = opt_ms_to_dt(row.get::<_, Option<i64>>(5)?)?;
+    let recurrence_id_utc = row.get::<_, Option<i64>>(5)?.map(clamp_calendar_ms);
     let sequence: i64 = row.get(6)?;
-    let snapshot_start = ms_to_dt(row.get::<_, i64>(7)?)?;
-    let snapshot_end = ms_to_dt(row.get::<_, i64>(8)?)?;
+    let (snapshot_start, snapshot_end) = clamp_calendar_range(
+        clamp_calendar_ms(row.get::<_, i64>(7)?),
+        clamp_calendar_ms(row.get::<_, i64>(8)?),
+    );
     let snapshot_summary: String = row.get(9)?;
     let organizer_email: Option<String> = row.get(10)?;
     let raw_invite_ics_relpath: String = row.get(11)?;
@@ -428,36 +431,35 @@ pub(crate) fn row_to_calendar_event(row: &Row<'_>) -> StoreResult<CalendarEvent>
     let remote_id_or_href: String = row.get(3)?;
     let remote_etag: Option<String> = row.get(4)?;
     let ical_uid: String = row.get(5)?;
-    let recurrence_id_utc = opt_ms_to_dt(row.get::<_, Option<i64>>(6)?)?;
+    let recurrence_id_utc = row.get::<_, Option<i64>>(6)?.map(clamp_calendar_ms);
     let sequence: i64 = row.get(7)?;
     let summary: String = row.get(8)?;
     let description: String = row.get(9)?;
     let location: Option<String> = row.get(10)?;
     let conference_url: Option<String> = row.get(11)?;
-    let start_utc = ms_to_dt(row.get::<_, i64>(12)?)?;
-    let end_utc = ms_to_dt(row.get::<_, i64>(13)?)?;
+    let (start_utc, end_utc) = clamp_calendar_range(
+        clamp_calendar_ms(row.get::<_, i64>(12)?),
+        clamp_calendar_ms(row.get::<_, i64>(13)?),
+    );
     let timezone_iana: String = row.get(14)?;
     let is_all_day: i64 = row.get(15)?;
-    let all_day_start_date = parse_naive_date_opt(row.get::<_, Option<String>>(16)?)?;
-    let all_day_end_date = parse_naive_date_opt(row.get::<_, Option<String>>(17)?)?;
+    let all_day_start_date =
+        parse_naive_date_opt(row.get::<_, Option<String>>(16)?)?.map(clamp_calendar_date);
+    let all_day_end_date = parse_naive_date_opt(row.get::<_, Option<String>>(17)?)?
+        .map(clamp_calendar_date)
+        .map(|end| all_day_start_date.map_or(end, |start| end.max(start)));
     let rrule: Option<String> = row.get(18)?;
     let rdates_ms: Vec<i64> = parse_json(&row.get::<_, String>(19)?)?;
     let exdates_ms: Vec<i64> = parse_json(&row.get::<_, String>(20)?)?;
     let status: EventStatus = parse_id(row.get::<_, String>(21)?)?;
     let organizer_email: Option<String> = row.get(22)?;
     let organizer_name: Option<String> = row.get(23)?;
-    let organizer_dtstamp_utc = opt_ms_to_dt(row.get::<_, Option<i64>>(24)?)?;
+    let organizer_dtstamp_utc = row.get::<_, Option<i64>>(24)?.map(clamp_calendar_ms);
     let self_rsvp: Option<RsvpStatus> = parse_opt_id(row.get::<_, Option<String>>(25)?)?;
     let raw_ics_relpath: Option<String> = row.get(26)?;
 
-    let rdates_utc = rdates_ms
-        .into_iter()
-        .map(ms_to_dt)
-        .collect::<StoreResult<Vec<_>>>()?;
-    let exdates_utc = exdates_ms
-        .into_iter()
-        .map(ms_to_dt)
-        .collect::<StoreResult<Vec<_>>>()?;
+    let rdates_utc: Vec<DateTime<Utc>> = rdates_ms.into_iter().map(clamp_calendar_ms).collect();
+    let exdates_utc: Vec<DateTime<Utc>> = exdates_ms.into_iter().map(clamp_calendar_ms).collect();
     let organizer = organizer_email.map(|email| EmailAddress::new(organizer_name, email));
 
     Ok(CalendarEvent {
@@ -495,8 +497,10 @@ pub(crate) fn row_to_calendar_occurrence(row: &Row<'_>) -> StoreResult<CalendarO
     let calendar_id: CalendarId = parse_id(row.get::<_, String>(1)?)?;
     let account_id: AccountId = parse_id(row.get::<_, String>(2)?)?;
     let ical_uid: String = row.get(3)?;
-    let occurrence_start = ms_to_dt(row.get::<_, i64>(4)?)?;
-    let occurrence_end = ms_to_dt(row.get::<_, i64>(5)?)?;
+    let (occurrence_start, occurrence_end) = clamp_calendar_range(
+        clamp_calendar_ms(row.get::<_, i64>(4)?),
+        clamp_calendar_ms(row.get::<_, i64>(5)?),
+    );
     let is_all_day: i64 = row.get(6)?;
     let self_rsvp_status: Option<RsvpStatus> = parse_opt_id(row.get::<_, Option<String>>(7)?)?;
 

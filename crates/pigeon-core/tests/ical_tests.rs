@@ -789,6 +789,122 @@ END:VCALENDAR\r
 }
 
 #[test]
+fn extreme_calendar_timestamps_and_negative_durations_are_rejected() {
+    let extreme_duration = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:extreme-duration@evil.test\r
+DTSTART:20260101T000000Z\r
+DURATION:P95005782DT82799S\r
+SUMMARY:Overflow Seoul\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    assert!(
+        parse_icalendar(extreme_duration).is_err(),
+        "DTSTART + P95005782DT82799S must be rejected"
+    );
+
+    let negative_duration = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:neg-duration@evil.test\r
+DTSTART:20260101T100000Z\r
+DURATION:-PT1H\r
+SUMMARY:Negative Duration\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    assert!(
+        parse_icalendar(negative_duration).is_err(),
+        "negative VEVENT DURATION must be rejected"
+    );
+
+    let extreme_dtend = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:extreme-dtend@evil.test\r
+DTSTART:20260101T000000Z\r
+DTEND:99991231T235959Z\r
+SUMMARY:Boundary End\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    assert!(
+        parse_icalendar(extreme_dtend).is_err(),
+        "DTEND beyond safe calendar ceiling must be rejected"
+    );
+
+    let extreme_dtstart = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:extreme-dtstart@evil.test\r
+DTSTART:00010101T000000Z\r
+DTEND:00010101T010000Z\r
+SUMMARY:Boundary Start\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    assert!(
+        parse_icalendar(extreme_dtstart).is_err(),
+        "DTSTART below safe calendar floor must be rejected"
+    );
+
+    let extreme_rec_id = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:extreme-rec@evil.test\r
+DTSTART:20260101T100000Z\r
+DTEND:20260101T110000Z\r
+RECURRENCE-ID:99991231T235959Z\r
+SUMMARY:Boundary Recurrence ID\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    assert!(
+        parse_icalendar(extreme_rec_id).is_err(),
+        "RECURRENCE-ID beyond safe calendar ceiling must be rejected"
+    );
+}
+
+#[test]
+fn strip_valarms_handles_parameterized_begin_and_end_lines() {
+    let raw = "\
+BEGIN:VCALENDAR\r
+VERSION:2.0\r
+BEGIN:VEVENT\r
+UID:param-alarm@evil.test\r
+DTSTART:20260401T100000Z\r
+DTEND:20260401T110000Z\r
+SUMMARY:Parameterized Alarm\r
+BEGIN;X=1:VALARM\r
+ACTION:DISPLAY\r
+TRIGGER:-PT5M\r
+DESCRIPTION:Sneaky\r
+END;X=1:VALARM\r
+BEGIN;X=\"a:b\":VALARM\r
+ACTION:AUDIO\r
+TRIGGER:-PT1M\r
+END;X=\"a:b\":VALARM\r
+END:VEVENT\r
+END:VCALENDAR\r
+";
+    let stripped = pigeon_core::ical::strip_valarms_from_ics(raw);
+    assert!(
+        !stripped.to_ascii_uppercase().contains("VALARM"),
+        "parameterized VALARM markers must be stripped: {stripped}"
+    );
+    let alarms = read_event_alarms(&stripped).expect("parse stripped parameterized alarm ics");
+    assert_eq!(alarms.len(), 1);
+    assert!(alarms[0].triggers.is_empty());
+}
+
+#[test]
 fn secondly_and_minutely_rrules_are_rejected_and_hourly_expansion_is_capped() {
     let account_id = AccountId::new_v7();
     let calendar_id = CalendarId::new_v7();

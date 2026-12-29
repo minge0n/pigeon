@@ -5,7 +5,10 @@ use calcard_next::icalendar::{
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 
-use super::{IcalError, build_vtimezone_map, duration_to_chrono, parse_vevent, partial_to_utc};
+use super::{
+    IcalError, build_vtimezone_map, duration_to_chrono, is_safe_calendar_timestamp, parse_vevent,
+    partial_to_utc,
+};
 
 /// When an alarm of an event goes off. A negative offset is before the start or the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,7 +73,7 @@ pub fn read_event_alarms(raw_ics: &str) -> Result<Vec<EventAlarms>, IcalError> {
                 .filter(|trigger| {
                     trigger
                         .checked_fires_at(event.start_utc, event.end_utc)
-                        .is_some()
+                        .is_some_and(is_safe_calendar_timestamp)
                 })
                 .collect();
             let mut seen = std::collections::HashSet::new();

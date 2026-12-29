@@ -27,6 +27,88 @@ pub use alarms::{AlarmTrigger, EventAlarms, read_event_alarms};
 pub(crate) const MAX_OCCURRENCES_PER_SERIES: u16 = 4096;
 pub(crate) const MAX_RRULE_ITERATIONS: usize = 4_000;
 
+/// Safe calendar date/timestamp bounds leaving >= 24h margin inside RFC 5545 4-digit years
+/// (`0001..=9999`) so converting any stored or parsed UTC timestamp to any `±24h` timezone
+/// never overflows `chrono::DateTime<Tz>` / `NaiveDate`.
+pub const MIN_SAFE_CALENDAR_DATE: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 2) {
+    Some(date) => date,
+    None => unreachable!(),
+};
+pub const MAX_SAFE_CALENDAR_DATE: NaiveDate = match NaiveDate::from_ymd_opt(9999, 12, 30) {
+    Some(date) => date,
+    None => unreachable!(),
+};
+pub const MIN_SAFE_CALENDAR_UTC: DateTime<Utc> = match MIN_SAFE_CALENDAR_DATE.and_hms_opt(0, 0, 0) {
+    Some(naive) => naive.and_utc(),
+    None => unreachable!(),
+};
+pub const MAX_SAFE_CALENDAR_UTC: DateTime<Utc> =
+    match MAX_SAFE_CALENDAR_DATE.and_hms_opt(23, 59, 59) {
+        Some(naive) => naive.and_utc(),
+        None => unreachable!(),
+    };
+
+pub fn is_safe_calendar_timestamp(dt: DateTime<Utc>) -> bool {
+    (MIN_SAFE_CALENDAR_UTC..=MAX_SAFE_CALENDAR_UTC).contains(&dt)
+}
+
+pub fn is_safe_calendar_date(date: NaiveDate) -> bool {
+    (MIN_SAFE_CALENDAR_DATE..=MAX_SAFE_CALENDAR_DATE).contains(&date)
+}
+
+pub fn clamp_calendar_timestamp(dt: DateTime<Utc>) -> DateTime<Utc> {
+    dt.clamp(MIN_SAFE_CALENDAR_UTC, MAX_SAFE_CALENDAR_UTC)
+}
+
+pub fn clamp_calendar_ms(ms: i64) -> DateTime<Utc> {
+    let min_ms = MIN_SAFE_CALENDAR_UTC.timestamp_millis();
+    let max_ms = MAX_SAFE_CALENDAR_UTC.timestamp_millis();
+    let clamped = ms.clamp(min_ms, max_ms);
+    Utc.timestamp_millis_opt(clamped)
+        .single()
+        .unwrap_or(MIN_SAFE_CALENDAR_UTC)
+}
+
+pub fn clamp_calendar_range(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = clamp_calendar_timestamp(start);
+    let end = clamp_calendar_timestamp(end).max(start);
+    (start, end)
+}
+
+pub fn clamp_calendar_date(date: NaiveDate) -> NaiveDate {
+    date.clamp(MIN_SAFE_CALENDAR_DATE, MAX_SAFE_CALENDAR_DATE)
+}
+
+fn content_line_name_and_value(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let mut in_quotes = false;
+    let mut colon_idx = None;
+    for (idx, byte) in trimmed.bytes().enumerate() {
+        match byte {
+            b'"' => in_quotes = !in_quotes,
+            b':' if !in_quotes => {
+                colon_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let colon = colon_idx?;
+    let header = &trimmed[..colon];
+    let name = header.split(';').next().unwrap_or(header).trim();
+    let value = trimmed[colon + 1..].trim();
+    Some((name, value))
+}
+
+fn is_valarm_boundary(line: &str, keyword: &str) -> bool {
+    content_line_name_and_value(line).is_some_and(|(name, value)| {
+        name.eq_ignore_ascii_case(keyword) && value.eq_ignore_ascii_case("VALARM")
+    })
+}
+
 /// Removes all `VALARM` components from an untrusted iCalendar payload so emailed invitations
 /// cannot plant arbitrary alert triggers without user consent.
 pub fn strip_valarms_from_ics(raw_ics: &str) -> String {
@@ -45,12 +127,11 @@ pub fn strip_valarms_from_ics(raw_ics: &str) -> String {
     let mut out = String::with_capacity(raw_ics.len());
     let mut valarm_depth = 0usize;
     for line in logical_lines {
-        let trimmed = line.trim();
-        if trimmed.eq_ignore_ascii_case("BEGIN:VALARM") {
+        if is_valarm_boundary(&line, "BEGIN") {
             valarm_depth += 1;
             continue;
         }
-        if trimmed.eq_ignore_ascii_case("END:VALARM") {
+        if is_valarm_boundary(&line, "END") {
             valarm_depth = valarm_depth.saturating_sub(1);
             continue;
         }
@@ -960,12 +1041,17 @@ fn parse_and_validate_rrule(
     }
 
     // rrule 0.14 requires UNTIL to be in Tz::UTC when DTSTART uses an IANA timezone.
-    if let Some(until) = unvalidated.get_until()
-        && until.timezone() != rrule::Tz::UTC
-    {
-        let naive = until.naive_local();
-        let resolved_utc = resolve_local_datetime(naive, iana_tz);
-        unvalidated = unvalidated.until(resolved_utc.with_timezone(&rrule::Tz::UTC));
+    if let Some(until) = unvalidated.get_until() {
+        let resolved_utc = if until.timezone() != rrule::Tz::UTC {
+            let naive = until.naive_local();
+            resolve_local_datetime(naive, iana_tz)
+        } else {
+            until.with_timezone(&Utc)
+        };
+        let clamped_utc = clamp_calendar_timestamp(resolved_utc);
+        if until.timezone() != rrule::Tz::UTC || clamped_utc != resolved_utc {
+            unvalidated = unvalidated.until(clamped_utc.with_timezone(&rrule::Tz::UTC));
+        }
     }
 
     unvalidated
@@ -1047,7 +1133,8 @@ fn parse_vevent(
     let dtstamp_utc = comp
         .property(&ICalendarProperty::Dtstamp)
         .and_then(|e| parse_entry_first_datetime(e, Tz::UTC, vtz_map).ok())
-        .map(|(dt, _, _)| dt);
+        .map(|(dt, _, _)| dt)
+        .filter(|dt| is_safe_calendar_timestamp(*dt));
 
     let summary = comp
         .property(&ICalendarProperty::Summary)
@@ -1089,6 +1176,11 @@ fn parse_vevent(
     let is_all_day = entry_is_date_only(dtstart_entry);
     let (start_utc, event_tz, all_day_start_date) = if is_all_day {
         let date = parse_entry_first_date(dtstart_entry)?;
+        if !is_safe_calendar_date(date) {
+            return Err(IcalError::InvalidDateTime(format!(
+                "VEVENT {uid} DTSTART date out of supported range: {date}"
+            )));
+        }
         let utc = date
             .and_hms_opt(0, 0, 0)
             .ok_or_else(|| IcalError::InvalidDateTime(date.to_string()))?
@@ -1096,6 +1188,11 @@ fn parse_vevent(
         (utc, Tz::UTC, Some(date))
     } else {
         let (utc, tz, _) = parse_entry_first_datetime(dtstart_entry, Tz::UTC, vtz_map)?;
+        if !is_safe_calendar_timestamp(utc) {
+            return Err(IcalError::InvalidDateTime(format!(
+                "VEVENT {uid} DTSTART out of supported range: {utc}"
+            )));
+        }
         (utc, tz, None)
     };
 
@@ -1103,11 +1200,17 @@ fn parse_vevent(
         let start_date = all_day_start_date.expect("all-day event has start date");
         let end_date = if let Some(dtend_entry) = comp.property(&ICalendarProperty::Dtend) {
             let parsed = parse_entry_first_date(dtend_entry)?;
+            if !is_safe_calendar_date(parsed) {
+                return Err(IcalError::InvalidDateTime(format!(
+                    "VEVENT {uid} DTEND date out of supported range: {parsed}"
+                )));
+            }
             if parsed > start_date {
                 parsed
             } else {
                 start_date
                     .checked_add_days(chrono::Days::new(1))
+                    .filter(|d| is_safe_calendar_date(*d))
                     .ok_or_else(|| {
                         IcalError::InvalidDateTime(format!("VEVENT {uid} end date overflow"))
                     })?
@@ -1115,6 +1218,11 @@ fn parse_vevent(
         } else if let Some(dur_entry) = comp.property(&ICalendarProperty::Duration)
             && let Some(ICalendarValue::Duration(dur)) = dur_entry.values.first()
         {
+            if dur.neg {
+                return Err(IcalError::InvalidDateTime(format!(
+                    "VEVENT {uid} negative duration"
+                )));
+            }
             let days = i64::from(dur.weeks)
                 .checked_mul(7)
                 .and_then(|w| w.checked_add(i64::from(dur.days)))
@@ -1127,12 +1235,14 @@ fn parse_vevent(
             })?;
             start_date
                 .checked_add_days(chrono::Days::new(days_u64))
+                .filter(|d| is_safe_calendar_date(*d))
                 .ok_or_else(|| {
                     IcalError::InvalidDateTime(format!("VEVENT {uid} end date overflow"))
                 })?
         } else {
             start_date
                 .checked_add_days(chrono::Days::new(1))
+                .filter(|d| is_safe_calendar_date(*d))
                 .ok_or_else(|| {
                     IcalError::InvalidDateTime(format!("VEVENT {uid} end date overflow"))
                 })?
@@ -1144,14 +1254,25 @@ fn parse_vevent(
         (end_utc, Some(end_date))
     } else if let Some(dtend_entry) = comp.property(&ICalendarProperty::Dtend) {
         let (end_utc, _, _) = parse_entry_first_datetime(dtend_entry, event_tz, vtz_map)?;
+        if !is_safe_calendar_timestamp(end_utc) {
+            return Err(IcalError::InvalidDateTime(format!(
+                "VEVENT {uid} DTEND out of supported range: {end_utc}"
+            )));
+        }
         (end_utc.max(start_utc), None)
     } else if let Some(dur_entry) = comp.property(&ICalendarProperty::Duration)
         && let Some(ICalendarValue::Duration(dur)) = dur_entry.values.first()
     {
+        if dur.neg {
+            return Err(IcalError::InvalidDateTime(format!(
+                "VEVENT {uid} negative duration"
+            )));
+        }
         let delta = duration_to_chrono(dur)
             .ok_or_else(|| IcalError::InvalidDateTime(format!("VEVENT {uid} duration overflow")))?;
         let end = start_utc
             .checked_add_signed(delta)
+            .filter(|dt| is_safe_calendar_timestamp(*dt))
             .ok_or_else(|| IcalError::InvalidDateTime(format!("VEVENT {uid} end time overflow")))?;
         (end.max(start_utc), None)
     } else {
@@ -1162,6 +1283,11 @@ fn parse_vevent(
         if let Some(rec_entry) = comp.property(&ICalendarProperty::RecurrenceId) {
             if entry_is_date_only(rec_entry) {
                 let d = parse_entry_first_date(rec_entry)?;
+                if !is_safe_calendar_date(d) {
+                    return Err(IcalError::InvalidDateTime(format!(
+                        "VEVENT {uid} RECURRENCE-ID date out of supported range: {d}"
+                    )));
+                }
                 let utc = d
                     .and_hms_opt(0, 0, 0)
                     .ok_or_else(|| IcalError::InvalidDateTime(d.to_string()))?
@@ -1169,6 +1295,11 @@ fn parse_vevent(
                 (Some(utc), Some(d))
             } else {
                 let (dt, _, _) = parse_entry_first_datetime(rec_entry, event_tz, vtz_map)?;
+                if !is_safe_calendar_timestamp(dt) {
+                    return Err(IcalError::InvalidDateTime(format!(
+                        "VEVENT {uid} RECURRENCE-ID out of supported range: {dt}"
+                    )));
+                }
                 (Some(dt), None)
             }
         } else {
@@ -1357,13 +1488,17 @@ fn collect_entry_datetimes(
     for value in &entry.values {
         match value {
             ICalendarValue::PartialDateTime(dt) => {
-                if let Ok(utc) = partial_to_utc(dt, tz) {
+                if let Ok(utc) = partial_to_utc(dt, tz)
+                    && is_safe_calendar_timestamp(utc)
+                {
                     out.push(utc);
                 }
             }
             ICalendarValue::Period(ICalendarPeriod::Range { start, .. })
             | ICalendarValue::Period(ICalendarPeriod::Duration { start, .. }) => {
-                if let Ok(utc) = partial_to_utc(start, tz) {
+                if let Ok(utc) = partial_to_utc(start, tz)
+                    && is_safe_calendar_timestamp(utc)
+                {
                     out.push(utc);
                 }
             }

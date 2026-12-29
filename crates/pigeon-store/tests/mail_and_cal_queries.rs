@@ -1566,3 +1566,132 @@ fn migrated_imap_row_with_reused_message_id_and_same_subject_requires_sent_date_
     assert_eq!(rows[1].2, "November invoice");
     assert_eq!(rows[1].0, old_nov_id.to_string());
 }
+
+#[test]
+fn stored_extreme_calendar_timestamps_are_clamped_safely_for_all_timezones() {
+    let (_dir, store) = make_store();
+    let (account_id, _, _) = seed_account(&store, "cal-bounds@example.com");
+    let calendar_id = CalendarId::new_v7();
+    let event_id = EventId::new_v7();
+
+    store
+        .apply_calendar_sync_batch(
+            account_id,
+            CalendarSyncBatch {
+                calendars: vec![Calendar {
+                    id: calendar_id,
+                    account_id,
+                    remote_id_or_href: "/cal/primary/".to_string(),
+                    display_name: "Primary".to_string(),
+                    color_hex: 0x3b82f6,
+                    timezone_iana: "Asia/Seoul".to_string(),
+                    is_primary: true,
+                    is_writable: true,
+                    is_visible: true,
+                    sync_token_or_ctag: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("seed calendar");
+
+    let extreme_end_ms: i64 = chrono::DateTime::<Utc>::MAX_UTC.timestamp_millis() - 1_000;
+    let start_ms: i64 = Utc
+        .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let event_id_2 = EventId::new_v7();
+
+    store
+        .writer()
+        .transact(move |tx| {
+            tx.execute(
+                "INSERT INTO calendar_events (
+                    id, calendar_id, account_id, remote_id_or_href, remote_etag, ical_uid,
+                    recurrence_id_ms, sequence, summary, description, location, conference_url,
+                    start_ms, end_ms, timezone_iana, is_all_day, all_day_start_date,
+                    all_day_end_date, rrule_text, rdates_json, exdates_json, status,
+                    organizer_email, organizer_name, organizer_dtstamp_ms, self_rsvp_status,
+                    raw_ics_relpath
+                ) VALUES (
+                    ?1, ?2, ?3, '', NULL, 'extreme-stored@evil.test',
+                    NULL, 0, 'Poisoned', '', NULL, NULL,
+                    ?4, ?5, 'UTC', 0, NULL, NULL, NULL, '[]', '[]', 'confirmed',
+                    NULL, NULL, NULL, NULL, NULL
+                )",
+                rusqlite::params![
+                    event_id.to_string(),
+                    calendar_id.to_string(),
+                    account_id.to_string(),
+                    start_ms,
+                    extreme_end_ms,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO calendar_events (
+                    id, calendar_id, account_id, remote_id_or_href, remote_etag, ical_uid,
+                    recurrence_id_ms, sequence, summary, description, location, conference_url,
+                    start_ms, end_ms, timezone_iana, is_all_day, all_day_start_date,
+                    all_day_end_date, rrule_text, rdates_json, exdates_json, status,
+                    organizer_email, organizer_name, organizer_dtstamp_ms, self_rsvp_status,
+                    raw_ics_relpath
+                ) VALUES (
+                    ?1, ?2, ?3, '', NULL, 'underflow-stored@evil.test',
+                    NULL, 0, 'Underflow', '', NULL, NULL,
+                    ?4, ?5, 'UTC', 0, NULL, NULL, NULL, '[]', '[]', 'confirmed',
+                    NULL, NULL, NULL, NULL, NULL
+                )",
+                rusqlite::params![
+                    event_id_2.to_string(),
+                    calendar_id.to_string(),
+                    account_id.to_string(),
+                    i64::MIN,
+                    i64::MIN,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO calendar_occurrences (
+                    event_id, calendar_id, account_id, ical_uid,
+                    occurrence_start_ms, occurrence_end_ms, is_all_day, self_rsvp_status
+                ) VALUES (?1, ?2, ?3, 'extreme-stored@evil.test', ?4, ?5, 0, NULL)",
+                rusqlite::params![
+                    event_id.to_string(),
+                    calendar_id.to_string(),
+                    account_id.to_string(),
+                    start_ms,
+                    extreme_end_ms,
+                ],
+            )?;
+            Ok(((), Vec::new()))
+        })
+        .expect("insert poisoned rows");
+
+    let events = store
+        .list_calendar_events(calendar_id)
+        .expect("load events without error");
+    assert_eq!(events.len(), 2);
+    let seoul = pigeon_core::ical::Tz::Asia__Seoul;
+    let kiritimati = pigeon_core::ical::Tz::Pacific__Kiritimati;
+    let baker = pigeon_core::ical::Tz::Etc__GMTPlus12;
+    for ev in &events {
+        assert!(ev.end_utc >= ev.start_utc);
+        assert!(pigeon_core::ical::is_safe_calendar_timestamp(ev.start_utc));
+        assert!(pigeon_core::ical::is_safe_calendar_timestamp(ev.end_utc));
+        let _ = ev.start_utc.with_timezone(&seoul);
+        let _ = ev.end_utc.with_timezone(&seoul);
+        let _ = ev.end_utc.with_timezone(&kiritimati);
+        let _ = ev.start_utc.with_timezone(&baker);
+    }
+
+    let occurrences = store
+        .list_calendar_occurrences(&CalendarRangeQuery {
+            window_start: Utc.with_ymd_and_hms(2025, 12, 31, 0, 0, 0).unwrap(),
+            window_end: Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap(),
+            visible_only: true,
+        })
+        .expect("load occurrences without error");
+    assert_eq!(occurrences.len(), 1);
+    assert!(occurrences[0].occurrence_end >= occurrences[0].occurrence_start);
+    let _ = occurrences[0].occurrence_end.with_timezone(&seoul);
+    let _ = occurrences[0].occurrence_end.with_timezone(&kiritimati);
+}

@@ -167,3 +167,25 @@ fn the_company_calendar_does_not_own_events_on_the_primary_one(cx: &mut TestAppC
     assert!(shows(&mut editor, "event-only-own-copy"));
     assert!(!shows(&mut editor, "event-guests-field"));
 }
+
+#[gpui::test]
+fn events_cannot_be_put_on_a_read_only_calendar(cx: &mut TestAppContext) {
+    let calendars = SyncedCalendars::sync();
+    let (_, mut existing) = calendars.edit_event_organized_by("me@acme.dev", calendars.primary, cx);
+    assert_eq!(offered_calendars(&mut existing), 2);
+    existing.simulate_keystrokes("escape escape");
+    assert!(windows_of::<EventEditorWindow>(cx).is_empty());
+
+    let (_, mut calendar) = only_window::<PigeonWorkspace>(cx);
+    calendar.simulate_keystrokes("cmd-shift-n");
+    let (_, mut new) = only_window::<EventEditorWindow>(cx);
+    assert_eq!(offered_calendars(&mut new), 2);
+}
+
+/// Opens the calendar list and counts its rows.
+fn offered_calendars(editor: &mut VisualTestContext) -> usize {
+    click(editor, "event-calendar");
+    (0..)
+        .take_while(|index| shows(editor, &format!("event-calendar-{index}")))
+        .count()
+}

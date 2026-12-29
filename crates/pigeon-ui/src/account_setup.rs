@@ -1397,7 +1397,7 @@ impl AccountSetup {
         let alert = Alert::new(AlertTone::Warn)
             .title(format!("Calendar server outside {domain}"))
             .description(format!(
-                "DNS names {address} for your calendars. Turn this on to send your password there."
+                "DNS lists {address} for your calendars. Turn this on to send your password there."
             ))
             .action(
                 div()

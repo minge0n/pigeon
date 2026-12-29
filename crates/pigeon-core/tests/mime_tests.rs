@@ -1,3 +1,5 @@
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{TimeZone, Utc};
 use pigeon_core::mime::{
     OutgoingAttachment, OutgoingInlineResource, OutgoingMessageDraft, build_rfc5322_message,
@@ -316,4 +318,136 @@ fn build_rfc5322_message_normalizes_all_outgoing_nfd_hangul_fields_to_nfc() {
     let ics = &parsed.calendar_parts[0].raw_ics;
     assert!(ics.contains("SUMMARY:2026년 사업계획서 검토"), "{ics}");
     assert!(!contains_nfd_hangul_jamo(ics));
+}
+
+#[test]
+fn gmail_web_attachment_with_content_id_is_not_inline() {
+    let encoded_name = BASE64_STANDARD.encode("팁스 과제 구입품 라벨_A4 6칸.xltx".as_bytes());
+    let raw = format!(
+        concat!(
+            "From: Group Sender <sender@example.com>\r\n",
+            "To: Archive <archive@example.com>\r\n",
+            "Subject: [Archive/Files] =?UTF-8?B?{name}?=\r\n",
+            "Date: Tue, 29 Dec 2026 09:00:00 +0000\r\n",
+            "Message-ID: <gmail-cid-xltx@example.com>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+            "\r\n",
+            "--mix\r\n",
+            "Content-Type: text/html; charset=UTF-8\r\n",
+            "\r\n",
+            "<div dir=\"ltr\">라벨 템플릿 공유드립니다.</div>\r\n",
+            "--mix\r\n",
+            "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.template; name=\"=?UTF-8?B?{name}?=\"\r\n",
+            "Content-Disposition: attachment; filename=\"=?UTF-8?B?{name}?=\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "Content-ID: <f_my6zbqbu0>\r\n",
+            "X-Attachment-Id: f_my6zbqbu0\r\n",
+            "\r\n",
+            "UEsDBBQAAAAIA==\r\n",
+            "--mix--\r\n",
+        ),
+        name = encoded_name,
+    );
+
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse gmail mime");
+    assert_eq!(parsed.attachments.len(), 1);
+    let att = &parsed.attachments[0];
+    assert_eq!(att.filename, "팁스 과제 구입품 라벨_A4 6칸.xltx");
+    assert_eq!(att.content_id.as_deref(), Some("f_my6zbqbu0"));
+    assert!(!att.is_inline);
+}
+
+#[test]
+fn apple_mail_inline_pdf_is_visible_file_attachment() {
+    let raw = concat!(
+        "From: Apple Mail User <apple@example.com>\r\n",
+        "To: Me <me@example.com>\r\n",
+        "Subject: Signed contract\r\n",
+        "Date: Tue, 29 Dec 2026 09:05:00 +0000\r\n",
+        "Message-ID: <apple-inline-pdf@example.com>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+        "\r\n",
+        "--mix\r\n",
+        "Content-Type: text/html; charset=UTF-8\r\n",
+        "\r\n",
+        "<p>Please find the contract attached.</p>\r\n",
+        "--mix\r\n",
+        "Content-Type: application/pdf; name=\"contract.pdf\"\r\n",
+        "Content-Disposition: inline; filename=\"contract.pdf\"\r\n",
+        "Content-ID: <inline-pdf-cid>\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "JVBERi0xLjQK\r\n",
+        "--mix--\r\n",
+    );
+
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse apple mail pdf");
+    assert_eq!(parsed.attachments.len(), 1);
+    assert_eq!(parsed.attachments[0].filename, "contract.pdf");
+    assert!(!parsed.attachments[0].is_inline);
+}
+
+#[test]
+fn referenced_cid_logo_stays_inline_while_unreferenced_cid_photo_is_regular_attachment() {
+    let raw = concat!(
+        "From: Alice <alice@example.com>\r\n",
+        "To: Me <me@example.com>\r\n",
+        "Subject: Logo and photo\r\n",
+        "Date: Tue, 29 Dec 2026 09:10:00 +0000\r\n",
+        "Message-ID: <logo-and-photo@example.com>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"mix\"\r\n",
+        "\r\n",
+        "--mix\r\n",
+        "Content-Type: text/html; charset=UTF-8\r\n",
+        "\r\n",
+        "<p>Hi!</p><img src=\"cid:logo123%40acme.io\" alt=\"Logo\">\r\n",
+        "--mix\r\n",
+        "Content-Type: image/png; name=\"logo.png\"\r\n",
+        "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+        "Content-ID: <LOGO123@acme.io>\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "iVBORw0KGgo=\r\n",
+        "--mix\r\n",
+        "Content-Type: image/jpeg; name=\"photo.jpg\"\r\n",
+        "Content-Disposition: attachment; filename=\"photo.jpg\"\r\n",
+        "Content-ID: <f_photo1>\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "/9j/4AAQSkZJRg==\r\n",
+        "--mix\r\n",
+        "Content-Type: image/png\r\n",
+        "Content-Disposition: inline\r\n",
+        "Content-ID: <unreferenced-paste>\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "iVBORw0KGgo=\r\n",
+        "--mix--\r\n",
+    );
+
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse logo and photo");
+    let logo = parsed
+        .attachments
+        .iter()
+        .find(|a| a.filename == "logo.png")
+        .expect("logo attachment");
+    assert!(logo.is_inline);
+
+    let photo = parsed
+        .attachments
+        .iter()
+        .find(|a| a.filename == "photo.jpg")
+        .expect("photo attachment");
+    assert!(!photo.is_inline);
+
+    let pasted = parsed
+        .attachments
+        .iter()
+        .find(|a| a.content_id.as_deref() == Some("unreferenced-paste"))
+        .expect("unreferenced nameless image promoted to visible attachment");
+    assert!(!pasted.is_inline);
+    assert!(pasted.filename.ends_with(".png"), "{}", pasted.filename);
 }

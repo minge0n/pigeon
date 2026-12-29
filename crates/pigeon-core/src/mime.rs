@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use base64::Engine as _;
@@ -20,6 +20,207 @@ use crate::model::{
     EmailAddress, ItipMethod, normalize_filename_nfc, normalize_message_id, normalize_subject,
     normalize_text_nfc,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartDisposition {
+    Attachment,
+    Inline,
+    Unspecified,
+}
+
+impl PartDisposition {
+    pub fn from_header(value: Option<&str>) -> Self {
+        let Some(raw) = value else {
+            return Self::Unspecified;
+        };
+        let token = raw.split(';').next().unwrap_or_default().trim();
+        if token.eq_ignore_ascii_case("attachment") {
+            Self::Attachment
+        } else if token.eq_ignore_ascii_case("inline") {
+            Self::Inline
+        } else {
+            Self::Unspecified
+        }
+    }
+}
+
+pub fn normalize_content_id(raw: &str) -> Option<String> {
+    let normalized = raw.trim().trim_matches(|ch| ch == '<' || ch == '>').trim();
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+pub fn is_image_mime_type(mime_type: &str) -> bool {
+    mime_type
+        .trim()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
+pub fn extract_html_referenced_cids(html: &str) -> HashSet<String> {
+    let mut cids = HashSet::new();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"cid:") {
+            let preceded_by_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            if !preceded_by_ident {
+                let mut start = i + 4;
+                while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+                    start += 1;
+                }
+                if start < bytes.len() && bytes[start] == b'<' {
+                    start += 1;
+                }
+                let mut end = start;
+                while end < bytes.len() && !is_cid_delimiter(bytes, end) {
+                    end += 1;
+                }
+                if end > start {
+                    let token = &html[start..end];
+                    if let Some(norm) = normalize_content_id(token) {
+                        let lower = norm.to_ascii_lowercase();
+                        if let Some(decoded) = percent_decode_cid(&lower)
+                            && let Some(decoded_norm) = normalize_content_id(&decoded)
+                        {
+                            cids.insert(decoded_norm.to_ascii_lowercase());
+                        }
+                        cids.insert(lower);
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    cids
+}
+
+pub fn cid_is_referenced(referenced_cids: &HashSet<String>, content_id: &str) -> bool {
+    let Some(norm) = normalize_content_id(content_id) else {
+        return false;
+    };
+    let lower = norm.to_ascii_lowercase();
+    referenced_cids.contains(&lower)
+        || percent_decode_cid(&lower)
+            .and_then(|decoded| normalize_content_id(&decoded))
+            .is_some_and(|decoded| referenced_cids.contains(&decoded.to_ascii_lowercase()))
+}
+
+pub fn classify_attachment_is_inline(
+    mime_type: &str,
+    disposition: PartDisposition,
+    has_explicit_filename: bool,
+    content_id: Option<&str>,
+    is_calendar_invite: bool,
+    referenced_html_cids: Option<&HashSet<String>>,
+) -> bool {
+    if is_calendar_invite {
+        return disposition == PartDisposition::Inline;
+    }
+
+    if !is_image_mime_type(mime_type) {
+        return false;
+    }
+
+    let normalized_cid = content_id.and_then(normalize_content_id);
+
+    if let Some(referenced) = referenced_html_cids {
+        return normalized_cid
+            .as_deref()
+            .is_some_and(|cid| cid_is_referenced(referenced, cid));
+    }
+
+    match disposition {
+        PartDisposition::Attachment => false,
+        PartDisposition::Inline => true,
+        PartDisposition::Unspecified => normalized_cid.is_some() && !has_explicit_filename,
+    }
+}
+
+pub fn fallback_attachment_filename(
+    part_id: &str,
+    mime_type: &str,
+    is_inline: bool,
+    is_calendar_invite: bool,
+) -> String {
+    if is_calendar_invite {
+        return "invite.ics".to_string();
+    }
+    let prefix = if is_inline { "inline" } else { "attachment" };
+    let id = part_id.trim();
+    let label = if id.is_empty() { "1" } else { id };
+    let ext = mime_type_extension(mime_type);
+    format!("{prefix}-{label}{ext}")
+}
+
+fn mime_type_extension(mime_type: &str) -> &'static str {
+    let base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => ".png",
+        "image/jpeg" | "image/jpg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "image/svg+xml" => ".svg",
+        "image/bmp" => ".bmp",
+        "image/heic" => ".heic",
+        "image/tiff" => ".tiff",
+        "application/pdf" => ".pdf",
+        "text/plain" => ".txt",
+        "text/html" => ".html",
+        _ => "",
+    }
+}
+
+fn is_cid_delimiter(bytes: &[u8], idx: usize) -> bool {
+    let b = bytes[idx];
+    if matches!(
+        b,
+        b'"' | b'\'' | b'<' | b'>' | b')' | b';' | b',' | b' ' | b'\t' | b'\r' | b'\n'
+    ) {
+        return true;
+    }
+    if b == b'&' {
+        let rest = &bytes[idx + 1..];
+        return rest.starts_with(b"quot;")
+            || rest.starts_with(b"apos;")
+            || rest.starts_with(b"#34;")
+            || rest.starts_with(b"#39;")
+            || rest.starts_with(b"gt;")
+            || rest.starts_with(b"lt;");
+    }
+    false
+}
+
+fn percent_decode_cid(input: &str) -> Option<String> {
+    if !input.as_bytes().contains(&b'%') {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineResource {
@@ -142,7 +343,7 @@ pub fn parse_mime_message(raw: &[u8]) -> Result<ParsedMimeMessage, PimCoreError>
     let mut plain_parts: Vec<String> = Vec::new();
     let mut html_parts: Vec<String> = Vec::new();
     let mut cid_map: HashMap<String, InlineResource> = HashMap::new();
-    let mut attachments: Vec<ParsedAttachment> = Vec::new();
+    let mut pending_attachments: Vec<PendingMimeAttachment> = Vec::new();
     let mut calendar_parts: Vec<CalendarInvitePart> = Vec::new();
     let mut body_charset_hint: Option<String> = None;
 
@@ -228,7 +429,12 @@ pub fn parse_mime_message(raw: &[u8]) -> Result<ParsedMimeMessage, PimCoreError>
         let raw_filename = decode_part_attachment_name(&part, body_charset_hint.as_deref());
 
         if is_attached_email(&part) {
-            attachments.push(attached_email(idx, &part, raw_filename.as_deref()));
+            pending_attachments.push(PendingMimeAttachment {
+                attachment: attached_email(idx, &part, raw_filename.as_deref()),
+                disposition: PartDisposition::Attachment,
+                has_explicit_filename: true,
+                only_if_not_inline: false,
+            });
             continue;
         }
 
@@ -262,14 +468,7 @@ pub fn parse_mime_message(raw: &[u8]) -> Result<ParsedMimeMessage, PimCoreError>
             });
         }
 
-        let content_id = part
-            .content_id()
-            .map(|cid| {
-                cid.trim()
-                    .trim_matches(|ch| ch == '<' || ch == '>')
-                    .to_string()
-            })
-            .filter(|cid| !cid.is_empty());
+        let content_id = part.content_id().and_then(normalize_content_id);
 
         if let Some(cid) = &content_id {
             let bytes = part.decoded().into_owned();
@@ -284,31 +483,40 @@ pub fn parse_mime_message(raw: &[u8]) -> Result<ParsedMimeMessage, PimCoreError>
             );
         }
 
+        let disposition =
+            PartDisposition::from_header(part.content_disposition().map(|d| d.ctype()));
+        let has_explicit_filename = raw_filename.is_some();
         let is_explicit_attachment = part.is_attachment()
-            || part
-                .content_disposition()
-                .is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"))
-            || (raw_filename.is_some()
+            || disposition == PartDisposition::Attachment
+            || (has_explicit_filename
                 && !part.is_content_type("text", "plain")
                 && !part.is_content_type("text", "html"));
 
         if is_explicit_attachment {
             let bytes = part.decoded().into_owned();
             let sha256_hex = sha256_hex(&bytes);
+            let part_id = idx.to_string();
             let filename = raw_filename
                 .as_deref()
                 .map(normalize_filename_nfc)
-                .unwrap_or_else(|| format!("part-{idx}"));
-            attachments.push(ParsedAttachment {
-                part_id: idx.to_string(),
-                filename,
-                mime_type,
-                byte_size: bytes.len() as u64,
-                content_id,
-                is_inline: part.is_inline(),
-                is_calendar_invite: is_calendar,
-                sha256_hex,
-                bytes,
+                .unwrap_or_else(|| {
+                    fallback_attachment_filename(&part_id, &mime_type, false, is_calendar)
+                });
+            pending_attachments.push(PendingMimeAttachment {
+                attachment: ParsedAttachment {
+                    part_id,
+                    filename,
+                    mime_type,
+                    byte_size: bytes.len() as u64,
+                    content_id,
+                    is_inline: false,
+                    is_calendar_invite: is_calendar,
+                    sha256_hex,
+                    bytes,
+                },
+                disposition,
+                has_explicit_filename,
+                only_if_not_inline: false,
             });
             continue;
         }
@@ -337,11 +545,62 @@ pub fn parse_mime_message(raw: &[u8]) -> Result<ParsedMimeMessage, PimCoreError>
                     body_charset_hint.as_deref(),
                 ));
             }
+        } else if !is_calendar && is_unreferenced_binary_attachment_type(&mime_type) {
+            let bytes = part.decoded().into_owned();
+            if !bytes.is_empty() {
+                let sha256_hex = sha256_hex(&bytes);
+                let part_id = idx.to_string();
+                let filename = fallback_attachment_filename(&part_id, &mime_type, false, false);
+                pending_attachments.push(PendingMimeAttachment {
+                    attachment: ParsedAttachment {
+                        part_id,
+                        filename,
+                        mime_type,
+                        byte_size: bytes.len() as u64,
+                        content_id,
+                        is_inline: false,
+                        is_calendar_invite: false,
+                        sha256_hex,
+                        bytes,
+                    },
+                    disposition,
+                    has_explicit_filename: false,
+                    only_if_not_inline: true,
+                });
+            }
         }
     }
 
     let text_plain = (!plain_parts.is_empty()).then(|| plain_parts.join("\n"));
     let text_html = (!html_parts.is_empty()).then(|| html_parts.join("\n"));
+    let referenced_cids = text_html
+        .as_deref()
+        .map(extract_html_referenced_cids)
+        .unwrap_or_default();
+    let mut attachments = Vec::with_capacity(pending_attachments.len());
+    for mut pending in pending_attachments {
+        let is_inline = classify_attachment_is_inline(
+            &pending.attachment.mime_type,
+            pending.disposition,
+            pending.has_explicit_filename,
+            pending.attachment.content_id.as_deref(),
+            pending.attachment.is_calendar_invite,
+            Some(&referenced_cids),
+        );
+        if pending.only_if_not_inline && is_inline {
+            continue;
+        }
+        pending.attachment.is_inline = is_inline;
+        if !pending.has_explicit_filename {
+            pending.attachment.filename = fallback_attachment_filename(
+                &pending.attachment.part_id,
+                &pending.attachment.mime_type,
+                is_inline,
+                pending.attachment.is_calendar_invite,
+            );
+        }
+        attachments.push(pending.attachment);
+    }
     let header_fingerprint =
         compute_header_fingerprint(rfc_message_id.as_deref(), &from, &to, &subject, sent_at);
 
@@ -363,6 +622,29 @@ pub fn parse_mime_message(raw: &[u8]) -> Result<ParsedMimeMessage, PimCoreError>
         calendar_parts,
         header_fingerprint,
     })
+}
+
+struct PendingMimeAttachment {
+    attachment: ParsedAttachment,
+    disposition: PartDisposition,
+    has_explicit_filename: bool,
+    only_if_not_inline: bool,
+}
+
+fn is_unreferenced_binary_attachment_type(mime_type: &str) -> bool {
+    let lower = mime_type.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "application/pgp-signature"
+            | "application/pkcs7-signature"
+            | "application/x-pkcs7-signature"
+    ) {
+        return false;
+    }
+    lower.starts_with("image/")
+        || lower.starts_with("application/")
+        || lower.starts_with("audio/")
+        || lower.starts_with("video/")
 }
 
 fn is_attached_email(part: &MessagePart<'_>) -> bool {

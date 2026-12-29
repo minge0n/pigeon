@@ -1,4 +1,4 @@
-//! The conversation list gets wider at a click or a drag, and stays that way.
+//! The conversation list follows its divider, and stays that way.
 
 mod support;
 
@@ -10,12 +10,13 @@ use gpui::{
     Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, TestAppContext,
     VisualTestContext, point, px, size,
 };
+use pigeon_ui::palette::palette_commands;
+use pigeon_ui::preferences::PREFERENCES_FILE_NAME;
 use pigeon_ui::{InMemoryDemoBackend, MailUiBackend, PigeonWorkspace, Preferences};
-use support::{Letter, Mailbox, click, open_workspace, shows};
+use support::{Letter, Mailbox, open_workspace, preferences, shows};
 use tempfile::TempDir;
 
 const COMPACT_WIDTH: Pixels = px(380.0);
-const EXPANDED_WIDTH: Pixels = px(520.0);
 /// Without the hairline next to the sidebar.
 const READER_MIN_WIDTH: Pixels = px(359.0);
 
@@ -83,44 +84,23 @@ fn drag_by(cx: &mut VisualTestContext, distance: f32) {
 }
 
 #[gpui::test]
-fn the_expand_button_widens_the_list_until_it_is_clicked_again(cx: &mut TestAppContext) {
+fn only_the_divider_changes_the_width(cx: &mut TestAppContext) {
     let dir = TempDir::new().expect("tempdir");
-    register(cx, dir.path());
-    {
-        let (_, cx) = open_window(1440.0, cx);
-        assert_eq!(list_width(cx), COMPACT_WIDTH);
-        let reader = width_of(cx, "reader-toolbar");
-        click(cx, "list-expand");
-        assert_eq!(list_width(cx), EXPANDED_WIDTH);
-        assert_eq!(
-            width_of(cx, "reader-toolbar"),
-            reader - (EXPANDED_WIDTH - COMPACT_WIDTH)
-        );
-    }
-
-    assert!(relaunch(cx, dir.path()).thread_list_expanded);
-    let (_, window) = open_window(1440.0, cx);
-    assert_eq!(list_width(window), EXPANDED_WIDTH, "after a restart");
-    click(window, "list-expand");
-    assert_eq!(list_width(window), COMPACT_WIDTH);
-    assert!(!relaunch(window, dir.path()).thread_list_expanded);
-}
-
-#[gpui::test]
-fn the_palette_expands_the_list_and_restores_the_width_the_user_chose(cx: &mut TestAppContext) {
-    let dir = TempDir::new().expect("tempdir");
+    // Written by 0.2.2 after a click on its button for a wide list.
+    let saved =
+        r#"{"thread_list_expanded": true, "thread_list_width": 400.0, "my_day_open": true}"#;
+    std::fs::write(dir.path().join(PREFERENCES_FILE_NAME), saved).expect("write preferences");
     register(cx, dir.path());
     let (_, cx) = open_window(1440.0, cx);
-    drag_by(cx, -40.0);
-    let chosen = list_width(cx);
-    assert_eq!(chosen, COMPACT_WIDTH - px(40.0));
+    assert_eq!(list_width(cx), px(400.0), "the wide list is gone");
+    assert!(preferences(cx).my_day_open, "the rest of the file counts");
+    assert!(!shows(cx, "list-expand"));
 
-    for expected in [EXPANDED_WIDTH, chosen] {
-        cx.simulate_keystrokes("cmd-k");
-        cx.simulate_input("expand conversation list");
-        cx.simulate_keystrokes("enter");
-        assert_eq!(list_width(cx), expected);
-    }
+    let labels = palette_commands().into_iter().map(|command| command.label);
+    let about_width: Vec<_> = labels
+        .filter(|label| label.contains("conversation list"))
+        .collect();
+    assert!(about_width.is_empty(), "{about_width:?}");
 }
 
 #[gpui::test]
@@ -152,22 +132,20 @@ fn the_list_and_the_reader_both_keep_the_room_they_need(cx: &mut TestAppContext)
     let (_, cx) = open_window(1040.0, cx);
     let reader_width = |cx: &mut VisualTestContext| width_of(cx, "reader-toolbar");
 
-    click(cx, "list-expand");
-    assert_eq!(reader_width(cx), READER_MIN_WIDTH, "a small window");
     drag_by(cx, 2000.0);
-    assert_eq!(reader_width(cx), READER_MIN_WIDTH);
+    assert_eq!(reader_width(cx), READER_MIN_WIDTH, "a small window");
 
     drag_by(cx, -2000.0);
     let narrowest = list_width(cx);
     assert!(narrowest >= px(240.0) && narrowest < COMPACT_WIDTH);
-    for control in ["filter-all", "list-search", "list-expand"] {
+    for control in ["filter-all", "list-search"] {
         assert!(shows(cx, control), "{control}");
     }
     let right_of = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).expect(name).right();
     let list = right_of(cx, "thread-list-pane");
     let search = cx.debug_bounds("list-search").expect("search").left();
     assert!(right_of(cx, "filter-all") <= search, "nothing overlaps");
-    assert!(right_of(cx, "list-expand") <= list);
+    assert!(right_of(cx, "list-search") <= list);
 
     cx.simulate_resize(size(px(1920.0), px(900.0)));
     drag_by(cx, 2000.0);
@@ -220,11 +198,7 @@ fn a_double_click_on_the_divider_restores_the_default_width(cx: &mut TestAppCont
         });
     }
     assert_eq!(list_width(cx), COMPACT_WIDTH);
-    let saved = relaunch(cx, dir.path());
-    assert_eq!(
-        (saved.thread_list_width, saved.thread_list_expanded),
-        (None, false)
-    );
+    assert_eq!(relaunch(cx, dir.path()).thread_list_width, None);
 }
 
 #[gpui::test]
@@ -240,7 +214,7 @@ fn a_wider_list_shows_a_long_subject_in_full(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1440.0), px(900.0)));
     let subject: &'static str = Box::leak(format!("thread-subject-{thread_id}").into_boxed_str());
     let short = width_of(cx, subject);
-    click(cx, "list-expand");
+    drag_by(cx, 140.0);
     let whole = width_of(cx, subject);
     assert!(whole > short, "{whole:?} after {short:?}");
     drag_by(cx, 160.0);

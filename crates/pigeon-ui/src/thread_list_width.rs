@@ -1,17 +1,14 @@
 use gpui::{
-    ClickEvent, Context, CursorStyle, DispatchPhase, Entity, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, Window, canvas, div, prelude::*,
-    px,
+    Context, CursorStyle, DispatchPhase, Entity, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Role, Window, canvas, div, prelude::*, px,
 };
-use noon::{IconName, NoonAppExt};
+use noon::NoonAppExt;
 
-use crate::chrome::toolbar_button;
 use crate::preferences::Preferences;
 use crate::workspace::PigeonWorkspace;
 
 /// The narrowest list that has room for its filter and its buttons.
 const LIST_MIN_WIDTH_PX: f32 = 300.0;
-const LIST_EXPANDED_WIDTH_PX: f32 = 520.0;
 const LIST_MAX_WIDTH_PX: f32 = 680.0;
 /// Leaves the reader enough room for its toolbar when the window or its panels are tight.
 const READER_MIN_WIDTH_PX: f32 = 360.0;
@@ -54,57 +51,20 @@ fn fitted(width: f32, content_width: f32) -> f32 {
 impl PigeonWorkspace {
     pub(crate) fn list_width(&self, window: &Window, cx: &Context<Self>) -> f32 {
         let content_width = self.content_width(window);
-        match &self.mail.resize {
-            Some(resize) => fitted(resize.width, content_width),
-            None if Preferences::global(cx).thread_list_expanded => {
-                self.expanded_list_width(content_width, cx)
+        let width = match &self.mail.resize {
+            Some(resize) => resize.width,
+            None => {
+                let chosen = Preferences::global(cx).thread_list_width;
+                chosen.unwrap_or_else(|| self.density.list_width())
             }
-            None => self.chosen_list_width(content_width, cx),
-        }
-    }
-
-    fn chosen_list_width(&self, content_width: f32, cx: &Context<Self>) -> f32 {
-        let chosen = Preferences::global(cx).thread_list_width;
-        fitted(
-            chosen.unwrap_or_else(|| self.density.list_width()),
-            content_width,
-        )
-    }
-
-    fn expanded_list_width(&self, content_width: f32, cx: &Context<Self>) -> f32 {
-        let is_wide_already = self.chosen_list_width(content_width, cx) >= LIST_EXPANDED_WIDTH_PX;
-        let expanded = if is_wide_already {
-            LIST_MAX_WIDTH_PX
-        } else {
-            LIST_EXPANDED_WIDTH_PX
         };
-        fitted(expanded, content_width)
-    }
-
-    fn can_expand_list(&self, window: &Window, cx: &Context<Self>) -> bool {
-        let content_width = self.content_width(window);
-        self.expanded_list_width(content_width, cx) > self.chosen_list_width(content_width, cx)
-    }
-
-    pub(crate) fn toggle_list_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_expanded = Preferences::global(cx).thread_list_expanded;
-        if !is_expanded && !self.can_expand_list(window, cx) {
-            return;
-        }
-        self.mail.width_change.start(self.list_width(window, cx));
-        Preferences::update(cx, |preferences| {
-            preferences.thread_list_expanded = !is_expanded
-        });
-        cx.notify();
+        fitted(width, content_width)
     }
 
     fn reset_list_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mail.width_change.start(self.list_width(window, cx));
         self.mail.resize = None;
-        Preferences::update(cx, |preferences| {
-            preferences.thread_list_width = None;
-            preferences.thread_list_expanded = false;
-        });
+        Preferences::update(cx, |preferences| preferences.thread_list_width = None);
         cx.notify();
     }
 
@@ -152,32 +112,10 @@ impl PigeonWorkspace {
         };
         if width != resize.pressed_width {
             Preferences::update(cx, |preferences| {
-                preferences.thread_list_width = Some(width.round());
-                preferences.thread_list_expanded = false;
+                preferences.thread_list_width = Some(width.round())
             });
         }
         cx.notify();
-    }
-
-    pub(crate) fn render_list_expander(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let is_expanded = Preferences::global(cx).thread_list_expanded;
-        let (icon, label) = if is_expanded {
-            (IconName::ChevronsLeft, "Restore conversation list width")
-        } else {
-            (IconName::ChevronsRight, "Expand conversation list")
-        };
-        div().debug_selector(|| "list-expand".to_string()).child(
-            toolbar_button("list-expand", icon)
-                .disabled(!is_expanded && !self.can_expand_list(window, cx))
-                .tooltip(label)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.toggle_list_expanded(window, cx)
-                })),
-        )
     }
 
     /// Lies over the edge between the list and the reader. It goes after both, or the web view of

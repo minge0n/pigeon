@@ -1072,9 +1072,6 @@ impl PigeonWorkspace {
                 this.toggle_density(window, cx)
             }),
         )
-        .on_action(cx.listener(|this, _: &ToggleThreadListWidth, window, cx| {
-            this.toggle_list_expanded(window, cx)
-        }))
         .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)))
         .on_action(cx.listener(|this, _: &SyncNow, _, cx| this.sync_now(cx)))
         .on_action(cx.listener(|this, _: &UndoLastAction, window, cx| this.undo_last(window, cx)))

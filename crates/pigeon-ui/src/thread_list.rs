@@ -889,8 +889,7 @@ impl PigeonWorkspace {
                                     this.toggle_density(window, cx)
                                 })),
                         )
-                    })
-                    .child(self.render_list_expander(window, cx)),
+                    }),
             )
     }
 

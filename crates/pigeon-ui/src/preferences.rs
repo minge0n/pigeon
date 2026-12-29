@@ -130,7 +130,6 @@ pub struct Preferences {
     pub density: ThreadListDensity,
     /// In logical pixels. `None` takes the width that fits the density.
     pub thread_list_width: Option<f32>,
-    pub thread_list_expanded: bool,
     pub inbox_filter: InboxFilterMode,
     pub sidebar_open: bool,
     pub my_day_open: bool,
@@ -181,7 +180,6 @@ impl Default for Preferences {
             dark_style: DarkStyle::default(),
             density: ThreadListDensity::default(),
             thread_list_width: None,
-            thread_list_expanded: false,
             inbox_filter: InboxFilterMode::default(),
             sidebar_open: true,
             my_day_open: false,

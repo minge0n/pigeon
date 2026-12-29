@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use support::ai::{FakeAi, Script, ai_on, answers, says};
 use support::{
     Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer,
-    prefer_simplified_text, shows, windows_of,
+    prefer_simplified_text, press, shows, windows_of,
 };
 
 struct App {
@@ -151,6 +151,19 @@ fn a_summary_leads_back_to_the_messages(cx: &mut TestAppContext) {
 
     app.click("dismiss-summary");
     assert!(!app.shows("conversation-summary"));
+}
+
+#[gpui::test]
+fn the_keyboard_closes_the_summary(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    for key in ["enter", "space"] {
+        app.ai.will([answers(app.brief())]);
+        app.click("summarize-conversation");
+        app.wait_to_see("summary-source-0");
+        app.cx.simulate_keystrokes("tab tab");
+        press(&mut app.cx, key);
+        assert!(!app.shows("conversation-summary"), "{key}");
+    }
 }
 
 #[gpui::test]

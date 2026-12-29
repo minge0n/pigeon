@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyWindowHandle, Entity, Modifiers, Render, TestAppContext, VisualTestContext, WindowHandle,
-    px, size,
+    AnyWindowHandle, Entity, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
+    VisualTestContext, WindowHandle, px, size,
 };
 use pigeon_ui::composer::Composer;
 use pigeon_ui::{
@@ -70,6 +70,15 @@ pub fn click(cx: &mut VisualTestContext, selector: &str) {
     cx.run_until_parked();
     let bounds = cx.debug_bounds(selector).expect(selector);
     cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// Presses a key and lets it go, which is when a focused control answers.
+pub fn press(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse(key).expect("a key"),
+    });
     cx.run_until_parked();
 }
 

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use support::ai::{FakeAi, Script, ai_on, says, uses};
 use support::{
     Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer_simplified_text,
-    preferences, settle, shows, windows_of,
+    preferences, press, settle, shows, windows_of,
 };
 
 struct Chat {
@@ -284,6 +284,21 @@ fn a_new_chat_forgets_the_old_one(cx: &mut TestAppContext) {
     assert_eq!(chat.answers(), [""; 0]);
     chat.ask("Three", [says("3")]);
     assert_eq!(chat.ai.questions(), ["Three"]);
+}
+
+#[gpui::test]
+fn the_keyboard_starts_a_new_chat(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    for key in ["enter", "space"] {
+        chat.ask("One", [says("1")]);
+        // Back over the context and the button that copies the answer.
+        chat.cx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+        press(&mut chat.cx, key);
+        assert_eq!(chat.answers(), [""; 0], "{key}");
+        chat.cx.simulate_input("Two");
+        assert_eq!(chat.field_text(), "Two", "the keyboard is in the field");
+        chat.cx.simulate_keystrokes("cmd-a backspace");
+    }
 }
 
 #[gpui::test]

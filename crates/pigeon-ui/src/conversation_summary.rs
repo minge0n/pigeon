@@ -50,11 +50,10 @@ pub(crate) struct EventExtraction {
 
 pub(crate) type Command = fn(&mut PigeonWorkspace, &mut Window, &mut Context<PigeonWorkspace>);
 
-/// A button among the mail that also answers to Return and Space, which mean something else in the
-/// rest of the window.
-pub(crate) fn mail_button(
+/// Holds a button among the mail and lets it answer to Return and Space, which mean something else
+/// in the rest of the window.
+fn mail_button_place(
     id: &'static str,
-    button: Button,
     run: Command,
     cx: &mut Context<PigeonWorkspace>,
 ) -> Stateful<Div> {
@@ -66,11 +65,20 @@ pub(crate) fn mail_button(
         .on_action(
             cx.listener(move |this, _: &QuickLookAttachment, window, cx| run(this, window, cx)),
         )
-        .child(
-            button.size(ButtonSize::Xs).tab_stop(true).on_click(
-                cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx)),
-            ),
-        )
+}
+
+pub(crate) fn mail_button(
+    id: &'static str,
+    button: Button,
+    run: Command,
+    cx: &mut Context<PigeonWorkspace>,
+) -> Stateful<Div> {
+    mail_button_place(id, run, cx).child(
+        button
+            .size(ButtonSize::Xs)
+            .tab_stop(true)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx))),
+    )
 }
 
 fn sources<'a>(
@@ -236,6 +244,7 @@ impl PigeonWorkspace {
             .size(DISMISS_BUTTON_SIZE)
             .icon_size(14.0)
             .tooltip("Close summary")
+            .tab_stop(true)
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.dismiss_summary(window, cx)),
             );
@@ -266,8 +275,7 @@ impl PigeonWorkspace {
                         .mr(px(-8.0))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Summary"))
                         .child(
-                            div()
-                                .debug_selector(|| "dismiss-summary".to_string())
+                            mail_button_place("dismiss-summary", Self::dismiss_summary, cx)
                                 .child(dismiss),
                         ),
                 )

@@ -80,11 +80,15 @@ impl PigeonWorkspace {
         let started = chat.clone();
         let new_chat = toolbar_button("ai-chat-new", IconName::Plus)
             .tooltip("New chat")
+            .tab_stop(true)
             .disabled(chat.read(cx).exchanges.is_empty())
             .on_click(move |_, window, cx| {
                 started.update(cx, |chat, cx| chat.start_over(window, cx))
             });
         div()
+            .key_context(CTX_AI_CHAT)
+            .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &PrevControl, window, cx| window.focus_prev(cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -816,9 +820,6 @@ impl Render for AiChat {
             .collect();
         let welcome = exchanges.is_empty().then(|| self.render_welcome(cx));
         div()
-            .key_context(CTX_AI_CHAT)
-            .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &PrevControl, window, cx| window.focus_prev(cx)))
             .size_full()
             .flex()
             .flex_col()

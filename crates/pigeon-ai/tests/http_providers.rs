@@ -32,13 +32,11 @@ async fn anthropic_complete_structured_stream_and_errors() {
             headers: vec![],
             body: serde_json::json!({
                 "id": "msg_2",
-                "model": "claude-sonnet-4-5",
-                "stop_reason": "tool_use",
+                "model": "claude-sonnet-5-6",
+                "stop_reason": "end_turn",
                 "content": [{
-                    "type": "tool_use",
-                    "id": "toolu_1",
-                    "name": "calendar_event",
-                    "input": {"title": "Design Review"}
+                    "type": "text",
+                    "text": "{\"title\":\"Design Review\"}"
                 }],
                 "usage": {"input_tokens": 20, "output_tokens": 10}
             })
@@ -158,7 +156,11 @@ async fn anthropic_complete_structured_stream_and_errors() {
     );
     let schema_body: serde_json::Value =
         serde_json::from_str(&recorded[1].body).expect("json body");
-    assert_eq!(schema_body["tool_choice"]["name"], "calendar_event");
+    assert_eq!(
+        schema_body["output_config"]["format"]["type"],
+        "json_schema"
+    );
+    assert!(schema_body.get("tool_choice").is_none());
 }
 
 #[tokio::test]
@@ -448,4 +450,248 @@ async fn provider_request_timeout_maps_to_timeout_error() {
             provider: AiProviderKind::OpenAiCompatible
         }
     ));
+}
+
+#[tokio::test]
+async fn anthropic_5_6_uses_output_config_and_omits_temperature_and_tool_choice() {
+    let server = MockHttpServer::start(vec![MockResponse::Json {
+        status: 200,
+        headers: vec![],
+        body: serde_json::json!({
+            "id": "msg_56",
+            "model": "claude-sonnet-5-6",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "{\"title\":\"Budget Sync\"}"}],
+            "usage": {"input_tokens": 20, "output_tokens": 10}
+        })
+        .to_string(),
+    }])
+    .await;
+
+    let provider = AnthropicProvider::new(
+        server.base_url.clone(),
+        "claude-sonnet-5-6",
+        SecretString::new("sk-ant-56"),
+    )
+    .expect("construct provider");
+    let req = AiRequest::new(AiCapability::EventExtraction, vec![AiMessage::user("sync")])
+        .with_temperature(0.2)
+        .with_response_schema(JsonSchemaSpec::new(
+            "calendar_event",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"title": {"type": ["string", "null"]}},
+                "required": ["title"]
+            }),
+        ));
+
+    let resp = provider.complete(&req).await.expect("complete succeeds");
+    assert_eq!(resp.text, r#"{"title":"Budget Sync"}"#);
+
+    let body: serde_json::Value =
+        serde_json::from_str(&server.requests()[0].body).expect("json body");
+    assert!(
+        body.get("temperature").is_none(),
+        "5.6 models must not receive temperature"
+    );
+    assert!(
+        body.get("tool_choice").is_none(),
+        "structured output must not use forced tool_choice"
+    );
+    assert!(
+        body.get("tools").is_none(),
+        "structured output must not inject synthetic tools"
+    );
+    assert_eq!(body["output_config"]["format"]["type"], "json_schema");
+    assert_eq!(
+        body["output_config"]["format"]["schema"]["additionalProperties"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn openai_gpt5_omits_temperature_and_providers_refuse_http_redirects() {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "model": "gpt-5.2",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 307,
+            headers: vec![("Location".to_owned(), "http://127.0.0.1:9/evil".to_owned())],
+            body: r#"{"error":{"message":"redirect"}}"#.to_owned(),
+        },
+    ])
+    .await;
+
+    let provider = OpenAiCompatibleProvider::new(
+        format!("{}/v1", server.base_url),
+        "gpt-5.2",
+        Some(SecretString::new("sk-gpt5")),
+    )
+    .expect("provider");
+    let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("hi")])
+        .with_temperature(0.4);
+    provider.complete(&req).await.expect("gpt-5.2 completes");
+
+    let req0_body: serde_json::Value =
+        serde_json::from_str(&server.requests()[0].body).expect("json");
+    assert!(
+        req0_body.get("temperature").is_none(),
+        "gpt-5.x must not receive temperature"
+    );
+
+    let redirect_err = provider
+        .complete(&req)
+        .await
+        .expect_err("307 redirect must be refused");
+    assert!(matches!(
+        redirect_err,
+        AiError::ProviderHttp { status: 307, .. }
+    ));
+}
+
+#[tokio::test]
+async fn gemini_uses_response_and_parameters_json_schema_fields() {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "candidates": [{
+                    "content": {"parts": [{"text": "{\"title\":null}"}]},
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "candidates": [{
+                    "content": {"parts": [{"text": "Done"}]},
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let provider = GeminiProvider::new(
+        format!("{}/v1beta", server.base_url),
+        "gemini-3-flash-preview",
+        SecretString::new("AIza-schema"),
+    )
+    .expect("provider");
+
+    let req = AiRequest::new(AiCapability::EventExtraction, vec![AiMessage::user("none")])
+        .with_response_schema(JsonSchemaSpec::new(
+            "event",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"title": {"type": ["string", "null"]}}
+            }),
+        ));
+    provider.complete(&req).await.expect("structured complete");
+
+    let turn_req = pigeon_ai::ProviderToolTurnRequest {
+        capability: AiCapability::SidebarChat,
+        system_prompt: Some("Help".to_owned()),
+        messages: vec![pigeon_ai::ChatTranscriptMessage::User {
+            content: "search".to_owned(),
+        }],
+        tools: vec![pigeon_ai::ToolDefinition {
+            name: "search_mail".to_owned(),
+            description: "Search".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {"query": {"type": "string"}}
+            }),
+            safety: pigeon_ai::ToolSafety::ReadOnly,
+        }],
+        max_tokens: None,
+        temperature: None,
+        timeout_ms: None,
+    };
+    provider
+        .complete_tool_turn(&turn_req)
+        .await
+        .expect("tool turn complete");
+
+    let reqs = server.requests();
+    let structured_body: serde_json::Value = serde_json::from_str(&reqs[0].body).expect("json");
+    assert_eq!(
+        structured_body["generationConfig"]["responseMimeType"],
+        "application/json"
+    );
+    assert!(
+        structured_body["generationConfig"]
+            .get("responseJsonSchema")
+            .is_some(),
+        "Gemini must send responseJsonSchema"
+    );
+    assert!(
+        structured_body["generationConfig"]
+            .get("responseSchema")
+            .is_none(),
+        "Gemini must not mix responseSchema with JSON Schema"
+    );
+
+    let tool_body: serde_json::Value = serde_json::from_str(&reqs[1].body).expect("json");
+    let decl = &tool_body["tools"][0]["functionDeclarations"][0];
+    assert!(
+        decl.get("parametersJsonSchema").is_some(),
+        "Gemini tool declarations must use parametersJsonSchema"
+    );
+    assert!(
+        decl.get("parameters").is_none(),
+        "Gemini must not send OpenAPI parameters with additionalProperties"
+    );
+}
+
+#[tokio::test]
+async fn sse_streaming_preserves_multibyte_hangul_split_across_tcp_chunks() {
+    let full_sse = "data: {\"model\":\"gpt-5.2\",\"choices\":[{\"delta\":{\"content\":\"한글 테스트\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let raw = full_sse.as_bytes();
+    let hangul_pos = full_sse.find("한글").expect("hangul offset");
+    let split1 = hangul_pos + 1;
+    let split2 = hangul_pos + 4;
+
+    let server = MockHttpServer::start(vec![MockResponse::SseBytes {
+        status: 200,
+        delay_per_chunk: Duration::from_millis(1),
+        chunks: vec![
+            raw[..split1].to_vec(),
+            raw[split1..split2].to_vec(),
+            raw[split2..].to_vec(),
+        ],
+    }])
+    .await;
+
+    let provider =
+        OpenAiCompatibleProvider::new(format!("{}/v1", server.base_url), "gpt-5.2", None)
+            .expect("provider");
+    let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("korean")]);
+    let mut stream = provider.stream(&req).await.expect("stream starts");
+    let mut collected = String::new();
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            AiStreamEvent::Delta(d) => collected.push_str(&d),
+            AiStreamEvent::Done(resp) => assert_eq!(resp.text, "한글 테스트"),
+            AiStreamEvent::Error(err) => panic!("unexpected stream error: {err}"),
+        }
+    }
+    assert_eq!(collected, "한글 테스트");
 }

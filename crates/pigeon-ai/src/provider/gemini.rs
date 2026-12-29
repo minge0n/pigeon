@@ -101,7 +101,7 @@ impl GeminiProvider {
         }
         if let Some(schema) = &request.response_schema {
             gen_config.insert("responseMimeType".to_owned(), json!("application/json"));
-            gen_config.insert("responseSchema".to_owned(), schema.schema.clone());
+            gen_config.insert("responseJsonSchema".to_owned(), schema.schema.clone());
         }
         if !gen_config.is_empty() {
             body["generationConfig"] = serde_json::Value::Object(gen_config);
@@ -147,6 +147,9 @@ impl GeminiProvider {
                             }
                         }));
                     }
+                    if parts.is_empty() {
+                        parts.push(json!({ "text": "..." }));
+                    }
                     contents.push(json!({
                         "role": "model",
                         "parts": parts,
@@ -175,7 +178,7 @@ impl GeminiProvider {
                 json!({
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": tool.parameters,
+                    "parametersJsonSchema": tool.parameters,
                 })
             })
             .collect();

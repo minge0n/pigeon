@@ -28,6 +28,11 @@ pub enum MockResponse {
         chunks: Vec<String>,
         delay_per_chunk: Duration,
     },
+    SseBytes {
+        status: u16,
+        chunks: Vec<Vec<u8>>,
+        delay_per_chunk: Duration,
+    },
     DelayedJson {
         status: u16,
         delay: Duration,
@@ -112,6 +117,33 @@ impl MockHttpServer {
                             }
                             let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
                             if stream.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                        let _ = stream.shutdown().await;
+                    }
+                    Some(MockResponse::SseBytes {
+                        status,
+                        chunks,
+                        delay_per_chunk,
+                    }) => {
+                        let head = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        );
+                        if stream.write_all(head.as_bytes()).await.is_err() {
+                            continue;
+                        }
+                        for chunk in chunks {
+                            if !delay_per_chunk.is_zero() {
+                                tokio::time::sleep(delay_per_chunk).await;
+                            }
+                            let prefix = format!("{:x}\r\n", chunk.len());
+                            if stream.write_all(prefix.as_bytes()).await.is_err()
+                                || stream.write_all(&chunk).await.is_err()
+                                || stream.write_all(b"\r\n").await.is_err()
+                            {
                                 break;
                             }
                             let _ = stream.flush().await;

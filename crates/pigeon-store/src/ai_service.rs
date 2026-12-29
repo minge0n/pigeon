@@ -127,7 +127,7 @@ impl PimAiService {
             store,
             vault,
             settings,
-            Arc::new(DefaultProviderFactory),
+            Arc::new(DefaultProviderFactory::default()),
         ))
     }
 

@@ -466,7 +466,7 @@ impl SqliteMailUiBackend {
         let image_proxy = RemoteImageProxy::new(ImageProxyConfig::default()).ok();
 
         Self {
-            ai: ai_service(&store, Arc::new(DefaultProviderFactory)),
+            ai: ai_service(&store, Arc::new(DefaultProviderFactory::default())),
             store,
             connection_verifier: live_connection_verifier(tokio_handle.clone()),
             domain_lookup: Arc::new(|domain| {

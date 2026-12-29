@@ -12,6 +12,7 @@ const CONNECT_TIMEOUT_SECS: u64 = 15;
 
 pub fn build_http_client(provider: AiProviderKind) -> Result<Client, AiError> {
     Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .user_agent(concat!("pigeon-ai/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -19,6 +20,24 @@ pub fn build_http_client(provider: AiProviderKind) -> Result<Client, AiError> {
             provider,
             detail: err.to_string(),
         })
+}
+
+pub fn openai_model_rejects_temperature(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("gpt-5")
+        || lower.starts_with("gpt-6")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+}
+
+pub fn anthropic_model_rejects_temperature(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("claude-")
+        && (lower.contains("-5-")
+            || lower.contains("-5.")
+            || lower.ends_with("-5")
+            || lower.contains("opus-4-7"))
 }
 
 pub fn normalize_base_url(base_url: &str, provider: AiProviderKind) -> Result<String, AiError> {

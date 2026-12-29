@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::chat::{AiChatSession, ChatTurnEvent, ChatTurnOutcome, run_chat_turn_with_provider};
 use crate::error::AiError;
@@ -89,8 +90,33 @@ pub trait ProviderFactory: Send + Sync {
     }
 }
 
-#[derive(Default)]
-pub struct DefaultProviderFactory;
+#[derive(Clone, Debug)]
+pub struct DefaultProviderFactory {
+    harness_root: Option<PathBuf>,
+    chatgpt_refresh_lock: Arc<AsyncMutex<()>>,
+}
+
+impl Default for DefaultProviderFactory {
+    fn default() -> Self {
+        Self {
+            harness_root: None,
+            chatgpt_refresh_lock: Arc::new(AsyncMutex::new(())),
+        }
+    }
+}
+
+impl DefaultProviderFactory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_harness_root(harness_root: impl Into<PathBuf>) -> Self {
+        Self {
+            harness_root: Some(harness_root.into()),
+            chatgpt_refresh_lock: Arc::new(AsyncMutex::new(())),
+        }
+    }
+}
 
 impl ProviderFactory for DefaultProviderFactory {
     fn build(
@@ -144,12 +170,10 @@ impl ProviderFactory for DefaultProviderFactory {
                     detail: "missing ChatGPT OAuth credentials".to_owned(),
                 })?;
                 let credentials = ChatGptOAuthCredentials::from_secret_json(&raw)?;
-                Ok(Arc::new(ChatGptOAuthProvider::new(
-                    auth_base_url,
-                    api_base_url,
-                    model,
-                    credentials,
-                )?))
+                Ok(Arc::new(
+                    ChatGptOAuthProvider::new(auth_base_url, api_base_url, model, credentials)?
+                        .with_refresh_lock(Arc::clone(&self.chatgpt_refresh_lock)),
+                ))
             }
             AiProviderConfig::ClaudeAgentCli {
                 binary_path,
@@ -165,12 +189,14 @@ impl ProviderFactory for DefaultProviderFactory {
                 model,
                 effort,
                 timeout_secs,
-            } => Ok(Arc::new(AgyCliProvider::new(
-                binary_path.clone(),
-                model.clone(),
-                *effort,
-                *timeout_secs,
-            ))),
+            } => {
+                let mut provider =
+                    AgyCliProvider::new(binary_path.clone(), model.clone(), *effort, *timeout_secs);
+                if let Some(root) = &self.harness_root {
+                    provider = provider.with_state_dir(root.join("agy"));
+                }
+                Ok(Arc::new(provider))
+            }
         }
     }
 
@@ -193,6 +219,7 @@ impl ProviderFactory for DefaultProviderFactory {
             })?;
             let parsed = ChatGptOAuthCredentials::from_secret_json(&raw)?;
             let provider = ChatGptOAuthProvider::new(auth_base_url, api_base_url, model, parsed)?
+                .with_refresh_lock(Arc::clone(&self.chatgpt_refresh_lock))
                 .with_credential_persistence(Arc::clone(credentials), credential_key.clone());
             return Ok(Arc::new(provider));
         }
@@ -208,7 +235,11 @@ pub struct AiRuntime {
 
 impl AiRuntime {
     pub fn new(settings: AiSettings, credentials: Arc<dyn CredentialStore>) -> Self {
-        Self::with_factory(settings, credentials, Arc::new(DefaultProviderFactory))
+        Self::with_factory(
+            settings,
+            credentials,
+            Arc::new(DefaultProviderFactory::default()),
+        )
     }
 
     pub fn with_factory(

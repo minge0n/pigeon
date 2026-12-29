@@ -6,36 +6,43 @@ pub struct SseEvent {
 
 #[derive(Default)]
 pub struct SseParser {
-    buffer: String,
+    buffer: Vec<u8>,
     current_event: Option<String>,
     current_data: Vec<String>,
 }
 
 impl SseParser {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        let chunk = String::from_utf8_lossy(bytes);
-        self.buffer.push_str(&chunk);
+        self.buffer.extend_from_slice(bytes);
         self.drain_complete_lines()
     }
 
     pub fn finish(&mut self) -> Option<SseEvent> {
         if !self.buffer.is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.process_line(line.trim_end_matches('\r'));
+            let mut raw = std::mem::take(&mut self.buffer);
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            let line = String::from_utf8_lossy(&raw);
+            self.process_line(&line);
         }
         self.flush_event()
     }
 
     fn drain_complete_lines(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        while let Some(newline_pos) = self.buffer.find('\n') {
-            let line = self.buffer[..newline_pos].trim_end_matches('\r').to_owned();
-            self.buffer.drain(..=newline_pos);
-            if line.is_empty() {
+        while let Some(newline_pos) = self.buffer.iter().position(|&b| b == b'\n') {
+            let mut raw_line: Vec<u8> = self.buffer.drain(..=newline_pos).collect();
+            raw_line.pop();
+            if raw_line.last() == Some(&b'\r') {
+                raw_line.pop();
+            }
+            if raw_line.is_empty() {
                 if let Some(event) = self.flush_event() {
                     events.push(event);
                 }
             } else {
+                let line = String::from_utf8_lossy(&raw_line);
                 self.process_line(&line);
             }
         }

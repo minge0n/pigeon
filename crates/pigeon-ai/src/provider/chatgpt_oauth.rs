@@ -22,7 +22,8 @@ use url::Url;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::http_common::{
-    build_http_client, map_http_error, map_reqwest_error, normalize_base_url, request_timeout,
+    build_http_client, map_http_error, map_reqwest_error, normalize_base_url,
+    openai_model_rejects_temperature, request_timeout,
 };
 use crate::provider::sse::SseParser;
 use crate::runtime::CredentialStore;
@@ -45,6 +46,8 @@ pub const SIWC_RESOURCE: &str = "https://api.openai.com/v1";
 const CALLBACK_SUCCESS_HTML: &str =
     "<!doctype html><html><body><p>Signed in to Pigeon. You can close this tab.</p></body></html>";
 const MAX_CALLBACK_HEAD_BYTES: usize = 16 * 1024;
+const CALLBACK_CONN_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CONCURRENT_CALLBACK_CONNS: usize = 32;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChatGptOAuthCredentials {
@@ -281,109 +284,173 @@ impl SiwcAuthFlow {
     }
 
     async fn receive_callback(&self) -> Result<CallbackGrant, AiError> {
-        loop {
-            let (mut stream, _) =
-                self.listener
-                    .accept()
-                    .await
-                    .map_err(|err| AiError::Transport {
+        let (tx, mut rx) = mpsc::channel::<Result<CallbackGrant, AiError>>(4);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLBACK_CONNS));
+        let mut active_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+        let result = loop {
+            tokio::select! {
+                outcome = rx.recv() => {
+                    if let Some(res) = outcome {
+                        break res;
+                    }
+                }
+                accepted = self.listener.accept() => {
+                    let (stream, _) = accepted.map_err(|err| AiError::Transport {
                         provider: AiProviderKind::ChatGptOAuth,
                         detail: format!("OAuth loopback accept failed: {err}"),
                     })?;
 
-            let Some(target) = read_request_target(&mut stream).await else {
+                    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+
+                    let expected_state = self.state.clone();
+                    let existing_client_id = self.existing_client_id.clone();
+                    let tx_clone = tx.clone();
+
+                    active_tasks.retain(|h| !h.is_finished());
+                    active_tasks.push(tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Some(outcome) = handle_callback_connection(
+                            stream,
+                            &expected_state,
+                            existing_client_id.as_deref(),
+                        )
+                        .await
+                        {
+                            let _ = tx_clone.send(outcome).await;
+                        }
+                    }));
+                }
+            }
+        };
+
+        for handle in active_tasks {
+            handle.abort();
+        }
+        result
+    }
+}
+
+async fn handle_callback_connection(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+    existing_client_id: Option<&str>,
+) -> Option<Result<CallbackGrant, AiError>> {
+    let target =
+        match tokio::time::timeout(CALLBACK_CONN_READ_TIMEOUT, read_request_target(&mut stream))
+            .await
+        {
+            Ok(Some(target)) => target,
+            Ok(None) => {
                 let _ =
                     write_html_response(&mut stream, 400, "Bad Request", "Invalid request.").await;
-                continue;
-            };
-
-            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-                let _ = write_html_response(&mut stream, 400, "Bad Request", "Invalid URL.").await;
-                continue;
-            };
-
-            if parsed.path() != "/callback" {
-                let _ = write_html_response(&mut stream, 404, "Not Found", "Not found.").await;
-                continue;
+                return None;
             }
-
-            let params: HashMap<String, String> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-
-            if let Some(err_code) = params.get("error") {
-                let detail = params
-                    .get("error_description")
-                    .cloned()
-                    .unwrap_or_else(|| err_code.clone());
-                let _ = write_html_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "Sign-in failed. You can close this tab and try again in Pigeon.",
-                )
-                .await;
-                return Err(AiError::AuthRequired {
-                    provider: AiProviderKind::ChatGptOAuth,
-                    detail,
-                });
+            Err(_) => {
+                return None;
             }
+        };
 
-            let received_state = params.get("state").map(String::as_str).unwrap_or("");
-            if verify_slices_are_equal(received_state.as_bytes(), self.state.as_bytes()).is_err() {
-                let _ = write_html_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "Sign-in state mismatch. You can close this tab.",
-                )
-                .await;
-                return Err(AiError::AuthRequired {
-                    provider: AiProviderKind::ChatGptOAuth,
-                    detail: "OAuth state mismatch".to_owned(),
-                });
-            }
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        let _ = write_html_response(&mut stream, 400, "Bad Request", "Invalid URL.").await;
+        return None;
+    };
 
-            let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()).cloned() else {
-                let _ = write_html_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "Missing authorization code.",
-                )
-                .await;
-                return Err(AiError::AuthRequired {
-                    provider: AiProviderKind::ChatGptOAuth,
-                    detail: "missing OAuth authorization code".to_owned(),
-                });
-            };
-
-            let resolved_client_id = params
-                .get("client_id")
-                .cloned()
-                .or_else(|| self.existing_client_id.clone());
-
-            let Some(client_id) = resolved_client_id.filter(|id| is_valid_persisted_client_id(id))
-            else {
-                let _ = write_html_response(
-                    &mut stream,
-                    400,
-                    "Bad Request",
-                    "Missing valid OAuth client identifier.",
-                )
-                .await;
-                return Err(AiError::AuthRequired {
-                    provider: AiProviderKind::ChatGptOAuth,
-                    detail: "callback did not provide a persisted oaiapp_ client_id".to_owned(),
-                });
-            };
-
-            let _ = write_raw_html_response(&mut stream, 200, "OK", CALLBACK_SUCCESS_HTML).await;
-
-            return Ok(CallbackGrant { code, client_id });
-        }
+    if parsed.path() != "/callback" {
+        let _ = write_html_response(&mut stream, 404, "Not Found", "Not found.").await;
+        return None;
     }
+
+    let params: HashMap<String, String> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+
+    let received_state = params.get("state").map(String::as_str).unwrap_or("");
+    let state_matches =
+        verify_slices_are_equal(received_state.as_bytes(), expected_state.as_bytes()).is_ok();
+
+    if let Some(err_code) = params.get("error") {
+        if !state_matches {
+            let _ = write_html_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "Missing or invalid sign-in state.",
+            )
+            .await;
+            return None;
+        }
+        let detail = params
+            .get("error_description")
+            .cloned()
+            .unwrap_or_else(|| err_code.clone());
+        let _ = write_html_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "Sign-in failed. You can close this tab and try again in Pigeon.",
+        )
+        .await;
+        return Some(Err(AiError::AuthRequired {
+            provider: AiProviderKind::ChatGptOAuth,
+            detail,
+        }));
+    }
+
+    if !state_matches {
+        let _ = write_html_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "Sign-in state mismatch. You can close this tab.",
+        )
+        .await;
+        return Some(Err(AiError::AuthRequired {
+            provider: AiProviderKind::ChatGptOAuth,
+            detail: "OAuth state mismatch".to_owned(),
+        }));
+    }
+
+    let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()).cloned() else {
+        let _ = write_html_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "Missing authorization code.",
+        )
+        .await;
+        return Some(Err(AiError::AuthRequired {
+            provider: AiProviderKind::ChatGptOAuth,
+            detail: "missing OAuth authorization code".to_owned(),
+        }));
+    };
+
+    let resolved_client_id = params
+        .get("client_id")
+        .cloned()
+        .or_else(|| existing_client_id.map(str::to_owned));
+
+    let Some(client_id) = resolved_client_id.filter(|id| is_valid_persisted_client_id(id)) else {
+        let _ = write_html_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "Missing valid OAuth client identifier.",
+        )
+        .await;
+        return Some(Err(AiError::AuthRequired {
+            provider: AiProviderKind::ChatGptOAuth,
+            detail: "callback did not provide a persisted oaiapp_ client_id".to_owned(),
+        }));
+    };
+
+    let _ = write_raw_html_response(&mut stream, 200, "OK", CALLBACK_SUCCESS_HTML).await;
+
+    Some(Ok(CallbackGrant { code, client_id }))
 }
 
 struct CallbackGrant {
@@ -398,7 +465,7 @@ pub struct ChatGptOAuthProvider {
     model: String,
     resource: String,
     credentials: RwLock<ChatGptOAuthCredentials>,
-    refresh_lock: AsyncMutex<()>,
+    refresh_lock: Arc<AsyncMutex<()>>,
     credential_persistence: Option<(Arc<dyn CredentialStore>, String)>,
 }
 
@@ -443,9 +510,14 @@ impl ChatGptOAuthProvider {
             model: model.into(),
             resource: SIWC_RESOURCE.to_owned(),
             credentials: RwLock::new(credentials),
-            refresh_lock: AsyncMutex::new(()),
+            refresh_lock: Arc::new(AsyncMutex::new(())),
             credential_persistence: None,
         })
+    }
+
+    pub fn with_refresh_lock(mut self, lock: Arc<AsyncMutex<()>>) -> Self {
+        self.refresh_lock = lock;
+        self
     }
 
     pub fn with_credential_persistence(
@@ -471,6 +543,19 @@ impl ChatGptOAuthProvider {
         let current = self.credentials();
         if current.access_token != initial_access {
             return Ok(current);
+        }
+
+        if let Some((store, key)) = &self.credential_persistence
+            && let Ok(Some(raw)) = store.resolve(key).await
+            && let Ok(stored) = ChatGptOAuthCredentials::from_secret_json(&raw)
+            && stored.access_token != initial_access
+        {
+            let mut writer = self
+                .credentials
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *writer = stored.clone();
+            return Ok(stored);
         }
 
         let refresh_token =
@@ -604,7 +689,9 @@ impl ChatGptOAuthProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_output_tokens"] = json!(max_tokens);
         }
-        if let Some(temp) = request.temperature {
+        if let Some(temp) = request.temperature
+            && !openai_model_rejects_temperature(&self.model)
+        {
             body["temperature"] = json!(temp);
         }
         if let Some(schema) = &request.response_schema {
@@ -690,7 +777,9 @@ impl ChatGptOAuthProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_output_tokens"] = json!(max_tokens);
         }
-        if let Some(temp) = request.temperature {
+        if let Some(temp) = request.temperature
+            && !openai_model_rejects_temperature(&self.model)
+        {
             body["temperature"] = json!(temp);
         }
 

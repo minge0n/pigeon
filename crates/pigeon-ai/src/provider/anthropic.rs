@@ -8,7 +8,8 @@ use tokio::sync::mpsc;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::http_common::{
-    build_http_client, map_http_error, map_reqwest_error, normalize_base_url, request_timeout,
+    anthropic_model_rejects_temperature, build_http_client, map_http_error, map_reqwest_error,
+    normalize_base_url, request_timeout,
 };
 use crate::provider::sse::SseParser;
 use crate::secret::SecretString;
@@ -95,21 +96,17 @@ impl AnthropicProvider {
         if !system_parts.is_empty() {
             body["system"] = json!(system_parts.join("\n\n"));
         }
-        if let Some(temp) = request.temperature {
+        if let Some(temp) = request.temperature
+            && !anthropic_model_rejects_temperature(&self.model)
+        {
             body["temperature"] = json!(temp);
         }
         if let Some(schema) = &request.response_schema {
-            body["tools"] = json!([{
-                "name": schema.name,
-                "description": schema
-                    .description
-                    .as_deref()
-                    .unwrap_or("Return structured output matching the schema"),
-                "input_schema": schema.schema,
-            }]);
-            body["tool_choice"] = json!({
-                "type": "tool",
-                "name": schema.name,
+            body["output_config"] = json!({
+                "format": {
+                    "type": "json_schema",
+                    "schema": ensure_closed_object_schema(&schema.schema),
+                }
             });
         }
 
@@ -149,6 +146,9 @@ impl AnthropicProvider {
                             "name": call.name,
                             "input": call.arguments,
                         }));
+                    }
+                    if blocks.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": "..." }));
                     }
                     messages.push(json!({ "role": "assistant", "content": blocks }));
                 }
@@ -191,7 +191,9 @@ impl AnthropicProvider {
         {
             body["system"] = json!(sys);
         }
-        if let Some(temp) = request.temperature {
+        if let Some(temp) = request.temperature
+            && !anthropic_model_rejects_temperature(&self.model)
+        {
             body["temperature"] = json!(temp);
         }
 
@@ -485,6 +487,16 @@ fn extract_anthropic_text(
     parsed: &AnthropicResponse,
     expects_structured: bool,
 ) -> Result<String, AiError> {
+    let mut out = String::new();
+    for block in &parsed.content {
+        if let AnthropicBlock::Text { text } = block {
+            out.push_str(text);
+        }
+    }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+
     if expects_structured
         && let Some(input) = parsed.content.iter().find_map(|block| match block {
             AnthropicBlock::ToolUse { input, .. } => Some(input),
@@ -497,13 +509,50 @@ fn extract_anthropic_text(
         });
     }
 
-    let mut out = String::new();
-    for block in &parsed.content {
-        if let AnthropicBlock::Text { text } = block {
-            out.push_str(text);
-        }
-    }
     Ok(out)
+}
+
+fn ensure_closed_object_schema(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(map) => {
+            let mut next = serde_json::Map::with_capacity(map.len() + 1);
+            let mut is_object_schema = false;
+            for (k, v) in map {
+                if k == "type"
+                    && (v.as_str() == Some("object")
+                        || v.as_array()
+                            .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("object"))))
+                {
+                    is_object_schema = true;
+                }
+                let transformed = match k.as_str() {
+                    "properties" => match v {
+                        serde_json::Value::Object(props) => serde_json::Value::Object(
+                            props
+                                .iter()
+                                .map(|(pk, pv)| (pk.clone(), ensure_closed_object_schema(pv)))
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    },
+                    "items" => ensure_closed_object_schema(v),
+                    "anyOf" | "oneOf" | "allOf" => match v {
+                        serde_json::Value::Array(items) => serde_json::Value::Array(
+                            items.iter().map(ensure_closed_object_schema).collect(),
+                        ),
+                        other => other.clone(),
+                    },
+                    _ => v.clone(),
+                };
+                next.insert(k.clone(), transformed);
+            }
+            if is_object_schema && !next.contains_key("additionalProperties") {
+                next.insert("additionalProperties".to_owned(), json!(false));
+            }
+            serde_json::Value::Object(next)
+        }
+        other => other.clone(),
+    }
 }
 
 #[derive(Deserialize)]

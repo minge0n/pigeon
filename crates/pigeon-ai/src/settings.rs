@@ -4,16 +4,17 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
-pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-5";
+pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-5-6";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_OPENAI_MODEL: &str = "gpt-4.1-mini";
+pub const DEFAULT_OPENAI_MODEL: &str = "gpt-5.2";
 pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 pub const DEFAULT_LM_STUDIO_BASE_URL: &str = "http://127.0.0.1:1234/v1";
 pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3-flash-preview";
 pub const DEFAULT_CHATGPT_AUTH_BASE_URL: &str = "https://auth.openai.com";
 pub const DEFAULT_CHATGPT_API_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5";
+pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.2";
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon";
 pub const DEFAULT_CLAUDE_CLI_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,17 +24,15 @@ pub enum AiCapability {
     ThreadSummary,
     NaturalLanguageSearch,
     ComposeAssist,
-    TriageAndGuardrails,
     SidebarChat,
 }
 
 impl AiCapability {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::EventExtraction,
         Self::ThreadSummary,
         Self::NaturalLanguageSearch,
         Self::ComposeAssist,
-        Self::TriageAndGuardrails,
         Self::SidebarChat,
     ];
 }
@@ -247,7 +246,6 @@ pub struct AiSettings {
     pub thread_summary: bool,
     pub nl_search: bool,
     pub compose_assist: bool,
-    pub triage_and_guardrails: bool,
     pub sidebar_chat: bool,
     pub provider: AiProviderConfig,
 }
@@ -260,7 +258,6 @@ impl Default for AiSettings {
             thread_summary: true,
             nl_search: true,
             compose_assist: true,
-            triage_and_guardrails: true,
             sidebar_chat: true,
             provider: AiProviderConfig::default(),
         }
@@ -277,7 +274,6 @@ impl AiSettings {
             AiCapability::ThreadSummary => self.thread_summary,
             AiCapability::NaturalLanguageSearch => self.nl_search,
             AiCapability::ComposeAssist => self.compose_assist,
-            AiCapability::TriageAndGuardrails => self.triage_and_guardrails,
             AiCapability::SidebarChat => self.sidebar_chat,
         }
     }

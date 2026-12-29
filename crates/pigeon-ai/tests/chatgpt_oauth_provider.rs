@@ -656,3 +656,173 @@ async fn chatgpt_oauth_auto_refreshes_expired_token_and_persists_to_credential_s
         Some("Bearer eyJ-auto-rotated-access")
     );
 }
+
+#[tokio::test]
+async fn runtime_concurrent_chatgpt_requests_share_single_flight_refresh_lock() {
+    use std::sync::Mutex;
+
+    struct SharedStore {
+        entries: Mutex<std::collections::HashMap<String, SecretString>>,
+    }
+
+    #[async_trait::async_trait]
+    impl pigeon_ai::CredentialStore for SharedStore {
+        async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError> {
+            Ok(self.entries.lock().expect("lock").get(key).cloned())
+        }
+
+        async fn store(&self, key: &str, secret: SecretString) -> Result<(), AiError> {
+            self.entries
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), secret);
+            Ok(())
+        }
+    }
+
+    let server = MockHttpServer::start(vec![
+        MockResponse::DelayedJson {
+            status: 200,
+            delay: Duration::from_millis(80),
+            body: serde_json::json!({
+                "access_token": "eyJ-shared-lock-rotated",
+                "refresh_token": "rt-shared-lock-rotated",
+                "expires_in": 3600
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "model": "gpt-5.2",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "OK-1"}]
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "model": "gpt-5.2",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "OK-2"}]
+                }]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let expired = ChatGptOAuthCredentials {
+        access_token: SecretString::new("eyJ-stale-concurrent"),
+        refresh_token: Some(SecretString::new("rt-single-use")),
+        client_id: "oaiapp_concurrent_1".to_owned(),
+        expires_at: Some(chrono::Utc::now() - chrono::Duration::seconds(30)),
+        account_email: None,
+    };
+    let mut map = std::collections::HashMap::new();
+    map.insert(
+        "chatgpt_oauth".to_owned(),
+        expired.to_secret_json().expect("encode"),
+    );
+    let store = Arc::new(SharedStore {
+        entries: Mutex::new(map),
+    });
+
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            thread_summary: true,
+            provider: AiProviderConfig::ChatGptOAuth {
+                auth_base_url: server.base_url.clone(),
+                api_base_url: format!("{}/v1", server.base_url),
+                model: "gpt-5.2".to_owned(),
+                credential_key: "chatgpt_oauth".to_owned(),
+            },
+            ..Default::default()
+        },
+        store,
+    );
+
+    let req1 = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("one")]);
+    let req2 = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("two")]);
+    let (res1, res2) = tokio::join!(runtime.complete(&req1), runtime.complete(&req2));
+    assert!(res1.is_ok(), "req1 failed: {res1:?}");
+    assert!(res2.is_ok(), "req2 failed: {res2:?}");
+
+    let recorded = server.requests();
+    let refresh_calls = recorded
+        .iter()
+        .filter(|r| r.target == "/api/accounts/oauth/token")
+        .count();
+    assert_eq!(
+        refresh_calls, 1,
+        "two concurrent runtime requests must redeem refresh_token only once"
+    );
+}
+
+#[tokio::test]
+async fn siwc_loopback_ignores_idle_preconnect_favicon_and_stateless_error_before_valid_callback() {
+    let token_server = MockHttpServer::start(vec![MockResponse::Json {
+        status: 200,
+        headers: vec![],
+        body: serde_json::json!({
+            "access_token": "eyJ-resilient-access",
+            "refresh_token": "rt-resilient-refresh",
+            "expires_in": 3600
+        })
+        .to_string(),
+    }])
+    .await;
+
+    let mut cfg = SiwcAuthConfig::new("urn:uuid:22222222-3333-4444-5555-666666666666");
+    cfg.auth_base_url = token_server.base_url.clone();
+    cfg.api_base_url = format!("{}/v1", token_server.base_url);
+
+    let flow = SiwcAuthFlow::start(cfg).await.expect("start flow");
+    let redirect_uri = flow.redirect_uri().to_owned();
+    let state = flow.state().to_owned();
+    let parsed_redirect = Url::parse(&redirect_uri).expect("parse redirect");
+    let addr = format!(
+        "127.0.0.1:{}",
+        parsed_redirect.port().expect("loopback port")
+    );
+
+    let wait_handle = tokio::spawn(flow.wait_for_callback(Duration::from_secs(5)));
+
+    let _idle_preconnect = tokio::net::TcpStream::connect(&addr)
+        .await
+        .expect("open idle preconnect socket");
+
+    let favicon_resp = reqwest::get(format!("http://{addr}/favicon.ico"))
+        .await
+        .expect("send favicon");
+    assert_eq!(favicon_resp.status().as_u16(), 404);
+
+    let forged_err_resp = reqwest::get(format!("{redirect_uri}?error=access_denied"))
+        .await
+        .expect("send error without state");
+    assert_eq!(forged_err_resp.status().as_u16(), 400);
+
+    let valid_resp = reqwest::get(format!(
+        "{redirect_uri}?code=real-code&state={state}&client_id=oaiapp_resilient_1"
+    ))
+    .await
+    .expect("send valid callback");
+    assert_eq!(valid_resp.status().as_u16(), 200);
+
+    let creds = wait_handle
+        .await
+        .expect("join wait")
+        .expect("sign-in must still succeed after idle socket and forged error");
+    assert_eq!(creds.access_token.expose(), "eyJ-resilient-access");
+}

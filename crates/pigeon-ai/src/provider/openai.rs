@@ -8,7 +8,8 @@ use tokio::sync::mpsc;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::http_common::{
-    build_http_client, map_http_error, map_reqwest_error, normalize_base_url, request_timeout,
+    build_http_client, map_http_error, map_reqwest_error, normalize_base_url,
+    openai_model_rejects_temperature, request_timeout,
 };
 use crate::provider::sse::SseParser;
 use crate::secret::SecretString;
@@ -74,7 +75,9 @@ impl OpenAiCompatibleProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = json!(max_tokens);
         }
-        if let Some(temp) = request.temperature {
+        if let Some(temp) = request.temperature
+            && !openai_model_rejects_temperature(&self.model)
+        {
             body["temperature"] = json!(temp);
         }
         if let Some(schema) = &request.response_schema {
@@ -169,7 +172,9 @@ impl OpenAiCompatibleProvider {
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = json!(max_tokens);
         }
-        if let Some(temp) = request.temperature {
+        if let Some(temp) = request.temperature
+            && !openai_model_rejects_temperature(&self.model)
+        {
             body["temperature"] = json!(temp);
         }
         body

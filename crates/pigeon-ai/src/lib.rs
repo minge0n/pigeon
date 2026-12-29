@@ -36,7 +36,7 @@ pub use runtime::{
 };
 pub use secret::SecretString;
 pub use settings::{
-    AgyEffort, AiCapability, AiProviderConfig, AiProviderKind, AiSettings,
+    AgyEffort, AiCapability, AiProviderConfig, AiProviderKind, AiSettings, DEFAULT_AGY_MODEL,
     DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_CHATGPT_API_BASE_URL,
     DEFAULT_CHATGPT_AUTH_BASE_URL, DEFAULT_CHATGPT_MODEL, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS,
     DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_LM_STUDIO_BASE_URL,

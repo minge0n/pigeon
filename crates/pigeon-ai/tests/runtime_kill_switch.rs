@@ -173,7 +173,6 @@ async fn master_kill_switch_blocks_all_operations_before_credentials_or_provider
         thread_summary: true,
         nl_search: true,
         compose_assist: true,
-        triage_and_guardrails: true,
         ..Default::default()
     };
 

@@ -2,7 +2,8 @@
 #
 # Publishes target/release/update, which package-update-release.sh built with
 # PIGEON_RELEASE_CHANNEL=alpha, using a non-destructive dual-layer GitHub Releases layout:
-#   1. Immutable per-version prerelease `alpha-<version>` holding the `.dmg` and `.zip` forever.
+#   1. Immutable per-version prerelease `alpha-<version>` holding all platform installers and
+#      archives (`.dmg`, `.zip`, `.tar.gz`, `.AppImage`) forever.
 #   2. Rolling `alpha` feed pointer prerelease hosting `latest.json` targeting `alpha-<version>`.
 # Uploads nothing unless the version is strictly newer than the published alpha feed.
 #
@@ -54,14 +55,51 @@ VERSION="$(extract_manifest_version "$MANIFEST")"
 [[ "$VERSION" == *-alpha.* ]] || fail "$VERSION is not an alpha version."
 VERSION_TAG="alpha-${VERSION}"
 
+verify_manifest_assets() {
+    local manifest="$1"
+    local prefix="https://github.com/$GH_REPO/releases/download/$VERSION_TAG/"
+    local urls=""
+    if command -v jq >/dev/null 2>&1; then
+        urls="$(jq -r '.artifacts[]?.url // empty' "$manifest")"
+    elif command -v python3 >/dev/null 2>&1; then
+        urls="$(python3 -c '
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+for artifact in (data.get("artifacts") or {}).values():
+    url = artifact.get("url")
+    if isinstance(url, str) and url:
+        print(url)
+' "$manifest")"
+    else
+        return 0
+    fi
+    local url asset_name
+    while IFS= read -r url; do
+        [[ -n "$url" ]] || continue
+        if [[ "$url" == "${prefix}"* ]]; then
+            asset_name="${url#"$prefix"}"
+            [[ -f "$UPDATE_DIR/$asset_name" ]] ||
+                fail "$manifest references $asset_name, which is missing from $UPDATE_DIR."
+        fi
+    done <<< "$urls"
+}
+
 if grep -qF "https://github.com/$GH_REPO/releases/download/$FEED_TAG/" "$MANIFEST"; then
     fail "$MANIFEST points to the rolling $FEED_TAG release instead of $VERSION_TAG."
 fi
 
-ARCHIVES=("$UPDATE_DIR/Pigeon-$VERSION-"*.zip)
-[[ -f "${ARCHIVES[0]}" ]] || fail "$UPDATE_DIR has no archive of $VERSION."
+shopt -s nullglob
 INSTALLERS=("$UPDATE_DIR/Pigeon-$VERSION-"*.dmg)
-[[ -f "${INSTALLERS[0]}" ]] || fail "$UPDATE_DIR has no installer DMG of $VERSION."
+ARCHIVES=(
+    "$UPDATE_DIR/Pigeon-$VERSION-"*.zip
+    "$UPDATE_DIR/Pigeon-$VERSION-"*.tar.gz
+    "$UPDATE_DIR/Pigeon-$VERSION-"*.AppImage
+)
+shopt -u nullglob
+[[ "${#ARCHIVES[@]}" -gt 0 ]] || fail "$UPDATE_DIR has no archive of $VERSION."
+[[ "${#INSTALLERS[@]}" -gt 0 ]] || fail "$UPDATE_DIR has no installer DMG of $VERSION."
+verify_manifest_assets "$MANIFEST"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pigeon-alpha.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -136,7 +174,7 @@ else
     gh release edit "$FEED_TAG" --prerelease --title "$FEED_TITLE" --notes-file "$FEED_NOTES"
     while IFS= read -r asset; do
         case "$asset" in
-            Pigeon-*.dmg|Pigeon-*.zip)
+            Pigeon-*.dmg|Pigeon-*.zip|Pigeon-*.tar.gz|Pigeon-*.AppImage)
                 gh release delete-asset "$FEED_TAG" "$asset" --yes
                 ;;
         esac

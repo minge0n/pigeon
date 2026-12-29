@@ -21,6 +21,9 @@
 #   PIGEON_APP_BUNDLE                Path to a prebuilt Pigeon.app (skips package-macos-app.sh).
 #   PIGEON_RELEASE_SIGNER            Path to a prebuilt pigeon-release-signer binary.
 #   PIGEON_UPDATE_DIR                Output directory (default: target/release/update).
+#   PIGEON_EXTRA_ARTIFACTS           Optional newline-separated list of `<target>=<archive-path>`
+#                                    entries (e.g. linux-x86_64 and windows-x86_64) to copy into
+#                                    PIGEON_UPDATE_DIR and sign into the same latest.json.
 #   APPLE_NOTARY_KEY_P8 / APPLE_NOTARY_KEY_PATH, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
 #                                    Primary App Store Connect API Key notarization.
 #   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD
@@ -136,6 +139,37 @@ fi
     ${KEY_OPTIONS[@]+"${KEY_OPTIONS[@]}"} \
     ${NOTES_OPTIONS[@]+"${NOTES_OPTIONS[@]}"}
 
+EXTRA_SIGNED_FILES=()
+if [[ -n "${PIGEON_EXTRA_ARTIFACTS:-}" ]]; then
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        [[ "$entry" == *=* ]] || fail "Invalid PIGEON_EXTRA_ARTIFACTS entry (expected target=path): $entry"
+        EXTRA_TARGET="${entry%%=*}"
+        EXTRA_SRC="${entry#*=}"
+        [[ -n "$EXTRA_TARGET" && -n "$EXTRA_SRC" ]] ||
+            fail "Invalid PIGEON_EXTRA_ARTIFACTS entry (expected target=path): $entry"
+        [[ -f "$EXTRA_SRC" ]] || fail "Extra artifact not found for ${EXTRA_TARGET}: ${EXTRA_SRC}"
+        EXTRA_BASENAME="$(basename "$EXTRA_SRC")"
+        [[ "$EXTRA_BASENAME" == "Pigeon-${VERSION}-${EXTRA_TARGET}."* ]] ||
+            fail "Extra artifact '${EXTRA_BASENAME}' does not match expected prefix 'Pigeon-${VERSION}-${EXTRA_TARGET}.'"
+        EXTRA_DEST="$UPDATE_DIR/$EXTRA_BASENAME"
+        if [[ ! "$EXTRA_SRC" -ef "$EXTRA_DEST" ]]; then
+            cp "$EXTRA_SRC" "$EXTRA_DEST"
+        fi
+        echo "==> Signing ${EXTRA_TARGET} archive (${EXTRA_BASENAME})..."
+        "$SIGNER" sign \
+            --archive "$EXTRA_DEST" \
+            --version "$VERSION" \
+            --target "$EXTRA_TARGET" \
+            --url "${DOWNLOAD_URL%/}/${EXTRA_BASENAME}" \
+            --max-schema-version "$MAX_SCHEMA_VERSION" \
+            --public-key "$APP_PUBLIC_KEY" \
+            --manifest "$MANIFEST" \
+            ${KEY_OPTIONS[@]+"${KEY_OPTIONS[@]}"}
+        EXTRA_SIGNED_FILES+=("$EXTRA_DEST")
+    done <<< "$PIGEON_EXTRA_ARTIFACTS"
+fi
+
 echo "==> Creating ${DMG}..."
 "$ROOT_DIR/scripts/package-macos-dmg.sh" "$APP" "$DMG" "Pigeon"
 
@@ -163,4 +197,7 @@ else
 fi
 echo "    $DMG"
 echo "    $ARCHIVE"
+for extra_file in "${EXTRA_SIGNED_FILES[@]}"; do
+    echo "    $extra_file"
+done
 echo "    $MANIFEST"

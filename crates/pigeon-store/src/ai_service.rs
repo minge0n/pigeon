@@ -200,18 +200,41 @@ impl PimAiService {
     /// Turning AI off takes effect even when the choice cannot be saved.
     pub fn update_settings(&self, next: &AiSettings) -> StoreResult<()> {
         let previous_settings = self.settings();
+        if !next.enabled {
+            self.runtime.update_settings(next.clone());
+        }
+
+        let cleanup = self.sync_custom_server_origin(&previous_settings.provider, &next.provider);
+        if !next.enabled {
+            let saved = self.store.set_ai_settings(next);
+            return saved.and(cleanup);
+        }
+
+        cleanup?;
+        let saved = self.store.set_ai_settings(next);
+        if saved.is_ok() {
+            self.runtime.update_settings(next.clone());
+        }
+        saved
+    }
+
+    fn sync_custom_server_origin(
+        &self,
+        previous: &AiProviderConfig,
+        next: &AiProviderConfig,
+    ) -> StoreResult<()> {
         if let AiProviderConfig::OpenAiCompatible {
             base_url,
             credential_key: Some(slot),
             ..
-        } = &next.provider
+        } = next
             && slot == AI_CUSTOM_SERVER_SLOT
         {
             let next_origin = normalized_url_origin(base_url);
             let prev_origin = self
                 .store
                 .get_custom_server_origin()?
-                .or_else(|| custom_server_origin_of(&previous_settings.provider));
+                .or_else(|| custom_server_origin_of(previous));
             if let Some(prev) = prev_origin {
                 if next_origin.as_deref() != Some(prev.as_str()) {
                     self.credentials.delete_secret(AI_CUSTOM_SERVER_SLOT)?;
@@ -222,17 +245,13 @@ impl PimAiService {
                 self.store.set_custom_server_origin(&origin)?;
             }
         }
-
-        let saved = self.store.set_ai_settings(next);
-        if saved.is_ok() || !next.enabled {
-            self.runtime.update_settings(next.clone());
-        }
-        saved
+        Ok(())
     }
 
     /// Forgets every AI secret and choice, for a factory reset.
     pub fn reset(&self) -> StoreResult<()> {
         let settings = self.settings();
+        self.update_settings(&AiSettings::default())?;
         let slots = AI_CREDENTIAL_SLOTS.into_iter();
         for slot in slots.chain(settings.provider.credential_key()) {
             self.credentials.delete_secret(slot)?;
@@ -244,8 +263,7 @@ impl PimAiService {
         ] {
             self.store.set_meta(key, "")?;
         }
-        self.sessions.wipe_all()?;
-        self.update_settings(&AiSettings::default())
+        self.sessions.wipe_all()
     }
 
     pub fn save_api_key(&self, slot: &str, secret: SecretString) -> StoreResult<()> {

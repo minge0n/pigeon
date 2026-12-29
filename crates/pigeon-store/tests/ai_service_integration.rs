@@ -2039,3 +2039,70 @@ fn ai_sessions_store_persists_chats_with_0600_and_reset_wipes_chats_and_agy_harn
     assert!(service.list_chat_sessions().expect("empty list").is_empty());
     assert_eq!(service.load_latest_chat_session().expect("no latest"), None);
 }
+
+#[derive(Debug)]
+struct FailingDeleteVault;
+
+impl pigeon_store::CredentialVault for FailingDeleteVault {
+    fn set_secret(&self, _key: &str, _value: &[u8]) -> pigeon_store::StoreResult<()> {
+        Ok(())
+    }
+
+    fn get_secret(
+        &self,
+        _key: &str,
+    ) -> pigeon_store::StoreResult<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        Ok(None)
+    }
+
+    fn delete_secret(&self, _key: &str) -> pigeon_store::StoreResult<()> {
+        Err(pigeon_store::StoreError::Keychain(
+            "locked keychain".to_owned(),
+        ))
+    }
+}
+
+#[test]
+fn disabling_ai_still_applies_and_persists_when_custom_server_key_cleanup_fails() {
+    let dir = tempdir().expect("tempdir");
+    let vault: Arc<dyn pigeon_store::CredentialVault> = Arc::new(FailingDeleteVault);
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+    let store = PimStore::open(config, vault).expect("open store");
+    let service = PimAiService::new(store.clone()).expect("service");
+
+    let host_a = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: "https://host-a.example.com/v1".to_owned(),
+            model: "custom-model".to_owned(),
+            credential_key: Some(pigeon_store::AI_CUSTOM_SERVER_SLOT.to_owned()),
+            requires_api_key: true,
+        },
+        ..AiSettings::default()
+    };
+    service.update_settings(&host_a).expect("enable host A");
+    assert!(service.settings().enabled);
+
+    let disabled_host_b = AiSettings {
+        enabled: false,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: "https://host-b.example.com/v1".to_owned(),
+            model: "custom-model".to_owned(),
+            credential_key: Some(pigeon_store::AI_CUSTOM_SERVER_SLOT.to_owned()),
+            requires_api_key: true,
+        },
+        ..AiSettings::default()
+    };
+    let _ = service.update_settings(&disabled_host_b);
+    assert!(
+        !service.settings().enabled,
+        "runtime must disable AI even when custom-server key cleanup errors"
+    );
+    assert!(
+        !store
+            .get_ai_settings()
+            .expect("read persisted settings")
+            .enabled,
+        "persisted settings must also reflect enabled = false"
+    );
+}

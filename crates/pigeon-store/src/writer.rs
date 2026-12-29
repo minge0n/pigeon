@@ -716,7 +716,6 @@ impl PimStore {
                          FROM attachments
                          WHERE attachments.thread_id = threads.id
                            AND attachments.is_inline = 0
-                           AND attachments.is_calendar_invite = 0
                      )",
                 )?;
                 let out_of_sync_threads = sync_stmt
@@ -789,7 +788,6 @@ impl PimStore {
                          FROM attachments
                          WHERE attachments.thread_id = threads.id
                            AND attachments.is_inline = 0
-                           AND attachments.is_calendar_invite = 0
                      )
                      WHERE id = ?1",
                     [tid],
@@ -4181,7 +4179,7 @@ pub(crate) fn recompute_thread_aggregates_tx(
     let is_done_archived = i64::from(has_filed && !has_inbox && !is_snoozed);
 
     let has_attachments: i64 = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM attachments WHERE thread_id = ?1 AND is_inline = 0 AND is_calendar_invite = 0)",
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE thread_id = ?1 AND is_inline = 0)",
         [&tid],
         |r| r.get(0),
     )?;

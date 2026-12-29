@@ -940,3 +940,227 @@ fn startup_self_heal_repairs_false_inline_attachments_and_is_noop_on_second_open
         "second open must perform zero SQLite writes when already clean"
     );
 }
+
+#[test]
+fn non_inline_calendar_ics_sets_thread_has_attachments_and_heals_stale_flag() {
+    use pigeon_core::model::{AttachmentId, AttachmentMeta, FolderPath, SyncCursor};
+
+    let dir = tempdir().expect("tempdir");
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+
+    let account_id = AccountId::new_v7();
+    let inbox_id = CollectionId::new_v7();
+    let attached_ics_thread_id = ThreadId::new_v7();
+    let attached_ics_msg_id = MessageId::new_v7();
+    let inline_ics_thread_id = ThreadId::new_v7();
+    let inline_ics_msg_id = MessageId::new_v7();
+    let sent_at = Utc.with_ymd_and_hms(2026, 12, 29, 10, 0, 0).unwrap();
+
+    let attached_ics = AttachmentMeta {
+        id: AttachmentId::new_v7(),
+        message_id: attached_ics_msg_id,
+        thread_id: attached_ics_thread_id,
+        remote_part_id: "gmail:gm-ics-attached:att-ics".to_string(),
+        filename: "meeting.ics".to_string(),
+        mime_type: "text/calendar".to_string(),
+        byte_size: 512,
+        content_id: None,
+        is_inline: false,
+        is_calendar_invite: true,
+        sha256_hex: None,
+        local_cache_relpath: None,
+    };
+
+    let (attached_tid, inline_tid) = {
+        let store =
+            PimStore::open(config.clone(), Arc::new(MemoryCredentialVault::new())).expect("open");
+        store
+            .upsert_account(&Account {
+                id: account_id,
+                provider: ProviderKind::GoogleApi,
+                primary_email: "me@example.com".to_string(),
+                display_name: "Me".to_string(),
+                accent_color_hex: 0x3b82f6,
+                mail_sync_cursor: SyncCursor::None,
+                mail_capabilities: ProviderCapabilities::google_api_default(),
+                cal_capabilities: CalendarCapabilities::google_api_default(),
+                settings: AccountSettings::default(),
+                created_at: sent_at,
+            })
+            .expect("upsert account");
+        store
+            .upsert_collection(&Collection {
+                id: inbox_id,
+                account_id,
+                remote_id: "INBOX".to_string(),
+                display_name: "Inbox".to_string(),
+                kind: CollectionKind::GmailLabel,
+                system_role: Some(SystemRole::Inbox),
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: FolderPath::default(),
+            })
+            .expect("upsert collection");
+        store
+            .apply_mail_sync_batch(
+                account_id,
+                MailSyncBatch {
+                    upserted_messages: vec![
+                        IngestMessage {
+                            message: Message {
+                                id: attached_ics_msg_id,
+                                account_id,
+                                thread_id: attached_ics_thread_id,
+                                rfc_message_id: Some("<ics-attached@example.com>".to_string()),
+                                header_fingerprint: "fp-ics-attached".to_string(),
+                                remote_id: "gm-ics-attached".to_string(),
+                                in_reply_to: None,
+                                references: Vec::new(),
+                                from: vec![EmailAddress::new(None::<String>, "host@example.com")],
+                                to: vec![EmailAddress::new(None::<String>, "me@example.com")],
+                                cc: Vec::new(),
+                                bcc: Vec::new(),
+                                reply_to: Vec::new(),
+                                subject: "Attached ICS invite".to_string(),
+                                novel_snippet: "See attached meeting.ics".to_string(),
+                                plain_search_text: "See attached meeting.ics".to_string(),
+                                sent_at,
+                                received_at: sent_at,
+                                is_unread: true,
+                                is_starred: false,
+                                is_draft: false,
+                                is_optimistic_send: false,
+                                body_cache_state: BodyCacheState::HeadersOnly,
+                                sanitized_html_relpath: None,
+                                quoted_html_relpath: None,
+                                raw_eml_relpath: None,
+                                orphaned_at: None,
+                            },
+                            remote_thread_id: Some("thr-ics-attached".to_string()),
+                            collection_ids: vec![(inbox_id, None)],
+                            attachments: vec![attached_ics.clone()],
+                            invite_links: Vec::new(),
+                        },
+                        IngestMessage {
+                            message: Message {
+                                id: inline_ics_msg_id,
+                                account_id,
+                                thread_id: inline_ics_thread_id,
+                                rfc_message_id: Some("<ics-inline@example.com>".to_string()),
+                                header_fingerprint: "fp-ics-inline".to_string(),
+                                remote_id: "gm-ics-inline".to_string(),
+                                in_reply_to: None,
+                                references: Vec::new(),
+                                from: vec![EmailAddress::new(None::<String>, "host@example.com")],
+                                to: vec![EmailAddress::new(None::<String>, "me@example.com")],
+                                cc: Vec::new(),
+                                bcc: Vec::new(),
+                                reply_to: Vec::new(),
+                                subject: "Inline ICS invite".to_string(),
+                                novel_snippet: "Inline invite".to_string(),
+                                plain_search_text: "Inline invite".to_string(),
+                                sent_at,
+                                received_at: sent_at,
+                                is_unread: false,
+                                is_starred: false,
+                                is_draft: false,
+                                is_optimistic_send: false,
+                                body_cache_state: BodyCacheState::HeadersOnly,
+                                sanitized_html_relpath: None,
+                                quoted_html_relpath: None,
+                                raw_eml_relpath: None,
+                                orphaned_at: None,
+                            },
+                            remote_thread_id: Some("thr-ics-inline".to_string()),
+                            collection_ids: vec![(inbox_id, None)],
+                            attachments: vec![AttachmentMeta {
+                                id: AttachmentId::new_v7(),
+                                message_id: inline_ics_msg_id,
+                                thread_id: inline_ics_thread_id,
+                                remote_part_id: "gmail:gm-ics-inline:att-ics".to_string(),
+                                filename: "invite.ics".to_string(),
+                                mime_type: "text/calendar".to_string(),
+                                byte_size: 256,
+                                content_id: None,
+                                is_inline: true,
+                                is_calendar_invite: true,
+                                sha256_hex: None,
+                                local_cache_relpath: None,
+                            }],
+                            invite_links: Vec::new(),
+                        },
+                    ],
+                    ..MailSyncBatch::default()
+                },
+            )
+            .expect("ingest calendar attachment messages");
+
+        let attached_tid = store
+            .get_message_thread_id(attached_ics_msg_id)
+            .expect("attached tid")
+            .expect("exists");
+        let inline_tid = store
+            .get_message_thread_id(inline_ics_msg_id)
+            .expect("inline tid")
+            .expect("exists");
+
+        let attached_detail = store
+            .get_thread_detail(attached_tid)
+            .expect("attached detail")
+            .expect("exists");
+        assert!(attached_detail.thread.has_attachments);
+
+        let inline_detail = store
+            .get_thread_detail(inline_tid)
+            .expect("inline detail")
+            .expect("exists");
+        assert!(!inline_detail.thread.has_attachments);
+
+        let mut search_query = parse_search_query("has:attachment");
+        search_query.account_id = Some(account_id);
+        let matches = store.search_threads(&search_query, 10).expect("search");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, attached_tid);
+
+        store
+            .replace_message_attachments(attached_ics_msg_id, vec![attached_ics])
+            .expect("replace message attachments");
+        let after_replace = store
+            .get_thread_detail(attached_tid)
+            .expect("detail after replace")
+            .expect("exists");
+        assert!(after_replace.thread.has_attachments);
+
+        store.shutdown().expect("shutdown initial");
+        (attached_tid, inline_tid)
+    };
+
+    {
+        let conn = rusqlite::Connection::open(&config.db_path).expect("raw sqlite");
+        conn.execute(
+            "UPDATE threads SET has_attachments = 0 WHERE id = ?1",
+            [attached_tid.to_string()],
+        )
+        .expect("simulate stale has_attachments=0");
+    }
+
+    let reopened =
+        PimStore::open(config, Arc::new(MemoryCredentialVault::new())).expect("reopen heals");
+    let healed_attached = reopened
+        .get_thread_detail(attached_tid)
+        .expect("healed attached detail")
+        .expect("exists");
+    assert!(healed_attached.thread.has_attachments);
+
+    let untouched_inline = reopened
+        .get_thread_detail(inline_tid)
+        .expect("untouched inline detail")
+        .expect("exists");
+    assert!(!untouched_inline.thread.has_attachments);
+    assert!(untouched_inline.attachments[0].is_inline);
+    reopened.shutdown().expect("shutdown reopened");
+}

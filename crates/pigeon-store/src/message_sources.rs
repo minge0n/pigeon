@@ -142,7 +142,7 @@ impl PimStore {
             tx.execute(
                 "UPDATE threads
                  SET has_attachments =
-                     EXISTS(SELECT 1 FROM attachments WHERE thread_id = ?1 AND is_inline = 0 AND is_calendar_invite = 0)
+                     EXISTS(SELECT 1 FROM attachments WHERE thread_id = ?1 AND is_inline = 0)
                  WHERE id = ?1",
                 [&thread],
             )?;

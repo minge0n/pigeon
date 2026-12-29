@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Pigeon
+GenericName=Mail and Calendar
+Comment=Native mail and calendar client
+Exec=pigeon %u
+Icon=pigeon
+Terminal=false
+Categories=Network;Email;Calendar;
+MimeType=x-scheme-handler/mailto;
+StartupNotify=true
+StartupWMClass=pigeon

@@ -1,6 +1,7 @@
 use gpui::App;
 use url::{Url, form_urlencoded};
 
+use crate::external_urls::open_external_web_url;
 use crate::preferences::Preferences;
 
 /// Query parameters that only tell the sender who clicked, and from where, besides every `utm_` one.
@@ -41,13 +42,18 @@ pub fn without_tracking(href: &str) -> String {
     url.to_string()
 }
 
+/// The link that Pigeon follows for one in a message.
+pub(crate) fn message_link(href: &str, cx: &App) -> String {
+    if Preferences::global(cx).strip_link_tracking {
+        without_tracking(href)
+    } else {
+        href.to_string()
+    }
+}
+
 /// Opens a link from a message in the browser.
 pub(crate) fn open_message_link(href: &str, cx: &App) {
-    if Preferences::global(cx).strip_link_tracking {
-        cx.open_url(&without_tracking(href));
-    } else {
-        cx.open_url(href);
-    }
+    open_external_web_url(&message_link(href, cx), cx);
 }
 
 #[cfg(test)]

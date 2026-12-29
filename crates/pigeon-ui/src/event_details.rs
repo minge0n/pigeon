@@ -19,6 +19,7 @@ use crate::calendar_layout::format_event_span;
 use crate::calendar_menu::invited_status;
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::calendar_error_message;
+use crate::external_urls::open_external_web_url;
 use crate::rsvp::{RsvpControl, answer_badge, answer_sentence, rsvp_badge};
 
 /// How far from its old time an event that was moved is looked for.
@@ -228,7 +229,7 @@ impl EventDetails {
                         Button::primary("event-details-join", label)
                             .size(ButtonSize::Xs)
                             .trailing_icon(IconName::ArrowUpRight)
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                            .on_click(move |_, _, cx| open_external_web_url(&url, cx)),
                     ),
             )
             .child(

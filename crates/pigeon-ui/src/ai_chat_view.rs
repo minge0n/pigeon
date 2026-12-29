@@ -935,6 +935,7 @@ impl Render for AiChat {
                             .children(exchanges),
                     ),
             )
+            .children(self.render_clicked_link(cx))
             .child(self.render_question_field(window, cx))
     }
 }

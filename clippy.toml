@@ -1,2 +1,5 @@
 msrv = "1.100.1"
 allow-dbg-in-tests = false
+disallowed-methods = [
+    { path = "gpui::App::open_url", reason = "use pigeon_ui::external_urls::open_external_web_url, which opens only web pages" },
+]

@@ -18,6 +18,7 @@ use crate::actions::{
 };
 use crate::bridge::MailUiBackend;
 use crate::chrome::{scroll_with_key, window_titlebar};
+use crate::external_urls::open_external_web_url;
 use crate::lifecycle::follow_activation;
 use crate::platform_text::host;
 use crate::release_notes::{ReleaseNote, parse_release_notes, render_release_notes};
@@ -261,7 +262,7 @@ impl UpdateWindow {
             return Some(Step {
                 label: "Download".into(),
                 state: StepState::Ready,
-                act: Rc::new(|cx| cx.open_url(RELEASES_PAGE_URL)),
+                act: Rc::new(|cx| open_external_web_url(RELEASES_PAGE_URL, cx)),
             });
         }
         match state.status() {

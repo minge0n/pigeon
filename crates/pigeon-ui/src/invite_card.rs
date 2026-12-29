@@ -11,6 +11,7 @@ use pigeon_core::model::{RecurrenceScope, RsvpStatus};
 use crate::account_identity::person_label;
 use crate::bridge::{BackendError, CalendarRsvpAction, CorrelatedInviteVm, InviteRsvpAction};
 use crate::calendar_layout::{format_event_span, format_time_range};
+use crate::external_urls::open_external_web_url;
 use crate::rsvp::{RsvpControl, answer_sentence, rsvp_badge};
 use crate::sync_problem::known_problem;
 use crate::workspace::PigeonWorkspace;
@@ -295,7 +296,7 @@ impl PigeonWorkspace {
                 div()
                     .id("invite-conference")
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| cx.open_url(&target))
+                    .on_click(move |_, _, cx| open_external_web_url(&target, cx))
                     .child(detail_row(IconName::Link, url, colors.info.text)),
             );
         }

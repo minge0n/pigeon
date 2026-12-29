@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions::CheckForUpdates;
 use crate::bridge::{BridgeError, MailUiBackend, TokioBridge};
 use crate::env_file::PigeonEnv;
+use crate::external_urls::open_external_web_url;
 use crate::lifecycle::request_quit;
 use crate::platform_text::host;
 use crate::preferences::{PreferenceStore, Preferences};
@@ -777,7 +778,7 @@ pub fn render_settings_update_card(controller: &Entity<UpdaterController>, cx: &
     let state = controller.read(cx);
     let button = if state.updater.is_err() {
         Button::outline("update-next-step", "Download")
-            .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE_URL))
+            .on_click(|_, _, cx| open_external_web_url(RELEASES_PAGE_URL, cx))
     } else if state.status.update().is_some() {
         Button::primary("update-next-step", "View Update…")
             .on_click(|_, _, cx| show_update_window(cx))

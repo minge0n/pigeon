@@ -22,6 +22,7 @@ use crate::bridge::{
     AccountServers, AccountVerificationError, BackendError, ImapCalDavAccountRequest,
     MailUiBackend, reject_duplicate_account,
 };
+use crate::external_urls::open_external_web_url;
 use crate::google_sign_in::{GoogleGoal, GoogleMethod, GoogleService, GoogleSignIn};
 use crate::mail_provider::{
     AddressDomain, DomainHost, MailProvider, email_domain, needs_oauth, proton_bridge_servers,
@@ -1376,7 +1377,7 @@ impl AccountSetup {
                         .text_color(colors.text_1)
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
-                        .on_click(move |_, _, cx| cx.open_url(page))
+                        .on_click(move |_, _, cx| open_external_web_url(page, cx))
                         .child("Create an app password")
                         .child(
                             Icon::new(IconName::ArrowUpRight)

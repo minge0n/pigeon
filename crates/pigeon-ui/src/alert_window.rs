@@ -12,6 +12,7 @@ use pigeon_store::StoreError;
 use pigeon_updater::RELEASES_PAGE_URL;
 
 use crate::actions::{CTX_ALERT, CloseWindow, ConfirmItem, Dismiss};
+use crate::external_urls::open_external_web_url;
 use crate::platform_text::host;
 use crate::window_frame::window_frame;
 use crate::windows::{open_alert_window, reveal_in_finder};
@@ -281,7 +282,7 @@ pub fn show_store_failure(
                 AlertButton::quit("Quit"),
                 open_settings,
                 AlertButton::new("Get the Latest Version", |_, cx| {
-                    cx.open_url(RELEASES_PAGE_URL)
+                    open_external_web_url(RELEASES_PAGE_URL, cx)
                 }),
             ],
         },

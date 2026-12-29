@@ -11,6 +11,7 @@ use pigeon_core::model::RsvpStatus;
 use crate::actions::{CTX_POPOVER, ConfirmItem, SelectNextItem, SelectPrevItem};
 use crate::bridge::CalendarEventCardVm;
 use crate::event_scope::CalendarChange;
+use crate::external_urls::open_external_web_url;
 use crate::workspace::{Overlay, PigeonWorkspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +115,7 @@ pub(crate) fn join_button(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                cx.open_url(&url);
+                open_external_web_url(&url, cx);
             })
             .child("Join")
             .child(
@@ -235,7 +236,7 @@ impl PigeonWorkspace {
             }
             EventCommand::Join => {
                 if let Some(url) = &event.conference_url {
-                    cx.open_url(url);
+                    open_external_web_url(url, cx);
                 }
                 self.close_overlay(window, cx);
             }

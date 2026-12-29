@@ -18,6 +18,7 @@ use pigeon_store::AiWorkspaceContext;
 
 use crate::ai::{self, AiFeatures, AiProblem};
 use crate::ai_chat_history::StoredChat;
+use crate::ai_chat_link::ClickedLink;
 use crate::ai_proposals::{Proposal, TriageChange};
 use crate::bridge::{ComposerDraftPayload, MailUiBackend};
 use crate::calendar_change::note_applied_change;
@@ -29,7 +30,6 @@ use crate::event_editor_window::open_event_editor;
 use crate::event_prefill::EventPrefill;
 use crate::event_scope::{CalendarChange, SeriesScope};
 use crate::folder_actions::Destination;
-use crate::link_tracking::open_message_link;
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::preferences::Preferences;
 use crate::reader_body::{MessageBodyHost, QuoteKey};
@@ -258,6 +258,7 @@ pub struct AiChat {
     running: Option<Task<()>>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) open_quotes: HashSet<QuoteKey>,
+    pub(crate) clicked_link: Option<ClickedLink>,
     _typing: Subscription,
     _history: Subscription,
 }
@@ -302,6 +303,7 @@ impl AiChat {
             running: None,
             scroll: ScrollHandle::new(),
             open_quotes: HashSet::new(),
+            clicked_link: None,
             _typing: typing,
             _history: history,
         };
@@ -592,6 +594,7 @@ impl AiChat {
         self.running = None;
         self.session = AiChatSession::new();
         self.exchanges.clear();
+        self.clicked_link = None;
         self.detached = None;
         if let Some(stored) = self.stored.take()
             && let Err(err) = stored.delete()
@@ -630,10 +633,10 @@ impl MessageBodyHost for AiChat {
         cx.notify();
     }
 
-    fn open_link(&mut self, href: &str, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
         match parse_mailto_url(href) {
             Some(target) => cx.emit(ChatEvent::Compose(ComposeRequest::Mailto(target))),
-            None => open_message_link(href, cx),
+            None => self.ask_about_link(href, window, cx),
         }
     }
 }

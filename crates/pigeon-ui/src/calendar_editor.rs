@@ -31,6 +31,7 @@ use crate::chrome::window_titlebar;
 use crate::event_details::{note_own_answer, render_guest_rows};
 use crate::event_prefill::EventPrefill;
 use crate::event_reminders::ReminderChoice;
+use crate::external_urls::open_external_web_url;
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::preferences::WeekStart;
 use crate::recipient_field::{RecipientField, RecipientFieldEvent, is_deliverable};
@@ -1476,7 +1477,7 @@ impl EventEditor {
                     Button::outline("event-join", "Join Meeting")
                         .size(ButtonSize::Xs)
                         .leading_icon(IconName::External)
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| open_external_web_url(&url, cx)),
                 ),
             )
             .child(

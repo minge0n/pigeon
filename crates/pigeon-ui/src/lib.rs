@@ -9,6 +9,7 @@ pub mod advanced_settings;
 pub mod ai;
 pub mod ai_chat;
 mod ai_chat_history;
+mod ai_chat_link;
 mod ai_chat_view;
 mod ai_proposals;
 mod ai_provider_settings;

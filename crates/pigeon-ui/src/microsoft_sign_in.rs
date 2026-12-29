@@ -12,6 +12,7 @@ use pigeon_core::model::{Account, GoogleSignInServices, ProviderKind};
 use crate::account_setup::{AccountSetup, AccountSetupEvent, SetupStep};
 use crate::actions::ConfirmItem;
 use crate::bridge::{BackendError, MailUiBackend, MicrosoftOAuthOutcome, MicrosoftOAuthRequest};
+use crate::external_urls::open_external_web_url;
 use crate::mail_provider::{MailProvider, needs_oauth};
 
 const SERVICE_TILE_HEIGHT: f32 = 44.0;
@@ -309,7 +310,8 @@ impl AccountSetup {
         let task = cx.spawn_in(window, async move |this, cx| {
             let outcome = async {
                 let session = start.await?;
-                cx.update(|_, cx| cx.open_url(&session.authorize_url)).ok();
+                cx.update(|_, cx| open_external_web_url(&session.authorize_url, cx))
+                    .ok();
                 session.completion.await
             }
             .await;

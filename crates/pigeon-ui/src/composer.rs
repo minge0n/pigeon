@@ -35,6 +35,7 @@ use crate::composer_draft::{
 };
 pub use crate::composer_draft::{blocks_to_plain_text, draft_from_saved_message};
 use crate::composer_format::{MarkdownFormat, continue_block, shift_list_level, toggle_format};
+use crate::external_urls::open_external_web_url;
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::preferences::{PreferenceStore, Preferences};
 use crate::reader_body::{MessageBodyHost, QuoteKey};
@@ -1270,7 +1271,7 @@ impl MessageBodyHost for Composer {
     }
 
     fn open_link(&mut self, href: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.open_url(href);
+        open_external_web_url(href, cx);
     }
 }
 

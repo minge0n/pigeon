@@ -19,6 +19,7 @@ use url::{Host, Url};
 
 use crate::ai::{self, AiProblem, provider_name};
 use crate::ai_settings::{ConnectionCheck, Credential};
+use crate::external_urls::open_external_web_url;
 use crate::platform_text::host;
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::settings::SettingsWindow;
@@ -536,7 +537,8 @@ impl SettingsWindow {
         self.ai.sign_in = Some(cx.spawn_in(window, async move |this, cx| {
             let account = async {
                 let session = start.await?;
-                cx.update(|_, cx| cx.open_url(&session.authorize_url)).ok();
+                cx.update(|_, cx| open_external_web_url(&session.authorize_url, cx))
+                    .ok();
                 session.completion.await
             }
             .await;

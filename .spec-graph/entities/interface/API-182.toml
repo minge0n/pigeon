@@ -1,0 +1,31 @@
+schema = 1
+id = "API-182"
+type = "interface"
+title = "Platform Conventions of the UI Crates"
+description = "shortcut_text in crates/noon/src/utils/shortcut_text.rs writes a shortcut the way the host system does, and Kbd applies it to every label; crates/pigeon-ui/src/actions.rs binds the command key and the text editing keys of the host system; crates/pigeon-ui/src/platform_text.rs names the password store, the file manager, and the computer; crates/pigeon-ui/src/window_frame.rs draws a title bar where the Linux compositor draws none; FontTokens names the fonts of each system; and webview::supports_embedded_webview decides whether HTML mail opens in the web view or in the native reader."
+status = "active"
+created_at = 2026-12-30T01:34:02+09:00
+updated_at = 2026-12-30T01:34:02+09:00
+
+[metadata]
+paths = [
+  ".github/workflows/ci.yml",
+  "crates/noon/src/utils/shortcut_text.rs",
+  "crates/noon/src/components/kbd.rs",
+  "crates/noon/src/tokens.rs",
+  "crates/pigeon-ai/src/provider/cli_common.rs",
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/chrome.rs",
+  "crates/pigeon-ui/src/mail_settings.rs",
+  "crates/pigeon-ui/src/notification_toast.rs",
+  "crates/pigeon-ui/src/platform_text.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/webview.rs",
+  "crates/pigeon-ui/src/window_frame.rs",
+  "crates/pigeon-ui/src/windows.rs",
+]
+
+[[relations]]
+to = "REQ-182"
+type = "implements"

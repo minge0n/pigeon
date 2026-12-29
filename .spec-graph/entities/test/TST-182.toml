@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-182"
+type = "test"
+title = "Platform Conventions of the UI Crates — Tests"
+description = "Shortcut labels and key bindings for macOS, Windows, and Linux, the title bar that Linux needs, and HTML mail in the native reader. The Linux and Windows jobs run them on those systems."
+status = "active"
+created_at = 2026-12-30T01:34:02+09:00
+updated_at = 2026-12-30T01:34:02+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p noon -p pigeon-ui -p pigeon --locked"
+paths = [
+  "crates/noon/src/utils/shortcut_text.rs",
+  "crates/pigeon-ui/tests/platform_conventions.rs",
+]
+
+[[relations]]
+to = "ACT-182"
+type = "verifies"
+
+[[relations]]
+to = "API-182"
+type = "verifies"

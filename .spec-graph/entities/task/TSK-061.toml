@@ -1,0 +1,81 @@
+schema = 1
+id = "TSK-061"
+type = "task"
+title = "0.3.x Multi-Platform Track 2B: Windows & Linux UI"
+description = "Port crates/noon, crates/pigeon-ui, and the test binaries of the workspace to Windows and Linux, and check the whole workspace there in CI."
+status = "active"
+created_at = 2026-12-30T01:34:02+09:00
+updated_at = 2026-12-30T01:34:02+09:00
+
+[metadata]
+acceptance = [
+  "Command shortcuts are bound to the secondary modifier. Emacs keys and Command text keys stay on macOS, and Windows and Linux get their own text keys, so no Ctrl shortcut does two things.",
+  "Every shortcut label is written for the host system in one place. The labels on macOS are the same bytes as before.",
+  "Windows on Windows and Linux use the decorations of the system and keep no room for traffic lights. Where a Wayland compositor draws none, Pigeon draws a title bar with working buttons and edges.",
+  "User-facing text names the password store, the file manager, and the computer of the host system.",
+  "HTML mail opens in the native reader where supports_embedded_webview is false, whatever preferences.json says, and that file is not changed.",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings passes on macOS, Linux, and Windows, and CI runs it on all three.",
+]
+instructions = [
+  "Bind keys with KeyBinding::load, because KeyBinding::new panics on secondary-.",
+  "Keep HideOtherApps and ShowAllApps on macOS, because GPUI panics on them on Windows.",
+  "Put the label rule in Kbd, which every tooltip, button, and menu already uses.",
+  "Give the test binaries without a harness an empty main outside macOS.",
+]
+must_not = [
+  "Never change a macOS shortcut, label, string, font, or window.",
+  "Never run macOS security CLI or touch ~/Library/Application Support/me.mingeon.pigeon/pim.sqlite3.",
+  "Never steal macOS focus during checks or tests.",
+]
+order = 2.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "The full macOS gate passes."},
+  {command = "cargo clippy --workspace --all-targets --locked -- -D warnings (Linux and x86_64-pc-windows-msvc)", evidence = "", expected = "No warning on either system."},
+  {command = "cargo nextest run --workspace --locked (Linux container without a display server)", evidence = "", expected = "Every test that runs on Linux passes."},
+]
+references = [
+  ".github/workflows/ci.yml",
+  "crates/noon/src/components/kbd.rs",
+  "crates/noon/src/tokens.rs",
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/chrome.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/webview.rs",
+  "crates/pigeon-ui/src/windows.rs",
+]
+
+[[relations]]
+to = "PHS-015"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-182"
+type = "covers"
+
+[[relations]]
+to = "ACT-182"
+type = "covers"
+
+[[relations]]
+to = "API-182"
+type = "covers"
+
+[[relations]]
+to = "TST-182"
+type = "covers"
+
+[[relations]]
+to = "REQ-182"
+type = "delivers"
+
+[[relations]]
+to = "ACT-182"
+type = "delivers"
+
+[[relations]]
+to = "API-182"
+type = "delivers"
+
+[[relations]]
+to = "TST-182"
+type = "delivers"

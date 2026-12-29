@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-182"
+type = "criterion"
+title = "0.3.x Multi-Platform Track 2B — Acceptance"
+description = "Command shortcuts answer to Command on macOS and Ctrl on Windows and Linux, and every shortcut label says so; windows on Windows and Linux have a title bar with window buttons and no room for traffic lights; HTML mail opens in the native reader where no web view can be embedded, with every reader feature working and preferences.json unchanged; and cargo clippy --workspace --all-targets --locked -- -D warnings passes on all three systems."
+status = "active"
+created_at = 2026-12-30T01:34:02+09:00
+updated_at = 2026-12-30T01:34:02+09:00
+
+[metadata]
+given = "Pigeon built for macOS, Windows, or Linux"
+when = "Using shortcuts, moving and closing windows, reading HTML mail, or changing settings"
+then = "Each system sees its own keys, labels, decorations, fonts, and nouns, HTML mail is readable everywhere, and macOS behaves as before"

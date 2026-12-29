@@ -34,7 +34,8 @@ const LEAVE_GRACE: Duration = Duration::from_millis(300);
 struct ToastStack {
     toasts: Vec<WeakEntity<NotificationToast>>,
     pointer: Pointer,
-    /// The newest notifications that found a full stack while it stood still.
+    /// The newest notifications that found a full stack while it stood still. They take the places
+    /// that become free after that.
     waiting: Vec<DesktopNotification>,
 }
 
@@ -127,7 +128,7 @@ fn toast_options(place: usize, cx: &App) -> WindowOptions {
 
 /// Shows a notification in the corner of the screen for a few seconds. One that is there already,
 /// such as a second reminder of the same meeting, is renewed. A new one waits while the stack is
-/// full and stands still.
+/// full and stands still, and behind those that already wait.
 pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mut App) {
     cx.defer(move |cx| {
         if let Some(toast) = toast_tagged(notification.tag(), cx) {
@@ -137,30 +138,47 @@ pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mu
 
         let mut place = free_place(cx);
         let stack = cx.default_global::<ToastStack>();
-        if place == MAX_TOASTS {
-            if stack.stands_still() {
-                stack.keep_for_later(notification);
-                return;
-            }
+        let is_full = place == MAX_TOASTS;
+        if !stack.waiting.is_empty() || (is_full && stack.stands_still()) {
+            stack.keep_for_later(notification);
+            return;
+        }
+        if is_full {
             stack.toasts.remove(0);
             place -= 1;
         }
-        let toast = cx.new(|cx| NotificationToast::new(place, notification, cx));
-        let stack = cx.default_global::<ToastStack>();
-        stack.toasts.push(toast.downgrade());
+        add_toast(place, notification, cx);
         settle_toasts(cx);
-
-        cx.spawn(async move |cx| {
-            let Some(opened) = cx.update(|cx| open_toast(toast, cx)) else {
-                return;
-            };
-            match opened.await {
-                Ok(_) => cx.update(settle_toasts),
-                Err(err) => tracing::warn!(error = %err, "could not show a notification toast"),
-            }
-        })
-        .detach();
     });
+}
+
+fn add_toast(place: usize, notification: DesktopNotification, cx: &mut App) {
+    let toast = cx.new(|cx| NotificationToast::new(place, notification, cx));
+    let stack = cx.default_global::<ToastStack>();
+    stack.toasts.push(toast.downgrade());
+
+    cx.spawn(async move |cx| {
+        let Some(opened) = cx.update(|cx| open_toast(toast, cx)) else {
+            return;
+        };
+        match opened.await {
+            Ok(_) => cx.update(settle_toasts),
+            Err(err) => tracing::warn!(error = %err, "could not show a notification toast"),
+        }
+    })
+    .detach();
+}
+
+fn show_waiting_toasts(cx: &mut App) {
+    loop {
+        let place = free_place(cx);
+        let stack = cx.default_global::<ToastStack>();
+        if stack.stands_still() || place == MAX_TOASTS || stack.waiting.is_empty() {
+            return;
+        }
+        let notification = stack.waiting.remove(0);
+        add_toast(place, notification, cx);
+    }
 }
 
 fn toast_tagged(tag: &str, cx: &App) -> Option<Entity<NotificationToast>> {
@@ -205,14 +223,10 @@ fn leave_toast(toast: EntityId, cx: &mut App) {
 fn resume_toasts(cx: &mut App) {
     let stack = cx.default_global::<ToastStack>();
     stack.pointer = Pointer::Away;
-    let waiting = std::mem::take(&mut stack.waiting);
     for toast in stack.open_toasts() {
         toast.update(cx, |toast, cx| toast.count_down(cx));
     }
     settle_toasts(cx);
-    for notification in waiting {
-        show_notification_toast(notification, cx);
-    }
 }
 
 /// Does nothing when newer toasts already took the place of this one.
@@ -238,9 +252,10 @@ fn open_toast(
     }))
 }
 
-/// Closes the toasts that left the stack, and moves the others down onto the one below them, unless
-/// the stack stands still.
+/// Closes the toasts that left the stack. Unless the stack stands still, it also moves the others
+/// down onto the one below them and gives the free places to the notifications that wait.
 fn settle_toasts(cx: &mut App) {
+    show_waiting_toasts(cx);
     let windows: Vec<_> = cx
         .windows()
         .into_iter()
@@ -631,7 +646,15 @@ mod tests {
 
         leave("Third", cx);
         cx.executor().advance_clock(LEAVE_GRACE);
-        assert_eq!(stacked(cx), ["5", "7", "6"], "the newest that waited");
+        cx.executor().advance_clock(MIN_REMAINING);
+        assert_eq!(stacked(cx), ["First", "Second", "Third"], "time to read");
+        notify(&["8"], cx);
+        cx.executor().advance_clock(LIFETIME / 2 - MIN_REMAINING);
+        assert_eq!(stacked(cx), ["Second", "Third", "7"], "one place is free");
+        cx.executor().advance_clock(LIFETIME / 2);
+        assert_eq!(stacked(cx), ["7", "6", "8"], "the newest that waited");
+        notify(&["9"], cx);
+        assert_eq!(stacked(cx), ["6", "8", "9"], "nobody waits any more");
         cx.executor().advance_clock(LIFETIME);
         assert!(stacked(cx).is_empty(), "time runs again");
     }

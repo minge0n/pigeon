@@ -1,0 +1,1450 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{TimeZone, Utc};
+use pigeon_ai::tasks::RewriteTransform;
+use pigeon_ai::{
+    AiChatSession, AiError, AiProviderConfig, AiSettings, ChatGptOAuthCredentials, ChatTurnEvent,
+    PendingChatAction, PigeonReadToolCall, PigeonToolExecutor, SecretString,
+};
+use pigeon_core::model::{
+    Account, AccountId, AccountSettings, AttachmentId, AttachmentMeta, BodyCacheState, Calendar,
+    CalendarCapabilities, CalendarEvent, CalendarId, CalendarOccurrence, Collection, CollectionId,
+    CollectionKind, EmailAddress, EventAttendee, EventId, EventStatus, Message, MessageId,
+    ProviderCapabilities, ProviderKind, RsvpStatus, SystemRole, ThreadId, WorkSchedule,
+};
+use pigeon_store::ai_credentials::{AI_CHATGPT_OAUTH_SLOT, AI_SIWC_HOST_ID_META_KEY};
+use pigeon_store::ai_service::PimAiService;
+use pigeon_store::ai_tools::{AiWorkspaceContext, StorePigeonToolExecutor};
+use pigeon_store::keychain::{CredentialVault, MemoryCredentialVault};
+use pigeon_store::writer::{
+    CalendarSyncBatch, IngestCalendarEvent, IngestMessage, MailSyncBatch, PimStore, StoreConfig,
+};
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use url::Url;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+#[derive(Clone)]
+struct MockJsonResponse {
+    status: u16,
+    body: String,
+}
+
+impl MockJsonResponse {
+    fn ok(body: serde_json::Value) -> Self {
+        Self {
+            status: 200,
+            body: body.to_string(),
+        }
+    }
+}
+
+struct MockHttpServer {
+    base_url: String,
+    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
+    handle: JoinHandle<()>,
+}
+
+impl MockHttpServer {
+    async fn start(responses: Vec<MockJsonResponse>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded);
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some(req) = read_http_request(&mut stream).await else {
+                    continue;
+                };
+                recorded_clone.lock().expect("lock recorded").push(req);
+
+                let resp =
+                    queue
+                        .lock()
+                        .expect("lock queue")
+                        .pop_front()
+                        .unwrap_or(MockJsonResponse {
+                            status: 500,
+                            body: r#"{"error":"unexpected request"}"#.to_owned(),
+                        });
+                let head = format!(
+                    "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp.status,
+                    resp.body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(resp.body.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            recorded,
+            handle,
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.recorded.lock().expect("lock recorded").clone()
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<RecordedRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 1024];
+    let header_end;
+    loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+    }
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    let mut body_bytes = buf[header_end + 4..].to_vec();
+    while body_bytes.len() < content_len {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&tmp[..n]);
+    }
+    body_bytes.truncate(content_len);
+
+    Some(RecordedRequest {
+        method,
+        target,
+        headers,
+        body: String::from_utf8_lossy(&body_bytes).to_string(),
+    })
+}
+
+#[derive(Debug, Default)]
+struct CountingVault {
+    inner: MemoryCredentialVault,
+    reads: AtomicUsize,
+}
+
+impl CountingVault {
+    fn read_count(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn reset_reads(&self) {
+        self.reads.store(0, Ordering::SeqCst);
+    }
+}
+
+impl CredentialVault for CountingVault {
+    fn set_secret(&self, account_key: &str, secret: &[u8]) -> pigeon_store::StoreResult<()> {
+        self.inner.set_secret(account_key, secret)
+    }
+
+    fn get_secret(
+        &self,
+        account_key: &str,
+    ) -> pigeon_store::StoreResult<Option<Zeroizing<Vec<u8>>>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_secret(account_key)
+    }
+
+    fn delete_secret(&self, account_key: &str) -> pigeon_store::StoreResult<()> {
+        self.inner.delete_secret(account_key)
+    }
+}
+
+struct SeededFixture {
+    _dir: tempfile::TempDir,
+    db_path: std::path::PathBuf,
+    blobs_dir: std::path::PathBuf,
+    vault: Arc<CountingVault>,
+    store: PimStore,
+    account_id: AccountId,
+    inbox_id: CollectionId,
+    sent_id: CollectionId,
+    receipts_id: CollectionId,
+    kickoff_thread_id: ThreadId,
+    kickoff_msg_id: MessageId,
+    kickoff_reply_id: MessageId,
+    calendar_id: CalendarId,
+}
+
+fn seed_fixture() -> SeededFixture {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("pim.sqlite3");
+    let blobs_dir = dir.path().join("blobs");
+    let vault = Arc::new(CountingVault::default());
+    let store = PimStore::open(
+        StoreConfig::new(&db_path, &blobs_dir),
+        vault.clone() as Arc<dyn CredentialVault>,
+    )
+    .expect("open store");
+
+    let account_id = AccountId::new_v7();
+    store
+        .upsert_account(&Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "me@pigeon.test".to_owned(),
+            display_name: "Mingeon".to_owned(),
+            accent_color_hex: 0x2563EB,
+            mail_sync_cursor: Default::default(),
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        })
+        .expect("upsert account");
+
+    let inbox_id = CollectionId::new_v7();
+    let sent_id = CollectionId::new_v7();
+    let receipts_id = CollectionId::new_v7();
+    for (id, remote_id, display_name, role) in [
+        (inbox_id, "INBOX", "Inbox", Some(SystemRole::Inbox)),
+        (sent_id, "Sent", "Sent", Some(SystemRole::Sent)),
+        (receipts_id, "Receipts", "Receipts", None),
+    ] {
+        store
+            .upsert_collection(&Collection {
+                id,
+                account_id,
+                remote_id: remote_id.to_owned(),
+                display_name: display_name.to_owned(),
+                kind: CollectionKind::ImapFolder,
+                system_role: role,
+                unread_threads: 0,
+                total_threads: 0,
+                imap_uid_validity: None,
+                imap_uid_next: None,
+                imap_highest_modseq: None,
+                imap_min_synced_uid: None,
+                path: Default::default(),
+            })
+            .expect("upsert collection");
+    }
+
+    let kickoff_thread_id = ThreadId::new_v7();
+    let kickoff_msg_id = MessageId::new_v7();
+    let kickoff_reply_id = MessageId::new_v7();
+    let t1 = Utc.with_ymd_and_hms(2026, 6, 1, 8, 0, 0).unwrap();
+    let t2 = Utc.with_ymd_and_hms(2026, 6, 1, 8, 30, 0).unwrap();
+
+    let sent_thread_1 = ThreadId::new_v7();
+    let sent_thread_2 = ThreadId::new_v7();
+    let t_sent_1 = Utc.with_ymd_and_hms(2026, 5, 28, 12, 0, 0).unwrap();
+    let t_sent_2 = Utc.with_ymd_and_hms(2026, 5, 29, 12, 0, 0).unwrap();
+
+    let oversized_body = format!(
+        "Q3 kickoff 회의록 검토 부탁드립니다. Let us meet on 2026-06-02 at 14:00 UTC.\n{}",
+        "x".repeat(5_000)
+    );
+
+    let batch = MailSyncBatch {
+        upserted_messages: vec![
+            IngestMessage {
+                message: Message {
+                    id: kickoff_msg_id,
+                    thread_id: kickoff_thread_id,
+                    account_id,
+                    remote_id: "msg-kickoff-1".to_owned(),
+                    rfc_message_id: Some("<kickoff-1@pigeon.test>".to_owned()),
+                    header_fingerprint: "fp-kickoff-1".to_owned(),
+                    orphaned_at: None,
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: vec![EmailAddress::new(Some("Jisoo Kim"), "jisoo@partner.test")],
+                    to: vec![EmailAddress::new(Some("Mingeon"), "me@pigeon.test")],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    subject: "Q3 Kickoff Plan & 회의록".to_owned(),
+                    novel_snippet: "Q3 kickoff 회의록 검토 부탁드립니다.".to_owned(),
+                    plain_search_text: oversized_body,
+                    sent_at: t1,
+                    received_at: t1,
+                    is_unread: true,
+                    is_starred: false,
+                    is_draft: false,
+                    is_optimistic_send: false,
+                    body_cache_state: BodyCacheState::BodyCached,
+                    sanitized_html_relpath: None,
+                    quoted_html_relpath: None,
+                    raw_eml_relpath: None,
+                },
+                remote_thread_id: Some("rt-kickoff".to_owned()),
+                collection_ids: vec![(inbox_id, Some(1))],
+                attachments: vec![
+                    AttachmentMeta {
+                        id: AttachmentId::new_v7(),
+                        message_id: kickoff_msg_id,
+                        thread_id: kickoff_thread_id,
+                        remote_part_id: "2".to_owned(),
+                        filename: "q3-roadmap.pdf".to_owned(),
+                        mime_type: "application/pdf".to_owned(),
+                        byte_size: 42_000,
+                        content_id: None,
+                        is_inline: false,
+                        is_calendar_invite: false,
+                        sha256_hex: None,
+                        local_cache_relpath: None,
+                    },
+                    AttachmentMeta {
+                        id: AttachmentId::new_v7(),
+                        message_id: kickoff_msg_id,
+                        thread_id: kickoff_thread_id,
+                        remote_part_id: "3".to_owned(),
+                        filename: "logo.png".to_owned(),
+                        mime_type: "image/png".to_owned(),
+                        byte_size: 1_200,
+                        content_id: Some("logo@partner.test".to_owned()),
+                        is_inline: true,
+                        is_calendar_invite: false,
+                        sha256_hex: None,
+                        local_cache_relpath: None,
+                    },
+                ],
+                invite_links: Vec::new(),
+            },
+            IngestMessage {
+                message: Message {
+                    id: kickoff_reply_id,
+                    thread_id: kickoff_thread_id,
+                    account_id,
+                    remote_id: "msg-kickoff-2".to_owned(),
+                    rfc_message_id: Some("<kickoff-2@pigeon.test>".to_owned()),
+                    header_fingerprint: "fp-kickoff-2".to_owned(),
+                    orphaned_at: None,
+                    in_reply_to: Some("<kickoff-1@pigeon.test>".to_owned()),
+                    references: vec!["<kickoff-1@pigeon.test>".to_owned()],
+                    from: vec![EmailAddress::new(Some("Alex Park"), "alex@partner.test")],
+                    to: vec![EmailAddress::new(Some("Mingeon"), "me@pigeon.test")],
+                    cc: vec![EmailAddress::new(Some("Jisoo Kim"), "jisoo@partner.test")],
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    subject: "Re: Q3 Kickoff Plan & 회의록".to_owned(),
+                    novel_snippet: "Can we lock a 60 minute slot tomorrow afternoon?".to_owned(),
+                    plain_search_text: "Can we lock a 60 minute slot tomorrow afternoon? Also confirm budget sign-off.".to_owned(),
+                    sent_at: t2,
+                    received_at: t2,
+                    is_unread: true,
+                    is_starred: false,
+                    is_draft: false,
+                    is_optimistic_send: false,
+                    body_cache_state: BodyCacheState::BodyCached,
+                    sanitized_html_relpath: None,
+                    quoted_html_relpath: None,
+                    raw_eml_relpath: None,
+                },
+                remote_thread_id: Some("rt-kickoff".to_owned()),
+                collection_ids: vec![(inbox_id, Some(2))],
+                attachments: Vec::new(),
+                invite_links: Vec::new(),
+            },
+            IngestMessage {
+                message: Message {
+                    id: MessageId::new_v7(),
+                    thread_id: sent_thread_1,
+                    account_id,
+                    remote_id: "msg-sent-1".to_owned(),
+                    rfc_message_id: Some("<sent-1@pigeon.test>".to_owned()),
+                    header_fingerprint: "fp-sent-1".to_owned(),
+                    orphaned_at: None,
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: vec![EmailAddress::new(Some("Mingeon"), "me@pigeon.test")],
+                    to: vec![EmailAddress::new(Some("Jisoo Kim"), "jisoo@partner.test")],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    subject: "Re: Launch checklist".to_owned(),
+                    novel_snippet: "Sounds good—let's ship it Friday. Best, Mingeon".to_owned(),
+                    plain_search_text: "Sounds good—let's ship it Friday. Best, Mingeon".to_owned(),
+                    sent_at: t_sent_1,
+                    received_at: t_sent_1,
+                    is_unread: false,
+                    is_starred: false,
+                    is_draft: false,
+                    is_optimistic_send: false,
+                    body_cache_state: BodyCacheState::BodyCached,
+                    sanitized_html_relpath: None,
+                    quoted_html_relpath: None,
+                    raw_eml_relpath: None,
+                },
+                remote_thread_id: Some("rt-sent-1".to_owned()),
+                collection_ids: vec![(sent_id, Some(10))],
+                attachments: Vec::new(),
+                invite_links: Vec::new(),
+            },
+            IngestMessage {
+                message: Message {
+                    id: MessageId::new_v7(),
+                    thread_id: sent_thread_2,
+                    account_id,
+                    remote_id: "msg-sent-2".to_owned(),
+                    rfc_message_id: Some("<sent-2@pigeon.test>".to_owned()),
+                    header_fingerprint: "fp-sent-2".to_owned(),
+                    orphaned_at: None,
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: vec![EmailAddress::new(Some("Mingeon"), "me@pigeon.test")],
+                    to: vec![EmailAddress::new(Some("Billing"), "billing@vendor.test")],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    subject: "Invoice receipt".to_owned(),
+                    novel_snippet: "SECRET_BODY_DO_NOT_LEAK_TO_SEARCH_COMPILER".to_owned(),
+                    plain_search_text: "SECRET_BODY_DO_NOT_LEAK_TO_SEARCH_COMPILER".to_owned(),
+                    sent_at: t_sent_2,
+                    received_at: t_sent_2,
+                    is_unread: false,
+                    is_starred: false,
+                    is_draft: false,
+                    is_optimistic_send: false,
+                    body_cache_state: BodyCacheState::BodyCached,
+                    sanitized_html_relpath: None,
+                    quoted_html_relpath: None,
+                    raw_eml_relpath: None,
+                },
+                remote_thread_id: Some("rt-sent-2".to_owned()),
+                collection_ids: vec![(sent_id, Some(11)), (receipts_id, Some(1))],
+                attachments: Vec::new(),
+                invite_links: Vec::new(),
+            },
+        ],
+        ..Default::default()
+    };
+    store
+        .apply_mail_sync_batch(account_id, batch)
+        .expect("apply mail batch");
+
+    store
+        .record_contact_interaction(
+            "jisoo@partner.test",
+            "Jisoo Kim",
+            true,
+            Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap(),
+        )
+        .expect("record frecency");
+
+    let calendar_id = CalendarId::new_v7();
+    let calendar = Calendar {
+        id: calendar_id,
+        account_id,
+        remote_id_or_href: "primary".to_owned(),
+        display_name: "Work".to_owned(),
+        color_hex: 0x0EA5E9,
+        timezone_iana: "UTC".to_owned(),
+        is_primary: true,
+        is_writable: true,
+        is_visible: true,
+        sync_token_or_ctag: None,
+    };
+
+    let standup_id = EventId::new_v7();
+    let standup_start = Utc.with_ymd_and_hms(2026, 6, 1, 10, 0, 0).unwrap();
+    let standup_end = Utc.with_ymd_and_hms(2026, 6, 1, 11, 0, 0).unwrap();
+
+    let cancelled_id = EventId::new_v7();
+    let cancelled_start = Utc.with_ymd_and_hms(2026, 6, 2, 13, 0, 0).unwrap();
+    let cancelled_end = Utc.with_ymd_and_hms(2026, 6, 2, 14, 0, 0).unwrap();
+
+    store
+        .apply_calendar_sync_batch(
+            account_id,
+            CalendarSyncBatch {
+                calendars: vec![calendar],
+                upserted_events: vec![
+                    IngestCalendarEvent {
+                        event: CalendarEvent {
+                            id: standup_id,
+                            calendar_id,
+                            account_id,
+                            remote_id_or_href: "standup.ics".to_owned(),
+                            remote_etag: Some("etag-1".to_owned()),
+                            ical_uid: "standup-uid@pigeon.test".to_owned(),
+                            recurrence_id_utc: None,
+                            sequence: 0,
+                            summary: "Daily Standup".to_owned(),
+                            description: "Team sync".to_owned(),
+                            location: Some("Room A".to_owned()),
+                            conference_url: Some("https://meet.example.com/standup".to_owned()),
+                            start_utc: standup_start,
+                            end_utc: standup_end,
+                            timezone_iana: "UTC".to_owned(),
+                            is_all_day: false,
+                            all_day_start_date: None,
+                            all_day_end_date: None,
+                            rrule: Some("FREQ=DAILY;COUNT=3".to_owned()),
+                            rdates_utc: Vec::new(),
+                            exdates_utc: Vec::new(),
+                            status: EventStatus::Confirmed,
+                            organizer: Some(EmailAddress::new(Some("Mingeon"), "me@pigeon.test")),
+                            organizer_dtstamp_utc: Some(standup_start),
+                            self_rsvp: Some(RsvpStatus::Accepted),
+                            raw_ics_relpath: None,
+                        },
+                        attendees: vec![EventAttendee {
+                            event_id: standup_id,
+                            email: "jisoo@partner.test".to_owned(),
+                            display_name: Some("Jisoo Kim".to_owned()),
+                            is_organizer: false,
+                            is_self: false,
+                            partstat: RsvpStatus::Accepted,
+                            rsvp_requested: true,
+                            attendee_dtstamp_utc: None,
+                            comment: None,
+                        }],
+                        occurrences: vec![CalendarOccurrence {
+                            event_id: standup_id,
+                            calendar_id,
+                            account_id,
+                            ical_uid: "standup-uid@pigeon.test".to_owned(),
+                            occurrence_start: standup_start,
+                            occurrence_end: standup_end,
+                            is_all_day: false,
+                            self_rsvp_status: Some(RsvpStatus::Accepted),
+                        }],
+                    },
+                    IngestCalendarEvent {
+                        event: CalendarEvent {
+                            id: cancelled_id,
+                            calendar_id,
+                            account_id,
+                            remote_id_or_href: "cancelled.ics".to_owned(),
+                            remote_etag: Some("etag-2".to_owned()),
+                            ical_uid: "cancelled-uid@pigeon.test".to_owned(),
+                            recurrence_id_utc: None,
+                            sequence: 1,
+                            summary: "Cancelled Sync".to_owned(),
+                            description: String::new(),
+                            location: None,
+                            conference_url: None,
+                            start_utc: cancelled_start,
+                            end_utc: cancelled_end,
+                            timezone_iana: "UTC".to_owned(),
+                            is_all_day: false,
+                            all_day_start_date: None,
+                            all_day_end_date: None,
+                            rrule: None,
+                            rdates_utc: Vec::new(),
+                            exdates_utc: Vec::new(),
+                            status: EventStatus::Cancelled,
+                            organizer: None,
+                            organizer_dtstamp_utc: None,
+                            self_rsvp: None,
+                            raw_ics_relpath: None,
+                        },
+                        attendees: Vec::new(),
+                        occurrences: Vec::new(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("apply calendar batch");
+
+    SeededFixture {
+        _dir: dir,
+        db_path,
+        blobs_dir,
+        vault,
+        store,
+        account_id,
+        inbox_id,
+        sent_id,
+        receipts_id,
+        kickoff_thread_id,
+        kickoff_msg_id,
+        kickoff_reply_id,
+        calendar_id,
+    }
+}
+
+#[tokio::test]
+async fn master_kill_switch_blocks_every_method_with_zero_keychain_or_http_calls_and_persists_across_reopen()
+ {
+    let fixture = seed_fixture();
+    let server = MockHttpServer::start(vec![]).await;
+
+    let service = PimAiService::new(fixture.store.clone()).expect("construct service");
+    assert!(
+        !service.settings().enabled,
+        "fresh install must default to enabled=false"
+    );
+
+    let disabled_settings = AiSettings {
+        enabled: false,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: format!("{}/v1", server.base_url),
+            model: "gpt-4.1-mini".to_owned(),
+            credential_key: Some("openai".to_owned()),
+            requires_api_key: true,
+        },
+        ..Default::default()
+    };
+    service
+        .update_settings(&disabled_settings)
+        .expect("persist disabled settings");
+    service
+        .save_api_key("openai", SecretString::new("sk-never-read-when-disabled"))
+        .expect("save api key");
+    fixture.vault.reset_reads();
+
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+
+    assert!(matches!(
+        service.probe_active_provider().await,
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        service.list_models().await,
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        service.run_sidebar_chat_turn(AiChatSession::new(), "hello", AiWorkspaceContext::default()),
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        service
+            .extract_calendar_event_from_message(fixture.kickoff_msg_id, now, "UTC")
+            .await,
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        service.summarize_thread(fixture.kickoff_thread_id).await,
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        service
+            .compile_natural_search("emails from jisoo", now)
+            .await,
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        service
+            .draft_reply(fixture.kickoff_thread_id, "confirm slot", true, None)
+            .await,
+        Err(AiError::Disabled)
+    ));
+    assert!(matches!(
+        service
+            .rewrite_selection("hi there", None, RewriteTransform::Formalize)
+            .await,
+        Err(AiError::Disabled)
+    ));
+
+    assert_eq!(
+        fixture.vault.read_count(),
+        0,
+        "disabled AI must perform zero Keychain secret reads"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "disabled AI must perform zero HTTP calls"
+    );
+
+    let mut sub_disabled = disabled_settings.clone();
+    sub_disabled.enabled = true;
+    sub_disabled.thread_summary = false;
+    service
+        .update_settings(&sub_disabled)
+        .expect("persist sub-toggle settings");
+    assert!(matches!(
+        service.summarize_thread(fixture.kickoff_thread_id).await,
+        Err(AiError::Disabled)
+    ));
+    assert_eq!(fixture.vault.read_count(), 0);
+    assert!(server.requests().is_empty());
+
+    drop(service);
+    drop(fixture.store);
+
+    let reopened = PimStore::open(
+        StoreConfig::new(&fixture.db_path, &fixture.blobs_dir),
+        fixture.vault.clone() as Arc<dyn CredentialVault>,
+    )
+    .expect("reopen store");
+    let reloaded_service = PimAiService::new(reopened).expect("reopen service");
+    assert_eq!(reloaded_service.settings(), sub_disabled);
+    assert!(
+        reloaded_service
+            .has_credential("openai")
+            .expect("has_credential")
+    );
+    reloaded_service
+        .clear_credential("openai")
+        .expect("clear_credential");
+    assert!(
+        !reloaded_service
+            .has_credential("openai")
+            .expect("has_credential after clear")
+    );
+}
+
+#[tokio::test]
+async fn store_tool_executor_exercises_all_nine_read_only_tools_against_real_sqlite_store() {
+    let fixture = seed_fixture();
+    let now = Utc.with_ymd_and_hms(2026, 6, 2, 9, 0, 0).unwrap();
+    let workspace_ctx = AiWorkspaceContext {
+        active_thread_id: Some(fixture.kickoff_thread_id),
+        active_account_id: Some(fixture.account_id),
+        active_folder_name: Some("Inbox".to_owned()),
+        calendar_range_start: Some(Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap()),
+        calendar_range_end: Some(Utc.with_ymd_and_hms(2026, 6, 7, 0, 0, 0).unwrap()),
+        work_schedule: Some(WorkSchedule {
+            work_days: [true, true, true, true, true, false, false],
+            work_day_start_hour: 9,
+            work_day_end_hour: 12,
+        }),
+        user_timezone: Some("UTC".to_owned()),
+        current_time: Some(now),
+    };
+    let executor = StorePigeonToolExecutor::new(fixture.store.clone(), workspace_ctx);
+
+    let ctx_json = executor
+        .execute_read_tool(PigeonReadToolCall::GetWorkspaceContext)
+        .await
+        .expect("get_workspace_context");
+    assert_eq!(
+        ctx_json["active_thread"]["thread_id"].as_str(),
+        Some(fixture.kickoff_thread_id.to_string().as_str())
+    );
+    assert_eq!(ctx_json["active_folder"].as_str(), Some("Inbox"));
+    assert_eq!(ctx_json["user_timezone"].as_str(), Some("UTC"));
+
+    let search_json = executor
+        .execute_read_tool(PigeonReadToolCall::SearchMail {
+            query: Some("회의록".to_owned()),
+            folder: Some("inbox".to_owned()),
+            from: Some("jisoo".to_owned()),
+            to: None,
+            after: Some("2026-06-01".to_owned()),
+            before: Some("2026-06-03".to_owned()),
+            unread_only: Some(true),
+            has_attachment: Some(true),
+            limit: Some(99),
+        })
+        .await
+        .expect("search_mail");
+    let found_threads = search_json["threads"].as_array().expect("threads array");
+    assert_eq!(found_threads.len(), 1);
+    assert_eq!(
+        found_threads[0]["thread_id"].as_str(),
+        Some(fixture.kickoff_thread_id.to_string().as_str())
+    );
+    assert_eq!(
+        found_threads[0]["account_email"].as_str(),
+        Some("me@pigeon.test")
+    );
+
+    let thread_json = executor
+        .execute_read_tool(PigeonReadToolCall::ReadThread {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            max_messages: Some(10),
+        })
+        .await
+        .expect("read_thread");
+    let messages = thread_json["messages"].as_array().expect("messages array");
+    assert_eq!(messages.len(), 2);
+    let first_body = messages[0]["body_plain"].as_str().expect("body_plain");
+    assert!(
+        first_body.contains("...[truncated]"),
+        "oversized email body must be safely truncated"
+    );
+
+    let att_json = executor
+        .execute_read_tool(PigeonReadToolCall::ListThreadAttachments {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+        })
+        .await
+        .expect("list_thread_attachments");
+    let attachments = att_json["attachments"].as_array().expect("attachments");
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0]["filename"].as_str(), Some("q3-roadmap.pdf"));
+
+    let cals_json = executor
+        .execute_read_tool(PigeonReadToolCall::ListCalendars)
+        .await
+        .expect("list_calendars");
+    let cals = cals_json["calendars"].as_array().expect("calendars");
+    assert_eq!(cals.len(), 1);
+    assert_eq!(cals[0]["name"].as_str(), Some("Work"));
+    assert_eq!(cals[0]["is_writable"].as_bool(), Some(true));
+
+    let events_json = executor
+        .execute_read_tool(PigeonReadToolCall::ListCalendarEvents {
+            start_iso: "2026-06-01T00:00:00Z".to_owned(),
+            end_iso: "2026-06-04T00:00:00Z".to_owned(),
+            calendar_id: Some(fixture.calendar_id.to_string()),
+        })
+        .await
+        .expect("list_calendar_events");
+    let events = events_json["events"].as_array().expect("events");
+    assert_eq!(
+        events.len(),
+        3,
+        "DAILY;COUNT=3 recurrence must expand to 3 occurrences and exclude cancelled event"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|ev| ev["title"].as_str() == Some("Daily Standup"))
+    );
+
+    let slots_json = executor
+        .execute_read_tool(PigeonReadToolCall::FindFreeSlots {
+            start_iso: "2026-06-02T08:00:00Z".to_owned(),
+            end_iso: "2026-06-02T14:00:00Z".to_owned(),
+            duration_minutes: 60,
+        })
+        .await
+        .expect("find_free_slots");
+    let slots = slots_json["free_slots"].as_array().expect("free_slots");
+    assert_eq!(
+        slots.len(),
+        2,
+        "work schedule 09:00-12:00 minus standup 10:00-11:00 yields 09:00-10:00 and 11:00-12:00"
+    );
+    assert_eq!(
+        slots[0]["start"].as_str(),
+        Some("2026-06-02T09:00:00+00:00")
+    );
+    assert_eq!(slots[0]["end"].as_str(), Some("2026-06-02T10:00:00+00:00"));
+    assert_eq!(
+        slots[1]["start"].as_str(),
+        Some("2026-06-02T11:00:00+00:00")
+    );
+    assert_eq!(slots[1]["end"].as_str(), Some("2026-06-02T12:00:00+00:00"));
+
+    let contacts_json = executor
+        .execute_read_tool(PigeonReadToolCall::SearchContacts {
+            query: "partner.test".to_owned(),
+            limit: Some(10),
+        })
+        .await
+        .expect("search_contacts");
+    let contacts = contacts_json["contacts"].as_array().expect("contacts");
+    let emails: Vec<&str> = contacts
+        .iter()
+        .filter_map(|c| c["email"].as_str())
+        .collect();
+    assert!(emails.contains(&"jisoo@partner.test"));
+    assert!(emails.contains(&"alex@partner.test"));
+
+    let folders_json = executor
+        .execute_read_tool(PigeonReadToolCall::ListFolders {
+            account_id: Some(fixture.account_id.to_string()),
+        })
+        .await
+        .expect("list_folders");
+    let folders = folders_json["folders"].as_array().expect("folders");
+    assert_eq!(folders.len(), 3);
+    assert!(
+        folders
+            .iter()
+            .any(|f| f["name"].as_str() == Some("Receipts"))
+    );
+    let _ = (fixture.inbox_id, fixture.sent_id, fixture.receipts_id);
+}
+
+#[tokio::test]
+async fn sidebar_chat_multi_turn_runs_read_tools_and_proposes_calendar_event_without_mutating_db() {
+    let fixture = seed_fixture();
+    let thread_id_str = fixture.kickoff_thread_id.to_string();
+    let calendar_id_str = fixture.calendar_id.to_string();
+
+    let server = MockHttpServer::start(vec![
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "search_mail",
+                            "arguments": "{\"query\":\"Kickoff\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {
+                                "name": "read_thread",
+                                "arguments": serde_json::json!({"thread_id": thread_id_str}).to_string()
+                            }
+                        },
+                        {
+                            "id": "call_3",
+                            "type": "function",
+                            "function": {
+                                "name": "find_free_slots",
+                                "arguments": "{\"start_iso\":\"2026-06-02T09:00:00Z\",\"end_iso\":\"2026-06-02T13:00:00Z\",\"duration_minutes\":60}"
+                            }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_4",
+                        "type": "function",
+                        "function": {
+                            "name": "propose_calendar_event",
+                            "arguments": serde_json::json!({
+                                "calendar_id": calendar_id_str,
+                                "title": "Q3 Kickoff Review",
+                                "start_iso": "2026-06-02T11:00:00Z",
+                                "end_iso": "2026-06-02T12:00:00Z",
+                                "guests": ["jisoo@partner.test", "alex@partner.test"]
+                            }).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "I proposed Q3 Kickoff Review for 11:00–12:00 UTC on June 2."
+                },
+                "finish_reason": "stop"
+            }]
+        })),
+    ])
+    .await;
+
+    let service = PimAiService::new(fixture.store.clone()).expect("service");
+    service
+        .save_api_key("openai", SecretString::new("sk-chat-test"))
+        .expect("save key");
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::OpenAiCompatible {
+                base_url: format!("{}/v1", server.base_url),
+                model: "gpt-4.1-mini".to_owned(),
+                credential_key: Some("openai".to_owned()),
+                requires_api_key: true,
+            },
+            ..Default::default()
+        })
+        .expect("enable AI");
+
+    let events_before = fixture
+        .store
+        .list_calendar_events(fixture.calendar_id)
+        .expect("events before")
+        .len();
+
+    let mut stream = service
+        .run_sidebar_chat_turn(
+            AiChatSession::new(),
+            "Schedule the Q3 kickoff meeting tomorrow",
+            AiWorkspaceContext::default(),
+        )
+        .expect("start sidebar chat turn");
+
+    let mut saw_tools = Vec::new();
+    let mut saw_action = None;
+    while let Some(ev) = stream.recv().await {
+        match ev {
+            ChatTurnEvent::ToolCallStarted { tool_name, .. } => saw_tools.push(tool_name),
+            ChatTurnEvent::ActionProposed(action) => saw_action = Some(action),
+            _ => {}
+        }
+    }
+
+    let (_session, outcome) = stream.finish().await.expect("finish chat turn");
+    assert_eq!(
+        saw_tools,
+        vec![
+            "search_mail",
+            "read_thread",
+            "find_free_slots",
+            "propose_calendar_event"
+        ]
+    );
+    assert_eq!(outcome.tool_rounds_used, 3);
+    assert!(outcome.assistant_text.contains("Q3 Kickoff Review"));
+    assert_eq!(outcome.pending_actions.len(), 1);
+    assert!(matches!(
+        saw_action,
+        Some(PendingChatAction::ProposeCalendarEvent { ref title, .. }) if title == "Q3 Kickoff Review"
+    ));
+
+    let events_after = fixture
+        .store
+        .list_calendar_events(fixture.calendar_id)
+        .expect("events after")
+        .len();
+    assert_eq!(
+        events_before, events_after,
+        "propose_calendar_event must not mutate SQLite calendar_events before user confirmation"
+    );
+}
+
+#[tokio::test]
+async fn one_click_tasks_extract_summarize_search_draft_and_rewrite_against_seeded_store() {
+    let fixture = seed_fixture();
+    let real_msg_id = fixture.kickoff_msg_id.to_string();
+    let real_reply_id = fixture.kickoff_reply_id.to_string();
+
+    let server = MockHttpServer::start(vec![
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::json!({
+                        "found": true,
+                        "title": "Q3 Kickoff",
+                        "start": "2026-06-02T14:00:00Z",
+                        "end": "2026-06-02T15:00:00Z",
+                        "all_day": false,
+                        "location": null,
+                        "conference_url": "https://meet.example.com/q3",
+                        "attendees": ["jisoo@partner.test"],
+                        "confidence": 0.92,
+                        "source_quote": "meet on 2026-06-02 at 14:00 UTC"
+                    }).to_string()
+                }
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::json!({
+                        "summary": "Team is coordinating Q3 kickoff.",
+                        "decisions": [{
+                            "text": "Review roadmap PDF",
+                            "message_ids": [real_msg_id, "hallucinated-id-999"],
+                            "message_indices": [1, 99]
+                        }],
+                        "open_questions": [{
+                            "text": "Confirm budget sign-off",
+                            "message_ids": [real_reply_id],
+                            "message_indices": [2]
+                        }],
+                        "action_items": []
+                    }).to_string()
+                }
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::json!({
+                        "from": ["vendor.test"],
+                        "to": [],
+                        "subject": [],
+                        "after": "2026-05-01",
+                        "before": null,
+                        "in_folder": "Receipts",
+                        "has_attachment": true,
+                        "is_unread": null,
+                        "keywords": ["invoice"]
+                    }).to_string()
+                }
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::json!({
+                        "subject": "Re: Q3 Kickoff Plan & 회의록",
+                        "body": "Sounds good—11:00 UTC tomorrow works for me. Best, Mingeon"
+                    }).to_string()
+                }
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Thank you for the update. I will review it shortly."
+                }
+            }]
+        })),
+    ])
+    .await;
+
+    let service = PimAiService::new(fixture.store.clone()).expect("service");
+    service
+        .save_api_key("openai", SecretString::new("sk-tasks-test"))
+        .expect("save key");
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::OpenAiCompatible {
+                base_url: format!("{}/v1", server.base_url),
+                model: "gpt-4.1-mini".to_owned(),
+                credential_key: Some("openai".to_owned()),
+                requires_api_key: true,
+            },
+            ..Default::default()
+        })
+        .expect("enable AI");
+
+    let now = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+
+    let extracted = service
+        .extract_calendar_event_from_message(fixture.kickoff_msg_id, now, "UTC")
+        .await
+        .expect("extract calendar event");
+    assert!(extracted.found);
+    assert_eq!(extracted.title.as_deref(), Some("Q3 Kickoff"));
+
+    let brief = service
+        .summarize_thread(fixture.kickoff_thread_id)
+        .await
+        .expect("summarize thread");
+    assert_eq!(brief.decisions.len(), 1);
+    assert_eq!(
+        brief.decisions[0].message_ids,
+        vec![fixture.kickoff_msg_id.to_string()],
+        "hallucinated message_id must be stripped while real ID is preserved"
+    );
+    assert_eq!(brief.decisions[0].message_indices, vec![1]);
+
+    let compiled = service
+        .compile_natural_search("receipts from vendor with attachment since May", now)
+        .await
+        .expect("compile natural search");
+    assert_eq!(compiled.in_folder.as_deref(), Some("Receipts"));
+    assert!(compiled.fts_query.contains("in:Receipts"));
+    assert!(compiled.fts_query.contains("has:attachment"));
+
+    let free_window = (
+        Utc.with_ymd_and_hms(2026, 6, 2, 9, 0, 0).unwrap(),
+        Utc.with_ymd_and_hms(2026, 6, 2, 13, 0, 0).unwrap(),
+        60,
+    );
+    let draft = service
+        .draft_reply(
+            fixture.kickoff_thread_id,
+            "Accept tomorrow's meeting and suggest a free slot",
+            true,
+            Some(free_window),
+        )
+        .await
+        .expect("draft reply");
+    assert!(draft.body.contains("11:00 UTC"));
+
+    let rewritten = service
+        .rewrite_selection("thx will check soon", None, RewriteTransform::Formalize)
+        .await
+        .expect("rewrite selection");
+    assert!(rewritten.text.contains("Thank you"));
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests[2].body.contains("Receipts"),
+        "natural search request must include real folder names"
+    );
+    assert!(
+        !requests[2]
+            .body
+            .contains("SECRET_BODY_DO_NOT_LEAK_TO_SEARCH_COMPILER"),
+        "natural search must never send email body content"
+    );
+    assert!(
+        requests[3].body.contains("let's ship it Friday"),
+        "draft_reply must include seeded Sent voice samples when requested"
+    );
+    assert!(
+        requests[3].body.contains("2026-06-02T11:00:00+00:00"),
+        "draft_reply must include computed free calendar slots"
+    );
+}
+
+#[tokio::test]
+async fn chatgpt_siwc_sign_in_persists_credentials_and_host_id_calls_responses_rotates_and_signs_out()
+ {
+    let fixture = seed_fixture();
+
+    let id_token_payload =
+        URL_SAFE_NO_PAD.encode(r#"{"sub":"usr-1","email":"alice@chatgpt.test"}"#.as_bytes());
+    let id_token = format!("eyJhbGciOiJub25lIn0.{id_token_payload}.sig");
+
+    let server = MockHttpServer::start(vec![
+        MockJsonResponse::ok(serde_json::json!({
+            "access_token": "eyJ-siwc-access-1",
+            "refresh_token": "rt-siwc-refresh-1",
+            "expires_in": 3600,
+            "id_token": id_token
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "data": [
+                {"id": "gpt-5", "owned_by": "openai"}
+            ]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "data": [
+                {"id": "gpt-5", "owned_by": "openai"}
+            ]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Polished via ChatGPT"}]
+            }]
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "access_token": "eyJ-siwc-access-2",
+            "refresh_token": "rt-siwc-refresh-2",
+            "expires_in": 3600
+        })),
+        MockJsonResponse::ok(serde_json::json!({
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "After rotation"}]
+            }]
+        })),
+    ])
+    .await;
+
+    let service = PimAiService::new(fixture.store.clone()).expect("service");
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::ChatGptOAuth {
+                auth_base_url: server.base_url.clone(),
+                api_base_url: format!("{}/v1", server.base_url),
+                model: "gpt-5".to_owned(),
+                credential_key: AI_CHATGPT_OAUTH_SLOT.to_owned(),
+            },
+            ..Default::default()
+        })
+        .expect("configure ChatGPT OAuth");
+
+    let pending = service
+        .begin_chatgpt_sign_in()
+        .await
+        .expect("begin SIWC sign in");
+    let auth_url = Url::parse(pending.authorize_url()).expect("valid authorize url");
+    let params: HashMap<String, String> = auth_url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        params.get("client_id").map(String::as_str),
+        Some("dynamic_agent_client")
+    );
+    let host_id = params
+        .get("ext_agent_host_id")
+        .cloned()
+        .expect("ext_agent_host_id present");
+    assert!(host_id.starts_with("urn:uuid:"));
+    assert_eq!(
+        fixture
+            .store
+            .get_meta(AI_SIWC_HOST_ID_META_KEY)
+            .expect("meta"),
+        Some(host_id.clone())
+    );
+
+    let callback_url = format!(
+        "{}?code=siwc-code-1&state={}&client_id=oaiapp_pigeon_store_1",
+        pending.redirect_uri(),
+        pending.state()
+    );
+    let complete_task = tokio::spawn(pending.complete_async(Duration::from_secs(5)));
+    let callback_resp = reqwest::get(&callback_url)
+        .await
+        .expect("deliver loopback callback");
+    assert_eq!(callback_resp.status().as_u16(), 200);
+
+    let status = complete_task
+        .await
+        .expect("join complete")
+        .expect("SIWC complete");
+    assert!(status.signed_in);
+    assert_eq!(status.client_id.as_deref(), Some("oaiapp_pigeon_store_1"));
+    assert_eq!(status.account_email.as_deref(), Some("alice@chatgpt.test"));
+
+    let queried_status = service
+        .chatgpt_account_status()
+        .expect("query account status");
+    assert_eq!(queried_status.account_email, status.account_email);
+    assert_eq!(queried_status.client_id, status.client_id);
+
+    let availability = service
+        .probe_active_provider()
+        .await
+        .expect("probe active provider");
+    assert!(availability.available && availability.authenticated);
+
+    let models = service.list_models().await.expect("list models");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gpt-5");
+
+    let first_rewrite = service
+        .rewrite_selection("make this nice", None, RewriteTransform::Formalize)
+        .await
+        .expect("call /v1/responses");
+    assert_eq!(first_rewrite.text, "Polished via ChatGPT");
+
+    let expired = ChatGptOAuthCredentials {
+        access_token: SecretString::new("eyJ-siwc-expired"),
+        refresh_token: Some(SecretString::new("rt-siwc-refresh-1")),
+        client_id: "oaiapp_pigeon_store_1".to_owned(),
+        expires_at: Some(Utc::now() - chrono::Duration::seconds(120)),
+        account_email: Some("alice@chatgpt.test".to_owned()),
+    };
+    service
+        .save_api_key(
+            AI_CHATGPT_OAUTH_SLOT,
+            expired.to_secret_json().expect("encode expired"),
+        )
+        .expect("seed expired creds");
+
+    let rotated_rewrite = service
+        .rewrite_selection("second pass", None, RewriteTransform::Shorten)
+        .await
+        .expect("rotate token and call /v1/responses");
+    assert_eq!(rotated_rewrite.text, "After rotation");
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 6);
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/api/accounts/oauth/token");
+    assert_eq!(recorded[3].target, "/v1/responses");
+    assert_eq!(
+        recorded[3].headers.get("authorization").map(String::as_str),
+        Some("Bearer eyJ-siwc-access-1")
+    );
+    assert_eq!(recorded[4].target, "/api/accounts/oauth/token");
+    assert_eq!(recorded[5].target, "/v1/responses");
+    assert_eq!(
+        recorded[5].headers.get("authorization").map(String::as_str),
+        Some("Bearer eyJ-siwc-access-2")
+    );
+
+    let persisted_raw = fixture
+        .vault
+        .get_password(&format!("ai:{AI_CHATGPT_OAUTH_SLOT}"))
+        .expect("read vault")
+        .expect("persisted rotated credentials");
+    let persisted =
+        ChatGptOAuthCredentials::from_secret_json(&SecretString::new(persisted_raw.as_str()))
+            .expect("decode rotated");
+    assert_eq!(persisted.access_token.expose(), "eyJ-siwc-access-2");
+    assert_eq!(
+        persisted.refresh_token.as_ref().map(SecretString::expose),
+        Some("rt-siwc-refresh-2")
+    );
+    assert_eq!(
+        persisted.account_email.as_deref(),
+        Some("alice@chatgpt.test")
+    );
+
+    let second_pending = service
+        .begin_chatgpt_sign_in()
+        .await
+        .expect("re-auth reuses client_id");
+    let second_url = Url::parse(second_pending.authorize_url()).expect("valid second url");
+    let second_params: HashMap<String, String> = second_url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        second_params.get("client_id").map(String::as_str),
+        Some("oaiapp_pigeon_store_1")
+    );
+    drop(second_pending);
+
+    service.sign_out_chatgpt().expect("sign out chatgpt");
+    assert!(
+        !service
+            .has_credential(AI_CHATGPT_OAUTH_SLOT)
+            .expect("has_credential after sign out")
+    );
+    assert!(!service.chatgpt_account_status().expect("status").signed_in);
+}

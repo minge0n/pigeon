@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "noon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4870,7 +4870,7 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pigeon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -4900,7 +4900,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-connector"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -4940,7 +4940,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -4968,7 +4968,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "apple-native-keyring-store",
  "async-channel",
@@ -4990,7 +4990,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-ui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -5032,7 +5032,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-updater"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

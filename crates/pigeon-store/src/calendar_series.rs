@@ -345,7 +345,7 @@ impl PimStore {
             if members.is_empty() {
                 continue;
             }
-            let occurrences = EventSeries::from_members(members)
+            let occurrences = EventSeries::from_members(members.clone())
                 .occurrences(&window)
                 .unwrap_or_default();
             if occurrences.is_empty() {
@@ -358,16 +358,20 @@ impl PimStore {
                 if is_being_deleted {
                     return Ok(((), Vec::new()));
                 }
-                let current_ids: std::collections::HashSet<EventId> =
-                    read_series(tx, key.calendar_id, &key.ical_uid)?
-                        .into_iter()
-                        .map(|member| member.event.id)
-                        .collect();
+                let current_members = read_series(tx, key.calendar_id, &key.ical_uid)?;
+                if current_members.is_empty() {
+                    return Ok(((), Vec::new()));
+                }
+                let occurrences = if current_members == members {
+                    occurrences
+                } else {
+                    EventSeries::from_members(current_members)
+                        .occurrences(&window)
+                        .unwrap_or_default()
+                };
                 let mut added = 0;
                 for occurrence in &occurrences {
-                    if current_ids.contains(&occurrence.event_id) {
-                        added += insert_occurrence_tx(tx, occurrence)?;
-                    }
+                    added += insert_occurrence_tx(tx, occurrence)?;
                 }
                 let dirty = (added > 0).then(|| calendar_changed(&key));
                 Ok(((), dirty.into_iter().collect()))

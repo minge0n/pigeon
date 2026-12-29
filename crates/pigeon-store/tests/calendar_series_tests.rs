@@ -1,4 +1,6 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use pigeon_core::ical::Tz;
@@ -714,4 +716,49 @@ fn migrate_account_to_google_api_purges_outbox_for_deleted_calendars_only() {
         CalendarOutboxOp::UpsertEvent { calendar_id, .. } => *calendar_id == keep_cal_id,
         _ => false,
     }));
+}
+
+#[test]
+fn concurrent_extend_occurrences_never_resurrects_moved_or_deleted_occurrences() {
+    let fixture = Fixture::with_synced_event();
+    let extend_window = OccurrenceWindow {
+        start: day(-7),
+        end: day(120),
+        display_tz: Tz::UTC,
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let store = fixture.store.clone();
+        let done = Arc::clone(&done);
+        workers.push(thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                store
+                    .extend_occurrences(extend_window)
+                    .expect("extend_occurrences");
+            }
+        }));
+    }
+
+    let expected_edited = [day(0), day(1) + Duration::hours(3), day(3)];
+    let expected_original = [day(0), day(1), day(2), day(3)];
+
+    for _ in 0..30 {
+        let moved = fixture.move_one(day(1), Duration::hours(3));
+        let skipped = fixture.skip(day(2));
+        thread::yield_now();
+        assert_eq!(fixture.starts(), expected_edited);
+        fixture.undo(&skipped);
+        fixture.undo(&moved);
+        thread::yield_now();
+        assert_eq!(fixture.starts(), expected_original);
+    }
+
+    fixture.move_one(day(1), Duration::hours(3));
+    fixture.skip(day(2));
+    done.store(true, Ordering::Relaxed);
+    for worker in workers {
+        worker.join().expect("extender thread");
+    }
+    assert_eq!(fixture.starts(), expected_edited);
 }

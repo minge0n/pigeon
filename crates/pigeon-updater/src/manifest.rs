@@ -63,17 +63,27 @@ pub enum UpdateTarget {
     MacosAarch64,
     MacosX8664,
     MacosUniversal,
+    WindowsX8664,
+    WindowsAarch64,
+    LinuxX8664,
+    LinuxAarch64,
 }
 
 impl UpdateTarget {
     /// The targets this build can install, best first.
-    pub fn for_this_build() -> [Self; 2] {
-        let native = if cfg!(target_arch = "aarch64") {
-            Self::MacosAarch64
-        } else {
-            Self::MacosX8664
-        };
-        [native, Self::MacosUniversal]
+    pub fn for_this_build() -> &'static [Self] {
+        Self::for_platform(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn for_platform(os: &str, arch: &str) -> &'static [Self] {
+        match (os, arch) {
+            ("macos", "aarch64") => &[Self::MacosAarch64, Self::MacosUniversal],
+            ("macos", _) => &[Self::MacosX8664, Self::MacosUniversal],
+            ("windows", "aarch64") => &[Self::WindowsAarch64],
+            ("windows", _) => &[Self::WindowsX8664],
+            (_, "aarch64") => &[Self::LinuxAarch64],
+            _ => &[Self::LinuxX8664],
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -81,6 +91,10 @@ impl UpdateTarget {
             Self::MacosAarch64 => "macos-aarch64",
             Self::MacosX8664 => "macos-x86_64",
             Self::MacosUniversal => "macos-universal",
+            Self::WindowsX8664 => "windows-x86_64",
+            Self::WindowsAarch64 => "windows-aarch64",
+            Self::LinuxX8664 => "linux-x86_64",
+            Self::LinuxAarch64 => "linux-aarch64",
         }
     }
 }
@@ -95,10 +109,18 @@ impl FromStr for UpdateTarget {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
-        [Self::MacosAarch64, Self::MacosX8664, Self::MacosUniversal]
-            .into_iter()
-            .find(|target| target.name() == name)
-            .ok_or_else(|| format!("unknown update target {name:?}"))
+        [
+            Self::MacosAarch64,
+            Self::MacosX8664,
+            Self::MacosUniversal,
+            Self::WindowsX8664,
+            Self::WindowsAarch64,
+            Self::LinuxX8664,
+            Self::LinuxAarch64,
+        ]
+        .into_iter()
+        .find(|target| target.name() == name)
+        .ok_or_else(|| format!("unknown update target {name:?}"))
     }
 }
 
@@ -169,5 +191,105 @@ impl TryFrom<String> for MacOsVersion {
 impl From<MacOsVersion> for String {
     fn from(version: MacOsVersion) -> Self {
         version.to_string()
+    }
+}
+
+pub fn parse_linux_os_release(contents: &str) -> Option<String> {
+    let mut pretty = None;
+    let mut id = None;
+    let mut version_id = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "PRETTY_NAME" => pretty = Some(value.to_string()),
+            "ID" => id = Some(value.to_string()),
+            "VERSION_ID" => version_id = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    pretty.or_else(|| match (id, version_id) {
+        (Some(id), Some(version)) => Some(format!("{id} {version}")),
+        (Some(id), None) => Some(id),
+        _ => None,
+    })
+}
+
+pub fn parse_windows_ver_output(output: &str) -> Option<String> {
+    let start = output.find('[')?;
+    let end = output[start + 1..].find(']')?;
+    let inside = output[start + 1..start + 1 + end].trim();
+    let version = inside
+        .split_whitespace()
+        .last()
+        .filter(|part| part.chars().all(|c| c.is_ascii_digit() || c == '.'))?;
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_target_parses_and_selects_macos_windows_and_linux_targets() {
+        for (name, expected) in [
+            ("macos-aarch64", UpdateTarget::MacosAarch64),
+            ("macos-x86_64", UpdateTarget::MacosX8664),
+            ("macos-universal", UpdateTarget::MacosUniversal),
+            ("windows-x86_64", UpdateTarget::WindowsX8664),
+            ("windows-aarch64", UpdateTarget::WindowsAarch64),
+            ("linux-x86_64", UpdateTarget::LinuxX8664),
+            ("linux-aarch64", UpdateTarget::LinuxAarch64),
+        ] {
+            assert_eq!(name.parse::<UpdateTarget>().expect(name), expected);
+            assert_eq!(expected.name(), name);
+        }
+
+        assert_eq!(
+            UpdateTarget::for_platform("macos", "aarch64"),
+            &[UpdateTarget::MacosAarch64, UpdateTarget::MacosUniversal]
+        );
+        assert_eq!(
+            UpdateTarget::for_platform("windows", "x86_64"),
+            &[UpdateTarget::WindowsX8664]
+        );
+        assert_eq!(
+            UpdateTarget::for_platform("linux", "x86_64"),
+            &[UpdateTarget::LinuxX8664]
+        );
+        assert_eq!(
+            UpdateTarget::for_platform("linux", "aarch64"),
+            &[UpdateTarget::LinuxAarch64]
+        );
+    }
+
+    #[test]
+    fn parses_linux_os_release_and_windows_ver_output() {
+        let ubuntu = "NAME=\"Ubuntu\"\nID=ubuntu\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n";
+        assert_eq!(
+            parse_linux_os_release(ubuntu).as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+
+        let minimal = "ID=arch\nVERSION_ID=rolling\n";
+        assert_eq!(
+            parse_linux_os_release(minimal).as_deref(),
+            Some("arch rolling")
+        );
+
+        let win11 = "\r\nMicrosoft Windows [Version 10.0.22631.4602]\r\n";
+        assert_eq!(
+            parse_windows_ver_output(win11).as_deref(),
+            Some("10.0.22631.4602")
+        );
     }
 }

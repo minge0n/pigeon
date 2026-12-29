@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -69,7 +70,7 @@ struct SignArgs {
     archive: PathBuf,
     #[arg(long)]
     version: Version,
-    /// macos-aarch64, macos-x86_64 or macos-universal.
+    /// macos-aarch64, macos-x86_64, macos-universal, windows-x86_64, windows-aarch64, linux-x86_64, or linux-aarch64.
     #[arg(long)]
     target: UpdateTarget,
     /// The https address where people will download the archive.
@@ -138,13 +139,16 @@ fn read_text(file: &Path) -> Result<String, String> {
 
 fn read_private_key(file: &Path) -> Result<Zeroizing<String>, String> {
     let text = Zeroizing::new(read_text(file)?);
-    let mode = fs::metadata(file).map_err(|err| err.to_string())?.mode();
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "other users can read {}. Run: chmod 600 {}",
-            file.display(),
-            file.display()
-        ));
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(file).map_err(|err| err.to_string())?.mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "other users can read {}. Run: chmod 600 {}",
+                file.display(),
+                file.display()
+            ));
+        }
     }
     Ok(text)
 }
@@ -152,10 +156,11 @@ fn read_private_key(file: &Path) -> Result<Zeroizing<String>, String> {
 fn keygen(out: &Path) -> Result<(), Box<dyn Error>> {
     let key = ReleaseSigningKey::generate()?;
     let public_key = key.public_key()?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .open(out)
         .map_err(|err| format!("could not create {}: {err}", out.display()))?;
     writeln!(file, "{}", key.seed_base64().as_str())?;
@@ -259,6 +264,10 @@ fn sign(args: SignArgs) -> Result<(), Box<dyn Error>> {
 
     let draft = args.manifest.with_extension("json.tmp");
     fs::write(&draft, serde_json::to_vec_pretty(&manifest)?)?;
+    #[cfg(windows)]
+    if args.manifest.exists() {
+        fs::remove_file(&args.manifest)?;
+    }
     fs::rename(&draft, &args.manifest)?;
     println!(
         "signed {} {} ({size_bytes} bytes) in {}",

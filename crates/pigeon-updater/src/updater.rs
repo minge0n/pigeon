@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 use std::time::Duration;
 
@@ -6,15 +7,24 @@ use reqwest::Client;
 use reqwest::header::{CACHE_CONTROL, HeaderMap, HeaderValue};
 use reqwest::redirect::Policy;
 use semver::Version;
+#[cfg(target_os = "macos")]
 use serde::Deserialize;
 use url::{Host, Url};
 
-use crate::bundle::{AppBundle, CODESIGN, InstallBlocker, TrustPolicy, failure_text};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::bundle::failure_text;
+use crate::bundle::{AppBundle, CODESIGN, InstallBlocker, TrustPolicy};
 use crate::channel::UpdateChannel;
 use crate::download::{DownloadProgress, SignedArchive};
 use crate::error::{IncompatibleMailbox, IoContext, UpdateError};
 use crate::install::{StagedUpdate, create_staging_dir};
-use crate::manifest::{MacOsVersion, UpdateManifest, UpdateTarget, signing_payload};
+#[cfg(target_os = "macos")]
+use crate::manifest::MacOsVersion;
+#[cfg(target_os = "linux")]
+use crate::manifest::parse_linux_os_release;
+#[cfg(target_os = "windows")]
+use crate::manifest::parse_windows_ver_output;
+use crate::manifest::{UpdateManifest, UpdateTarget, signing_payload};
 use crate::signature::UpdatePublicKey;
 
 pub const DEFAULT_FEED_URL: &str =
@@ -51,6 +61,7 @@ pub struct UpdaterConfig {
     pub allow_http_loopback: bool,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Deserialize)]
 struct UpdaterPlist {
     #[serde(rename = "PigeonUpdateFeedURL")]
@@ -81,35 +92,52 @@ fn parse_version(text: &str) -> Result<Version, UpdateError> {
 }
 
 impl UpdaterConfig {
-    /// Reads the version, the feeds and the trust settings that the packaging script put in `Info.plist`. The
-    /// app's code signature covers that file.
+    /// Reads the version, the feeds and the trust settings for `bundle` (from `Info.plist` on
+    /// macOS, or built-in defaults on Windows and Linux).
     pub fn from_bundle(
         bundle: &AppBundle,
         version_override: Option<&str>,
         mailbox_schema_version: i32,
         trusted_bundle_ids: &[&str],
     ) -> Result<Self, UpdateError> {
-        let plist: UpdaterPlist = bundle.info_plist()?;
-        let public_key = plist
-            .public_key
-            .as_deref()
-            .unwrap_or(DEFAULT_UPDATER_PUBLIC_KEY)
-            .parse()?;
-        Ok(Self {
-            stable_feed_url: plist
-                .stable_feed_url
-                .unwrap_or_else(|| DEFAULT_FEED_URL.to_string()),
-            alpha_feed_url: plist
-                .alpha_feed_url
-                .unwrap_or_else(|| DEFAULT_ALPHA_FEED_URL.to_string()),
-            public_key,
-            current_version: resolve_current_version(version_override, Some(bundle))?,
-            mailbox_schema_version,
-            trusted_bundle_ids: trusted_bundle_ids.iter().map(ToString::to_string).collect(),
-            pinned_team_ids: plist.pinned_team_ids,
-            codesign: CODESIGN.into(),
-            allow_http_loopback: false,
-        })
+        #[cfg(target_os = "macos")]
+        {
+            let plist: UpdaterPlist = bundle.info_plist()?;
+            let public_key = plist
+                .public_key
+                .as_deref()
+                .unwrap_or(DEFAULT_UPDATER_PUBLIC_KEY)
+                .parse()?;
+            Ok(Self {
+                stable_feed_url: plist
+                    .stable_feed_url
+                    .unwrap_or_else(|| DEFAULT_FEED_URL.to_string()),
+                alpha_feed_url: plist
+                    .alpha_feed_url
+                    .unwrap_or_else(|| DEFAULT_ALPHA_FEED_URL.to_string()),
+                public_key,
+                current_version: resolve_current_version(version_override, Some(bundle))?,
+                mailbox_schema_version,
+                trusted_bundle_ids: trusted_bundle_ids.iter().map(ToString::to_string).collect(),
+                pinned_team_ids: plist.pinned_team_ids,
+                codesign: CODESIGN.into(),
+                allow_http_loopback: false,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(Self {
+                stable_feed_url: DEFAULT_FEED_URL.to_string(),
+                alpha_feed_url: DEFAULT_ALPHA_FEED_URL.to_string(),
+                public_key: DEFAULT_UPDATER_PUBLIC_KEY.parse()?,
+                current_version: resolve_current_version(version_override, Some(bundle))?,
+                mailbox_schema_version,
+                trusted_bundle_ids: trusted_bundle_ids.iter().map(ToString::to_string).collect(),
+                pinned_team_ids: Vec::new(),
+                codesign: CODESIGN.into(),
+                allow_http_loopback: false,
+            })
+        }
     }
 }
 
@@ -276,6 +304,7 @@ impl Updater {
             }));
         }
 
+        #[cfg(target_os = "macos")]
         if let Some(minimum) = manifest.min_macos_version
             && run_blocking(running_macos_version).await? < minimum
         {
@@ -321,7 +350,8 @@ impl Updater {
 
     fn signed_archive(&self, manifest: &UpdateManifest) -> Result<SignedArchive, UpdateError> {
         let (target, artifact) = UpdateTarget::for_this_build()
-            .into_iter()
+            .iter()
+            .copied()
             .find_map(|target| Some((target, manifest.artifacts.get(target.name())?)))
             .ok_or_else(|| UpdateError::NoArtifact(manifest.version.clone()))?;
         let sha256 = artifact.sha256.parse()?;
@@ -388,6 +418,7 @@ async fn run_blocking<T: Send + 'static>(
         .while_doing("the update check stopped unexpectedly")?
 }
 
+#[cfg(target_os = "macos")]
 fn running_macos_version() -> Result<MacOsVersion, UpdateError> {
     let output = Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
@@ -403,6 +434,45 @@ fn running_macos_version() -> Result<MacOsVersion, UpdateError> {
     String::from_utf8_lossy(&output.stdout)
         .parse()
         .map_err(unreadable)
+}
+
+pub fn running_os_version() -> Result<String, UpdateError> {
+    #[cfg(target_os = "macos")]
+    {
+        running_macos_version().map(|version| format!("macOS {version}"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = Command::new("cmd.exe")
+            .args(["/C", "ver"])
+            .output()
+            .while_doing("could not run cmd /C ver")?;
+        if !output.status.success() {
+            return Err(UpdateError::Io {
+                action: "could not read the Windows version",
+                source: std::io::Error::other(failure_text(&output)),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let version = parse_windows_ver_output(&stdout).ok_or_else(|| UpdateError::Io {
+            action: "could not parse the Windows version",
+            source: std::io::Error::other(stdout.trim().to_string()),
+        })?;
+        Ok(format!("Windows {version}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let contents = std::fs::read_to_string("/etc/os-release")
+            .while_doing("could not read /etc/os-release")?;
+        parse_linux_os_release(&contents).ok_or_else(|| UpdateError::Io {
+            action: "could not parse /etc/os-release",
+            source: std::io::Error::other("missing PRETTY_NAME and ID fields"),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(std::env::consts::OS.to_string())
+    }
 }
 
 fn is_allowed_url(url: &Url, allow_http_loopback: bool) -> bool {

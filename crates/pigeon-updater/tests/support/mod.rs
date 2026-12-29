@@ -4,6 +4,7 @@
 )]
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,8 +68,10 @@ pub fn build_app(folder: &Path, version: &str) -> PathBuf {
     fs::create_dir_all(program.parent().expect("MacOS folder")).expect("create app");
     fs::create_dir_all(app.join("Contents/Resources")).expect("create Resources");
     fs::write(app.join("Contents/Resources/notes.txt"), version).expect("write resource");
+    #[cfg(unix)]
     symlink("notes.txt", app.join("Contents/Resources/latest.txt")).expect("link inside the app");
     fs::write(&program, format!("#!/bin/sh\necho {version}\n")).expect("write program");
+    #[cfg(unix)]
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
     fs::write(
         app.join("Contents/Info.plist"),
@@ -177,6 +180,7 @@ impl Fixture {
         let tools = TempDir::new().expect("tools folder");
         let codesign = tools.path().join("codesign");
         fs::write(&codesign, CODESIGN_WITH_APPLE_TEAMS).expect("write codesign");
+        #[cfg(unix)]
         fs::set_permissions(&codesign, fs::Permissions::from_mode(0o755)).expect("chmod");
         Self {
             applications,
@@ -212,7 +216,7 @@ impl Fixture {
 
     /// A manifest whose signature matches `archive`.
     pub fn manifest(&self, version: &str, archive: &[u8]) -> Value {
-        let [target, _] = UpdateTarget::for_this_build();
+        let target = UpdateTarget::for_this_build()[0];
         let sha256 = sha256(archive);
         let size_bytes = archive.len() as u64;
         let payload = signing_payload(

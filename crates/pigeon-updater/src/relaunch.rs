@@ -1,5 +1,9 @@
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use crate::bundle::AppBundle;
@@ -7,6 +11,7 @@ use crate::error::{IoContext, UpdateError};
 
 /// Two running copies would both resend mail that was in flight, so the new one starts only after
 /// this process is gone. If this process never quits, the script gives up after 60 seconds.
+#[cfg(unix)]
 const LAUNCH_AFTER_EXIT: &str = r#"
 pid=$1
 shift
@@ -19,18 +24,66 @@ done
 exec "$@"
 "#;
 
+#[cfg(windows)]
+const WINDOWS_LAUNCH_AFTER_EXIT: &str = r#"
+$pidToWait = [int]$env:PIGEON_RELAUNCH_PID
+$exe = $env:PIGEON_RELAUNCH_EXE
+for ($i = 0; $i -lt 600; $i++) {
+    if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {
+        Start-Process -FilePath $exe
+        exit 0
+    }
+    Start-Sleep -Milliseconds 100
+}
+exit 1
+"#;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
 /// Opens `app` as soon as this process quits. Call it right before quitting.
 pub fn relaunch_installed_app(app: &AppBundle) -> Result<(), UpdateError> {
-    launch_after_exit(
-        std::process::id(),
-        [
-            OsStr::new("/usr/bin/open"),
-            OsStr::new("-n"),
-            app.path().as_os_str(),
-        ],
-    )
+    #[cfg(target_os = "macos")]
+    {
+        launch_after_exit(
+            std::process::id(),
+            [
+                OsStr::new("/usr/bin/open"),
+                OsStr::new("-n"),
+                app.path().as_os_str(),
+            ],
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        launch_after_exit(std::process::id(), [app.path().as_os_str()])
+    }
+    #[cfg(windows)]
+    {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                WINDOWS_LAUNCH_AFTER_EXIT,
+            ])
+            .env("PIGEON_RELAUNCH_PID", std::process::id().to_string())
+            .env("PIGEON_RELAUNCH_EXE", app.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+            .while_doing("could not schedule the relaunch")?;
+        Ok(())
+    }
 }
 
+#[cfg(unix)]
 fn launch_after_exit<'a>(
     pid: u32,
     command: impl IntoIterator<Item = &'a OsStr>,
@@ -48,7 +101,7 @@ fn launch_after_exit<'a>(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};

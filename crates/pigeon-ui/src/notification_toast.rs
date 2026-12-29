@@ -1,14 +1,18 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, ClickEvent, Context, Global, Pixels, Render, SharedString, Size, Subscription,
-    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point,
-    prelude::*, px, size,
+    App, Bounds, ClickEvent, Context, Entity, EntityId, Global, Pixels, Render, Size, Subscription,
+    Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, div, point, prelude::*, px, size,
 };
 use noon::{
     FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, OVERLAY_RISE_PX,
-    Radius, TypeScale, tabular_nums,
+    Radius, TypeScale, prefers_reduced_motion, tabular_nums,
 };
+#[cfg(target_os = "macos")]
+use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
+use objc2_app_kit::NSWindow;
 
 use crate::notifications::{DesktopNotification, NotificationTarget};
 use crate::theme::follow_system_appearance;
@@ -23,41 +27,29 @@ const LIFETIME: Duration = Duration::from_secs(6);
 /// What a toast still gets after the pointer left it.
 const MIN_REMAINING: Duration = Duration::from_secs(2);
 
-/// Which toast is in each place, counted from the bottom of the screen.
+/// The toasts on the screen from the bottom up, which is also from the oldest to the newest.
 #[derive(Default)]
-struct ToastPlaces {
-    taken: [Option<u64>; MAX_TOASTS],
-    last_id: u64,
+struct ToastStack {
+    toasts: Vec<WeakEntity<NotificationToast>>,
 }
 
-impl Global for ToastPlaces {}
+impl Global for ToastStack {}
 
-impl ToastPlaces {
-    /// Takes the lowest free place. When all are taken the oldest toast has to leave, and its ID
-    /// comes back too.
-    fn take(&mut self) -> (usize, u64, Option<u64>) {
-        self.last_id += 1;
-        let id = self.last_id;
-        let free = self.taken.iter().position(Option::is_none);
-        let place = free.unwrap_or_else(|| {
-            let ids = self.taken.iter().enumerate();
-            ids.min_by_key(|(_, id)| **id).map_or(0, |(place, _)| place)
-        });
-        let replaced = self.taken[place].replace(id);
-        (place, id, replaced)
+impl ToastStack {
+    fn place_of(&self, toast: EntityId) -> Option<usize> {
+        self.toasts.iter().position(|it| it.entity_id() == toast)
     }
 
-    fn release(&mut self, id: u64) {
-        for place in self.taken.iter_mut().filter(|place| **place == Some(id)) {
-            *place = None;
-        }
+    fn remove(&mut self, toast: EntityId) {
+        self.toasts.retain(|it| it.entity_id() != toast);
     }
 }
 
 /// A notification in the bottom right corner of the screen, on top of every app. It never takes
 /// the keyboard, so nobody is interrupted while they type.
 pub struct NotificationToast {
-    id: u64,
+    /// How many toasts it stands on.
+    place: usize,
     notification: DesktopNotification,
     remaining: Duration,
     /// `None` while the pointer rests on the toast.
@@ -97,61 +89,90 @@ fn toast_options(place: usize, cx: &App) -> WindowOptions {
 /// Shows a notification in the corner of the screen for a few seconds.
 pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mut App) {
     cx.defer(move |cx| {
-        let (place, id, replaced) = cx.default_global::<ToastPlaces>().take();
-        if let Some(replaced) = replaced {
-            close_toast(replaced, cx);
+        let toast = cx.new(|cx| NotificationToast::new(notification, cx));
+        let stack = cx.default_global::<ToastStack>();
+        if stack.toasts.len() == MAX_TOASTS {
+            stack.toasts.remove(0);
         }
-        let options = toast_options(place, cx);
-        let opened = cx.open_window(options, move |window, cx| {
-            follow_system_appearance(window, cx);
-            if !is_background_qa(cx) {
-                float_above_apps(window);
-            }
-            cx.new(|cx| NotificationToast::new(id, notification, window, cx))
-        });
+        stack.toasts.push(toast.downgrade());
+        settle_toasts(cx);
+
         cx.spawn(async move |cx| {
-            if let Err(err) = opened.await {
-                tracing::warn!(error = %err, "could not show a notification toast");
-                cx.update(|cx| cx.default_global::<ToastPlaces>().release(id));
+            let Some(opened) = cx.update(|cx| open_toast(toast, cx)) else {
+                return;
+            };
+            match opened.await {
+                Ok(_) => cx.update(settle_toasts),
+                Err(err) => tracing::warn!(error = %err, "could not show a notification toast"),
             }
         })
         .detach();
     });
 }
 
-fn close_toast(id: u64, cx: &mut App) {
-    let toasts = cx
+/// Does nothing when newer toasts already took the place of this one.
+fn open_toast(
+    toast: Entity<NotificationToast>,
+    cx: &mut App,
+) -> Option<Task<gpui::Result<WindowHandle<NotificationToast>>>> {
+    let place = cx
+        .default_global::<ToastStack>()
+        .place_of(toast.entity_id())?;
+    toast.update(cx, |toast, _| toast.place = place);
+    let options = toast_options(place, cx);
+    Some(cx.open_window(options, move |window, cx| {
+        follow_system_appearance(window, cx);
+        if !is_background_qa(cx) {
+            float_above_apps(window);
+        }
+        toast
+    }))
+}
+
+/// Closes the toasts that left the stack, and moves the others down onto the one below them.
+fn settle_toasts(cx: &mut App) {
+    let windows: Vec<_> = cx
         .windows()
         .into_iter()
-        .filter_map(|window| window.downcast::<NotificationToast>());
-    for toast in toasts.collect::<Vec<_>>() {
-        toast
-            .update(cx, |toast, window, _| {
-                if toast.id == id {
+        .filter_map(|window| window.downcast::<NotificationToast>())
+        .collect();
+    for window in windows {
+        window
+            .update(cx, |toast, window, cx| {
+                let id = cx.entity_id();
+                let Some(place) = cx.default_global::<ToastStack>().place_of(id) else {
                     window.remove_window();
+                    return;
+                };
+                if place != toast.place {
+                    toast.place = place;
+                    slide_to(toast_bounds(place, cx), window, cx);
                 }
             })
             .ok();
     }
 }
 
-/// Lets the toast show while Pigeon is hidden or another app is in front, still without the focus.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-fn float_above_apps(window: &Window) {
+fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
     use objc2_app_kit::NSView;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
+    let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
+        return None;
     };
     // SAFETY: GPUI keeps the NSView of a window alive for as long as the window exists, and windows
     // are only opened and read on the main thread.
     let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    if let Some(panel) = view.window() {
+    view.window()
+}
+
+/// Lets the toast show while Pigeon is hidden or another app is in front, still without the focus.
+#[cfg(target_os = "macos")]
+fn float_above_apps(window: &Window) {
+    if let Some(panel) = native_window(window) {
         panel.setCanHide(false);
         panel.setHidesOnDeactivate(false);
         panel.orderFrontRegardless();
@@ -161,22 +182,49 @@ fn float_above_apps(window: &Window) {
 #[cfg(not(target_os = "macos"))]
 fn float_above_apps(_: &Window) {}
 
+/// Moves a toast to `bounds` on the primary display, which GPUI cannot do.
+#[cfg(target_os = "macos")]
+fn slide_to(bounds: Bounds<Pixels>, window: &Window, cx: &App) {
+    use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext};
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let (Some(panel), Some(display)) = (native_window(window), cx.primary_display()) else {
+        return;
+    };
+    let from_bottom = display.bounds().size.height - bounds.bottom();
+    let frame = NSRect::new(
+        NSPoint::new(bounds.left().into(), from_bottom.into()),
+        NSSize::new(bounds.size.width.into(), bounds.size.height.into()),
+    );
+    let duration = MotionDuration::effective(MotionDuration::TOAST, prefers_reduced_motion(cx));
+    // AppKit reports the move to GPUI at once, which fails while GPUI updates the window.
+    cx.spawn(async move |_| {
+        NSAnimationContext::beginGrouping();
+        NSAnimationContext::currentContext().setDuration(duration.as_secs_f64());
+        panel.animator().setFrame_display(frame, true);
+        NSAnimationContext::endGrouping();
+    })
+    .detach();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn slide_to(_: Bounds<Pixels>, _: &Window, _: &App) {}
+
 impl NotificationToast {
-    fn new(
-        id: u64,
-        notification: DesktopNotification,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let release = cx.on_release(move |_, cx| cx.default_global::<ToastPlaces>().release(id));
+    fn new(notification: DesktopNotification, cx: &mut Context<Self>) -> Self {
+        let id = cx.entity_id();
+        let release = cx.on_release(move |_, cx| {
+            cx.default_global::<ToastStack>().remove(id);
+            cx.defer(settle_toasts);
+        });
         let mut toast = Self {
-            id,
+            place: 0,
             notification,
             remaining: LIFETIME,
             countdown: None,
             _release: release,
         };
-        toast.count_down(window, cx);
+        toast.count_down(cx);
         toast
     }
 
@@ -184,18 +232,22 @@ impl NotificationToast {
         &self.notification
     }
 
-    fn count_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn count_down(&mut self, cx: &mut Context<Self>) {
         let remaining = self.remaining;
-        let close = cx.spawn_in(window, async move |_, cx| {
+        let id = cx.entity_id();
+        let close = cx.spawn(async move |_, cx| {
             cx.background_executor().timer(remaining).await;
-            cx.update(|window, _| window.remove_window()).ok();
+            cx.update(|cx| {
+                cx.default_global::<ToastStack>().remove(id);
+                settle_toasts(cx);
+            });
         });
         self.countdown = Some((cx.background_executor().now(), close));
     }
 
-    fn on_hover(&mut self, is_hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_hover(&mut self, is_hovered: bool, cx: &mut Context<Self>) {
         if !is_hovered {
-            self.count_down(window, cx);
+            self.count_down(cx);
         } else if let Some((started_at, _)) = self.countdown.take() {
             let shown = cx.background_executor().now() - started_at;
             self.remaining = self.remaining.saturating_sub(shown).max(MIN_REMAINING);
@@ -257,9 +309,7 @@ impl Render for NotificationToast {
             .text_color(colors.text_1)
             .overflow_hidden()
             .cursor_pointer()
-            .on_hover(cx.listener(|this, is_hovered: &bool, window, cx| {
-                this.on_hover(*is_hovered, window, cx)
-            }))
+            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| this.on_hover(*is_hovered, cx)))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open(window, cx)))
             .child(
                 div()
@@ -291,7 +341,7 @@ impl Render for NotificationToast {
             )
             .child(close)
             .rise_in(
-                SharedString::from(format!("notification-toast-{}", self.id)),
+                "notification-toast-rise",
                 OVERLAY_RISE_PX,
                 MotionDuration::TOAST,
             )
@@ -300,23 +350,105 @@ impl Render for NotificationToast {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Reverse;
+
     use gpui::{DisplayId, TestAppContext};
+    use pigeon_core::model::{MessageId, ThreadId};
 
     use super::*;
     use crate::windows::BackgroundQa;
 
-    #[test]
-    fn toasts_stack_upward_and_the_oldest_makes_room() {
-        let mut places = ToastPlaces::default();
-        let taken: Vec<_> = (0..4).map(|_| places.take()).collect();
-        assert_eq!(
-            taken,
-            [(0, 1, None), (1, 2, None), (2, 3, None), (0, 4, Some(1))]
-        );
-        places.release(1);
-        assert_eq!(places.taken, [Some(4), Some(2), Some(3)]);
-        places.release(2);
-        assert_eq!(places.take(), (1, 5, None));
+    fn mail(tag: &str, subject: &str) -> DesktopNotification {
+        DesktopNotification::NewActiveMail {
+            tag: tag.to_string(),
+            title: "Alice Chen".to_string(),
+            subtitle: subject.to_string(),
+            body: "Ready for merge".to_string(),
+            thread_id: ThreadId::new_v7(),
+            message_id: MessageId::new_v7(),
+        }
+    }
+
+    fn notify(subjects: &[&str], cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for subject in subjects {
+                show_notification_toast(mail(subject, subject), cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+
+    fn start(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::register_ui(cx).expect("register Pigeon UI");
+            cx.set_global(BackgroundQa);
+        });
+    }
+
+    /// The subjects of the open toasts from the bottom up, after a check that they stand on each
+    /// other without a gap.
+    fn stacked(cx: &mut TestAppContext) -> Vec<String> {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let mut toasts: Vec<_> = windows(cx)
+                .into_iter()
+                .map(|window| {
+                    let toast = window.read(cx).expect("open");
+                    let subject = toast.notification.subtitle().to_string();
+                    (toast_bounds(toast.place, cx), subject)
+                })
+                .collect();
+            toasts.sort_by_key(|(bounds, _)| Reverse(bounds.top()));
+            for (place, (bounds, subject)) in toasts.iter().enumerate() {
+                assert_eq!(*bounds, toast_bounds(place, cx), "{subject} in {toasts:?}");
+            }
+            toasts.into_iter().map(|(_, subject)| subject).collect()
+        })
+    }
+
+    fn windows(cx: &App) -> Vec<WindowHandle<NotificationToast>> {
+        let windows = cx.windows().into_iter();
+        windows.filter_map(|window| window.downcast()).collect()
+    }
+
+    fn close(subject: &str, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for window in windows(cx) {
+                window
+                    .update(cx, |toast, window, _| {
+                        if toast.notification.subtitle() == subject {
+                            window.remove_window();
+                        }
+                    })
+                    .expect("open");
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn toasts_close_the_gap_that_one_of_them_leaves(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["First", "Second", "Third"], cx);
+        assert_eq!(stacked(cx), ["First", "Second", "Third"]);
+        close("Second", cx);
+        assert_eq!(stacked(cx), ["First", "Third"]);
+        notify(&["Fourth"], cx);
+        assert_eq!(stacked(cx), ["First", "Third", "Fourth"]);
+
+        cx.executor().advance_clock(LIFETIME / 2);
+        close("First", cx);
+        notify(&["Fifth"], cx);
+        cx.executor().advance_clock(LIFETIME / 2);
+        assert_eq!(stacked(cx), ["Fifth"], "the others ran out of time");
+    }
+
+    #[gpui::test]
+    fn the_oldest_toasts_make_room_even_in_a_burst(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["1", "2", "3", "4", "5", "6"], cx);
+        assert_eq!(stacked(cx), ["4", "5", "6"]);
+        notify(&["7"], cx);
+        assert_eq!(stacked(cx), ["5", "6", "7"]);
     }
 
     #[gpui::test]

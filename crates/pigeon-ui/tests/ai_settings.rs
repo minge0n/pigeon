@@ -294,6 +294,41 @@ fn a_command_line_tool_says_whether_it_is_ready(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn every_provider_offers_models_that_it_still_has(cx: &mut TestAppContext) {
+    let mut tab = Tab::open(with(AiProviderConfig::chatgpt_oauth("gpt-5.2")), cx);
+    let claude = ["claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-4-6"];
+    let gpt = ["gpt-5.2", "gpt-5.1"];
+    let models = |tab: &Tab| {
+        let picker = tab
+            .settings
+            .read_with(&tab.cx, |it, _| it.ai_model_picker().clone());
+        let labels = picker.read_with(&tab.cx, |picker, _| picker.labels());
+        let labels = labels.into_iter().map(|it| it.to_string());
+        labels
+            .filter(|it| it != "Default" && it != "Other…")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(models(&tab), gpt);
+    for (provider, expected) in [
+        ("Claude (Claude Code CLI)", claude.as_slice()),
+        ("Anthropic (API Key)", &claude),
+        (
+            "Google Antigravity (agy CLI)",
+            &["gemini-4-neon", "gemini-4-carbon", "gemini-helium"],
+        ),
+        ("OpenAI / Compatible (API Key)", &gpt),
+        (
+            "Google Gemini (API Key)",
+            &["gemini-3-flash-preview", "gemini-2.5-pro"],
+        ),
+    ] {
+        tab.ai.is_available(true, true);
+        tab.pick_provider(provider);
+        assert_eq!(models(&tab), expected, "{provider}");
+    }
+}
+
+#[gpui::test]
 fn antigravity_has_models_and_an_effort(cx: &mut TestAppContext) {
     let mut tab = Tab::open(with(AiProviderConfig::agy_cli()), cx);
     tab.wait_for_status();
@@ -340,7 +375,7 @@ fn chatgpt_at(server: &MockServer) -> AiProviderConfig {
     AiProviderConfig::ChatGptOAuth {
         auth_base_url: server.uri(),
         api_base_url: format!("{}/v1", server.uri()),
-        model: "gpt-5".to_string(),
+        model: "gpt-5.2".to_string(),
         credential_key: "chatgpt_oauth".to_string(),
     }
 }

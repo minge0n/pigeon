@@ -8,10 +8,10 @@ use noon::{
     SettingRow, Spinner, TypeScale,
 };
 use pigeon_ai::{
-    AgyEffort, AiError, AiProviderConfig, AiProviderKind, DEFAULT_ANTHROPIC_MODEL,
-    DEFAULT_CHATGPT_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_LM_STUDIO_BASE_URL,
-    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL, ProviderAvailability,
-    SecretString,
+    AgyEffort, AiError, AiProviderConfig, AiProviderKind, DEFAULT_AGY_MODEL,
+    DEFAULT_ANTHROPIC_MODEL, DEFAULT_CHATGPT_MODEL, DEFAULT_GEMINI_MODEL,
+    DEFAULT_LM_STUDIO_BASE_URL, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL,
+    DEFAULT_OPENAI_MODEL, ProviderAvailability, SecretString,
 };
 use pigeon_store::AI_CUSTOM_SERVER_SLOT;
 use url::{Host, Url};
@@ -64,29 +64,23 @@ fn first_config(kind: AiProviderKind) -> AiProviderConfig {
 
 /// The models to offer before the provider was asked for its list.
 fn known_models(config: &AiProviderConfig) -> &'static [&'static str] {
-    const CLAUDE: [&str; 4] = [
+    const CLAUDE: [&str; 3] = [
+        DEFAULT_ANTHROPIC_MODEL,
         "claude-opus-5-6",
-        "claude-sonnet-5-6",
-        "claude-opus-4-6",
         "claude-sonnet-4-6",
     ];
     match config {
-        AiProviderConfig::ChatGptOAuth { .. } => &[DEFAULT_CHATGPT_MODEL],
+        AiProviderConfig::ChatGptOAuth { .. } => &[DEFAULT_CHATGPT_MODEL, "gpt-5.1"],
         AiProviderConfig::ClaudeAgentCli { .. } => &CLAUDE,
-        AiProviderConfig::AgyCli { .. } => &[
-            "gemini-4-neon",
-            "gemini-4-carbon",
-            "gemini-helium",
-            "gemini-4-hydrogen",
-        ],
+        AiProviderConfig::AgyCli { .. } => &[DEFAULT_AGY_MODEL, "gemini-4-carbon", "gemini-helium"],
         AiProviderConfig::Anthropic { .. } => &CLAUDE,
         AiProviderConfig::OpenAiCompatible { base_url, .. }
             if base_url == DEFAULT_OPENAI_BASE_URL =>
         {
-            &[DEFAULT_OPENAI_MODEL]
+            &[DEFAULT_OPENAI_MODEL, "gpt-5.1"]
         }
         AiProviderConfig::OpenAiCompatible { .. } => &[],
-        AiProviderConfig::Gemini { .. } => &[DEFAULT_GEMINI_MODEL],
+        AiProviderConfig::Gemini { .. } => &[DEFAULT_GEMINI_MODEL, "gemini-2.5-pro"],
     }
 }
 

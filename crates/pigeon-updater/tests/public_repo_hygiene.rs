@@ -215,19 +215,23 @@ fn git_history_reachable_from_head_has_no_leaked_secrets_paths_or_identities() {
         .spawn()
         .expect("spawn git cat-file --batch");
 
-    {
-        let mut stdin = child.stdin.take().expect("cat-file stdin");
-        for (oid, _) in &blobs {
-            writeln!(stdin, "{oid}").expect("write oid to cat-file");
+    let mut stdin = child.stdin.take().expect("cat-file stdin");
+    let oids: Vec<String> = blobs.iter().map(|(oid, _)| oid.clone()).collect();
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        for oid in oids {
+            writeln!(stdin, "{oid}")?;
         }
-    }
+        Ok(())
+    });
 
     let output = child.wait_with_output().expect("wait for git cat-file");
+    let write_result = writer.join().expect("join cat-file stdin writer");
     assert!(
         output.status.success(),
         "git cat-file --batch failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    write_result.expect("write oids to cat-file");
 
     let stdout = &output.stdout;
     let mut cursor = 0usize;

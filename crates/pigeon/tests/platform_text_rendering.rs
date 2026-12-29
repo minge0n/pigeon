@@ -1,11 +1,12 @@
-use gpui::{FontRun, PlatformTextSystem, RenderGlyphParams, TextStyle, point, px};
+use gpui::{FontRun, PlatformTextSystem, RenderGlyphParams, point, px};
 use gpui_platform::current_platform;
+use noon::NoonFonts;
 
 fn assert_sample_rasterizes_ink(text_system: &dyn PlatformTextSystem, sample: &str) {
-    let default_font = TextStyle::default().font();
+    let fonts = NoonFonts::among(&text_system.all_font_names());
     let font_id = text_system
-        .font_id(&default_font)
-        .expect("default .SystemUIFont should resolve");
+        .font_id(&fonts.ui)
+        .expect("the font of the interface should resolve");
     let font_size = px(14.0);
     let layout = text_system.layout_line(
         sample,

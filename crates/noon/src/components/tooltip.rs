@@ -76,6 +76,7 @@ impl RenderOnce for Tooltip {
             .rounded(px(Radius::MD))
             .bg(colors.accent)
             .text_color(colors.accent_fg)
+            .font(cx.noon_fonts().ui)
             .text_size(px(TypeScale::XS))
             .font_weight(FontWeight::MEDIUM)
             .shadow(tokens.shadows.popover)

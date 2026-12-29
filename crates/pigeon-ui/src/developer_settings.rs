@@ -3,8 +3,8 @@ use gpui::{
     px,
 };
 use noon::{
-    Button, ButtonSize, ConfirmModal, Dot, FontTokens, IconName, ModalOverlay, NoonAppExt, Radius,
-    SettingRow, TypeScale, tabular_nums,
+    Button, ButtonSize, ConfirmModal, Dot, IconName, ModalOverlay, NoonAppExt, Radius, SettingRow,
+    TypeScale, tabular_nums,
 };
 use pigeon_core::model::{ProviderKind, PushTransportMode, SyncState};
 use pigeon_updater::UpdateChannel;
@@ -541,7 +541,7 @@ impl SettingsWindow {
                 );
                 div()
                     .truncate()
-                    .font_family(FontTokens::MONO_FAMILY)
+                    .font_family(cx.noon_fonts().mono)
                     .text_size(px(TypeScale::XS))
                     .text_color(colors.text_3)
                     .child(shown)

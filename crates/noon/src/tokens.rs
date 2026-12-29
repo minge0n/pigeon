@@ -833,7 +833,46 @@ impl Layout {
 pub struct FontTokens;
 
 impl FontTokens {
-    pub const MONO_FAMILY: &'static str = "Menlo";
+    /// The families for text, best first. Empty where GPUI takes the font of the system itself.
+    pub const UI_FAMILIES: &'static [&'static str] = if cfg!(target_os = "linux") {
+        &[
+            "Inter",
+            "Cantarell",
+            "Adwaita Sans",
+            "Ubuntu Sans",
+            "Ubuntu",
+            "Noto Sans",
+            "DejaVu Sans",
+            "Liberation Sans",
+        ]
+    } else {
+        &[]
+    };
+    /// The families for Hangul, Kana and Han. Without them Linux picks one by its weight, and bold
+    /// Hangul gets serifs. Other systems choose well.
+    pub const CJK_FAMILIES: &'static [&'static str] = if cfg!(target_os = "linux") {
+        &[
+            "Noto Sans CJK KR",
+            "Noto Sans KR",
+            "Noto Sans CJK JP",
+            "Noto Sans CJK SC",
+        ]
+    } else {
+        &[]
+    };
+    /// The families for code and addresses, best first.
+    pub const MONO_FAMILIES: &'static [&'static str] = if cfg!(target_os = "macos") {
+        &["Menlo"]
+    } else if cfg!(target_os = "windows") {
+        &["Cascadia Mono", "Consolas"]
+    } else {
+        &[
+            "JetBrains Mono",
+            "Noto Sans Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+        ]
+    };
 }
 
 pub fn tabular_nums() -> FontFeatures {

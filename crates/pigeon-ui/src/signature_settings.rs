@@ -5,8 +5,8 @@ use gpui::{
     prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, EmptyBlock, Field, FontTokens, FontWeight, HelpText, IconName, Label,
-    NoonAppExt, Radius, Segment, SegmentedControl, SegmentedSize, TypeScale,
+    Button, ButtonSize, EmptyBlock, Field, FontWeight, HelpText, IconName, Label, NoonAppExt,
+    Radius, Segment, SegmentedControl, SegmentedSize, TypeScale,
 };
 use pigeon_core::model::{Account, AccountId, MessageId, SignatureTemplate};
 
@@ -464,7 +464,7 @@ impl SettingsWindow {
             })
             .bg(colors.field)
             .when(is_writing, |el| el.shadow(tokens.shadows.ring))
-            .when(is_html, |el| el.font_family(FontTokens::MONO_FAMILY))
+            .when(is_html, |el| el.font_family(cx.noon_fonts().mono))
             .child(editor.body.clone());
         let preview = (!template.is_empty()).then(|| {
             let signature = render_signature(template, editor.preview_id, cx);

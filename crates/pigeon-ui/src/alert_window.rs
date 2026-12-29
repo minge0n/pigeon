@@ -6,8 +6,7 @@ use gpui::{
     Window, WindowHandle, div, prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, FontTokens, FontWeight, Icon, IconName, NoonAppExt, Radius, Spinner,
-    TypeScale,
+    Button, ButtonSize, FontWeight, Icon, IconName, NoonAppExt, Radius, Spinner, TypeScale,
 };
 use pigeon_store::StoreError;
 use pigeon_updater::RELEASES_PAGE_URL;
@@ -223,7 +222,7 @@ pub(crate) fn technical_detail(detail: impl Into<SharedString>, cx: &App) -> Div
         .py(px(8.0))
         .rounded(px(Radius::SM))
         .bg(colors.surface_2)
-        .font_family(FontTokens::MONO_FAMILY)
+        .font_family(cx.noon_fonts().mono)
         .text_size(px(TypeScale::XS))
         .text_color(colors.text_3)
         .child(detail.into())

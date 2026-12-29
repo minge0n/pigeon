@@ -7,7 +7,7 @@ use crate::components::button::{Button, ButtonSize, IconButton};
 use crate::components::input::InputBox;
 use crate::icons::IconName;
 use crate::theme::NoonAppExt;
-use crate::tokens::{FontTokens, FontWeight, Radius, TypeScale};
+use crate::tokens::{FontWeight, Radius, TypeScale};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -124,7 +124,7 @@ impl RenderOnce for CodeBlock {
                 div()
                     .px(px(14.0))
                     .py(px(12.0))
-                    .font_family(FontTokens::MONO_FAMILY)
+                    .font_family(cx.noon_fonts().mono)
                     .text_size(px(TypeScale::XS))
                     .text_color(colors.text_1)
                     .child(self.code),
@@ -196,7 +196,7 @@ impl RenderOnce for CopyField {
                     .child(
                         InputBox::new().child(
                             div()
-                                .font_family(FontTokens::MONO_FAMILY)
+                                .font_family(cx.noon_fonts().mono)
                                 .text_size(px(TypeScale::SM))
                                 .text_color(colors.text_1)
                                 .overflow_hidden()

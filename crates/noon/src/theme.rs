@@ -1,6 +1,7 @@
 use gpui::{App, BorrowAppContext, Global, Subscription, Window, WindowAppearance};
 use serde::{Deserialize, Serialize};
 
+use crate::fonts::NoonFonts;
 pub use crate::tokens::ThemeScheme;
 use crate::tokens::{NoonColors, NoonShadows};
 
@@ -146,6 +147,7 @@ impl NoonTheme {
     }
 
     pub fn init(cx: &mut App) {
+        NoonFonts::init(cx);
         if !cx.has_global::<Self>() {
             cx.set_global(Self::default());
         }
@@ -220,6 +222,7 @@ impl NoonTheme {
 
 pub trait NoonAppExt {
     fn noon(&self) -> NoonTokens;
+    fn noon_fonts(&self) -> NoonFonts;
     fn noon_scheme(&self) -> ThemeScheme;
 }
 
@@ -228,6 +231,10 @@ impl NoonAppExt for App {
         self.try_global::<NoonTheme>()
             .map(|theme| theme.tokens().clone())
             .unwrap_or_else(NoonTokens::light)
+    }
+
+    fn noon_fonts(&self) -> NoonFonts {
+        self.try_global().cloned().unwrap_or_default()
     }
 
     fn noon_scheme(&self) -> ThemeScheme {

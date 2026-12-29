@@ -3,6 +3,7 @@
 pub mod assets;
 pub mod components;
 pub mod domain;
+pub mod fonts;
 pub mod icons;
 pub mod theme;
 pub mod tokens;
@@ -11,6 +12,7 @@ pub mod utils;
 pub use assets::NoonAssetSource;
 pub use components::*;
 pub use domain::{house_rules, *};
+pub use fonts::NoonFonts;
 pub use icons::{ICON_MAX_SIZE_PX, ICON_STROKE_WIDTH, Icon, IconName, Logo, PigeonMark};
 pub use theme::{DarkStyle, NoonAppExt, NoonTheme, NoonTokens, ThemePreference, ThemeScheme};
 pub use tokens::{

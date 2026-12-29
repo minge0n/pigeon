@@ -8,8 +8,8 @@ use gpui::{
     StrikethroughStyle, StyledText, UnderlineStyle, Window, div, img, prelude::*, px, relative,
 };
 use noon::{
-    Button, ButtonSize, CodeBlock, FontTokens, FontWeight, Icon, IconName, MotionDuration,
-    MotionExt, NoonColors, Radius, SETTLE_RISE_PX, Separator, TypeScale, tabular_nums,
+    Button, ButtonSize, CodeBlock, FontWeight, Icon, IconName, MotionDuration, MotionExt,
+    NoonAppExt, NoonColors, Radius, SETTLE_RISE_PX, Separator, TypeScale, tabular_nums,
 };
 use pigeon_core::email_ast::{EmailBlock, ImageSource, InlineSpan, InlineStyle};
 use pigeon_core::model::MessageId;
@@ -182,7 +182,7 @@ struct InlineText {
 }
 
 impl InlineText {
-    fn build(spans: &[InlineSpan], colors: NoonColors) -> Self {
+    fn build(spans: &[InlineSpan], colors: NoonColors, mono: &SharedString) -> Self {
         let mut inline = Self {
             text: String::new(),
             highlights: Vec::new(),
@@ -238,9 +238,7 @@ impl InlineText {
                             ..HighlightStyle::default()
                         },
                     ));
-                    inline
-                        .mono_ranges
-                        .push((range, FontTokens::MONO_FAMILY.into()));
+                    inline.mono_ranges.push((range, mono.clone()));
                 }
             }
         }
@@ -889,7 +887,7 @@ impl<'a> BodyRenderer<'a> {
         spans: &[InlineSpan],
         cx: &mut Context<H>,
     ) -> Option<AnyElement> {
-        let inline = InlineText::build(spans, self.colors);
+        let inline = InlineText::build(spans, self.colors, &cx.noon_fonts().mono);
         if inline.text.trim().is_empty() {
             return None;
         }

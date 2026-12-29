@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, App, Global, Window, WindowId};
 
+use crate::preferences::Preferences;
 use crate::windows::{find_window, show_main_window};
 use crate::workspace::PigeonWorkspace;
 
@@ -219,6 +220,11 @@ pub(crate) fn close_window(window: &mut Window, cx: &mut App) {
 /// macOS asks for a window, because someone clicked Pigeon in the Dock while it shows none. It asks
 /// the same after a click on a banner, which opens a window of its own.
 pub fn reopen_main_window(cx: &mut App) {
+    let style = Preferences::global(cx).notification_style;
+    if !style.uses_notification_center() {
+        show_main_window(cx);
+        return;
+    }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(REOPEN_GRACE).await;
         cx.update(|cx| {

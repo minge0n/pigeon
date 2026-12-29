@@ -403,3 +403,21 @@ fn only_the_dock_reopens_the_main_window(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(400));
     assert!(main_window(cx).is_none(), "macOS asked after the click");
 }
+
+#[gpui::test]
+fn the_dock_brings_the_main_window_back_at_once_when_there_are_no_banners(cx: &mut TestAppContext) {
+    let _app = App::start(None, cx);
+    let main = main_window(cx).expect("the main window is open");
+    for (style, is_at_once) in [
+        (NotificationStyle::Toast, true),
+        (NotificationStyle::NotificationCenter, false),
+        (NotificationStyle::Both, false),
+    ] {
+        prefer(cx, |it| it.notification_style = style);
+        VisualTestContext::from_window(main, cx).deactivate_window();
+        cx.update(reopen_main_window);
+        assert_eq!(active(cx) == Some(main), is_at_once, "{style:?}");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!(active(cx), Some(main), "{style:?}");
+    }
+}

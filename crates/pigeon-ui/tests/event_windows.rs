@@ -37,7 +37,7 @@ fn a_click_shows_an_event_and_two_open_it_in_one_window(cx: &mut TestAppContext)
     assert!(!shows(calendar.cx, "event-popover"));
 
     calendar.double_click(card);
-    calendar.cx.simulate_keystrokes("cmd-o");
+    calendar.cx.simulate_keystrokes("secondary-o");
     calendar.right_click(card);
     calendar.cx.simulate_keystrokes("down down enter");
     assert_eq!(calendar.viewers(), 1, "every way leads to the same window");
@@ -56,11 +56,11 @@ fn a_viewer_hands_edits_to_the_editor_and_follows_them(cx: &mut TestAppContext) 
     click(&mut viewer, "event-viewer-edit");
     click(&mut viewer, "event-viewer-edit");
     let (_, mut editor) = only_window::<EventEditorWindow>(calendar.cx);
-    editor.simulate_keystrokes("cmd-a");
+    editor.simulate_keystrokes("secondary-a");
     editor.simulate_input("Design sync");
-    editor.simulate_keystrokes("tab tab cmd-a");
+    editor.simulate_keystrokes("tab tab secondary-a");
     editor.simulate_input("15:00");
-    editor.simulate_keystrokes("cmd-enter");
+    editor.simulate_keystrokes("secondary-enter");
     assert_eq!(calendar.editors(), 0);
     assert_eq!(
         calendar.spans("Design sync"),
@@ -71,7 +71,7 @@ fn a_viewer_hands_edits_to_the_editor_and_follows_them(cx: &mut TestAppContext) 
     click(&mut viewer, "event-viewer-delete");
     assert_eq!(calendar.viewers(), 0);
     assert!(calendar.shown("Design sync").is_empty());
-    calendar.cx.simulate_keystrokes("cmd-z");
+    calendar.cx.simulate_keystrokes("secondary-z");
     assert_eq!(calendar.shown("Design sync").len(), 1);
 }
 

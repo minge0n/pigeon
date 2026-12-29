@@ -1,3 +1,6 @@
+#[path = "support/keys.rs"]
+mod keys;
+
 use gpui::{
     ClipboardItem, Context, Entity, EntityInputHandler, Focusable, IntoElement, Modifiers,
     MouseButton, MouseDownEvent, Pixels, Point, Render, TestAppContext, VisualTestContext, Window,
@@ -133,6 +136,10 @@ impl Harness<'_> {
         self.cx.run_until_parked();
     }
 
+    fn press<const N: usize>(&mut self, keys: [&str; N]) {
+        self.cx.simulate_keystrokes(&keys.join(" "));
+    }
+
     fn clipboard(&mut self) -> Option<String> {
         self.cx.read_from_clipboard().and_then(|item| item.text())
     }
@@ -143,19 +150,19 @@ async fn word_and_line_keys_move_select_and_delete(cx: &mut TestAppContext) {
     let mut app = open_fields(cx);
     app.focus_line("회의 notes for Monday");
 
-    app.cx.simulate_keystrokes("alt-shift-left alt-shift-left");
+    app.press([keys::SELECT_WORD_LEFT, keys::SELECT_WORD_LEFT]);
     assert_eq!(app.line_selection(), "for Monday");
-    app.cx.simulate_keystrokes("alt-left alt-right");
+    app.press([keys::WORD_LEFT, keys::WORD_RIGHT]);
     app.cx.simulate_input("!");
     assert_eq!(app.line_text(), "회의 notes! for Monday");
 
-    app.cx.simulate_keystrokes("backspace alt-backspace");
+    app.press(["backspace", keys::DELETE_WORD_LEFT]);
     assert_eq!(app.line_text(), "회의  for Monday");
-    app.cx.simulate_keystrokes("alt-delete");
+    app.press([keys::DELETE_WORD_RIGHT]);
     assert_eq!(app.line_text(), "회의  Monday");
-    app.cx.simulate_keystrokes("cmd-backspace");
+    app.press([keys::DELETE_TO_LINE_START]);
     assert_eq!(app.line_text(), " Monday");
-    app.cx.simulate_keystrokes("ctrl-k");
+    app.press([keys::DELETE_TO_LINE_END]);
     assert_eq!(app.line_text(), "");
 }
 
@@ -163,27 +170,28 @@ async fn word_and_line_keys_move_select_and_delete(cx: &mut TestAppContext) {
 async fn clipboard_keys_flatten_line_breaks_and_never_leak_a_password(cx: &mut TestAppContext) {
     let mut app = open_fields(cx);
     app.focus_line("copy me");
-    app.cx.simulate_keystrokes("cmd-a cmd-c cmd-right cmd-v");
+    app.press(["secondary-a secondary-c", keys::LINE_END, "secondary-v"]);
     assert_eq!(app.line_text(), "copy mecopy me");
-    app.cx.simulate_keystrokes("cmd-a cmd-x");
+    app.cx.simulate_keystrokes("secondary-a secondary-x");
     assert_eq!(app.line_text(), "");
     assert_eq!(app.clipboard().as_deref(), Some("copy mecopy me"));
 
     app.cx
         .write_to_clipboard(ClipboardItem::new_string("first\r\nsecond\r\n".to_string()));
-    app.cx.simulate_keystrokes("cmd-v");
+    app.cx.simulate_keystrokes("secondary-v");
     assert_eq!(app.line_text(), "first second");
     app.focus_editor("");
-    app.cx.simulate_keystrokes("cmd-v");
+    app.cx.simulate_keystrokes("secondary-v");
     assert_eq!(app.editor_text(), "first\nsecond\n");
 
     app.password.update_in(app.cx, |input, window, cx| {
         input.set_text("hunter 2", window, cx);
         input.focus_handle(cx).focus(window, cx);
     });
-    app.cx.simulate_keystrokes("cmd-a cmd-c cmd-x");
+    app.cx
+        .simulate_keystrokes("secondary-a secondary-c secondary-x");
     assert_eq!(app.clipboard().as_deref(), Some("first\r\nsecond\r\n"));
-    app.cx.simulate_keystrokes("cmd-right alt-backspace");
+    app.press([keys::LINE_END, keys::DELETE_WORD_LEFT]);
     app.password.read_with(app.cx, |input, _| {
         assert_eq!(input.text(), "", "word keys reveal no word edges");
     });
@@ -197,7 +205,7 @@ async fn hangul_copied_in_finder_pastes_as_whole_syllables(cx: &mut TestAppConte
         .write_to_clipboard(ClipboardItem::new_string(format!("{FROM_FINDER}\r\n")));
 
     app.focus_line("[]");
-    app.cx.simulate_keystrokes("left cmd-v");
+    app.cx.simulate_keystrokes("left secondary-v");
     assert_eq!(app.line_text(), "[2026년_사업계획서.pdf]");
     let caret = "[2026년_사업계획서.pdf".encode_utf16().count();
     let selected = app
@@ -210,7 +218,7 @@ async fn hangul_copied_in_finder_pastes_as_whole_syllables(cx: &mut TestAppConte
     assert_eq!(app.line_text(), "[2026년_사업계획안]");
 
     app.focus_editor("[]");
-    app.cx.simulate_keystrokes("right cmd-v");
+    app.cx.simulate_keystrokes("right secondary-v");
     assert_eq!(app.editor_text(), "[2026년_사업계획서.pdf\n]");
     assert_eq!(app.editor_caret(), "[2026년_사업계획서.pdf\n".len());
     app.cx
@@ -226,11 +234,13 @@ async fn undo_and_redo_work_from_the_keyboard_and_the_edit_menu(cx: &mut TestApp
     app.cx.simulate_input("first draft");
     app.cx.simulate_keystrokes("enter");
     app.cx.simulate_input("more");
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     assert_eq!(app.editor_text(), "first draft\n");
-    app.cx.simulate_keystrokes("cmd-z cmd-z cmd-z");
+    app.cx
+        .simulate_keystrokes("secondary-z secondary-z secondary-z");
     assert_eq!(app.editor_text(), "");
-    app.cx.simulate_keystrokes("cmd-shift-z cmd-shift-z");
+    app.cx
+        .simulate_keystrokes("secondary-shift-z secondary-shift-z");
     assert_eq!(app.editor_text(), "first draft\n");
 
     app.cx.dispatch_action(pigeon_ui::actions::UndoLastAction);
@@ -256,7 +266,7 @@ async fn hangul_preedit_commits_and_clears_without_ghost_syllables(cx: &mut Test
         input.replace_and_mark_text_in_range(None, "글", Some(1..1), window, cx);
         assert_eq!(input.text(), "답장 한글");
     });
-    app.cx.simulate_keystrokes("cmd-a");
+    app.cx.simulate_keystrokes("secondary-a");
     app.line.update_in(app.cx, |input, window, cx| {
         assert_eq!(input.marked_range_utf16(), None, "a command commits it");
         assert_eq!(input.selected_text(), "답장 한글");
@@ -280,7 +290,7 @@ async fn clicks_place_the_caret_and_multi_clicks_select(cx: &mut TestAppContext)
         app.cx.simulate_input("|");
         let expected = format!("{}|{}", &text[..offset], &text[offset..]);
         assert_eq!(app.line_text(), expected);
-        app.cx.simulate_keystrokes("cmd-z");
+        app.cx.simulate_keystrokes("secondary-z");
     }
 
     let inside_hello = app.line_caret_at("안녕 he".len()) + point(px(3.0), px(0.0));
@@ -337,7 +347,7 @@ async fn vertical_keys_keep_the_preferred_column(cx: &mut TestAppContext) {
     let mut app = open_fields(cx);
     let text = "a long line\nshort\nanother long";
     app.focus_editor(text);
-    app.cx.simulate_keystrokes("cmd-down");
+    app.press([keys::TEXT_END]);
     app.cx.simulate_keystrokes("up");
     assert_eq!(app.editor_caret(), "a long line\nshort".len());
     app.cx.simulate_keystrokes("down");
@@ -348,7 +358,7 @@ async fn vertical_keys_keep_the_preferred_column(cx: &mut TestAppContext) {
     assert_eq!(app.editor_caret(), 0, "up from the first line goes home");
     app.cx.simulate_keystrokes("shift-down shift-down");
     assert_eq!(app.editor_selection(), "a long line\nshort\n");
-    app.cx.simulate_keystrokes("cmd-shift-down");
+    app.press([keys::SELECT_TO_TEXT_END]);
     assert_eq!(app.editor_selection(), text);
 }
 
@@ -364,15 +374,15 @@ async fn line_keys_stop_at_soft_wraps(cx: &mut TestAppContext) {
         })
         .expect("the text wraps");
 
-    app.cx.simulate_keystrokes("cmd-right");
+    app.press([keys::LINE_END]);
     assert_eq!(app.editor_caret(), first_row_end);
-    app.cx.simulate_keystrokes("cmd-right");
+    app.press([keys::LINE_END]);
     assert_eq!(app.editor_caret(), first_row_end, "it stays on its row");
-    app.cx.simulate_keystrokes("cmd-left");
+    app.press([keys::LINE_START]);
     assert_eq!(app.editor_caret(), 0);
-    app.cx.simulate_keystrokes("down cmd-left");
+    app.press(["down", keys::LINE_START]);
     assert_eq!(app.editor_caret(), first_row_end);
-    app.cx.simulate_keystrokes("cmd-shift-right cmd-backspace");
+    app.press([keys::SELECT_TO_LINE_END, "backspace"]);
     assert!(app.editor_text().starts_with(&text[..first_row_end]));
     assert!(app.editor_text().len() < text.len());
 }
@@ -392,7 +402,7 @@ async fn a_long_message_scrolls_to_keep_the_caret_visible(cx: &mut TestAppContex
     app.redraw();
     let caret = app.editor_caret();
     let line = app.editor_caret_at(caret).y;
-    app.cx.simulate_keystrokes("cmd-up");
+    app.press([keys::TEXT_START]);
     assert_eq!(scrolled(&mut app), px(0.0));
     app.redraw();
     let first = app.editor_caret_at(0);
@@ -435,7 +445,7 @@ async fn a_long_subject_scrolls_sideways_and_clicks_still_land(cx: &mut TestAppC
     app.click(visible, 1);
     app.cx.simulate_input("|");
     assert_eq!(app.line_text(), format!("{}|{}", &text[..90], &text[90..]));
-    app.cx.simulate_keystrokes("cmd-left");
+    app.press([keys::LINE_START]);
     assert_eq!(app.line_caret_at(0).x, left_edge);
 }
 

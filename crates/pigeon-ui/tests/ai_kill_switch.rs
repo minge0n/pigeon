@@ -79,7 +79,7 @@ fn palette_commands(
     workspace: &Entity<PigeonWorkspace>,
     cx: &mut VisualTestContext,
 ) -> Vec<&'static str> {
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     let labels = workspace.read_with(cx, |workspace, cx| {
         let palette = workspace.palette().expect("the palette opens");
         palette.read(cx).matched_labels()
@@ -122,7 +122,7 @@ fn a_fresh_install_shows_and_runs_nothing_of_ai(cx: &mut TestAppContext) {
     assert_eq!(palette_commands(&workspace, cx), [""; 0]);
     assert_eq!(bound_ai_actions(cx), [""; 0]);
     assert_eq!(menu_titles(cx), [""; 0]);
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     assert!(shows(cx, "search-field"));
     assert!(!shows(cx, "ai-search"));
     cx.simulate_keystrokes("escape r");
@@ -162,7 +162,7 @@ fn turning_ai_off_stops_the_answer_and_takes_everything_away(cx: &mut TestAppCon
     cx.simulate_keystrokes("r");
     app.ai.will([Script::Hangs, Script::Hangs]);
     click(cx, "summarize-conversation");
-    cx.simulate_keystrokes("cmd-j");
+    cx.simulate_keystrokes("secondary-j");
     assert!(shows(cx, "ai-chat-panel"));
     cx.simulate_input("What is this about?");
     cx.simulate_keystrokes("enter");
@@ -179,7 +179,7 @@ fn turning_ai_off_stops_the_answer_and_takes_everything_away(cx: &mut TestAppCon
     assert_eq!(bound_ai_actions(cx), [""; 0]);
     assert_eq!(menu_titles(cx), [""; 0]);
     let mode = workspace.read_with(cx, |it, _| it.mode());
-    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_keystrokes("secondary-2");
     assert_ne!(
         workspace.read_with(cx, |it, _| it.mode()),
         mode,
@@ -209,7 +209,7 @@ fn saved_chats_are_left_alone_while_ai_is_off(cx: &mut TestAppContext) {
 fn an_open_palette_does_not_outlive_the_switch(cx: &mut TestAppContext) {
     let app = App::new(ai_on(), cx);
     let (workspace, cx) = app.open(cx);
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     app.set(AiSettings::default(), cx);
     assert!(!workspace.read_with(cx, |it, _| it.is_palette_open()));
 }
@@ -241,7 +241,7 @@ fn each_feature_has_a_switch_of_its_own(cx: &mut TestAppContext) {
             Some("Search with AI"),
         ),
     ];
-    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("secondary-f");
     for (flip, control, command) in features {
         assert!(shows(cx, control), "{control}");
         let mut settings = ai_on();
@@ -252,7 +252,7 @@ fn each_feature_has_a_switch_of_its_own(cx: &mut TestAppContext) {
         assert_eq!(commands.len(), AI_COMMANDS.len() - 1);
         assert!(!commands.contains(&command.expect("a command")));
         app.set(ai_on(), cx);
-        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes("secondary-f");
     }
 
     cx.simulate_keystrokes("escape r");

@@ -38,7 +38,7 @@ fn a_downloaded_attachment_stays_on_this_mac(cx: &mut TestAppContext) {
     let names = quick_look.0.lock().expect("shown").clone();
     assert_eq!(names.len(), 1, "it opens as soon as it is here: {names:?}");
 
-    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     assert!(shows(&mut viewer, "attachment-on-this-mac"));
 }

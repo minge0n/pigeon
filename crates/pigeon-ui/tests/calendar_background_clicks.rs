@@ -97,12 +97,12 @@ fn a_click_on_an_empty_part_closes_an_editor_and_starts_no_other(cx: &mut TestAp
     for (view, part) in EMPTY_PARTS {
         calendar.keys(view);
         let empty = calendar.empty_point(part);
-        calendar.keys("cmd-shift-n");
+        calendar.keys("secondary-shift-n");
         assert_eq!(calendar.editors(), 1, "{part}");
         calendar.click(empty);
         assert_eq!(calendar.editors(), 0, "{part}");
 
-        calendar.keys("cmd-shift-n");
+        calendar.keys("secondary-shift-n");
         calendar.double_click(empty);
         assert_eq!(calendar.editors(), 0, "{part}: the first press only closes");
     }
@@ -113,13 +113,13 @@ fn a_click_on_an_empty_part_closes_an_editor_and_starts_no_other(cx: &mut TestAp
     calendar.click(empty);
     assert_eq!(calendar.editors(), 0, "an event that exists");
 
-    calendar.keys("cmd-shift-n");
+    calendar.keys("secondary-shift-n");
     calendar.click_on("event-reminder");
     calendar.click(empty);
     assert_eq!(calendar.editors(), 0, "also while a list is open in it");
 
     calendar.click(first);
-    calendar.cx.simulate_keystrokes("cmd-shift-n");
+    calendar.cx.simulate_keystrokes("secondary-shift-n");
     assert_eq!(calendar.editors(), 1);
     assert!(calendar.details().is_some());
     calendar.click(empty);
@@ -138,7 +138,7 @@ fn one_click_leads_from_what_is_open_to_another_event(cx: &mut TestAppContext) {
     calendar.click(second);
     assert_eq!(calendar.details().as_deref(), Some("Second"));
 
-    calendar.keys("escape cmd-shift-n");
+    calendar.keys("escape secondary-shift-n");
     assert!(calendar.is_editing());
     calendar.click(first);
     assert_eq!(calendar.details().as_deref(), Some("First"));
@@ -173,7 +173,7 @@ fn clicks_inside_details_and_editors_leave_them_open(cx: &mut TestAppContext) {
     calendar.click_on("event-when");
     assert_eq!(calendar.details().as_deref(), Some("First"));
 
-    calendar.keys("escape cmd-shift-n");
+    calendar.keys("escape secondary-shift-n");
     let (_, mut editor) = only_window::<EventEditorWindow>(calendar.cx);
     click(&mut editor, "event-all-day-switch");
     assert!(calendar.is_editing());
@@ -182,7 +182,7 @@ fn clicks_inside_details_and_editors_leave_them_open(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_click_next_to_an_editor_asks_before_it_drops_typed_text(cx: &mut TestAppContext) {
     let mut calendar = Calendar::open(cx);
-    calendar.keys("cmd-shift-n");
+    calendar.keys("secondary-shift-n");
     calendar.type_text("Half a thought");
     let empty = calendar.empty_point("day-column");
     for _ in 0..2 {
@@ -194,7 +194,7 @@ fn a_click_next_to_an_editor_asks_before_it_drops_typed_text(cx: &mut TestAppCon
     calendar.click_on("event-keep-editing");
     calendar.redraw();
     calendar.type_text(", now whole");
-    calendar.keys("cmd-enter");
+    calendar.keys("secondary-enter");
     assert_eq!(calendar.shown("Half a thought, now whole").len(), 1);
 }
 
@@ -209,7 +209,7 @@ fn a_double_click_on_a_free_slot_can_still_be_dragged_longer(cx: &mut TestAppCon
     calendar.redraw();
     assert_eq!(calendar.editors(), 1);
     calendar.type_text("Stretch");
-    calendar.keys("cmd-enter");
+    calendar.keys("secondary-enter");
     assert_eq!(calendar.spans("Stretch"), [span("Sat 09:00", "Sat 10:45")]);
 }
 
@@ -267,7 +267,7 @@ fn over_mail_a_click_next_to_details_only_closes_them(cx: &mut TestAppContext) {
     let mut calendar = Calendar::open(cx);
     let start = Utc::now() - Duration::minutes(5);
     calendar.add_event("Running call", start, 60);
-    calendar.keys("cmd-1 cmd-shift-d");
+    calendar.keys("secondary-1 secondary-shift-d");
     calendar
         .cx
         .executor()

@@ -58,7 +58,7 @@ fn every_tab_opens_by_click_by_arrow_and_by_number(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("up up up");
     assert_eq!(tab(&settings, &mut cx), SettingsTab::Developer);
     for ((_, expected), number) in EVERY_TAB.into_iter().zip(1..=9) {
-        cx.simulate_keystrokes(&format!("cmd-{number}"));
+        cx.simulate_keystrokes(&format!("secondary-{number}"));
         assert_eq!(tab(&settings, &mut cx), expected);
     }
 }

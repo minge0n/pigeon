@@ -34,9 +34,9 @@ fn settings_offers_both_dark_themes_and_a_style_for_a_dark_mac(cx: &mut TestAppC
         assert!(!shows(&mut settings, "dark-style-row"));
     }
 
-    settings.simulate_keystrokes("cmd-shift-t");
+    settings.simulate_keystrokes("secondary-shift-t");
     assert_eq!(scheme(cx), ThemeScheme::Light);
-    cx.simulate_keystrokes("cmd-shift-t");
+    cx.simulate_keystrokes("secondary-shift-t");
     assert_eq!(
         scheme(cx),
         ThemeScheme::TrueBlack,

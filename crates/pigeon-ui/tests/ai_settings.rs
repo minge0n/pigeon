@@ -89,7 +89,7 @@ impl Tab {
 
     fn type_into(&mut self, selector: &str, text: &str) {
         self.click(selector);
-        self.cx.simulate_keystrokes("cmd-a backspace");
+        self.cx.simulate_keystrokes("secondary-a backspace");
         self.cx.simulate_input(text);
         self.cx.run_until_parked();
     }
@@ -358,7 +358,7 @@ fn models_come_from_the_provider_or_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(tab.saved().provider, AiProviderConfig::ollama("qwen3"));
 
     tab.pick(SettingsWindow::ai_model_picker, "Other…");
-    tab.cx.simulate_keystrokes("cmd-a");
+    tab.cx.simulate_keystrokes("secondary-a");
     tab.cx.simulate_input("mistral");
     tab.cx.simulate_keystrokes("enter");
     assert_eq!(tab.saved().provider, AiProviderConfig::ollama("mistral"));
@@ -453,7 +453,7 @@ fn clearing_the_history_keeps_the_provider(cx: &mut TestAppContext) {
     let before = tab.saved();
     let sessions = AiSessionStore::for_store(&tab.mailbox.store);
     let (workspace, main) = open_workspace(tab.backend.clone(), cx);
-    main.simulate_keystrokes("cmd-j");
+    main.simulate_keystrokes("secondary-j");
     settle(main);
     tab.ai.will([says("Hi."), Script::Hangs]);
     main.simulate_input("Hello");
@@ -528,7 +528,7 @@ fn the_main_window_opens_its_ai_tab(cx: &mut TestAppContext) {
         },
     )]);
     let (_, cx) = open_workspace(backend, cx);
-    cx.simulate_keystrokes("cmd-j");
+    cx.simulate_keystrokes("secondary-j");
     settle(cx);
     cx.simulate_input("Hello");
     cx.simulate_keystrokes("enter");

@@ -103,7 +103,7 @@ async fn dragging_an_event_moves_it_across_days_and_undo_puts_it_back(cx: &mut T
         calendar.spans("Design review"),
         [span("Thu 15:15", "Thu 16:05")]
     );
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(
         calendar.spans("Design review"),
         [span("Tue 13:10", "Tue 14:00")]
@@ -157,7 +157,7 @@ async fn dragging_the_bottom_edge_changes_the_length(cx: &mut TestAppContext) {
         calendar.spans("Design review"),
         [span("Tue 13:00", "Tue 14:45")]
     );
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(
         calendar.spans("Design review"),
         [span("Tue 13:00", "Tue 14:00")]
@@ -205,7 +205,7 @@ async fn moving_a_repeating_event_asks_how_much_to_move(cx: &mut TestAppContext)
     let mut one_moved = original.clone();
     one_moved[2] = span("Wed 15:00", "Wed 16:00");
     assert_eq!(calendar.spans("Lab hours"), one_moved);
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(calendar.spans("Lab hours"), original);
 
     calendar.drag(grab, target, Modifiers::none());
@@ -217,7 +217,7 @@ async fn moving_a_repeating_event_asks_how_much_to_move(cx: &mut TestAppContext)
         span("Thu 15:00", "Thu 16:00"),
     ];
     assert_eq!(calendar.spans("Lab hours"), following_moved);
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(calendar.spans("Lab hours"), original);
 
     calendar.drag(grab, target, Modifiers::none());
@@ -226,7 +226,7 @@ async fn moving_a_repeating_event_asks_how_much_to_move(cx: &mut TestAppContext)
         .map(|day| span(&format!("{day} 15:00"), &format!("{day} 16:00")))
         .to_vec();
     assert_eq!(calendar.spans("Lab hours"), all_moved);
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(calendar.spans("Lab hours"), original);
 }
 
@@ -280,7 +280,7 @@ async fn moving_the_start_in_the_editor_keeps_the_length(cx: &mut TestAppContext
     calendar.keys("enter");
     assert_eq!(calendar.spans("Deploy"), [span("Tue 20:30", "Tue 23:30")]);
 
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(calendar.spans("Deploy"), [span("Tue 22:00", "Wed 01:00")]);
     let uploads = calendar.uploads();
     calendar.edit(card);
@@ -401,7 +401,7 @@ async fn the_event_menu_deletes_duplicates_and_undoes(cx: &mut TestAppContext) {
             span("Wed 13:00", "Wed 14:00")
         ]
     );
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(calendar.shown("Lab hours").len(), 3);
 
     calendar.right_click(card);
@@ -412,7 +412,7 @@ async fn the_event_menu_deletes_duplicates_and_undoes(cx: &mut TestAppContext) {
         calendar.backend.calendar_outbox_ops().last(),
         Some(CalendarOutboxOp::DeleteEvent { .. })
     ));
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(calendar.shown("Lab hours").len(), 3);
 
     calendar.right_click(card);
@@ -504,7 +504,7 @@ async fn an_event_dropped_on_a_month_day_keeps_its_time(cx: &mut TestAppContext)
         !calendar.is_editing(),
         "the day cell does not start a new event"
     );
-    calendar.keys("cmd-z");
+    calendar.keys("secondary-z");
     assert_eq!(calendar.spans("Run"), [span("Tue 07:25", "Tue 08:10")]);
 }
 
@@ -575,7 +575,7 @@ async fn my_day_joins_a_running_meeting_and_offers_the_event_menu(cx: &mut TestA
             request.conference_url = Some("https://acme.zoom.us/j/42".to_string());
         },
     );
-    calendar.keys("t cmd-shift-d");
+    calendar.keys("t secondary-shift-d");
     let drawer_animation = std::time::Duration::from_millis(500);
     calendar.cx.executor().advance_clock(drawer_animation);
     calendar.redraw();

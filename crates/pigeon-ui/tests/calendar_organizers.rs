@@ -177,7 +177,7 @@ fn events_cannot_be_put_on_a_read_only_calendar(cx: &mut TestAppContext) {
     assert!(windows_of::<EventEditorWindow>(cx).is_empty());
 
     let (_, mut calendar) = only_window::<PigeonWorkspace>(cx);
-    calendar.simulate_keystrokes("cmd-shift-n");
+    calendar.simulate_keystrokes("secondary-shift-n");
     let (_, mut new) = only_window::<EventEditorWindow>(cx);
     assert_eq!(offered_calendars(&mut new), 2);
 }

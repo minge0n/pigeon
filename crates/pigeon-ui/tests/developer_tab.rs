@@ -174,7 +174,7 @@ fn a_refused_clear_says_only_what_to_do(cx: &mut TestAppContext) {
     message.simulate_input("minji@example.com");
     message.simulate_keystrokes("tab");
     message.simulate_input("Lunch?");
-    message.simulate_keystrokes("cmd-enter");
+    message.simulate_keystrokes("secondary-enter");
     assert!(backend.has_pending_hold_sends());
 
     let (settings, mut window) = open_settings(Arc::new(backend), SettingsTab::Developer, cx);
@@ -194,7 +194,7 @@ fn a_reset_asks_first_and_then_starts_over_in_onboarding(cx: &mut TestAppContext
     let backend = backend(true);
     let (_, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
     prefer(cx, |it| it.undo_send_delay_secs = 30);
-    cx.simulate_keystrokes("cmd-n cmd-o cmd-shift-n");
+    cx.simulate_keystrokes("secondary-n secondary-o secondary-shift-n");
     assert_eq!(windows_of::<ComposerWindow>(cx).len(), 1);
     assert_eq!(windows_of::<ThreadViewerWindow>(cx).len(), 1);
     assert_eq!(windows_of::<EventEditorWindow>(cx).len(), 1);

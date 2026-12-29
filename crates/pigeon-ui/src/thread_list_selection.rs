@@ -74,7 +74,7 @@ impl PigeonWorkspace {
     ) {
         self.reader.text.clear();
         let modifiers = event.modifiers();
-        if modifiers.platform {
+        if modifiers.secondary(cx) {
             self.toggle_marked(thread_id, window, cx);
         } else if modifiers.shift {
             self.mark_range_to(thread_id, window, cx);
@@ -101,7 +101,7 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.modifiers();
-        if modifiers.platform || modifiers.shift {
+        if modifiers.secondary(cx) || modifiers.shift {
             self.click_thread(thread_id, event, window, cx);
         } else {
             self.clear_multi_selection(cx);

@@ -1,4 +1,9 @@
-use gpui::{App, Global, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, actions};
+use std::rc::Rc;
+
+use gpui::{
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction,
+    SystemMenuType, actions,
+};
 use pigeon_ai::AiCapability;
 
 use crate::ai;
@@ -210,62 +215,98 @@ actions!(
     ]
 );
 
+/// Command with the digits from 1 opens this many tabs of Settings.
+const SETTINGS_TAB_KEYS: usize = 9;
+
+/// A binding with `secondary-`, which is Command on macOS and Ctrl on Windows and Linux.
+/// [`KeyBinding::new`] does not know the system and panics on it.
+fn shortcut(keys: &str, action: impl Action, context: Option<&str>, cx: &App) -> KeyBinding {
+    let context = context.map(|context| {
+        let predicate = KeyBindingContextPredicate::parse(context);
+        Rc::new(predicate.expect("the key contexts of Pigeon are valid"))
+    });
+    KeyBinding::load(keys, Box::new(action), context, false, None, cx)
+        .expect("the shortcuts of Pigeon are valid")
+}
+
 /// Registration order matters: the macOS menu bar shows the first binding registered for an
 /// action as its key equivalent, and AppKit then swallows that key app-wide. Every action that
-/// appears in [`app_menus`] therefore gets its `cmd-` binding before any single-key alias.
+/// appears in [`app_menus`] therefore gets its Command binding before any single-key alias.
 pub fn bind_keys(cx: &mut App) {
     let root = Some(CTX_ROOT);
     cx.bind_keys([
-        KeyBinding::new("cmd-n", ComposeNew, Some(MAILBOX_WINDOW_CONTEXT)),
-        KeyBinding::new("cmd-shift-n", CreateEvent, Some(MAILBOX_WINDOW_CONTEXT)),
-        KeyBinding::new("cmd-o", OpenInNewWindow, root),
-        KeyBinding::new("cmd-k", ToggleCommandPalette, root),
-        KeyBinding::new("cmd-,", OpenSettings, Some(SETTINGS_KEY_CONTEXT)),
-        KeyBinding::new("cmd-1", SwitchToMail, root),
-        KeyBinding::new("cmd-2", SwitchToCalendar, root),
-        KeyBinding::new("cmd-\\", ToggleSidebar, root),
-        KeyBinding::new("cmd-shift-d", ToggleMyDayDrawer, root),
-        KeyBinding::new("cmd-shift-l", ToggleThreadListDensity, root),
-        KeyBinding::new("cmd-f", FocusSearch, root),
-        KeyBinding::new("cmd-r", SyncNow, Some(WORKSPACE_OR_SETTINGS_CONTEXT)),
-        KeyBinding::new("cmd-z", UndoLastAction, root),
-        KeyBinding::new(
-            "cmd-shift-a",
+        shortcut("secondary-n", ComposeNew, Some(MAILBOX_WINDOW_CONTEXT), cx),
+        shortcut(
+            "secondary-shift-n",
+            CreateEvent,
+            Some(MAILBOX_WINDOW_CONTEXT),
+            cx,
+        ),
+        shortcut("secondary-o", OpenInNewWindow, root, cx),
+        shortcut("secondary-k", ToggleCommandPalette, root, cx),
+        shortcut("secondary-,", OpenSettings, Some(SETTINGS_KEY_CONTEXT), cx),
+        shortcut("secondary-1", SwitchToMail, root, cx),
+        shortcut("secondary-2", SwitchToCalendar, root, cx),
+        shortcut("secondary-\\", ToggleSidebar, root, cx),
+        shortcut("secondary-shift-d", ToggleMyDayDrawer, root, cx),
+        shortcut("secondary-shift-l", ToggleThreadListDensity, root, cx),
+        shortcut("secondary-f", FocusSearch, root, cx),
+        shortcut(
+            "secondary-r",
+            SyncNow,
+            Some(WORKSPACE_OR_SETTINGS_CONTEXT),
+            cx,
+        ),
+        shortcut("secondary-z", UndoLastAction, root, cx),
+        shortcut(
+            "secondary-shift-a",
             AddAccount,
             Some(WORKSPACE_OR_SETTINGS_CONTEXT),
+            cx,
         ),
-        KeyBinding::new("cmd-shift-t", ToggleTheme, Some(ANY_WINDOW_CONTEXT)),
-        KeyBinding::new("cmd-0", ShowMainWindow, None),
-        KeyBinding::new("cmd-q", QuitApp, None),
-        KeyBinding::new("cmd-h", HideApp, None),
-        KeyBinding::new("alt-cmd-h", HideOtherApps, None),
-        KeyBinding::new("cmd-m", MinimizeWindow, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
+        shortcut(
+            "secondary-shift-t",
+            ToggleTheme,
+            Some(ANY_WINDOW_CONTEXT),
+            cx,
+        ),
+        shortcut("secondary-0", ShowMainWindow, None, cx),
+        shortcut("secondary-q", QuitApp, None, cx),
+        shortcut("secondary-w", CloseWindow, None, cx),
         KeyBinding::new("escape", Dismiss, Some(ANY_WINDOW_CONTEXT)),
     ]);
 
     let single = Some(SINGLE_KEY_CONTEXT);
+    if cx.platform_info().is_mac() {
+        cx.bind_keys([
+            KeyBinding::new("cmd-h", HideApp, None),
+            KeyBinding::new("alt-cmd-h", HideOtherApps, None),
+            KeyBinding::new("cmd-m", MinimizeWindow, None),
+            KeyBinding::new("ctrl-cmd-m", MoveToFolder, single),
+        ]);
+    } else {
+        cx.bind_keys([KeyBinding::new("ctrl-shift-v", MoveToFolder, single)]);
+    }
     cx.bind_keys([
-        KeyBinding::new("cmd-shift-r", ReplyThread, single),
-        KeyBinding::new("alt-cmd-r", ReplyAllThread, single),
-        KeyBinding::new("cmd-shift-f", ForwardThread, single),
-        KeyBinding::new("cmd-shift-e", ToggleDone, single),
-        KeyBinding::new("cmd-shift-h", SnoozeThread, single),
-        KeyBinding::new("cmd-shift-i", CycleInboxFilter, single),
-        KeyBinding::new("cmd-shift-u", ToggleRead, single),
-        KeyBinding::new("cmd-shift-p", TogglePin, single),
-        KeyBinding::new("cmd-shift-s", ToggleStar, single),
-        KeyBinding::new("cmd-shift-m", ToggleMute, single),
-        KeyBinding::new("cmd-shift-o", ToggleOriginalHtml, single),
-        KeyBinding::new("alt-cmd-x", ToggleQuotes, single),
-        KeyBinding::new("cmd-s", ExportMessage, single),
-        KeyBinding::new("cmd-y", QuickLookAttachment, single),
-        KeyBinding::new("cmd-backspace", MoveToTrash, single),
-        KeyBinding::new("ctrl-cmd-m", MoveToFolder, single),
-        KeyBinding::new("cmd-shift-j", MarkAsSpam, single),
-        KeyBinding::new("alt-cmd-backspace", DeleteForever, single),
-        KeyBinding::new("cmd-shift-backspace", EmptyTrash, single),
-        KeyBinding::new("alt-cmd-j", EmptySpam, single),
+        shortcut("secondary-shift-r", ReplyThread, single, cx),
+        shortcut("alt-secondary-r", ReplyAllThread, single, cx),
+        shortcut("secondary-shift-f", ForwardThread, single, cx),
+        shortcut("secondary-shift-e", ToggleDone, single, cx),
+        shortcut("secondary-shift-h", SnoozeThread, single, cx),
+        shortcut("secondary-shift-i", CycleInboxFilter, single, cx),
+        shortcut("secondary-shift-u", ToggleRead, single, cx),
+        shortcut("secondary-shift-p", TogglePin, single, cx),
+        shortcut("secondary-shift-s", ToggleStar, single, cx),
+        shortcut("secondary-shift-m", ToggleMute, single, cx),
+        shortcut("secondary-shift-o", ToggleOriginalHtml, single, cx),
+        shortcut("alt-secondary-x", ToggleQuotes, single, cx),
+        shortcut("secondary-s", ExportMessage, single, cx),
+        shortcut("secondary-y", QuickLookAttachment, single, cx),
+        shortcut("secondary-backspace", MoveToTrash, single, cx),
+        shortcut("secondary-shift-j", MarkAsSpam, single, cx),
+        shortcut("alt-secondary-backspace", DeleteForever, single, cx),
+        shortcut("secondary-shift-backspace", EmptyTrash, single, cx),
+        shortcut("alt-secondary-j", EmptySpam, single, cx),
     ]);
     cx.bind_keys([
         KeyBinding::new("c", ComposeNew, single),
@@ -299,8 +340,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-down", SelectNextThread, single),
         KeyBinding::new("shift-k", SelectPrevThread, single),
         KeyBinding::new("shift-up", SelectPrevThread, single),
-        KeyBinding::new("cmd-a", InputSelectAll, single),
-        KeyBinding::new("cmd-c", InputCopy, single),
+        shortcut("secondary-a", InputSelectAll, single, cx),
+        shortcut("secondary-c", InputCopy, single, cx),
         KeyBinding::new("t", CalendarToday, single),
         KeyBinding::new("[", CalendarPrev, single),
         KeyBinding::new("]", CalendarNext, single),
@@ -325,13 +366,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", PrevControl, Some(CTX_UPDATE)),
         KeyBinding::new("tab", NextControl, Some(RECOVERY_CONTROL_CONTEXT)),
         KeyBinding::new("shift-tab", PrevControl, Some(RECOVERY_CONTROL_CONTEXT)),
-        KeyBinding::new("cmd-backspace", MoveToTrash, Some(CTX_VIEWER)),
+        shortcut("secondary-backspace", MoveToTrash, Some(CTX_VIEWER), cx),
         KeyBinding::new("left", SnoozePrevDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("right", SnoozeNextDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("tab", NextControl, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("shift-tab", PrevControl, Some(CTX_SNOOZE_SCHEDULE)),
-        KeyBinding::new("cmd-enter", SendMessage, Some(CTX_COMPOSER)),
-        KeyBinding::new("cmd-enter", SaveEvent, Some(CTX_EVENT_EDITOR)),
+        shortcut("secondary-enter", SendMessage, Some(CTX_COMPOSER), cx),
+        shortcut("secondary-enter", SaveEvent, Some(CTX_EVENT_EDITOR), cx),
         KeyBinding::new("tab", NextControl, Some(MAIL_CONTROL_CONTEXT)),
         KeyBinding::new("shift-tab", PrevControl, Some(MAIL_CONTROL_CONTEXT)),
         KeyBinding::new("tab", NextControl, Some(EVENT_EDITOR_CONTROL_CONTEXT)),
@@ -356,31 +397,28 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-tab", NextSettingsTab, Some(CTX_SETTINGS)),
     ]);
 
-    let tab_keys = [
-        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
-    ];
-    cx.bind_keys(
-        tab_keys
-            .into_iter()
-            .enumerate()
-            .map(|(index, keys)| KeyBinding::new(keys, ShowSettingsTab(index), Some(CTX_SETTINGS))),
-    );
+    let tab_keys: [_; SETTINGS_TAB_KEYS] = std::array::from_fn(|index| {
+        let keys = format!("secondary-{}", index + 1);
+        shortcut(&keys, ShowSettingsTab(index), Some(CTX_SETTINGS), cx)
+    });
+    cx.bind_keys(tab_keys);
 
     bind_text_editing_keys(cx);
     bind_composer_keys(cx);
     if ai::offers(AiCapability::SidebarChat, cx) {
         let controls = Some(AI_CHAT_CONTROL_CONTEXT);
         cx.bind_keys([
-            KeyBinding::new("cmd-j", ToggleAiChat, root),
+            shortcut("secondary-j", ToggleAiChat, root, cx),
             KeyBinding::new("tab", NextControl, controls),
             KeyBinding::new("shift-tab", PrevControl, controls),
         ]);
     }
     if ai::offers(AiCapability::ComposeAssist, cx) {
-        cx.bind_keys([KeyBinding::new(
-            "cmd-j",
+        cx.bind_keys([shortcut(
+            "secondary-j",
             ShowWritingHelp,
             Some(CTX_COMPOSER),
+            cx,
         )]);
     }
 }
@@ -396,74 +434,49 @@ pub(crate) fn rebind_keys(cx: &mut App) {
 fn bind_composer_keys(cx: &mut App) {
     let composer = Some(CTX_COMPOSER);
     cx.bind_keys([
-        KeyBinding::new("cmd-b", FormatBold, composer),
-        KeyBinding::new("cmd-i", FormatItalic, composer),
-        KeyBinding::new("cmd-shift-x", FormatStrikethrough, composer),
-        KeyBinding::new("cmd-e", FormatCode, composer),
-        KeyBinding::new("cmd-`", FormatCode, composer),
-        KeyBinding::new("cmd-shift-k", InsertLink, composer),
-        KeyBinding::new("cmd-shift-7", FormatNumberedList, composer),
-        KeyBinding::new("cmd-&", FormatNumberedList, composer),
-        KeyBinding::new("cmd-shift-8", FormatBulletedList, composer),
-        KeyBinding::new("cmd-*", FormatBulletedList, composer),
-        KeyBinding::new("cmd-shift-.", FormatQuote, composer),
-        KeyBinding::new("cmd->", FormatQuote, composer),
-        KeyBinding::new("cmd-shift-u", AttachFiles, composer),
-        KeyBinding::new("cmd-shift-p", TogglePreview, composer),
+        shortcut("secondary-b", FormatBold, composer, cx),
+        shortcut("secondary-i", FormatItalic, composer, cx),
+        shortcut("secondary-shift-x", FormatStrikethrough, composer, cx),
+        shortcut("secondary-e", FormatCode, composer, cx),
+        shortcut("secondary-`", FormatCode, composer, cx),
+        shortcut("secondary-shift-k", InsertLink, composer, cx),
+        shortcut("secondary-shift-7", FormatNumberedList, composer, cx),
+        shortcut("secondary-&", FormatNumberedList, composer, cx),
+        shortcut("secondary-shift-8", FormatBulletedList, composer, cx),
+        shortcut("secondary-*", FormatBulletedList, composer, cx),
+        shortcut("secondary-shift-.", FormatQuote, composer, cx),
+        shortcut("secondary->", FormatQuote, composer, cx),
+        shortcut("secondary-shift-u", AttachFiles, composer, cx),
+        shortcut("secondary-shift-p", TogglePreview, composer, cx),
     ]);
 }
 
-/// The standard AppKit text bindings, including its Emacs-style control keys.
 fn bind_text_editing_keys(cx: &mut App) {
     let input = Some(CTX_TEXT_INPUT);
     cx.bind_keys([
-        KeyBinding::new("cmd-backspace", InputDeleteToLineStart, input),
-        KeyBinding::new("ctrl-k", InputDeleteToLineEnd, input),
         KeyBinding::new("backspace", InputBackspace, input),
         KeyBinding::new("shift-backspace", InputBackspace, input),
-        KeyBinding::new("ctrl-h", InputBackspace, input),
         KeyBinding::new("delete", InputDelete, input),
-        KeyBinding::new("ctrl-d", InputDelete, input),
-        KeyBinding::new("alt-backspace", InputDeleteWordLeft, input),
-        KeyBinding::new("ctrl-backspace", InputDeleteWordLeft, input),
-        KeyBinding::new("alt-delete", InputDeleteWordRight, input),
         KeyBinding::new("left", InputLeft, input),
-        KeyBinding::new("ctrl-b", InputLeft, input),
         KeyBinding::new("right", InputRight, input),
-        KeyBinding::new("ctrl-f", InputRight, input),
         KeyBinding::new("shift-left", InputSelectLeft, input),
         KeyBinding::new("shift-right", InputSelectRight, input),
-        KeyBinding::new("alt-left", InputWordLeft, input),
-        KeyBinding::new("alt-right", InputWordRight, input),
-        KeyBinding::new("alt-shift-left", InputSelectWordLeft, input),
-        KeyBinding::new("alt-shift-right", InputSelectWordRight, input),
-        KeyBinding::new("cmd-a", InputSelectAll, input),
+        shortcut("secondary-a", InputSelectAll, input, cx),
         KeyBinding::new("home", InputHome, input),
-        KeyBinding::new("cmd-left", InputHome, input),
-        KeyBinding::new("ctrl-a", InputHome, input),
         KeyBinding::new("end", InputEnd, input),
-        KeyBinding::new("cmd-right", InputEnd, input),
-        KeyBinding::new("ctrl-e", InputEnd, input),
         KeyBinding::new("shift-home", InputSelectHome, input),
-        KeyBinding::new("cmd-shift-left", InputSelectHome, input),
         KeyBinding::new("shift-end", InputSelectEnd, input),
-        KeyBinding::new("cmd-shift-right", InputSelectEnd, input),
-        KeyBinding::new("cmd-up", InputDocumentStart, input),
-        KeyBinding::new("cmd-down", InputDocumentEnd, input),
-        KeyBinding::new("cmd-shift-up", InputSelectDocumentStart, input),
-        KeyBinding::new("cmd-shift-down", InputSelectDocumentEnd, input),
         KeyBinding::new("shift-up", InputSelectDocumentStart, input),
         KeyBinding::new("shift-down", InputSelectDocumentEnd, input),
-        KeyBinding::new("cmd-z", InputUndo, input),
-        KeyBinding::new("cmd-shift-z", InputRedo, input),
-        KeyBinding::new("cmd-v", InputPaste, input),
-        KeyBinding::new("cmd-c", InputCopy, input),
-        KeyBinding::new("cmd-x", InputCut, input),
+        shortcut("secondary-z", InputUndo, input, cx),
+        shortcut("secondary-shift-z", InputRedo, input, cx),
+        shortcut("secondary-v", InputPaste, input, cx),
+        shortcut("secondary-c", InputCopy, input, cx),
+        shortcut("secondary-x", InputCut, input, cx),
         KeyBinding::new("enter", InputSubmit, input),
         KeyBinding::new("tab", InputTab, input),
         KeyBinding::new("shift-tab", InputBackTab, input),
         KeyBinding::new("escape", InputCancel, input),
-        KeyBinding::new("ctrl-cmd-space", InputShowCharacterPalette, input),
     ]);
 
     let multiline = Some(CTX_MULTILINE_INPUT);
@@ -473,27 +486,93 @@ fn bind_text_editing_keys(cx: &mut App) {
         KeyBinding::new("shift-enter", InputNewline, multiline),
         KeyBinding::new("enter", InputSubmit, Some(CTX_SUBMITS_ON_RETURN)),
         KeyBinding::new("up", InputLineUp, multiline),
-        KeyBinding::new("ctrl-p", InputLineUp, multiline),
         KeyBinding::new("down", InputLineDown, multiline),
-        KeyBinding::new("ctrl-n", InputLineDown, multiline),
         KeyBinding::new("shift-up", InputSelectLineUp, multiline),
         KeyBinding::new("shift-down", InputSelectLineDown, multiline),
-        KeyBinding::new("alt-up", InputParagraphUp, multiline),
-        KeyBinding::new("alt-down", InputParagraphDown, multiline),
-        KeyBinding::new("alt-shift-up", InputSelectParagraphUp, multiline),
-        KeyBinding::new("alt-shift-down", InputSelectParagraphDown, multiline),
         KeyBinding::new("pageup", InputPageUp, multiline),
         KeyBinding::new("pagedown", InputPageDown, multiline),
         KeyBinding::new("up", SelectPrevItem, recipient),
         KeyBinding::new("down", SelectNextItem, recipient),
+    ]);
+    if cx.platform_info().is_mac() {
+        bind_appkit_text_keys(cx);
+    } else {
+        bind_windows_and_linux_text_keys(cx);
+    }
+}
+
+/// The standard AppKit text bindings, including its Emacs-style control keys.
+fn bind_appkit_text_keys(cx: &mut App) {
+    let input = Some(CTX_TEXT_INPUT);
+    let multiline = Some(CTX_MULTILINE_INPUT);
+    cx.bind_keys([
+        KeyBinding::new("cmd-backspace", InputDeleteToLineStart, input),
+        KeyBinding::new("ctrl-k", InputDeleteToLineEnd, input),
+        KeyBinding::new("ctrl-h", InputBackspace, input),
+        KeyBinding::new("ctrl-d", InputDelete, input),
+        KeyBinding::new("alt-backspace", InputDeleteWordLeft, input),
+        KeyBinding::new("ctrl-backspace", InputDeleteWordLeft, input),
+        KeyBinding::new("alt-delete", InputDeleteWordRight, input),
+        KeyBinding::new("ctrl-b", InputLeft, input),
+        KeyBinding::new("ctrl-f", InputRight, input),
+        KeyBinding::new("alt-left", InputWordLeft, input),
+        KeyBinding::new("alt-right", InputWordRight, input),
+        KeyBinding::new("alt-shift-left", InputSelectWordLeft, input),
+        KeyBinding::new("alt-shift-right", InputSelectWordRight, input),
+        KeyBinding::new("cmd-left", InputHome, input),
+        KeyBinding::new("ctrl-a", InputHome, input),
+        KeyBinding::new("cmd-right", InputEnd, input),
+        KeyBinding::new("ctrl-e", InputEnd, input),
+        KeyBinding::new("cmd-shift-left", InputSelectHome, input),
+        KeyBinding::new("cmd-shift-right", InputSelectEnd, input),
+        KeyBinding::new("cmd-up", InputDocumentStart, input),
+        KeyBinding::new("cmd-down", InputDocumentEnd, input),
+        KeyBinding::new("cmd-shift-up", InputSelectDocumentStart, input),
+        KeyBinding::new("cmd-shift-down", InputSelectDocumentEnd, input),
+        KeyBinding::new("ctrl-cmd-space", InputShowCharacterPalette, input),
+        KeyBinding::new("ctrl-p", InputLineUp, multiline),
+        KeyBinding::new("ctrl-n", InputLineDown, multiline),
+        KeyBinding::new("alt-up", InputParagraphUp, multiline),
+        KeyBinding::new("alt-down", InputParagraphDown, multiline),
+        KeyBinding::new("alt-shift-up", InputSelectParagraphUp, multiline),
+        KeyBinding::new("alt-shift-down", InputSelectParagraphDown, multiline),
+    ]);
+}
+
+/// Ctrl moves by words here, so the Emacs-style keys of macOS have no place.
+fn bind_windows_and_linux_text_keys(cx: &mut App) {
+    let input = Some(CTX_TEXT_INPUT);
+    let multiline = Some(CTX_MULTILINE_INPUT);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-backspace", InputDeleteWordLeft, input),
+        KeyBinding::new("ctrl-delete", InputDeleteWordRight, input),
+        KeyBinding::new("ctrl-left", InputWordLeft, input),
+        KeyBinding::new("ctrl-right", InputWordRight, input),
+        KeyBinding::new("ctrl-shift-left", InputSelectWordLeft, input),
+        KeyBinding::new("ctrl-shift-right", InputSelectWordRight, input),
+        KeyBinding::new("ctrl-home", InputDocumentStart, input),
+        KeyBinding::new("ctrl-end", InputDocumentEnd, input),
+        KeyBinding::new("ctrl-shift-home", InputSelectDocumentStart, input),
+        KeyBinding::new("ctrl-shift-end", InputSelectDocumentEnd, input),
+        KeyBinding::new("ctrl-y", InputRedo, input),
+        KeyBinding::new("shift-delete", InputCut, input),
+        KeyBinding::new("ctrl-insert", InputCopy, input),
+        KeyBinding::new("shift-insert", InputPaste, input),
+        KeyBinding::new("ctrl-up", InputParagraphUp, multiline),
+        KeyBinding::new("ctrl-down", InputParagraphDown, multiline),
+        KeyBinding::new("ctrl-shift-up", InputSelectParagraphUp, multiline),
+        KeyBinding::new("ctrl-shift-down", InputSelectParagraphDown, multiline),
     ]);
 }
 
 pub fn register_app_actions(cx: &mut App) {
     cx.on_action(|_: &QuitApp, cx| crate::lifecycle::request_quit(cx));
     cx.on_action(|_: &HideApp, cx| cx.hide());
-    cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
-    cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+    // GPUI panics on these two on Windows.
+    if cx.platform_info().is_mac() {
+        cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+    }
     cx.on_action(|_: &ShowMainWindow, cx| crate::windows::show_main_window(cx));
 }
 

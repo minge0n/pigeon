@@ -106,8 +106,8 @@ fn four_filters_fit_next_to_the_list_buttons(cx: &mut TestAppContext) {
     let (_, cx) = open(cx);
     for (keys, width, has_title) in [
         (&[][..], 1440.0, true),
-        (&["cmd-shift-l"], 1440.0, true),
-        (&["cmd-shift-l", "cmd-shift-d"], 1040.0, false),
+        (&["secondary-shift-l"], 1440.0, true),
+        (&["secondary-shift-l", "secondary-shift-d"], 1040.0, false),
     ] {
         for key in keys {
             cx.simulate_keystrokes(key);

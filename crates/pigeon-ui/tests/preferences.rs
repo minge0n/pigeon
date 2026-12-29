@@ -125,7 +125,7 @@ async fn the_workspace_reopens_with_its_size_and_panels(cx: &mut TestAppContext)
     let resized = size(px(1200.0), px(700.0));
 
     let mut window = VisualTestContext::from_window(workspace.into(), cx);
-    window.simulate_keystrokes("cmd-\\ cmd-shift-d");
+    window.simulate_keystrokes("secondary-\\ secondary-shift-d");
     window.simulate_resize(resized);
     cx.executor().advance_clock(StdDuration::from_secs(1));
     cx.run_until_parked();
@@ -212,7 +212,7 @@ async fn a_signature_made_in_settings_reaches_new_messages(cx: &mut TestAppConte
     settings_cx.simulate_resize(size(px(920.0), px(900.0)));
 
     click(&mut settings_cx, "signature-add");
-    settings_cx.simulate_keystrokes("cmd-a");
+    settings_cx.simulate_keystrokes("secondary-a");
     settings_cx.simulate_input("Work");
     settings_cx.simulate_keystrokes("tab");
     settings_cx.simulate_input("Best, Min");
@@ -232,7 +232,7 @@ async fn a_signature_made_in_settings_reaches_new_messages(cx: &mut TestAppConte
         support::front(cx).simulate_keystrokes("escape");
         body
     };
-    assert_eq!(body("cmd-n", cx), "\n\nBest, Min");
+    assert_eq!(body("secondary-n", cx), "\n\nBest, Min");
     assert_eq!(body("r", cx), "", "replies have a default of their own");
     assert_eq!(
         reload(cx, dir.path()).signature_templates[0].body,
@@ -303,7 +303,7 @@ async fn switching_the_format_of_a_signature_keeps_what_it_says(cx: &mut TestApp
             gpui::Focusable::focus_handle(body, cx).focus(window, cx);
         })
         .expect("Settings is open");
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.simulate_input(custom);
     assert!(cx.debug_bounds("signature-preview").is_some());
 
@@ -325,7 +325,7 @@ async fn hangul_copied_in_finder_is_composed_in_a_signature(cx: &mut TestAppCont
     let mut cx = VisualTestContext::from_window(settings.into(), cx);
     click(&mut cx, "signature-add");
     cx.write_to_clipboard(ClipboardItem::new_string("김민지 드림".nfd().collect()));
-    cx.simulate_keystrokes("cmd-a cmd-v tab cmd-v");
+    cx.simulate_keystrokes("secondary-a secondary-v tab secondary-v");
     let template = backend.signature_templates().remove(0);
     assert_eq!(
         (template.name.as_str(), template.body.as_str()),
@@ -351,9 +351,9 @@ async fn an_account_has_a_label_for_the_user_and_a_name_for_recipients(cx: &mut 
             gpui::Focusable::focus_handle(label, cx).focus(window, cx);
         })
         .expect("Settings is open");
-    settings_cx.simulate_keystrokes("cmd-a");
+    settings_cx.simulate_keystrokes("secondary-a");
     settings_cx.simulate_input("Work");
-    settings_cx.simulate_keystrokes("tab cmd-a");
+    settings_cx.simulate_keystrokes("tab secondary-a");
     settings_cx.simulate_input("Min Kim");
     settings_cx.run_until_parked();
     assert_eq!(backend.accounts()[0].display_name, account.display_name);
@@ -362,7 +362,7 @@ async fn an_account_has_a_label_for_the_user_and_a_name_for_recipients(cx: &mut 
     let saved = backend.accounts()[0].clone();
     assert_eq!(saved.display_name, "Work");
     assert_eq!(saved.outbound_sender_name(), Some("Min Kim"));
-    VisualTestContext::from_window(workspace.into(), cx).simulate_keystrokes("cmd-n");
+    VisualTestContext::from_window(workspace.into(), cx).simulate_keystrokes("secondary-n");
     let mut mail = support::front(cx);
     assert!(mail.debug_bounds("composer-sender").is_some());
     assert!(
@@ -379,7 +379,7 @@ async fn an_account_has_a_label_for_the_user_and_a_name_for_recipients(cx: &mut 
             gpui::Focusable::focus_handle(send_as, cx).focus(window, cx);
         })
         .expect("Settings is open");
-    settings_cx.simulate_keystrokes("cmd-a backspace enter");
+    settings_cx.simulate_keystrokes("secondary-a backspace enter");
     settings_cx.run_until_parked();
     let saved = backend.accounts()[0].clone();
     assert_eq!(saved.settings.send_as_name.as_deref(), Some(""));
@@ -581,7 +581,7 @@ async fn clicking_a_mail_notification_opens_its_thread(cx: &mut TestAppContext) 
         .id;
     assert_ne!(selected(cx), Some(thread_id));
 
-    VisualTestContext::from_window(workspace.into(), cx).simulate_keystrokes("cmd-2");
+    VisualTestContext::from_window(workspace.into(), cx).simulate_keystrokes("secondary-2");
     cx.simulate_system_notification_response(SystemNotificationResponse {
         tag: format!("mail-thread:{thread_id}:0").into(),
         action_id: None,

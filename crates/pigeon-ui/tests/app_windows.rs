@@ -290,7 +290,7 @@ impl EmptyApp {
     }
 
     fn clear_email(&self, cx: &mut TestAppContext) {
-        keys(cx, self.onboarding, "cmd-a backspace");
+        keys(cx, self.onboarding, "secondary-a backspace");
     }
 
     /// Enters an address on an unknown domain and waits for what DNS says.
@@ -721,7 +721,7 @@ async fn removing_the_last_account_returns_to_onboarding(cx: &mut TestAppContext
     cx.update(|cx| pigeon_ui::register_ui(cx).expect("register UI"));
     launch(cx, Arc::new(InMemoryDemoBackend::seeded()));
     let workspace = window::<PigeonWorkspace>(cx).expect("demo opens the workspace");
-    keys(cx, workspace, "cmd-shift-a");
+    keys(cx, workspace, "secondary-shift-a");
     let settings = window::<SettingsWindow>(cx).expect("Settings opens");
     let remove_first = |cx: &mut TestAppContext| {
         settings
@@ -746,7 +746,7 @@ async fn settings_is_one_window_that_drives_the_workspace(cx: &mut TestAppContex
     let workspace = window::<PigeonWorkspace>(cx).expect("demo opens the workspace");
     assert!(window::<OnboardingWindow>(cx).is_none());
 
-    keys(cx, workspace, "cmd-,");
+    keys(cx, workspace, "secondary-,");
     let settings = window::<SettingsWindow>(cx).expect("Settings opens");
     let tab = |cx: &mut TestAppContext| {
         settings
@@ -754,7 +754,7 @@ async fn settings_is_one_window_that_drives_the_workspace(cx: &mut TestAppContex
             .expect("Settings is open")
     };
     assert_eq!(tab(cx), SettingsTab::General);
-    keys(cx, workspace, "cmd-shift-a");
+    keys(cx, workspace, "secondary-shift-a");
     assert_eq!(window_count(cx), 2, "the open window is reused");
     assert_eq!(tab(cx), SettingsTab::Accounts);
     let adds_account = settings
@@ -780,7 +780,7 @@ async fn settings_is_one_window_that_drives_the_workspace(cx: &mut TestAppContex
 
     keys(cx, settings, "escape");
     assert_eq!(window_count(cx), 1);
-    keys(cx, workspace, "cmd-shift-l");
+    keys(cx, workspace, "secondary-shift-l");
     let density = cx.update(|cx| Preferences::get(cx).density);
     assert_eq!(density, ThreadListDensity::Compact);
 }

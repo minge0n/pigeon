@@ -42,7 +42,7 @@ fn only_a_conversation_shows_how_many_messages_it_has(cx: &mut TestAppContext) {
     for density in ["compact", "dense"] {
         assert!(shows(cx, &format!("message-count-{long}")), "{density}");
         assert!(!shows(cx, &format!("message-count-{alone}")), "{density}");
-        cx.simulate_keystrokes("cmd-shift-l");
+        cx.simulate_keystrokes("secondary-shift-l");
     }
 }
 

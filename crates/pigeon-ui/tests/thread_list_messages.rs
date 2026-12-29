@@ -120,7 +120,7 @@ fn the_message_count_opens_the_messages_in_place(cx: &mut TestAppContext) {
         click(cx, &count_of(long));
         assert_eq!(listed(cx, &messages), 0);
         assert_eq!(place(cx, format!("thread-row-{below}")), Some(next));
-        cx.simulate_keystrokes("cmd-shift-l");
+        cx.simulate_keystrokes("secondary-shift-l");
     }
 }
 
@@ -218,7 +218,7 @@ fn the_keyboard_opens_walks_and_closes_the_messages(cx: &mut TestAppContext) {
     assert_eq!(listed(cx, &messages), 0, "then it closes");
 
     let from_palette = |cx: &mut VisualTestContext| {
-        cx.simulate_keystrokes("cmd-k");
+        cx.simulate_keystrokes("secondary-k");
         cx.simulate_input("collapse selected conversation");
         cx.simulate_keystrokes("enter");
     };
@@ -310,7 +310,8 @@ fn a_click_that_picks_a_message_picks_its_conversation(cx: &mut TestAppContext) 
     let (workspace, cx) = open(&mailbox, cx);
     click(cx, &count_of(long));
     let row = place(cx, format!("list-message-{}", messages[1])).expect("a row");
-    cx.simulate_click(row.center(), Modifiers::command());
+    let command = cx.update(|_, cx| Modifiers::secondary_key(cx));
+    cx.simulate_click(row.center(), command);
     let picked = workspace.read_with(cx, |it, _| it.selected_threads());
     let picked: Vec<ThreadId> = picked.iter().map(|thread| thread.id).collect();
     assert_eq!(picked, [first, long]);
@@ -325,7 +326,7 @@ fn the_keys_for_the_list_do_nothing_in_a_window_without_one(cx: &mut TestAppCont
     let mailbox = Mailbox::open();
     let (_, messages) = conversation(&mailbox, 3, 10);
     let (_, cx) = open(&mailbox, cx);
-    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     viewer.simulate_keystrokes("right right");
     assert_eq!(on_the_page(&mut viewer), [messages[2]]);

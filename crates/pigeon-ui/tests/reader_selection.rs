@@ -79,7 +79,7 @@ impl Reader<'_> {
     fn copied(&mut self) -> Option<String> {
         self.cx
             .write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-        self.cx.simulate_keystrokes("cmd-c");
+        self.cx.simulate_keystrokes("secondary-c");
         let text = self.cx.read_from_clipboard()?.text()?;
         (!text.is_empty()).then_some(text)
     }
@@ -157,7 +157,7 @@ async fn shift_click_extends_and_select_all_takes_the_message(cx: &mut TestAppCo
     reader.cx.simulate_click(end, Modifiers::shift());
     assert_eq!(reader.copied().as_deref(), Some("two\n\n1. first"));
 
-    reader.cx.simulate_keystrokes("cmd-a");
+    reader.cx.simulate_keystrokes("secondary-a");
     assert_eq!(
         reader.copied().as_deref(),
         Some(
@@ -176,7 +176,7 @@ async fn shift_click_extends_and_select_all_takes_the_message(cx: &mut TestAppCo
     let row = first_row.origin + point(px(120.0), px(80.0));
     reader.cx.simulate_click(row, Modifiers::none());
     assert_eq!(reader.copied(), None);
-    reader.cx.simulate_keystrokes("cmd-a");
+    reader.cx.simulate_keystrokes("secondary-a");
     assert!(
         reader
             .workspace
@@ -255,9 +255,9 @@ async fn a_right_click_offers_to_copy_the_word_under_it(cx: &mut TestAppContext)
 #[gpui::test]
 async fn select_all_in_a_viewer_takes_the_text_without_a_click_first(cx: &mut TestAppContext) {
     let reader = open_message("<p>One</p><p>Two</p>", cx);
-    reader.cx.simulate_keystrokes("cmd-o");
+    reader.cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(reader.cx);
-    viewer.simulate_keystrokes("cmd-a cmd-c");
+    viewer.simulate_keystrokes("secondary-a secondary-c");
     let copied = viewer.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("One\n\nTwo"));
 }

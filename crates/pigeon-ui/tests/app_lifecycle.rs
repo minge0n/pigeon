@@ -145,7 +145,7 @@ fn a_link_opens_a_message_in_the_running_app(cx: &mut TestAppContext) {
     register(cx);
     launch(Arc::new(InMemoryDemoBackend::seeded()), cx);
     let calendar = main_window(cx);
-    VisualTestContext::from_window(calendar.into(), cx).simulate_keystrokes("cmd-2");
+    VisualTestContext::from_window(calendar.into(), cx).simulate_keystrokes("secondary-2");
 
     open_links(&["https://example.com", "mailto:", "pigeon://open", ""], cx);
     assert_eq!(written(cx), None);

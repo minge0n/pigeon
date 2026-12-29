@@ -169,7 +169,7 @@ async fn shift_j_extends_the_selection_and_e_archives_all_of_it_with_one_undo(
             .contains(&"3 conversations marked as done".into())
     );
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     let restored: Vec<ThreadId> = app.threads().iter().map(|t| t.id).collect();
     assert!(ids.iter().all(|id| restored.contains(id)));
 }
@@ -178,7 +178,8 @@ async fn shift_j_extends_the_selection_and_e_archives_all_of_it_with_one_undo(
 async fn command_and_shift_clicks_pick_rows_and_escape_drops_them(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     let ids: Vec<ThreadId> = app.threads().iter().map(|t| t.id).collect();
-    app.click_row(2, Modifiers::command());
+    let command = app.cx.update(|_, cx| Modifiers::secondary_key(cx));
+    app.click_row(2, command);
     assert_eq!(app.picked(), [ids[0], ids[2]]);
     app.click_row(0, Modifiers::command());
     assert_eq!(app.picked(), [ids[2]], "one left is the current row");
@@ -186,7 +187,7 @@ async fn command_and_shift_clicks_pick_rows_and_escape_drops_them(cx: &mut TestA
     assert_eq!(app.picked(), ids[..3]);
     app.cx.simulate_keystrokes("escape");
     assert_eq!(app.picked(), [ids[0]]);
-    app.cx.simulate_keystrokes("cmd-a");
+    app.cx.simulate_keystrokes("secondary-a");
     assert_eq!(app.picked(), ids);
     app.cx.simulate_keystrokes("j");
     assert_eq!(app.picked().len(), 1);
@@ -200,17 +201,17 @@ async fn bulk_toggles_even_out_a_mixed_selection(cx: &mut TestAppContext) {
         threads.iter().filter(|t| t.is_starred).count()
     };
     assert_eq!(starred(&mut app), 1, "the demo starts mixed");
-    app.cx.simulate_keystrokes("cmd-a s");
+    app.cx.simulate_keystrokes("secondary-a s");
     let all = app.threads().len();
     assert_eq!(starred(&mut app), all);
     app.cx.simulate_keystrokes("s");
     assert_eq!(starred(&mut app), 0);
-    app.cx.simulate_keystrokes("cmd-z cmd-z");
+    app.cx.simulate_keystrokes("secondary-z secondary-z");
     assert_eq!(starred(&mut app), 1);
 
     app.cx.simulate_keystrokes("h enter");
     assert!(app.threads().is_empty(), "snooze takes the whole selection");
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     assert_eq!(app.threads().len(), all);
 }
 
@@ -271,7 +272,7 @@ async fn a_folder_menu_marks_the_whole_folder_read(cx: &mut TestAppContext) {
     app.right_click_on("folder-Inbox");
     app.choose("Mark All as Read");
     assert_eq!(app.unread_in(MailboxScope::UnifiedInbox), 0);
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     assert_eq!(app.unread_in(MailboxScope::UnifiedInbox), unread);
 }
 
@@ -488,7 +489,7 @@ async fn v_finds_a_folder_by_name_and_moves_the_conversation_there(cx: &mut Test
     assert!(!app.picked().contains(&moved), "the next one is open");
     assert!(app.toasts().contains(&"Moved to Releases".to_string()));
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     assert!(app.ids_in(in_releases).is_empty());
     assert!(app.threads().iter().any(|thread| thread.id == moved));
 
@@ -499,7 +500,7 @@ async fn v_finds_a_folder_by_name_and_moves_the_conversation_there(cx: &mut Test
 #[gpui::test]
 async fn conversations_of_several_accounts_have_no_common_folder(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.cx.simulate_keystrokes("cmd-a v");
+    app.cx.simulate_keystrokes("secondary-a v");
     assert!(app.picker_labels().is_none());
     assert_eq!(app.toasts().len(), 1);
 }
@@ -576,7 +577,7 @@ async fn spam_is_marked_and_brought_back_with_the_same_key(cx: &mut TestAppConte
 async fn deleting_for_good_asks_first_and_cannot_be_undone(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
     let deleted = app.picked()[0];
-    app.cx.simulate_keystrokes("alt-cmd-backspace");
+    app.cx.simulate_keystrokes("alt-secondary-backspace");
     assert_eq!(app.confirmation(), None, "only from Trash and Spam");
 
     app.cx.simulate_keystrokes("# ");
@@ -594,7 +595,7 @@ async fn deleting_for_good_asks_first_and_cannot_be_undone(cx: &mut TestAppConte
     assert!(app.ids_in(MailboxScope::UnifiedTrash).is_empty());
     assert!(app.backend.load_thread_detail(deleted).is_none());
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     assert!(app.toasts().contains(&"Nothing to undo".to_string()));
 }
 
@@ -633,7 +634,7 @@ async fn an_open_draft_that_is_trashed_closes_and_stays_in_the_trash(cx: &mut Te
     assert!(!app.ids_in(MailboxScope::UnifiedDrafts).contains(&draft));
     assert!(app.ids_in(MailboxScope::UnifiedTrash).contains(&draft));
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     assert!(app.ids_in(MailboxScope::UnifiedDrafts).contains(&draft));
     let restored = app.backend.load_thread_detail(draft).expect("the draft");
     let text = &restored.messages[0].message.plain_search_text;
@@ -681,7 +682,7 @@ async fn a_draft_whose_last_edits_cannot_be_saved_is_not_trashed(cx: &mut TestAp
     let aside = messages.with_extension("aside");
     std::fs::rename(&messages, &aside).expect("move the messages away");
     std::fs::write(&messages, "").expect("block the folder of messages");
-    cx.simulate_keystrokes("cmd-a #");
+    cx.simulate_keystrokes("secondary-a #");
     assert_eq!(subjects_in(MailboxScope::UnifiedTrash), ["Finished"]);
     assert_eq!(subjects_in(MailboxScope::UnifiedDrafts), ["Open"]);
     let composer = support::composer(cx).expect("the composer stays open");
@@ -694,7 +695,7 @@ async fn a_draft_whose_last_edits_cannot_be_saved_is_not_trashed(cx: &mut TestAp
         assert!(ws.toast_messages().iter().any(|toast| toast == not_saved));
     });
 
-    cx.simulate_keystrokes("cmd-a v");
+    cx.simulate_keystrokes("secondary-a v");
     cx.simulate_input("Trash");
     cx.simulate_keystrokes("enter");
     assert_eq!(subjects_in(MailboxScope::UnifiedDrafts), ["Open"]);
@@ -702,7 +703,7 @@ async fn a_draft_whose_last_edits_cannot_be_saved_is_not_trashed(cx: &mut TestAp
 
     std::fs::remove_file(&messages).expect("unblock the folder of messages");
     std::fs::rename(&aside, &messages).expect("put the messages back");
-    cx.simulate_keystrokes("cmd-a #");
+    cx.simulate_keystrokes("secondary-a #");
     assert!(windows_of::<ComposerWindow>(cx).is_empty());
     assert!(subjects_in(MailboxScope::UnifiedDrafts).is_empty());
     let trashed = backend.list_threads(&ThreadListQuery {
@@ -751,7 +752,8 @@ async fn trash_and_spam_are_emptied_after_a_question(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("escape");
     assert_eq!(app.ids_in(MailboxScope::UnifiedTrash).len(), 2);
 
-    app.cx.simulate_keystrokes("cmd-shift-backspace enter");
+    app.cx
+        .simulate_keystrokes("secondary-shift-backspace enter");
     app.cx.run_until_parked();
     assert!(app.ids_in(MailboxScope::UnifiedTrash).is_empty());
     assert!(
@@ -760,7 +762,7 @@ async fn trash_and_spam_are_emptied_after_a_question(cx: &mut TestAppContext) {
     );
 
     assert_eq!(app.ids_in(MailboxScope::UnifiedSpam).len(), 1);
-    app.cx.simulate_keystrokes("alt-cmd-j enter");
+    app.cx.simulate_keystrokes("alt-secondary-j enter");
     app.cx.run_until_parked();
     assert!(app.ids_in(MailboxScope::UnifiedSpam).is_empty());
 }
@@ -853,7 +855,7 @@ async fn search_reads_message_text_and_the_trash_when_asked(cx: &mut TestAppCont
     let backend = mailbox.backend(cx);
     let (workspace, cx) = open_workspace(backend, cx);
     let mut search = |text: &str| {
-        cx.simulate_keystrokes("cmd-f cmd-a backspace");
+        cx.simulate_keystrokes("secondary-f secondary-a backspace");
         cx.simulate_input(text);
         cx.run_until_parked();
         let mut found = workspace.read_with(cx, |ws, _| {
@@ -946,7 +948,7 @@ async fn a_custom_snooze_wakes_at_the_chosen_minute(cx: &mut TestAppContext) {
     let chosen = schedule.read_with(app.cx, |schedule, _| schedule.date());
     assert_eq!(chosen - first, ChronoDuration::days(8), "arrows pick a day");
 
-    app.cx.simulate_keystrokes("tab cmd-a");
+    app.cx.simulate_keystrokes("tab secondary-a");
     app.cx.simulate_input("2:35pm");
     app.cx.simulate_keystrokes("enter");
     let tz = app.backend.display_timezone();

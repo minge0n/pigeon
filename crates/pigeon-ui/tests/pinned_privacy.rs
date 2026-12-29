@@ -8,7 +8,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use pigeon_core::model::MessageId;
 use pigeon_ui::{InMemoryDemoBackend, MailUiBackend, PigeonWorkspace, SettingsTab, WorkspaceMode};
 use support::{
-    Letter, Mailbox, click, only_window, open_demo, open_settings, open_workspace, prefer,
+    Letter, Mailbox, click, open_demo, open_settings, open_workspace, prefer,
     prefer_simplified_text, shows,
 };
 
@@ -73,7 +73,7 @@ fn trusted_senders_are_added_and_removed_in_settings(cx: &mut TestAppContext) {
         settings.update(|window, cx| {
             gpui::Focusable::focus_handle(&field, cx).focus(window, cx);
         });
-        settings.simulate_keystrokes("cmd-a");
+        settings.simulate_keystrokes("secondary-a");
         settings.simulate_input(address);
     };
 
@@ -109,6 +109,8 @@ fn trusted_senders_are_added_and_removed_in_settings(cx: &mut TestAppContext) {
     );
 }
 
+/// Only macOS has a web view, and with it a second way to show mail.
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn mail_opens_the_way_that_settings_say(cx: &mut TestAppContext) {
     let backend = InMemoryDemoBackend::seeded();
@@ -120,15 +122,15 @@ fn mail_opens_the_way_that_settings_say(cx: &mut TestAppContext) {
     let (_, mut settings) = open_settings(Arc::new(backend), SettingsTab::Mail, cx);
     click(&mut settings, "setting-simplified-text");
     assert!(!is_original(cx), "the open conversation follows at once");
-    cx.simulate_keystrokes("cmd-shift-o");
+    cx.simulate_keystrokes("secondary-shift-o");
     assert!(is_original(cx), "one conversation can still differ");
     cx.simulate_keystrokes("j");
     assert!(!is_original(cx));
     click(&mut settings, "setting-simplified-text");
     assert!(is_original(cx));
 
-    cx.simulate_keystrokes("cmd-o");
-    let (viewer, _) = only_window::<pigeon_ui::ThreadViewerWindow>(cx);
+    cx.simulate_keystrokes("secondary-o");
+    let (viewer, _) = support::only_window::<pigeon_ui::ThreadViewerWindow>(cx);
     let in_viewer = viewer.read_with(cx, |it, cx| it.reader().read(cx).reader().html_view);
     assert!(in_viewer);
 }

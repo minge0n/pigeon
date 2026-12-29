@@ -23,7 +23,7 @@ fn several_messages_are_written_side_by_side(cx: &mut TestAppContext) {
     let backend = InMemoryDemoBackend::seeded();
     let (workspace, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
     for (key, title) in [
-        ("cmd-n", "New Message"),
+        ("secondary-n", "New Message"),
         ("r", "Reply"),
         ("a", "Reply"),
         ("f", "Fwd"),
@@ -41,7 +41,7 @@ fn several_messages_are_written_side_by_side(cx: &mut TestAppContext) {
 
     let mut message = front(cx);
     message.simulate_input("minji@example.com,");
-    message.simulate_keystrokes("cmd-w");
+    message.simulate_keystrokes("secondary-w");
     assert_eq!(windows_of::<ComposerWindow>(cx).len(), 3);
     let toasts = workspace.read_with(cx, |it, _| it.toast_messages());
     assert_eq!(
@@ -50,7 +50,7 @@ fn several_messages_are_written_side_by_side(cx: &mut TestAppContext) {
         "the main window says what happened"
     );
 
-    front(cx).simulate_keystrokes("cmd-w");
+    front(cx).simulate_keystrokes("secondary-w");
     assert_eq!(windows_of::<ComposerWindow>(cx).len(), 2);
     let toasts = workspace.read_with(cx, |it, _| it.toast_messages());
     assert_eq!(toasts.len(), 1, "an untouched reply leaves nothing behind");
@@ -66,13 +66,13 @@ fn a_sent_message_closes_its_window_and_can_be_taken_back(cx: &mut TestAppContex
     message.simulate_keystrokes("tab");
     message.simulate_input("Lunch?");
     assert_eq!(message.window_title().as_deref(), Some("Lunch?"));
-    message.simulate_keystrokes("cmd-enter");
+    message.simulate_keystrokes("secondary-enter");
     assert!(windows_of::<ComposerWindow>(cx).is_empty());
     assert!(backend.has_pending_hold_sends());
     let toasts = workspace.read_with(cx, |it, _| it.toast_messages());
     assert_eq!(toasts, ["Sending in 10s"]);
 
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert!(!backend.has_pending_hold_sends());
     let (_, mut reopened) = only_window::<ComposerWindow>(cx);
     assert_eq!(reopened.window_title().as_deref(), Some("Lunch?"));

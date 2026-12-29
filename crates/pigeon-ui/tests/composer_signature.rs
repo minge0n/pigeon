@@ -48,7 +48,7 @@ impl App<'_> {
     }
 
     fn write(&mut self, subject: &str, text: &str) {
-        self.front().simulate_keystrokes("cmd-n");
+        self.front().simulate_keystrokes("secondary-n");
         self.front().simulate_input("minji@example.com");
         self.front().simulate_keystrokes("tab");
         self.front().simulate_input(subject);
@@ -97,7 +97,7 @@ impl App<'_> {
     }
 
     fn sent(&mut self) -> ParsedMimeMessage {
-        self.front().simulate_keystrokes("cmd-enter");
+        self.front().simulate_keystrokes("secondary-enter");
         self.backend.flush_all_holds_on_quit().expect("send now");
         let messages = self.backend.sent_messages();
         let raw = &messages.last().expect("a sent message").raw_rfc5322;

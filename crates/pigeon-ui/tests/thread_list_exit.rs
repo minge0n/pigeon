@@ -109,7 +109,7 @@ async fn fast_repeated_done_never_waits_for_the_motion(cx: &mut TestAppContext) 
     app.pass(Duration::from_millis(200));
     assert_eq!(app.row_top(ids[3]), first_top);
 
-    app.cx.simulate_keystrokes("e cmd-z");
+    app.cx.simulate_keystrokes("e secondary-z");
     assert!(
         app.bounds("leaving-row", ids[3]).is_none(),
         "undo puts the row back without a second copy of it"

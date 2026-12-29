@@ -74,7 +74,7 @@ impl Tab {
 
     fn enter(&mut self, key: ManagedEnvKey, text: &str) {
         click(&mut self.cx, key.env_name());
-        self.cx.simulate_keystrokes("cmd-a backspace");
+        self.cx.simulate_keystrokes("secondary-a backspace");
         self.cx.simulate_input(text);
     }
 
@@ -148,7 +148,8 @@ fn a_saved_secret_cannot_be_copied(cx: &mut TestAppContext) {
     for key in text_keys().filter(|key| key.is_secret()) {
         assert!(!tab.text(key).is_empty(), "{key:?}");
         click(&mut tab.cx, key.env_name());
-        tab.cx.simulate_keystrokes("cmd-a cmd-c cmd-x");
+        tab.cx
+            .simulate_keystrokes("secondary-a secondary-c secondary-x");
         let copied = tab.cx.read_from_clipboard().and_then(|item| item.text());
         assert_eq!(copied.as_deref(), Some("untouched"), "{key:?}");
     }
@@ -291,7 +292,7 @@ fn the_form_fits_and_its_actions_stay_in_view(cx: &mut TestAppContext) {
     let settings = tab.settings.clone();
     tab.cx
         .update(|window, cx| settings.focus_handle(cx).focus(window, cx));
-    tab.cx.simulate_keystrokes("cmd-1");
+    tab.cx.simulate_keystrokes("secondary-1");
     assert_eq!(
         tab.settings.read_with(&tab.cx, |it, _| it.tab()),
         SettingsTab::General

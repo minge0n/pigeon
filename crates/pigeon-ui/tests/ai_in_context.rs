@@ -15,6 +15,7 @@ use pigeon_ui::{
 };
 use serde_json::{Value, json};
 use support::ai::{FakeAi, Script, ai_on, answers, says};
+use support::keys;
 use support::{
     Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer,
     prefer_simplified_text, press, shows, windows_of,
@@ -236,7 +237,7 @@ fn an_event_from_a_message_opens_filled_in(cx: &mut TestAppContext) {
     assert!(events(&app).is_empty(), "it waits for the user");
 
     let mut editor = front(&mut app.cx);
-    editor.simulate_keystrokes("cmd-enter");
+    editor.simulate_keystrokes("secondary-enter");
     editor.run_until_parked();
     let saved = events(&app);
     assert_eq!(saved.len(), 1);
@@ -338,7 +339,7 @@ fn the_message_menu_looks_at_its_own_message(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_phrase_becomes_a_filter_that_the_user_sees(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
-    app.cx.simulate_keystrokes("cmd-f");
+    app.cx.simulate_keystrokes("secondary-f");
     app.cx.simulate_input("the bill from billing");
     app.ai.will([answers(
         json!({ "from": ["Billing"], "subject": ["Invoice"] }),
@@ -356,14 +357,14 @@ fn a_phrase_becomes_a_filter_that_the_user_sees(cx: &mut TestAppContext) {
     };
     assert_eq!(subjects(&app), ["Invoice 7"]);
 
-    app.cx.simulate_keystrokes("cmd-z");
+    app.cx.simulate_keystrokes("secondary-z");
     assert_eq!(app.search_text(), "the bill from billing");
 }
 
 #[gpui::test]
 fn the_keyboard_reaches_ai_search_and_the_summary(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
-    app.cx.simulate_keystrokes("cmd-f");
+    app.cx.simulate_keystrokes("secondary-f");
     app.cx.simulate_input("bill");
     app.ai.will([Script::Hangs]);
     app.cx.simulate_keystrokes("tab enter");
@@ -384,7 +385,7 @@ fn the_keyboard_reaches_ai_search_and_the_summary(cx: &mut TestAppContext) {
 #[gpui::test]
 fn typing_on_ends_the_search_for_a_filter(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
-    app.cx.simulate_keystrokes("cmd-f");
+    app.cx.simulate_keystrokes("secondary-f");
     app.cx.simulate_input("bill");
     app.ai.will([Script::Hangs]);
     app.click("ai-search");
@@ -454,7 +455,7 @@ fn notes_become_a_reply_and_undo_brings_them_back(cx: &mut TestAppContext) {
     let prompt = writing.app.ai.last_prompt();
     assert!(prompt.contains("yes, bring slides") && prompt.contains("Works for me."));
 
-    writing.cx.simulate_keystrokes("cmd-z");
+    writing.cx.simulate_keystrokes("secondary-z");
     assert_eq!(writing.body(), "yes, bring slides");
 }
 
@@ -501,8 +502,8 @@ fn a_reply_answers_the_other_person(cx: &mut TestAppContext) {
 #[gpui::test]
 fn only_the_selected_text_is_rewritten(cx: &mut TestAppContext) {
     let mut writing = Writing::reply("Keep this. Make that much shorter.", cx);
-    let selected = "alt-shift-left ".repeat(4);
-    writing.cx.simulate_keystrokes(selected.trim());
+    let selected = [keys::SELECT_WORD_LEFT; 4].join(" ");
+    writing.cx.simulate_keystrokes(&selected);
     writing.app.ai.will([says("Trim that.")]);
     writing.choose(SHORTEN);
     writing.wait_for_body("Keep this. Trim that.");
@@ -537,7 +538,7 @@ fn text_that_changed_meanwhile_is_never_replaced(cx: &mut TestAppContext) {
     eventually(&mut writing.cx, "the request", |_| {
         (ai.calls() == 1).then_some(())
     });
-    writing.cx.simulate_keystrokes("cmd-left");
+    writing.cx.simulate_keystrokes(keys::LINE_START);
     writing.cx.simulate_input("My ");
     gate.open();
     let composer = writing.composer.clone();

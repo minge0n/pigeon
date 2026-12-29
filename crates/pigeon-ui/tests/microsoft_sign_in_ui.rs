@@ -582,7 +582,7 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
     click(settings, "mail-switch-on-0", cx);
     click(settings, "account-confirm-0", cx);
     assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
-    keys(workspace, "cmd-1", cx);
+    keys(workspace, "secondary-1", cx);
     assert!(shows(workspace, "no-mail-account", cx));
 }
 
@@ -692,7 +692,7 @@ fn a_microsoft_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext)
     assert!(!shows(settings, "account-password", cx));
     assert!(!shows(settings, "toggle-servers", cx));
     assert!(!shows(settings, "switch-to-google", cx));
-    keys(settings, "cmd-a", cx);
+    keys(settings, "secondary-a", cx);
     type_text(settings, "Min at work", cx);
     keys(settings, "enter", cx);
     wait_to_see(
@@ -720,7 +720,7 @@ fn a_build_without_a_microsoft_client_offers_only_what_can_work(cx: &mut TestApp
     assert!(shows(onboarding, "oauth-only-notice", cx));
     assert_eq!(step(onboarding, cx), SetupStep::Email);
 
-    keys(onboarding, "cmd-a backspace", cx);
+    keys(onboarding, "secondary-a backspace", cx);
     type_text(onboarding, "min@contoso.example", cx);
     keys(onboarding, "enter", cx);
     eventually(cx, "the password form", |cx| {

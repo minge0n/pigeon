@@ -210,7 +210,7 @@ fn the_keyboard_opens_the_addresses_in_both_windows(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();
     mailbox.deliver(letter(0));
     let (_, cx) = open(&mailbox, cx);
-    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     for window in [cx, &mut viewer] {
         window.simulate_keystrokes("tab enter");

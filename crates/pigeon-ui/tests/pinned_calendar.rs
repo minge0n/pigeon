@@ -47,7 +47,7 @@ fn a_new_event_starts_with_the_pinned_calendar_length_and_reminder(cx: &mut Test
     let slot = calendar.grid_point(2, 14, 5);
     calendar.double_click(slot);
     calendar.type_text("Pinned");
-    calendar.keys("cmd-enter");
+    calendar.keys("secondary-enter");
     assert_eq!(calendar.spans("Pinned"), [span("Wed 14:00", "Wed 14:45")]);
     let event = calendar.only("Pinned");
     assert_eq!(event.calendar_id, chosen.id);
@@ -94,10 +94,10 @@ fn every_calendar_view_starts_the_week_on_the_chosen_day(cx: &mut TestAppContext
 fn without_a_default_reminder_a_new_event_has_none(cx: &mut TestAppContext) {
     let mut calendar = Calendar::open(cx);
     prefer(calendar.cx, |it| it.default_reminder_mins = None);
-    calendar.keys("cmd-shift-n");
+    calendar.keys("secondary-shift-n");
     let _ = only_window::<EventEditorWindow>(calendar.cx);
     calendar.type_text("Quiet");
-    calendar.keys("cmd-enter");
+    calendar.keys("secondary-enter");
     let uid = calendar.only("Quiet").ical_uid;
     let reminder = preferences(calendar.cx).event_reminders.choice(&uid);
     assert_eq!(reminder, ReminderChoice::Never);

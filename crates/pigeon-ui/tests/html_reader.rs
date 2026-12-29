@@ -66,7 +66,7 @@ fn the_page_ends_above_the_bar_in_the_smallest_window(cx: &mut TestAppContext) {
     long_conversation(&mailbox);
     let backend = mailbox.backend(cx);
     let (_, cx) = open_workspace(backend, cx);
-    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     viewer.simulate_resize(size(px(560.0), px(440.0)));
     assert!(on_the_page(&mut viewer).is_some());
@@ -360,7 +360,7 @@ fn the_page_keeps_the_invitation_the_images_and_the_files(cx: &mut TestAppContex
     assert_eq!(allows(cx), Some(true));
     assert!(!shows(cx, "remote-images-banner"));
 
-    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     for part in [
         "reader-page-header",
@@ -454,7 +454,7 @@ fn the_message_on_the_page_stays_open_in_the_simplified_view(cx: &mut TestAppCon
     click(cx, "reader-view");
     assert_eq!(on_the_page(cx), None);
     assert!(shows(cx, "body-text-0"));
-    cx.simulate_keystrokes("cmd-shift-o");
+    cx.simulate_keystrokes("secondary-shift-o");
     assert_eq!(
         on_the_page(cx),
         Some(all[0]),

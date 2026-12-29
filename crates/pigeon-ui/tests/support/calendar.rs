@@ -282,7 +282,7 @@ impl<'a> Calendar<'a> {
     }
 
     pub fn replace_text(&mut self, text: &str) {
-        self.keys("cmd-a");
+        self.keys("secondary-a");
         self.type_text(text);
     }
 

@@ -101,10 +101,10 @@ fn filing_a_conversation_opens_the_neighbor_the_user_wants(cx: &mut TestAppConte
 
     let next = file_second(AfterFiling::NextConversation, cx);
     assert_eq!(next, Some(all[2]));
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     let previous = file_second(AfterFiling::PreviousConversation, cx);
     assert_eq!(previous, Some(all[0]));
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     let none = file_second(AfterFiling::ReturnToList, cx);
     assert_eq!(none, None, "no conversation is open");
     cx.simulate_keystrokes("j");

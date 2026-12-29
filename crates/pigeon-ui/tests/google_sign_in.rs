@@ -513,9 +513,9 @@ fn a_google_account_is_renamed_without_a_new_sign_in(cx: &mut TestAppContext) {
     assert!(!shows(settings, "toggle-servers", cx));
     assert!(!shows(settings, "switch-to-google", cx));
     let decomposed = |text: &str| text.nfd().collect::<String>();
-    keys(settings, "cmd-a", cx);
+    keys(settings, "secondary-a", cx);
     type_text(settings, &decomposed(" 회사 메일 "), cx);
-    keys(settings, "tab cmd-a", cx);
+    keys(settings, "tab secondary-a", cx);
     type_text(settings, &decomposed("김민"), cx);
     keys(settings, "enter", cx);
 
@@ -784,7 +784,7 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
     assert_eq!(app.services(), GoogleSignInServices::CALENDAR_ONLY);
     assert_eq!(mode(workspace, cx), WorkspaceMode::Calendar);
 
-    keys(workspace, "cmd-n", cx);
+    keys(workspace, "secondary-n", cx);
     assert!(find::<ComposerWindow>(cx).is_none());
     workspace
         .read_with(cx, |workspace, _| {
@@ -795,13 +795,13 @@ fn the_calendar_alone_signs_in_and_mail_comes_and_goes_in_settings(cx: &mut Test
         })
         .expect("the workspace is open");
 
-    keys(workspace, "cmd-1", cx);
+    keys(workspace, "secondary-1", cx);
     assert!(shows(workspace, "no-mail-account", cx));
     assert!(
         !shows(workspace, "account-unified", cx),
         "there are no folders"
     );
-    keys(workspace, "/ cmd-2 cmd-1", cx);
+    keys(workspace, "/ secondary-2 secondary-1", cx);
     assert_eq!(
         mode(workspace, cx),
         WorkspaceMode::Mail,

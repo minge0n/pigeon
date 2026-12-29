@@ -70,10 +70,10 @@ async fn single_key_triage_moves_marks_done_and_undoes(cx: &mut TestAppContext) 
             "selection advances"
         );
     });
-    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("secondary-z");
     assert!(
         workspace.read_with(cx, |ws, _| ws.threads().iter().any(|t| t.id == first_id)),
-        "cmd-z reopens the thread"
+        "secondary-z reopens the thread"
     );
 
     cx.simulate_keystrokes("d");
@@ -86,7 +86,7 @@ async fn single_key_triage_moves_marks_done_and_undoes(cx: &mut TestAppContext) 
 #[gpui::test]
 async fn ultra_dense_toggle_keeps_navigation_working(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx, demo_backend);
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     assert_eq!(
         workspace.read_with(cx, |ws, _| ws.density()),
         ThreadListDensity::UltraDense
@@ -94,7 +94,7 @@ async fn ultra_dense_toggle_keeps_navigation_working(cx: &mut TestAppContext) {
     let before = selected(&workspace, cx);
     cx.simulate_keystrokes("down");
     assert_ne!(selected(&workspace, cx), before);
-    cx.simulate_keystrokes("cmd-shift-l");
+    cx.simulate_keystrokes("secondary-shift-l");
     assert_eq!(
         workspace.read_with(cx, |ws, _| ws.density()),
         ThreadListDensity::Compact
@@ -105,7 +105,7 @@ async fn ultra_dense_toggle_keeps_navigation_working(cx: &mut TestAppContext) {
 async fn calendar_mode_owns_focus_and_ignores_mail_keys(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx, demo_backend);
     let before = selected(&workspace, cx);
-    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_keystrokes("secondary-2");
     assert_eq!(
         workspace.read_with(cx, |ws, _| ws.mode()),
         WorkspaceMode::Calendar
@@ -118,10 +118,10 @@ async fn calendar_mode_owns_focus_and_ignores_mail_keys(cx: &mut TestAppContext)
         "mail triage keys are inert in Calendar"
     );
 
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     assert!(workspace.read_with(cx, |ws, _| ws.is_palette_open()));
     cx.simulate_keystrokes("escape");
-    cx.simulate_keystrokes("cmd-1 j");
+    cx.simulate_keystrokes("secondary-1 j");
     assert_ne!(
         selected(&workspace, cx),
         before,
@@ -132,7 +132,7 @@ async fn calendar_mode_owns_focus_and_ignores_mail_keys(cx: &mut TestAppContext)
 #[gpui::test]
 async fn palette_choseong_query_runs_the_command_and_restores_focus(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx, demo_backend);
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     cx.simulate_input("ㅋㄹㄷ");
     let highlighted = workspace.read_with(cx, |ws, cx| {
         ws.palette()
@@ -148,7 +148,7 @@ async fn palette_choseong_query_runs_the_command_and_restores_focus(cx: &mut Tes
         assert_eq!(ws.mode(), WorkspaceMode::Calendar);
     });
 
-    cx.simulate_keystrokes("cmd-1");
+    cx.simulate_keystrokes("secondary-1");
     let before = selected(&workspace, cx);
     cx.simulate_keystrokes("j");
     assert_ne!(selected(&workspace, cx), before);
@@ -185,7 +185,7 @@ async fn reduced_motion_renders_panel_end_state_immediately(cx: &mut TestAppCont
         .width;
     assert!(open_width > px(200.0));
 
-    cx.simulate_keystrokes("cmd-\\");
+    cx.simulate_keystrokes("secondary-\\");
     advance_and_redraw(cx, Duration::from_millis(80));
     let mid = cx
         .debug_bounds("sidebar-panel")
@@ -205,7 +205,7 @@ async fn reduced_motion_renders_panel_end_state_immediately(cx: &mut TestAppCont
     assert_eq!(closed, px(0.0));
 
     cx.update(|_, cx| cx.set_reduce_motion(true));
-    cx.simulate_keystrokes("cmd-\\");
+    cx.simulate_keystrokes("secondary-\\");
     cx.run_until_parked();
     let reopened = cx
         .debug_bounds("sidebar-panel")
@@ -229,7 +229,7 @@ async fn collapsed_sidebar_moves_its_controls_past_the_window_buttons(cx: &mut T
     }
     assert!(cx.debug_bounds("collapsed-toolbar-controls").is_none());
 
-    cx.simulate_keystrokes("cmd-\\");
+    cx.simulate_keystrokes("secondary-\\");
     let controls = cx
         .debug_bounds("collapsed-toolbar-controls")
         .expect("controls move to the content toolbar");
@@ -248,9 +248,9 @@ async fn collapsed_sidebar_moves_its_controls_past_the_window_buttons(cx: &mut T
         workspace.read_with(cx, |ws, _| ws.is_sidebar_open()),
         "a press on a toolbar button clicks it and does not drag the window"
     );
-    cx.simulate_keystrokes("cmd-\\");
+    cx.simulate_keystrokes("secondary-\\");
 
-    cx.simulate_keystrokes("cmd-2");
+    cx.simulate_keystrokes("secondary-2");
     assert_eq!(
         workspace.read_with(cx, |ws, _| ws.mode()),
         WorkspaceMode::Calendar
@@ -260,7 +260,7 @@ async fn collapsed_sidebar_moves_its_controls_past_the_window_buttons(cx: &mut T
         .expect("calendar toolbar rendered");
     assert_eq!((toolbar.left(), toolbar.top()), (px(0.0), px(0.0)));
 
-    cx.simulate_keystrokes("cmd-1 cmd-shift-d");
+    cx.simulate_keystrokes("secondary-1 secondary-shift-d");
     let my_day = cx.debug_bounds("my-day-toolbar").expect("My Day rendered");
     assert_eq!(my_day.size.height, px(44.0));
     let before = selected(&workspace, cx);
@@ -271,7 +271,7 @@ async fn collapsed_sidebar_moves_its_controls_past_the_window_buttons(cx: &mut T
 #[gpui::test]
 async fn the_sidebar_leads_with_what_the_mode_creates(cx: &mut TestAppContext) {
     let (_, cx) = open_workspace(cx, demo_backend);
-    for keys in ["cmd-1", "cmd-2"] {
+    for keys in ["secondary-1", "secondary-2"] {
         cx.simulate_keystrokes(keys);
         advance_and_redraw(cx, Duration::from_millis(400));
         let toolbar = cx.debug_bounds("sidebar-toolbar").expect("the toolbar");
@@ -289,7 +289,7 @@ async fn the_sidebar_leads_with_what_the_mode_creates(cx: &mut TestAppContext) {
     support::click(cx, "create");
     assert_eq!(support::windows_of::<EventEditorWindow>(cx).len(), 1);
     assert_eq!(support::windows_of::<ComposerWindow>(cx).len(), 0);
-    cx.simulate_keystrokes("cmd-1");
+    cx.simulate_keystrokes("secondary-1");
     support::click(cx, "create");
     assert_eq!(support::windows_of::<ComposerWindow>(cx).len(), 1);
 }
@@ -304,10 +304,15 @@ async fn message_menu_shortcuts_cannot_reach_a_thread_while_writing(cx: &mut Tes
     cx.simulate_keystrokes("r");
     let mut reply = support::front(cx);
     reply.simulate_input("half a thought");
-    reply.simulate_keystrokes("cmd-backspace");
+    reply.simulate_keystrokes("secondary-backspace");
     let composer = support::composer(cx).expect("reply open");
     let body = composer.read_with(cx, |composer, cx| composer.body_text(cx));
-    assert_eq!(body, "", "cmd-backspace deletes to the start of the line");
+    let left = if cfg!(target_os = "macos") {
+        ""
+    } else {
+        "half a "
+    };
+    assert_eq!(body, left, "the line on macOS, and a word elsewhere");
     let is_available =
         reply.update(|window, cx| window.is_action_available(&pigeon_ui::actions::MoveToTrash, cx));
     assert!(
@@ -317,9 +322,9 @@ async fn message_menu_shortcuts_cannot_reach_a_thread_while_writing(cx: &mut Tes
     assert_eq!(thread_count(cx), before);
 
     reply.simulate_keystrokes("escape");
-    cx.simulate_keystrokes("cmd-backspace");
+    cx.simulate_keystrokes("secondary-backspace");
     assert_eq!(thread_count(cx), before - 1);
-    cx.simulate_keystrokes("cmd-z cmd-k");
+    cx.simulate_keystrokes("secondary-z secondary-k");
     cx.simulate_input("mark done");
     cx.simulate_keystrokes("enter");
     advance_and_redraw(cx, Duration::from_millis(700));
@@ -354,7 +359,7 @@ async fn folder_keys_stay_text_while_someone_types(cx: &mut TestAppContext) {
     assert!(is_untouched(cx), "a syllable is still being composed");
     cx.simulate_keystrokes("escape escape");
 
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes("secondary-n");
     let mut message = support::front(cx);
     message.simulate_keystrokes("tab tab v !");
     let composer = support::composer(cx).expect("a new message");
@@ -375,9 +380,9 @@ async fn original_html_answers_to_its_command_key_only(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("v");
     assert!(cx.debug_bounds("sandboxed-webview-slot").is_some());
     assert!(workspace.read_with(cx, |ws, _| ws.folder_picker().is_some()));
-    cx.simulate_keystrokes("escape cmd-shift-o");
+    cx.simulate_keystrokes("escape secondary-shift-o");
     assert!(cx.debug_bounds("sandboxed-webview-slot").is_none());
-    cx.simulate_keystrokes("cmd-shift-o");
+    cx.simulate_keystrokes("secondary-shift-o");
     assert!(cx.debug_bounds("sandboxed-webview-slot").is_some());
 }
 
@@ -401,7 +406,7 @@ async fn the_menu_bar_names_what_each_command_will_do(cx: &mut TestAppContext) {
     let has = |name: &str, cx: &mut VisualTestContext| menu_names(cx).iter().any(|it| it == name);
     for (keys, before, after) in [
         ("s", "Star", "Unstar"),
-        ("cmd-\\", "Hide Sidebar", "Show Sidebar"),
+        ("secondary-\\", "Hide Sidebar", "Show Sidebar"),
     ] {
         let (first, second) = if has(before, cx) {
             (before, after)
@@ -432,7 +437,7 @@ fn every_menu_shortcut_is_a_unique_command_key(cx: &mut TestAppContext) {
                 };
                 let stroke: &KeybindingKeystroke = &first.keystrokes()[0];
                 assert!(
-                    stroke.modifiers().platform,
+                    stroke.modifiers().secondary(cx),
                     "{name:?} would take the bare key {stroke:?} from the whole app"
                 );
                 let shortcut = format!("{:?} {}", stroke.modifiers(), stroke.key());

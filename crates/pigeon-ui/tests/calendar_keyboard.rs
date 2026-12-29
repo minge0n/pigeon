@@ -117,12 +117,12 @@ async fn hangul_copied_in_finder_is_composed_in_an_event(cx: &mut TestAppContext
     let copy = |cx: &mut VisualTestContext, text: &str| {
         cx.write_to_clipboard(ClipboardItem::new_string(text.nfd().collect()));
     };
-    cx.simulate_keystrokes("cmd-shift-n");
+    cx.simulate_keystrokes("secondary-shift-n");
     let (_, mut editor) = support::only_window::<EventEditorWindow>(cx);
     copy(&mut editor, "사업계획 회의");
-    editor.simulate_keystrokes("cmd-v shift-tab");
+    editor.simulate_keystrokes("secondary-v shift-tab");
     copy(&mut editor, "분기 보고서.pdf 검토");
-    editor.simulate_keystrokes("cmd-v cmd-enter");
+    editor.simulate_keystrokes("secondary-v secondary-enter");
     assert!(support::windows_of::<EventEditorWindow>(cx).is_empty());
     workspace.read_with(cx, |ws, _| {
         let events = ws.calendar().events();
@@ -135,7 +135,7 @@ async fn hangul_copied_in_finder_is_composed_in_an_event(cx: &mut TestAppContext
 #[gpui::test]
 async fn accepting_an_invite_updates_the_thread_and_the_calendar(cx: &mut TestAppContext) {
     let (workspace, cx) = open_calendar(cx);
-    cx.simulate_keystrokes("cmd-1");
+    cx.simulate_keystrokes("secondary-1");
     let uid = workspace.read_with(cx, |ws, _| {
         ws.selected_detail()
             .and_then(|detail| detail.correlated_invite.as_ref())

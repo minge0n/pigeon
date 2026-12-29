@@ -268,7 +268,7 @@ async fn dragging_over_days_starts_an_event_for_all_of_them(cx: &mut TestAppCont
     calendar.drag(from, to, Modifiers::none());
     assert!(calendar.is_editing());
     calendar.type_text("Conference");
-    calendar.keys("cmd-enter");
+    calendar.keys("secondary-enter");
     assert_eq!(
         calendar.spans("Conference"),
         [span("Tue 00:00", "Fri 00:00")]
@@ -281,7 +281,7 @@ async fn dragging_over_days_starts_an_event_for_all_of_them(cx: &mut TestAppCont
     let to = lower(calendar.bounds(format!("month-cell-{friday}")));
     calendar.drag(from, to, Modifiers::none());
     calendar.type_text("Backwards");
-    calendar.keys("cmd-enter");
+    calendar.keys("secondary-enter");
     let event = calendar.only("Backwards");
     assert!(event.is_all_day);
     assert_eq!(

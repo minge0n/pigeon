@@ -333,7 +333,7 @@ fn the_button_stays_away_where_it_has_nothing_to_add(cx: &mut TestAppContext) {
     click(cx, &format!("thread-row-{without_files}"));
     assert!(shows(cx, "message-row-1"));
     assert!(!shows(cx, BUTTON));
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     cx.simulate_input("show attachments");
     cx.simulate_keystrokes("enter");
     assert!(!shows(cx, PANEL));
@@ -349,7 +349,7 @@ fn the_palette_shows_the_list_without_the_button_too(cx: &mut TestAppContext) {
     let thread_id = mailbox.deliver(Letter::default());
     mailbox.attach(thread_id, &["plan.pdf"]);
     let (_, cx) = open(&mailbox, cx);
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("secondary-k");
     cx.simulate_input("show attachments");
     cx.simulate_keystrokes("enter");
     assert!(shows(cx, "conversation-attachment-0"));
@@ -361,7 +361,7 @@ fn a_viewer_window_has_the_list_too(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();
     deliver_contract(&mailbox);
     let (_, cx) = open(&mailbox, cx);
-    cx.simulate_keystrokes("cmd-o");
+    cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     click(&mut viewer, BUTTON);
     assert!(shows(&mut viewer, "conversation-attachment-1"));

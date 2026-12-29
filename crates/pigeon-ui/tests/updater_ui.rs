@@ -569,7 +569,7 @@ fn an_update_window_opens_by_itself_once_per_version_and_again_on_demand(cx: &mu
     }
     app.check_from_menu();
     app.wait_for("the same update", is_available);
-    app.update_window().simulate_keystrokes("cmd-w");
+    app.update_window().simulate_keystrokes("secondary-w");
     assert!(app.update_windows().is_empty());
 
     block_on(app.cx, async {
@@ -728,7 +728,7 @@ fn the_keyboard_keeps_working_after_a_button_goes_away(cx: &mut TestAppContext) 
         press_return(&mut window);
     };
     let installs: [&dyn Fn(&mut App<'_>); 2] = [&click_install, &tab_to_install];
-    for (install, close) in installs.into_iter().zip(["escape", "cmd-w"]) {
+    for (install, close) in installs.into_iter().zip(["escape", "secondary-w"]) {
         install(&mut app);
         app.wait_for("a download", is_downloading);
         assert_keys_scroll_the_notes(&mut app);

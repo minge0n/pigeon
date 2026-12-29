@@ -112,7 +112,7 @@ fn a_new_mail_banner_opens_its_thread_where_it_is_now(cx: &mut TestAppContext) {
     });
     let banner = app.desktop.wait_for(1, cx).remove(0);
     app.backend.set_thread_done(news, true).expect("mark done");
-    keys("cmd-2", cx);
+    keys("secondary-2", cx);
     click(banner.tag(), cx);
     assert_eq!(selected(cx), Some(news));
     assert_eq!(read(cx, |ws| ws.mode()), WorkspaceMode::Mail);
@@ -190,7 +190,7 @@ fn a_reminder_opens_exactly_that_occurrence(cx: &mut TestAppContext) {
     );
     assert_eq!(opened(cx), Some((standup, next_week)));
 
-    keys("cmd-1", cx);
+    keys("secondary-1", cx);
     close_main_window(cx);
     click(banner.tag(), cx);
     assert_eq!(opened(cx), Some((standup, start_utc)));

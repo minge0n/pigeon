@@ -1,23 +1,22 @@
+#[path = "support/keys.rs"]
+mod keys;
+#[cfg(target_os = "macos")]
 #[path = "../../pigeon-updater/tests/support/mod.rs"]
 mod support;
 #[path = "support/windows.rs"]
 mod windows;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 use pigeon_core::model::{AccountId, InboxFilterMode, ThreadId, ThreadSummary};
 use pigeon_ui::actions::CheckForUpdates;
 use pigeon_ui::composer::{Composer, blocks_to_plain_text};
-use pigeon_ui::updater_ui::{UpdateStatus, UpdaterController};
 use pigeon_ui::{
     InMemoryDemoBackend, LaunchOptions, MailUiBackend, PigeonWorkspace, Preferences,
-    ThreadListQuery, TokioRuntime, UpdateWindow, WorkspaceMode,
+    ThreadListQuery, WorkspaceMode,
 };
-use support::{Fixture, release_archive};
-use tempfile::TempDir;
 
 struct App<'a> {
     backend: Arc<InMemoryDemoBackend>,
@@ -123,47 +122,6 @@ impl App<'_> {
 }
 
 #[gpui::test]
-fn checking_from_the_palette_shows_the_update_in_its_window_and_the_sidebar(
-    cx: &mut TestAppContext,
-) {
-    cx.executor().allow_parking();
-    register(cx);
-    let runtime = cx.update(|cx| cx.global::<TokioRuntime>().handle());
-    let fixture = runtime.block_on(Fixture::new());
-    runtime.block_on(fixture.publish("1.1.0", &release_archive("1.1.0")));
-    let data_dir = TempDir::new().expect("data folder");
-    let updater = UpdaterController::new(
-        Ok(fixture.updater()),
-        data_dir.path().to_path_buf(),
-        Arc::new(|_| Ok(())),
-    );
-    let updater = cx.update(|cx| updater.register(Arc::new(InMemoryDemoBackend::seeded()), cx));
-    let mut app = open_workspace(cx);
-    assert!(app.cx.debug_bounds("update-banner").is_none());
-
-    app.keys("cmd-k");
-    app.front().simulate_input("check for upd");
-    app.keys("enter");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !updater.read_with(app.cx, |updater, _| {
-        matches!(updater.status(), UpdateStatus::Available(_))
-    }) {
-        assert!(Instant::now() < deadline, "the check never finished");
-        std::thread::sleep(Duration::from_millis(10));
-        app.cx.run_until_parked();
-    }
-
-    let banner = app.cx.debug_bounds("update-banner").expect("banner");
-    let footer = app.cx.debug_bounds("sidebar-footer").expect("footer");
-    assert!(banner.bottom() <= footer.top() && banner.left() >= footer.left());
-    assert!(banner.right() <= footer.right());
-
-    let windows = app.cx.update(|_, cx| cx.windows()).into_iter();
-    let update_windows = windows.filter_map(|window| window.downcast::<UpdateWindow>());
-    assert_eq!(update_windows.count(), 1);
-}
-
-#[gpui::test]
 fn demo_mode_says_that_it_does_not_update(cx: &mut TestAppContext) {
     register(cx);
     let mut app = open_workspace(cx);
@@ -178,7 +136,7 @@ fn the_from_switcher_swaps_the_signature_until_the_user_changes_it(cx: &mut Test
     app.sign(0, "Best,\nMin at Acme");
     app.sign(1, "민건");
 
-    app.keys("cmd-n tab tab");
+    app.keys("secondary-n tab tab");
     app.front().simulate_input("Hello");
     let work = app.sender();
     assert_eq!(app.body(), "Hello\n\nBest,\nMin at Acme");
@@ -193,7 +151,7 @@ fn the_from_switcher_swaps_the_signature_until_the_user_changes_it(cx: &mut Test
     assert_eq!(app.sender(), work);
     assert_eq!(app.body(), "Hello!\n\nMin, from the train");
 
-    app.keys("cmd-down");
+    app.keys(keys::TEXT_END);
     app.front().simulate_input(" (late)");
     app.send_from_next_account();
     app.send_from_next_account();
@@ -207,7 +165,7 @@ fn a_reopened_draft_still_swaps_its_signature(cx: &mut TestAppContext) {
     let mut app = open_workspace(cx);
     app.sign(0, "Acme");
     app.sign(1, "Home");
-    app.keys("cmd-n tab");
+    app.keys("secondary-n tab");
     app.front().simulate_input("Only a subject");
     app.keys("escape");
     app.click("folder-Drafts");
@@ -228,9 +186,9 @@ fn the_preview_follows_the_from_switcher(cx: &mut TestAppContext) {
     register(cx);
     let mut app = open_workspace(cx);
     app.sign(1, "Home");
-    app.keys("cmd-n tab tab");
+    app.keys("secondary-n tab tab");
     app.front().simulate_input("Hello");
-    app.keys("cmd-shift-p");
+    app.keys("secondary-shift-p");
     app.send_from_next_account();
 
     let text = app.composer().read_with(app.cx, |composer, _| {
@@ -249,9 +207,9 @@ fn undo_takes_back_mail_and_calendar_changes_in_reverse_order(cx: &mut TestAppCo
             .expect("a selected thread")
     };
     let archived = selected(&mut app);
-    app.keys("e cmd-2 cmd-shift-n");
+    app.keys("e secondary-2 secondary-shift-n");
     app.front().simulate_input("Offsite");
-    app.keys("enter cmd-1");
+    app.keys("enter secondary-1");
     let starred = selected(&mut app);
     let was_starred = app.thread(starred).is_starred;
     app.keys("s");
@@ -264,11 +222,11 @@ fn undo_takes_back_mail_and_calendar_changes_in_reverse_order(cx: &mut TestAppCo
     };
     assert_eq!(state(&app), (true, true, true));
 
-    app.keys("cmd-z");
+    app.keys("secondary-z");
     assert_eq!(state(&app), (true, true, false));
-    app.keys("cmd-z");
+    app.keys("secondary-z");
     assert_eq!(state(&app), (true, false, false), "from the Mail view");
-    app.keys("cmd-2 cmd-z");
+    app.keys("secondary-2 secondary-z");
     assert_eq!(state(&app), (false, false, false), "from the Calendar view");
 }
 
@@ -278,10 +236,64 @@ fn undoing_a_sent_reply_opens_the_reply_again_wherever_the_main_window_is(cx: &m
     let mut app = open_workspace(cx);
     app.keys("r");
     app.front().simulate_input("On my way");
-    app.keys("cmd-enter cmd-2");
+    app.keys("secondary-enter secondary-2");
     assert_eq!(app.mode(), WorkspaceMode::Calendar);
-    app.keys("cmd-z");
+    app.keys("secondary-z");
     assert_eq!(app.mode(), WorkspaceMode::Calendar);
     assert!(app.body().starts_with("On my way"));
     assert!(app.front().debug_bounds("composer").is_some());
+}
+
+/// The release of this test is signed with `codesign`.
+#[cfg(target_os = "macos")]
+mod updates {
+    use std::time::{Duration, Instant};
+
+    use pigeon_ui::updater_ui::{UpdateStatus, UpdaterController};
+    use pigeon_ui::{TokioRuntime, UpdateWindow};
+    use tempfile::TempDir;
+
+    use super::support::{Fixture, release_archive};
+    use super::*;
+
+    #[gpui::test]
+    fn checking_from_the_palette_shows_the_update_in_its_window_and_the_sidebar(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        register(cx);
+        let runtime = cx.update(|cx| cx.global::<TokioRuntime>().handle());
+        let fixture = runtime.block_on(Fixture::new());
+        runtime.block_on(fixture.publish("1.1.0", &release_archive("1.1.0")));
+        let data_dir = TempDir::new().expect("data folder");
+        let updater = UpdaterController::new(
+            Ok(fixture.updater()),
+            data_dir.path().to_path_buf(),
+            Arc::new(|_| Ok(())),
+        );
+        let updater = cx.update(|cx| updater.register(Arc::new(InMemoryDemoBackend::seeded()), cx));
+        let mut app = open_workspace(cx);
+        assert!(app.cx.debug_bounds("update-banner").is_none());
+
+        app.keys("secondary-k");
+        app.front().simulate_input("check for upd");
+        app.keys("enter");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !updater.read_with(app.cx, |updater, _| {
+            matches!(updater.status(), UpdateStatus::Available(_))
+        }) {
+            assert!(Instant::now() < deadline, "the check never finished");
+            std::thread::sleep(Duration::from_millis(10));
+            app.cx.run_until_parked();
+        }
+
+        let banner = app.cx.debug_bounds("update-banner").expect("banner");
+        let footer = app.cx.debug_bounds("sidebar-footer").expect("footer");
+        assert!(banner.bottom() <= footer.top() && banner.left() >= footer.left());
+        assert!(banner.right() <= footer.right());
+
+        let windows = app.cx.update(|_, cx| cx.windows()).into_iter();
+        let update_windows = windows.filter_map(|window| window.downcast::<UpdateWindow>());
+        assert_eq!(update_windows.count(), 1);
+    }
 }

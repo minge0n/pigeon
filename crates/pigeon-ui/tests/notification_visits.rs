@@ -204,7 +204,7 @@ fn a_viewer_opens_and_closes_without_a_closed_main_window(cx: &mut TestAppContex
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
 
         let mut viewer = front(cx);
-        viewer.simulate_keystrokes("cmd-w");
+        viewer.simulate_keystrokes("secondary-w");
         viewer.deactivate_window();
         assert!(cx.update(|cx| cx.windows().is_empty()));
         let back = Step::WentBack(None, CameFrom::OtherApp);
@@ -233,7 +233,7 @@ fn the_other_app_is_in_front_before_the_viewer_goes_away(cx: &mut TestAppContext
             assert_eq!(app.last_step(), Some(back), "{about:?} {how}");
             assert_eq!(app.times_back(), closed);
             assert_eq!(viewers(cx).len(), 1, "Pigeon is still in front");
-            viewer.simulate_keystrokes("cmd-w");
+            viewer.simulate_keystrokes("secondary-w");
             assert_eq!(viewers(cx).len(), 1, "it waits, also when asked again");
 
             viewer.deactivate_window();
@@ -242,7 +242,7 @@ fn the_other_app_is_in_front_before_the_viewer_goes_away(cx: &mut TestAppContext
             assert_eq!(active(cx), None);
             assert_eq!(main_window(cx), Some(main));
         };
-    for keys in ["cmd-w", "escape", "#"] {
+    for keys in ["secondary-w", "escape", "#"] {
         check(
             keys,
             About::Mail,
@@ -255,7 +255,7 @@ fn the_other_app_is_in_front_before_the_viewer_goes_away(cx: &mut TestAppContext
     };
     check("close button", About::Mail, &close_button, cx);
     check("close button", About::Reminder, &close_button, cx);
-    for keys in ["cmd-w", "escape", "cmd-backspace"] {
+    for keys in ["secondary-w", "escape", "secondary-backspace"] {
         let close = |viewer: &mut VisualTestContext| viewer.simulate_keystrokes(keys);
         check(keys, About::Reminder, &close, cx);
     }
@@ -285,7 +285,7 @@ fn a_hidden_app_hides_again(cx: &mut TestAppContext) {
             viewer.update(|window, _| window.activate_window());
             viewer.run_until_parked();
         }
-        viewer.simulate_keystrokes("cmd-w");
+        viewer.simulate_keystrokes("secondary-w");
         let back = Step::WentBack(Some(main), came_from);
         assert_eq!(
             app.last_step(),
@@ -308,13 +308,13 @@ fn a_reply_is_part_of_the_visit(cx: &mut TestAppContext) {
 
     viewer.update(|window, _| window.activate_window());
     viewer.run_until_parked();
-    viewer.simulate_keystrokes("cmd-w");
+    viewer.simulate_keystrokes("secondary-w");
     assert!(viewers(cx).is_empty());
     assert_eq!(app.times_back(), 0, "the reply is still open");
 
     composer.update(|window, _| window.activate_window());
     composer.run_until_parked();
-    composer.simulate_keystrokes("cmd-w");
+    composer.simulate_keystrokes("secondary-w");
     assert_eq!(app.times_back(), 1);
     composer.deactivate_window();
     assert!(windows_of::<ComposerWindow>(cx).is_empty());
@@ -327,12 +327,12 @@ fn a_viewer_left_open_does_not_hold_the_next_one(cx: &mut TestAppContext) {
     front(cx).deactivate_window();
     app.click_notification(About::Reminder, Shown::AsToast, cx);
     let mut reminder = front(cx);
-    reminder.simulate_keystrokes("cmd-w");
+    reminder.simulate_keystrokes("secondary-w");
     assert_eq!(app.times_back(), 1);
     reminder.deactivate_window();
 
     let mut mail = front(cx);
-    mail.simulate_keystrokes("cmd-w");
+    mail.simulate_keystrokes("secondary-w");
     assert_eq!(app.times_back(), 2);
     mail.deactivate_window();
     assert!(viewers(cx).is_empty());
@@ -355,7 +355,7 @@ fn someone_who_goes_to_the_main_window_stays_in_pigeon(cx: &mut TestAppContext) 
         assert_eq!(active(cx), Some(main));
 
         let mut viewer = front(cx);
-        viewer.simulate_keystrokes("cmd-w");
+        viewer.simulate_keystrokes("secondary-w");
         assert!(viewers(cx).is_empty());
         assert_eq!(app.times_back(), 0);
     }
@@ -365,7 +365,7 @@ fn someone_who_goes_to_the_main_window_stays_in_pigeon(cx: &mut TestAppContext) 
 fn someone_who_was_in_pigeon_stays_there(cx: &mut TestAppContext) {
     let app = App::start(None, cx);
     app.click_notification(About::Mail, Shown::AsToast, cx);
-    front(cx).simulate_keystrokes("cmd-w");
+    front(cx).simulate_keystrokes("secondary-w");
     assert!(viewers(cx).is_empty());
     assert!(app.desktop.steps.borrow().is_empty());
 }
@@ -374,7 +374,7 @@ fn someone_who_was_in_pigeon_stays_there(cx: &mut TestAppContext) {
 fn a_viewer_closes_even_when_the_other_app_stays_away(cx: &mut TestAppContext) {
     let app = App::start(Some(CameFrom::OtherApp), cx);
     app.click_notification(About::Mail, Shown::AsToast, cx);
-    front(cx).simulate_keystrokes("cmd-w");
+    front(cx).simulate_keystrokes("secondary-w");
     assert_eq!(viewers(cx).len(), 1);
     cx.executor().advance_clock(Duration::from_secs(1));
     assert!(viewers(cx).is_empty());

@@ -57,7 +57,7 @@ impl Chat {
         prefer_simplified_text(cx);
         let (workspace, cx) = open_workspace(backend.clone(), cx);
         cx.simulate_resize(size(px(1500.0), px(1100.0)));
-        cx.simulate_keystrokes("cmd-j");
+        cx.simulate_keystrokes("secondary-j");
         settle(cx);
         Self {
             mailbox,
@@ -78,7 +78,7 @@ impl Chat {
         self.backend = self.ai.backend(&self.mailbox, ai_on(), &mut self.cx);
         let (workspace, cx) = open_workspace(self.backend.clone(), &mut self.cx);
         cx.simulate_resize(size(px(1500.0), px(1100.0)));
-        cx.simulate_keystrokes("cmd-j");
+        cx.simulate_keystrokes("secondary-j");
         settle(cx);
         let cx = cx.clone();
         self.workspace = workspace;
@@ -320,7 +320,7 @@ fn the_keyboard_starts_a_new_chat(cx: &mut TestAppContext) {
         assert_eq!(chat.answers(), [""; 0], "{key}");
         chat.cx.simulate_input("Two");
         assert_eq!(chat.field_text(), "Two", "the keyboard is in the field");
-        chat.cx.simulate_keystrokes("cmd-a backspace");
+        chat.cx.simulate_keystrokes("secondary-a backspace");
     }
 }
 
@@ -456,7 +456,7 @@ fn an_event_is_created_on_a_click_and_can_be_undone(cx: &mut TestAppContext) {
     assert!(chat.shows("ai-card-done-0-0"));
     assert!(!chat.shows("ai-card-create-event-0-0"), "once is enough");
 
-    chat.cx.simulate_keystrokes("escape cmd-z");
+    chat.cx.simulate_keystrokes("escape secondary-z");
     assert!(chat.events().is_empty());
 }
 
@@ -471,7 +471,7 @@ fn an_event_can_be_changed_before_it_is_saved(cx: &mut TestAppContext) {
 
     let mut editor = front(&mut chat.cx);
     editor.simulate_input("Project ");
-    editor.simulate_keystrokes("cmd-enter");
+    editor.simulate_keystrokes("secondary-enter");
     editor.run_until_parked();
     let events = chat.events();
     assert_eq!(events.len(), 1);
@@ -520,9 +520,9 @@ fn triage_waits_for_the_user_and_can_be_undone(cx: &mut TestAppContext) {
         chat.click(&format!("ai-card-apply-{index}-0"));
         assert!(is_applied(&chat), "{name}");
         assert!(chat.shows(&format!("ai-card-done-{index}-0")), "{name}");
-        chat.cx.simulate_keystrokes("escape cmd-z");
+        chat.cx.simulate_keystrokes("escape secondary-z");
         assert!(!is_applied(&chat), "{name} is undone");
-        chat.cx.simulate_keystrokes("cmd-j cmd-j");
+        chat.cx.simulate_keystrokes("secondary-j secondary-j");
         settle(&mut chat.cx);
     }
 }
@@ -657,7 +657,7 @@ fn the_rail_holds_my_day_or_the_chat(cx: &mut TestAppContext) {
     };
     assert_eq!(is_open(&chat), (false, true));
 
-    chat.cx.simulate_keystrokes("cmd-shift-d");
+    chat.cx.simulate_keystrokes("secondary-shift-d");
     settle(&mut chat.cx);
     assert_eq!(is_open(&chat), (true, false));
     assert!(chat.shows("my-day-panel") && !chat.shows("ai-chat-panel"));
@@ -671,10 +671,10 @@ fn the_rail_holds_my_day_or_the_chat(cx: &mut TestAppContext) {
     let after = chat.cx.debug_bounds("toggle-ai-chat").expect("the button");
     assert_eq!(before, after, "the button stays under the pointer");
 
-    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_keystrokes("secondary-j");
     assert_eq!(is_open(&chat), (false, false));
     assert!(!preferences(&mut chat.cx).my_day_open);
-    chat.cx.simulate_keystrokes("cmd-shift-l");
+    chat.cx.simulate_keystrokes("secondary-shift-l");
     let density = chat.workspace.read_with(&chat.cx, |it, _| it.density());
     assert_eq!(
         density,
@@ -687,7 +687,7 @@ fn the_rail_holds_my_day_or_the_chat(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_small_window_keeps_its_reader(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx);
-    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_keystrokes("secondary-j");
     chat.cx.simulate_resize(size(px(1040.0), px(600.0)));
     settle(&mut chat.cx);
     let has_sidebar = |chat: &Chat| {
@@ -702,7 +702,7 @@ fn a_small_window_keeps_its_reader(cx: &mut TestAppContext) {
     };
     assert!(has_sidebar(&chat));
 
-    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_keystrokes("secondary-j");
     assert!(!has_sidebar(&chat));
     assert!(reader_width(&mut chat) >= px(359.0));
     let last = chat.cx.debug_bounds("extract-event").expect("the button");
@@ -710,12 +710,12 @@ fn a_small_window_keeps_its_reader(cx: &mut TestAppContext) {
     assert!(last.right() <= rail.left(), "no button is cut off");
     assert!(preferences(&mut chat.cx).sidebar_open, "nobody chose that");
 
-    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_keystrokes("secondary-j");
     assert!(has_sidebar(&chat), "it comes back with the room");
 
-    chat.cx.simulate_keystrokes("cmd-j cmd-\\");
+    chat.cx.simulate_keystrokes("secondary-j secondary-\\");
     assert!(has_sidebar(&chat), "the user gets it anyway");
-    chat.cx.simulate_keystrokes("cmd-\\ cmd-j");
+    chat.cx.simulate_keystrokes("secondary-\\ secondary-j");
     assert!(!has_sidebar(&chat), "and decides from then on");
 }
 
@@ -723,7 +723,7 @@ fn a_small_window_keeps_its_reader(cx: &mut TestAppContext) {
 #[gpui::test]
 fn my_day_never_closes_the_sidebar(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx);
-    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_keystrokes("secondary-j");
     chat.cx.simulate_resize(size(px(1040.0), px(600.0)));
     settle(&mut chat.cx);
     let panels = |chat: &Chat| {
@@ -731,20 +731,20 @@ fn my_day_never_closes_the_sidebar(cx: &mut TestAppContext) {
             (it.is_sidebar_open(), it.is_my_day_open())
         })
     };
-    chat.cx.simulate_keystrokes("cmd-shift-d");
+    chat.cx.simulate_keystrokes("secondary-shift-d");
     assert_eq!(panels(&chat), (true, true));
-    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_keystrokes("secondary-j");
     assert_eq!(panels(&chat), (false, false), "AI Chat needs the room");
-    chat.cx.simulate_keystrokes("cmd-shift-d");
+    chat.cx.simulate_keystrokes("secondary-shift-d");
     assert_eq!(panels(&chat), (true, true));
 
-    chat.cx.simulate_keystrokes("cmd-shift-d");
+    chat.cx.simulate_keystrokes("secondary-shift-d");
     let backend = chat.backend.clone();
     chat.cx
         .update(|_, cx| pigeon_ui::ai::change_settings(backend.as_ref(), AiSettings::default(), cx))
         .expect("save");
     chat.cx.run_until_parked();
-    chat.cx.simulate_keystrokes("cmd-shift-d");
+    chat.cx.simulate_keystrokes("secondary-shift-d");
     assert_eq!(panels(&chat), (true, true), "and so without AI");
 }
 

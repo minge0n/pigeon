@@ -142,7 +142,7 @@ async fn a_long_address_is_short_on_screen_and_whole_when_opened(cx: &mut TestAp
     reader
         .cx
         .simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
-    reader.cx.simulate_keystrokes("cmd-c");
+    reader.cx.simulate_keystrokes("secondary-c");
     let copied = reader.cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied, Some(address), "a copy is never cut short");
 }
@@ -181,7 +181,7 @@ async fn a_complex_design_opens_in_the_reader_and_html_only_on_request(cx: &mut 
     assert!(reader.find("body-text-0").is_some(), "the reader shows it");
     assert!(reader.find("reader-page-header").is_none());
 
-    reader.cx.simulate_keystrokes("cmd-shift-o");
+    reader.cx.simulate_keystrokes("secondary-shift-o");
     reader.cx.run_until_parked();
     assert!(reader.find("body-text-0").is_none());
     assert!(reader.find("reader-page-header").is_some());

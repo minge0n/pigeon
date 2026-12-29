@@ -120,7 +120,7 @@ async fn a_reply_leaves_the_shortcuts_of_the_main_window_working(cx: &mut TestAp
     let mut app = open_demo(cx);
     app.front().simulate_keystrokes("r");
     app.front().simulate_input("draft");
-    app.cx.simulate_keystrokes("cmd-2");
+    app.cx.simulate_keystrokes("secondary-2");
     let anchor = |app: &mut Harness| {
         let workspace = app.workspace.clone();
         workspace.read_with(app.cx, |ws, _| ws.calendar().anchor)
@@ -135,7 +135,8 @@ async fn a_reply_leaves_the_shortcuts_of_the_main_window_working(cx: &mut TestAp
 #[gpui::test]
 async fn cmd_enter_queues_the_send_and_undo_reopens_the_message(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.front().simulate_keystrokes("cmd-n cmd-enter");
+    app.front()
+        .simulate_keystrokes("secondary-n secondary-enter");
     assert!(
         app.is_composing(),
         "a message without recipients stays open"
@@ -144,13 +145,13 @@ async fn cmd_enter_queues_the_send_and_undo_reopens_the_message(cx: &mut TestApp
     app.front().simulate_input("minji@example.com");
     app.front().simulate_keystrokes("tab tab");
     app.front().simulate_input("Lunch?");
-    app.front().simulate_keystrokes("cmd-enter");
+    app.front().simulate_keystrokes("secondary-enter");
     assert!(!app.is_composing());
     assert!(pigeon_ui::MailUiBackend::has_pending_hold_sends(
         app.backend.as_ref()
     ));
 
-    app.front().simulate_keystrokes("cmd-z");
+    app.front().simulate_keystrokes("secondary-z");
     assert!(!pigeon_ui::MailUiBackend::has_pending_hold_sends(
         app.backend.as_ref()
     ));

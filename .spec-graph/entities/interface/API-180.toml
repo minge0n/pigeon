@@ -10,6 +10,15 @@ updated_at = 2026-12-29T23:55:00+09:00
 [metadata]
 paths = [
   "crates/pigeon-ui/src/env_file.rs",
+  "crates/pigeon-ui/src/advanced_settings.rs",
+  "crates/pigeon-ui/src/recovery_window.rs",
+  "crates/pigeon-ui/src/alert_window.rs",
+  "crates/pigeon-ui/src/settings.rs",
+  "crates/pigeon-ui/src/settings_sidebar.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/windows.rs",
+  "crates/pigeon/src/launch.rs",
+  "crates/pigeon/src/main.rs",
 ]
 
 [[relations]]

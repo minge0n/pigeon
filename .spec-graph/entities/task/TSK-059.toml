@@ -31,6 +31,7 @@ must_not = [
 order = 22.0
 qa = [
   {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test ai_kill_switch --test ai_settings --test ai_chat --test ai_in_context --test settings_sidebar --locked", evidence = "", expected = "All AI UI suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-ui -p pigeon --test env_file --test advanced_settings --test settings_sidebar --test app_lifecycle --bin pigeon --locked", evidence = "", expected = "All advanced settings and startup recovery tests pass."},
   {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "The full gate passes."},
 ]
 references = [
@@ -41,6 +42,9 @@ references = [
   "crates/pigeon-ui/src/ai_chat.rs",
   "crates/pigeon-ui/src/ai_chat_history.rs",
   "crates/pigeon-ui/src/ai_settings.rs",
+  "crates/pigeon-ui/src/advanced_settings.rs",
+  "crates/pigeon-ui/src/recovery_window.rs",
+  "crates/pigeon/src/launch.rs",
 ]
 
 [[relations]]

@@ -8,9 +8,13 @@ created_at = 2026-12-29T23:55:00+09:00
 updated_at = 2026-12-29T23:55:00+09:00
 
 [metadata]
-command = "cargo test -p pigeon-ui --test env_file --locked"
+command = "cargo nextest run -p pigeon-ui -p pigeon --test env_file --test advanced_settings --test settings_sidebar --test app_lifecycle --bin pigeon --locked"
 paths = [
   "crates/pigeon-ui/tests/env_file.rs",
+  "crates/pigeon-ui/tests/advanced_settings.rs",
+  "crates/pigeon-ui/tests/settings_sidebar.rs",
+  "crates/pigeon-ui/tests/app_lifecycle.rs",
+  "crates/pigeon/src/launch.rs",
 ]
 
 [[relations]]

@@ -64,10 +64,13 @@ enum Shown {
     AsBanner,
 }
 
-const EVERY_CLICK: [(About, Shown); 4] = [
+/// Windows has no banners to click. Pigeon shows a toast there instead.
+const EVERY_CLICK: &[(About, Shown)] = &[
     (About::Mail, Shown::AsToast),
+    #[cfg(not(target_os = "windows"))]
     (About::Mail, Shown::AsBanner),
     (About::Reminder, Shown::AsToast),
+    #[cfg(not(target_os = "windows"))]
     (About::Reminder, Shown::AsBanner),
 ];
 
@@ -198,7 +201,7 @@ fn active(cx: &mut TestAppContext) -> Option<AnyWindowHandle> {
 fn a_viewer_opens_and_closes_without_a_closed_main_window(cx: &mut TestAppContext) {
     let app = App::start(Some(CameFrom::OtherApp), cx);
     close_main_window(cx);
-    for (count, (about, shown)) in EVERY_CLICK.into_iter().enumerate() {
+    for (count, (about, shown)) in EVERY_CLICK.iter().copied().enumerate() {
         app.click_notification(about, shown, cx);
         assert_eq!(viewers(cx).len(), 1, "{about:?} {shown:?}");
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);

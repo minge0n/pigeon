@@ -183,8 +183,13 @@ fn a_toast_leaves_on_its_own_unless_the_pointer_rests_on_it(cx: &mut TestAppCont
 #[gpui::test]
 fn the_style_decides_who_shows_a_notification(cx: &mut TestAppContext) {
     let app = start(Mailbox::open(), cx);
+    let toasts_in_place_of_banners = usize::from(cfg!(target_os = "windows"));
     for (style, toasts, banners) in [
-        (NotificationStyle::NotificationCenter, 0, 1),
+        (
+            NotificationStyle::NotificationCenter,
+            toasts_in_place_of_banners,
+            1,
+        ),
         (NotificationStyle::Both, 1, 1),
         (NotificationStyle::Toast, 1, 0),
     ] {

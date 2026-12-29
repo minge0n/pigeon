@@ -379,12 +379,53 @@ impl std::error::Error for ManagedEnvError {
 /// Every key is optional. Apps opened from Finder do not inherit shell exports, so `.env` files
 /// fill in keys the process environment lacks. Earlier sources win; files never override the
 /// process.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PigeonEnv {
     process_values: HashMap<String, String>,
     values: HashMap<String, String>,
     sources: HashMap<String, EnvValueSource>,
     working_dir_env_path: Option<PathBuf>,
+}
+
+fn is_secret_env_name(name: &str) -> bool {
+    if ManagedEnvKey::ALL.into_iter().any(|key| {
+        key.is_secret() && (key.env_name() == name || key.legacy_env_names().contains(&name))
+    }) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_CLIENT_SECRET")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_API_KEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_PASSWORD")
+}
+
+struct RedactedEnvMap<'a>(&'a HashMap<String, String>);
+
+impl fmt::Debug for RedactedEnvMap<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (key, value) in self.0 {
+            if is_secret_env_name(key) {
+                map.entry(key, &"[REDACTED]");
+            } else {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+impl fmt::Debug for PigeonEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PigeonEnv")
+            .field("process_values", &RedactedEnvMap(&self.process_values))
+            .field("values", &RedactedEnvMap(&self.values))
+            .field("sources", &self.sources)
+            .field("working_dir_env_path", &self.working_dir_env_path)
+            .finish()
+    }
 }
 
 impl Global for PigeonEnv {}

@@ -432,3 +432,34 @@ fn a_data_folder_is_an_absolute_path() {
         Err(ManagedEnvError::InvalidValue { .. })
     ));
 }
+
+#[test]
+fn debug_output_redacts_secret_env_values() {
+    let dir = TempDir::new().expect("tempdir");
+    let dotenv_path = dir.path().join(".env");
+    std::fs::write(
+        &dotenv_path,
+        "PIGEON_MICROSOFT_CLIENT_SECRET=ms-dotenv-secret\nCUSTOM_CLIENT_SECRET=custom-secret\n",
+    )
+    .expect("write dotenv");
+
+    let mut env = PigeonEnv::from_pairs([
+        ("PIGEON_GOOGLE_CLIENT_ID", "google-client-id"),
+        ("PIGEON_GOOGLE_CLIENT_SECRET", "google-process-secret"),
+        (
+            "PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET",
+            "google-cal-process-secret",
+        ),
+        ("RUST_LOG", "info"),
+    ]);
+    env.merge_file(&dotenv_path).expect("merge dotenv");
+
+    let debug_output = format!("{env:?}");
+    assert!(debug_output.contains("[REDACTED]"));
+    assert!(debug_output.contains("google-client-id"));
+    assert!(debug_output.contains("info"));
+    assert!(!debug_output.contains("google-process-secret"));
+    assert!(!debug_output.contains("google-cal-process-secret"));
+    assert!(!debug_output.contains("ms-dotenv-secret"));
+    assert!(!debug_output.contains("custom-secret"));
+}

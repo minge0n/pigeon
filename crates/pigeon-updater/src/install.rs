@@ -263,6 +263,17 @@ fn read_archive_kind(archive: &Path) -> Result<Option<ArchiveKind>, UpdateError>
     Ok(detect_archive_kind(&header[..read]))
 }
 
+#[cfg(target_os = "windows")]
+fn windows_bsdtar() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("SYSTEMROOT")) {
+        let candidate = PathBuf::from(root).join("System32").join("tar.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("tar")
+}
+
 #[cfg(not(target_os = "macos"))]
 fn unpack_portable_binary(
     archive: &Path,
@@ -281,7 +292,7 @@ fn unpack_portable_binary(
         Some(ArchiveKind::Zip) => {
             let clean_archive = strip_windows_verbatim_prefix(archive);
             let clean_unpacked = strip_windows_verbatim_prefix(unpacked);
-            let output = Command::new("tar")
+            let output = Command::new(windows_bsdtar())
                 .args(["-xf"])
                 .arg(&clean_archive)
                 .arg("-C")

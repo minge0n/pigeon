@@ -467,3 +467,71 @@ fn pathological_encoded_word_subject_decodes_in_linear_time_and_bounded_size() {
     );
     assert!(parsed.subject.len() <= 16 * 1024);
 }
+
+#[test]
+fn rfc5322_comments_in_address_headers_never_override_mailbox_address() {
+    let spoofed_encoded = concat!(
+        "From: attacker@evil.com (=?utf-8?q?x?= <boss@corp.com>)\r\n",
+        "To: victim@example.com\r\n",
+        "Subject: Spoofed From\r\n",
+        "\r\n",
+        "Body\r\n"
+    );
+    let parsed = parse_mime_message(spoofed_encoded.as_bytes()).expect("parse spoofed from");
+    assert_eq!(parsed.from.len(), 1);
+    assert_eq!(parsed.from[0].email, "attacker@evil.com");
+    assert!(
+        !parsed.from[0]
+            .name
+            .as_deref()
+            .unwrap_or_default()
+            .contains("boss@corp.com"),
+        "comment display name must strip angle-bracketed addresses: {:?}",
+        parsed.from[0].name
+    );
+
+    let spoofed_ascii = concat!(
+        "From: attacker@evil.com (<boss@corp.com>)\r\n",
+        "To: victim@example.com\r\n",
+        "Subject: ASCII comment spoof\r\n",
+        "\r\n",
+        "Body\r\n"
+    );
+    let parsed_ascii = parse_mime_message(spoofed_ascii.as_bytes()).expect("parse ascii spoof");
+    assert_eq!(parsed_ascii.from.len(), 1);
+    assert_eq!(parsed_ascii.from[0].email, "attacker@evil.com");
+
+    let nested_comment = concat!(
+        "From: attacker@evil.com (outer (=?utf-8?q?inner?= <boss@corp.com>))\r\n",
+        "To: victim@example.com\r\n",
+        "Subject: Nested comment spoof\r\n",
+        "\r\n",
+        "Body\r\n"
+    );
+    let parsed_nested = parse_mime_message(nested_comment.as_bytes()).expect("parse nested");
+    assert_eq!(parsed_nested.from.len(), 1);
+    assert_eq!(parsed_nested.from[0].email, "attacker@evil.com");
+
+    // Normal quoted display name with parentheses and normal RFC 2047 display name still work.
+    let legit = concat!(
+        "From: \"Boss (Corp)\" <boss@corp.com>\r\n",
+        "Reply-To: =?utf-8?B?QWxpY2UgU21pdGg=?= <alice@corp.com>\r\n",
+        "To: user@example.com (Alice Smith)\r\n",
+        "Subject: Legit\r\n",
+        "\r\n",
+        "Body\r\n"
+    );
+    let parsed_legit = parse_mime_message(legit.as_bytes()).expect("parse legit");
+    assert_eq!(parsed_legit.from.len(), 1);
+    assert_eq!(parsed_legit.from[0].email, "boss@corp.com");
+    assert_eq!(parsed_legit.from[0].name.as_deref(), Some("Boss (Corp)"));
+    assert_eq!(parsed_legit.reply_to.len(), 1);
+    assert_eq!(parsed_legit.reply_to[0].email, "alice@corp.com");
+    assert_eq!(
+        parsed_legit.reply_to[0].name.as_deref(),
+        Some("Alice Smith")
+    );
+    assert_eq!(parsed_legit.to.len(), 1);
+    assert_eq!(parsed_legit.to[0].email, "user@example.com");
+    assert_eq!(parsed_legit.to[0].name.as_deref(), Some("Alice Smith"));
+}

@@ -1212,7 +1212,7 @@ fn decode_address_header(
         .collect();
     let needs_custom = raw_values
         .iter()
-        .any(|val| raw_header_needs_custom_decode(val))
+        .any(|val| raw_header_needs_custom_decode(val) || val.contains(&b'('))
         || collected.iter().any(|addr| {
             addr.name
                 .as_deref()
@@ -1234,6 +1234,126 @@ fn decode_address_header(
     }
 }
 
+struct StrippedAddressPart {
+    without_comments: Vec<u8>,
+    comments: Vec<Vec<u8>>,
+}
+
+fn strip_rfc5322_comments(part: &[u8]) -> StrippedAddressPart {
+    let mut without_comments = Vec::with_capacity(part.len());
+    let mut comments = Vec::new();
+    let mut current_comment = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+
+    for &b in part {
+        if escaped {
+            escaped = false;
+            if paren_depth > 0 {
+                current_comment.push(b);
+            } else {
+                without_comments.push(b);
+            }
+            continue;
+        }
+        if paren_depth > 0 {
+            match b {
+                b'\\' => escaped = true,
+                b'(' => {
+                    paren_depth += 1;
+                    current_comment.push(b);
+                }
+                b')' => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        comments.push(std::mem::take(&mut current_comment));
+                    } else {
+                        current_comment.push(b);
+                    }
+                }
+                _ => current_comment.push(b),
+            }
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => {
+                escaped = true;
+                without_comments.push(b);
+            }
+            b'"' => {
+                in_quotes = !in_quotes;
+                without_comments.push(b);
+            }
+            b'(' if !in_quotes => {
+                paren_depth = 1;
+                if without_comments
+                    .last()
+                    .is_some_and(|last| !last.is_ascii_whitespace())
+                {
+                    without_comments.push(b' ');
+                }
+            }
+            _ => without_comments.push(b),
+        }
+    }
+
+    StrippedAddressPart {
+        without_comments,
+        comments,
+    }
+}
+
+fn find_unquoted_angle_addr(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut last_open: Option<usize> = None;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b'<' if !in_quotes => last_open = Some(idx),
+            _ => {}
+        }
+    }
+
+    let open = last_open?;
+    let rel_close = bytes[open + 1..].iter().position(|&b| b == b'>')?;
+    Some((open, open + 1 + rel_close))
+}
+
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn sanitize_comment_display_name(decoded: &str) -> Option<String> {
+    let mut out = String::with_capacity(decoded.len());
+    let mut angle_depth = 0usize;
+    for ch in decoded.chars() {
+        match ch {
+            '<' => angle_depth += 1,
+            '>' => angle_depth = angle_depth.saturating_sub(1),
+            _ if angle_depth > 0 || is_unsafe_display_char(ch) => {}
+            _ => out.push(ch),
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> Vec<EmailAddress> {
     let mut parts: Vec<&[u8]> = Vec::new();
     let mut in_quotes = false;
@@ -1248,10 +1368,10 @@ fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> V
             continue;
         }
         match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'<' if !in_quotes => angle_depth += 1,
-            b'>' if !in_quotes => angle_depth = angle_depth.saturating_sub(1),
+            b'\\' if in_quotes || paren_depth > 0 => escaped = true,
+            b'"' if paren_depth == 0 => in_quotes = !in_quotes,
+            b'<' if !in_quotes && paren_depth == 0 => angle_depth += 1,
+            b'>' if !in_quotes && paren_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
             b'(' if !in_quotes => paren_depth += 1,
             b')' if !in_quotes => paren_depth = paren_depth.saturating_sub(1),
             b',' if !in_quotes && angle_depth == 0 && paren_depth == 0 => {
@@ -1271,16 +1391,20 @@ fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> V
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(open) = trimmed.iter().rposition(|&b| b == b'<')
-            && let Some(rel_close) = trimmed[open + 1..].iter().position(|&b| b == b'>')
-        {
-            let email_bytes = trim_ascii_ws(&trimmed[open + 1..open + 1 + rel_close]);
+        let stripped = strip_rfc5322_comments(trimmed);
+        let cleaned = trim_ascii_ws(&stripped.without_comments);
+        if cleaned.is_empty() {
+            continue;
+        }
+
+        if let Some((open, close)) = find_unquoted_angle_addr(cleaned) {
+            let email_bytes = trim_ascii_ws(&cleaned[open + 1..close]);
             let email = decode_text_bytes(email_bytes, None, false, fallback_charset);
             let email = email.trim();
             if email.is_empty() {
                 continue;
             }
-            let raw_name = unquote_header_phrase(trim_ascii_ws(&trimmed[..open]));
+            let raw_name = unquote_header_phrase(trim_ascii_ws(&cleaned[..open]));
             let name = decode_header_bytes(&raw_name, fallback_charset);
             let name = name.trim();
             out.push(EmailAddress::new(
@@ -1290,30 +1414,26 @@ fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> V
             continue;
         }
 
-        if let Some(open) = trimmed.iter().position(|&b| b == b'(')
-            && let Some(close) = trimmed.iter().rposition(|&b| b == b')')
-            && close > open
-        {
-            let email_bytes = trim_ascii_ws(&trimmed[..open]);
-            let email = decode_text_bytes(email_bytes, None, false, fallback_charset);
-            let email = email.trim();
-            if email.is_empty() {
-                continue;
-            }
-            let raw_name = trim_ascii_ws(&trimmed[open + 1..close]);
-            let name = decode_header_bytes(raw_name, fallback_charset);
-            let name = name.trim();
-            out.push(EmailAddress::new(
-                (!name.is_empty()).then_some(name.to_string()),
-                email,
-            ));
-            continue;
-        }
-
-        let email = decode_text_bytes(trimmed, None, false, fallback_charset);
+        let email = decode_text_bytes(cleaned, None, false, fallback_charset);
         let email = email.trim();
-        if email.contains('@') {
-            out.push(EmailAddress::new(None::<String>, email));
+        if email.contains('@') && !email.contains(char::is_whitespace) {
+            let comment_name = if stripped.comments.is_empty() {
+                None
+            } else {
+                let mut joined = Vec::new();
+                for comment in &stripped.comments {
+                    let c = trim_ascii_ws(comment);
+                    if !c.is_empty() {
+                        if !joined.is_empty() {
+                            joined.push(b' ');
+                        }
+                        joined.extend_from_slice(c);
+                    }
+                }
+                let decoded = decode_header_bytes(&joined, fallback_charset);
+                sanitize_comment_display_name(&decoded)
+            };
+            out.push(EmailAddress::new(comment_name, email));
         }
     }
     out

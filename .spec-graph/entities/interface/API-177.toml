@@ -11,6 +11,7 @@ updated_at = 2026-12-29T23:30:00+09:00
 paths = [
   "crates/pigeon-ai",
   "crates/pigeon-ai/src/prompt_safety.rs",
+  "crates/pigeon-ai/src/provider/chatgpt_oauth.rs",
   "crates/pigeon-ai/src/provider/http_common.rs",
   "crates/pigeon-ai/src/provider/sse.rs",
   "crates/pigeon-store/src/ai_service.rs",

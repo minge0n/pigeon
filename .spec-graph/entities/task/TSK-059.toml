@@ -20,6 +20,7 @@ instructions = [
   "Keep AI state in one GPUI global that every window observes, and let dropping a view cancel its provider work.",
   "Wave 5B: persist AI Chat through AiSessionStore, add Clear AI History, and close the UI findings P1-2, P2-13 to P2-16, P3-18, P3-19, P3-22 and P3-23 of the first Opus 5.6 audit.",
   "Wave 7B: add Settings, Advanced on the managed .env files and a recovery window that shares its editor and retries a failed launch.",
+  "Wave 7C: enforce all four OpenAI SIWC wire invariants in ChatGptOAuthProvider and SiwcAuthFlow (mandatory store=false and stream=true via SSE consumption, top-level instructions with no system items in input, omission of unsupported SIWC fields, and oaiapp_* re-auth with ext_agent_host_id, omitted agent_name_hint, and optional PIGEON_OPENAI_CLIENT_ID env/dotenv override).",
   "Keep TSK-059 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
 ]
 must_not = [

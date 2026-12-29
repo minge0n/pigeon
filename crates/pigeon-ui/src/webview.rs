@@ -1640,6 +1640,13 @@ mod macos_webkit {
             self.run_in_bridge_world("window.gpuiSelectAll?.();", |_| {});
         }
 
+        /// Brings one message of a conversation to the top of the page, counted from the first.
+        pub fn scroll_to_message(&self, index: usize) {
+            let script =
+                format!("document.querySelectorAll('.gpui-message')[{index}]?.scrollIntoView();");
+            self.run_in_bridge_world(&script, |_| {});
+        }
+
         /// Calls `then` with what is selected on the page, or `None`.
         pub fn read_selection(&self, then: impl Fn(Option<SelectedText>) + 'static) {
             self.run_in_bridge_world("window.gpuiSelection?.() ?? \"\"", move |answer| {
@@ -2027,6 +2034,16 @@ impl WebViewSlot {
         }
         self.loaded = None;
         self.clear_count += 1;
+    }
+
+    /// Brings one message of a conversation to the top of the page, counted from the first.
+    pub(crate) fn scroll_to_message(&self, index: usize) {
+        #[cfg(target_os = "macos")]
+        if let Some(sandbox) = &self.sandbox {
+            sandbox.scroll_to_message(index);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = index;
     }
 
     #[cfg(target_os = "macos")]

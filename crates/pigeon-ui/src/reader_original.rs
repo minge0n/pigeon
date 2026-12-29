@@ -517,7 +517,7 @@ impl PigeonWorkspace {
         }
     }
 
-    fn put_on_page(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+    pub(crate) fn put_on_page(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
         self.reader.focused_message = Some(message_id);
         self.reader.text.clear();
         cx.notify();

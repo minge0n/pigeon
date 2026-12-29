@@ -31,6 +31,7 @@ use crate::calendar_menu::EventMenu;
 use crate::calendar_series::{CalendarUndoReceipt, calendar_error_message};
 use crate::composer::{ComposeRequest, ComposerEvent};
 use crate::composer_window::open_composer_window;
+use crate::conversation_attachments::AttachmentPanel;
 use crate::event_popover::EventPopover;
 use crate::folder_actions::ConfirmPrompt;
 use crate::folder_picker::FolderPicker;
@@ -120,6 +121,7 @@ pub(crate) enum Overlay {
     Snooze(crate::snooze::SnoozePickerState),
     SnoozeSchedule(Entity<SnoozeSchedule>),
     Menu(WorkspaceMenu),
+    Attachments(AttachmentPanel),
     RecurrenceScope(ScopeQuestion),
     Event(EventPopover),
     EventMenu(EventMenu),
@@ -702,6 +704,7 @@ impl PigeonWorkspace {
             Some(
                 Overlay::Snooze(_)
                 | Overlay::Menu(_)
+                | Overlay::Attachments(_)
                 | Overlay::Event(_)
                 | Overlay::Confirm(_)
                 | Overlay::EventMenu(_)
@@ -1156,6 +1159,7 @@ impl PigeonWorkspace {
         let root = message_action!(root, ToggleQuotes, Self::toggle_latest_quotes);
         let root = message_action!(root, ExportMessage, Self::export_focused_message);
         let root = message_action!(root, QuickLookAttachment, Self::quick_look);
+        let root = message_action!(root, ShowAttachments, Self::show_attachments);
         let root = message_action!(root, ToggleOriginalHtml, Self::toggle_html_view);
         let root = message_action!(root, ReplyThread, |this, _, cx| {
             this.open_reply(ComposeMode::Reply, cx)
@@ -1428,6 +1432,7 @@ impl PigeonWorkspace {
                 Some(self.render_modal("snooze-schedule-overlay", schedule.clone(), cx))
             }
             Some(Overlay::Menu(_)) => self.render_menu_overlay(cx),
+            Some(Overlay::Attachments(panel)) => self.render_attachment_panel(panel, window, cx),
             None => None,
         }
     }

@@ -416,6 +416,7 @@ impl PigeonWorkspace {
         if previous != self.mail.selected {
             self.reader_thread_changed(cx);
         }
+        self.drop_stale_attachment_panel(previous != self.mail.selected, cx);
         self.load_reader_images(cx);
     }
 

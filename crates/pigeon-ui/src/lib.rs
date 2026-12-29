@@ -30,6 +30,7 @@ mod composer_draft;
 pub mod composer_format;
 mod composer_view;
 pub mod composer_window;
+mod conversation_attachments;
 pub mod conversation_page;
 mod dark_rules;
 mod developer_settings;

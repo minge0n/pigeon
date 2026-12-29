@@ -100,6 +100,7 @@ actions!(
         ReplyAllThread,
         ForwardThread,
         QuickLookAttachment,
+        ShowAttachments,
         ToggleOriginalHtml,
         ToggleQuotes,
         ExportMessage,

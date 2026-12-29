@@ -817,6 +817,17 @@ mod macos_sandbox_tests {
         assert_eq!(seen, ["Sender <0>", "Sender <1>", "Sender <2>"]);
     }
 
+    fn verify_a_message_can_be_brought_into_view(webview: &mut SandboxedWebView) {
+        let tall = r#"<div style="height:3000px">Tall</div>"#;
+        load(webview, conversation(ThemeMode::Light, &[tall; 4]));
+        webview.scroll_to_message(2);
+        let top = ask(
+            webview,
+            "String(Math.round(document.querySelectorAll('.gpui-message')[2].getBoundingClientRect().top))",
+        );
+        assert_eq!(top, ["0"]);
+    }
+
     fn verify_a_conversation_changes_colors_in_place(webview: &mut SandboxedWebView) {
         const COLORS: &str = r#"[style("body").backgroundColor, style("p").color].join(" | ")"#;
         const PLACES: &str = r#"[scrollY, ...[...document.querySelectorAll(".gpui-message")]
@@ -2139,6 +2150,7 @@ mod macos_sandbox_tests {
             verify_colors_change_in_place(&mut webview);
             verify_colors_that_change_during_a_load(&mut webview);
             verify_messages_of_a_conversation_keep_to_themselves(&mut webview);
+            verify_a_message_can_be_brought_into_view(&mut webview);
             verify_a_conversation_changes_colors_in_place(&mut webview);
             verify_a_click_shows_and_hides_every_address(&mut webview);
             verify_a_long_sender_uses_the_free_room(&mut webview);

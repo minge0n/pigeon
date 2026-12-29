@@ -74,6 +74,32 @@ impl Default for Letter<'_> {
     }
 }
 
+/// A file for [`Mailbox::attach_to`].
+pub struct StoredFile<'a> {
+    pub name: &'a str,
+    /// `None` while only the server has them.
+    pub bytes: Option<&'a [u8]>,
+    /// A picture in the text of the message.
+    pub is_inline: bool,
+}
+
+impl<'a> StoredFile<'a> {
+    pub fn on_server(name: &'a str) -> Self {
+        Self {
+            name,
+            bytes: None,
+            is_inline: false,
+        }
+    }
+
+    pub fn downloaded(name: &'a str, bytes: &'a [u8]) -> Self {
+        Self {
+            bytes: Some(bytes),
+            ..Self::on_server(name)
+        }
+    }
+}
+
 pub fn add_account(store: &PimStore, email: &str) -> AccountId {
     let account_id = AccountId::new_v7();
     store
@@ -177,25 +203,38 @@ impl Mailbox {
 
     /// Adds files to the first message of a conversation. Their bytes stay on the server.
     pub fn attach(&self, thread_id: ThreadId, filenames: &[&str]) {
+        let files = filenames.iter().map(|name| StoredFile::on_server(name));
+        self.attach_to(thread_id, 0, files.collect());
+    }
+
+    /// Adds files to one message of a conversation, counted from the oldest.
+    pub fn attach_to(&self, thread_id: ThreadId, message_index: usize, files: Vec<StoredFile<'_>>) {
         let stored = self.store.get_thread_detail(thread_id).expect("read");
-        let message = stored.expect("a thread").messages.remove(0);
-        let attachments = filenames
-            .iter()
-            .enumerate()
-            .map(|(index, filename)| AttachmentMeta {
+        let message = stored
+            .expect("a thread")
+            .messages
+            .swap_remove(message_index);
+        let attachments = files.into_iter().enumerate().map(|(index, file)| {
+            let blob = file.bytes.map(|bytes| {
+                let blobs = self.store.blobs();
+                let written = blobs.write_attachment(self.account_id, file.name, bytes);
+                written.expect("write the file").relpath
+            });
+            AttachmentMeta {
                 id: AttachmentId::new_v7(),
                 message_id: message.id,
                 thread_id,
                 remote_part_id: (index + 2).to_string(),
-                filename: filename.to_string(),
+                filename: file.name.to_string(),
                 mime_type: "application/pdf".to_string(),
                 byte_size: 2048,
-                content_id: None,
-                is_inline: false,
+                content_id: file.is_inline.then(|| format!("{index}@example.com")),
+                is_inline: file.is_inline,
                 is_calendar_invite: false,
                 sha256_hex: None,
-                local_cache_relpath: None,
-            });
+                local_cache_relpath: blob,
+            }
+        });
         let attachments = attachments.collect();
         self.store_messages(vec![IngestMessage {
             message,

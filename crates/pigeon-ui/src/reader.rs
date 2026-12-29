@@ -1,11 +1,13 @@
 pub mod envelope;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Utc};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FocusHandle, Hsla, MouseButton, MouseDownEvent,
-    ScrollHandle, SharedString, Window, div, prelude::*, px, relative,
+    AnyElement, App, Bounds, ClickEvent, Context, FocusHandle, Hsla, MouseButton, MouseDownEvent,
+    Pixels, ScrollHandle, SharedString, Window, canvas, div, point, prelude::*, px, relative,
 };
 use noon::{
     Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconName, Kbd,
@@ -67,6 +69,11 @@ pub struct ReaderState {
     pub(crate) listed_message: Option<MessageId>,
     pub(crate) failed_reply: Option<FailedReply>,
     pub(crate) downloads: AttachmentDownloads,
+    /// The message to scroll to as soon as its place is known.
+    pub(crate) scroll_target: Rc<Cell<Option<MessageId>>>,
+    /// Where the list of all attachments hangs from.
+    pub(crate) attachments_place: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) attachment_list: ScrollHandle,
 }
 
 impl ReaderState {
@@ -694,16 +701,25 @@ impl PigeonWorkspace {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap_x(px(4.0))
-                    .text_size(px(TypeScale::SM))
-                    .text_color(colors.text_2)
-                    .child(self.render_people(
-                        format!("participants-{}", detail.summary.id),
-                        listed,
-                        cx,
-                    ))
-                    .when(hidden > 0, |el| el.child(format!("+{hidden}"))),
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(4.0))
+                            .text_size(px(TypeScale::SM))
+                            .text_color(colors.text_2)
+                            .child(self.render_people(
+                                format!("participants-{}", detail.summary.id),
+                                listed,
+                                cx,
+                            ))
+                            .when(hidden > 0, |el| el.child(format!("+{hidden}"))),
+                    )
+                    .children(self.render_attachments_button(detail, cx)),
             )
             .children(
                 self.render_thread_status(detail)
@@ -784,12 +800,34 @@ impl PigeonWorkspace {
             list = list.child(
                 div()
                     .debug_selector(move || format!("message-{index}-{state}"))
+                    .relative()
                     .min_w_0()
                     .when(index > 0, |el| el.border_t_1().border_color(colors.border))
+                    .children(self.render_scroll_target(message.message.id))
                     .child(self.render_message(detail, message, expanded, toggleable, cx)),
             );
         }
         list.into_any_element()
+    }
+
+    /// Scrolls the reader so that this message is at the top, when that was asked for.
+    fn render_scroll_target(&self, message_id: MessageId) -> Option<impl IntoElement + use<>> {
+        let target = self.reader.scroll_target.clone();
+        if target.get() != Some(message_id) {
+            return None;
+        }
+        let scroll = self.reader.text.scroll.clone();
+        let probe = canvas(
+            move |bounds, window, _| {
+                if target.take().is_some() {
+                    let offset = scroll.offset().y + scroll.bounds().top() - bounds.top();
+                    scroll.set_offset(point(px(0.0), offset));
+                    window.request_animation_frame();
+                }
+            },
+            |_, (), _, _| {},
+        );
+        Some(probe.absolute().top_0().left_0().size_0())
     }
 
     fn render_message(

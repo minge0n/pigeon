@@ -191,6 +191,13 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             ToggleOriginalHtml,
         ),
         C::new(
+            "Show attachments",
+            "files documents conversation 첨부파일 모두 보기",
+            IconName::Paperclip,
+            None,
+            ShowAttachments,
+        ),
+        C::new(
             "Export message",
             "save eml download 메일 내보내기 저장",
             IconName::Download,

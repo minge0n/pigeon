@@ -2,6 +2,11 @@
 use std::process::{Command, Stdio};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use std::{
+    process::Child,
+    time::{Duration, Instant},
+};
 
 use pigeon_ui::notifications::{DesktopNotification, NotificationSink};
 
@@ -42,6 +47,31 @@ fn desktop_notification_summary_and_body(notification: &DesktopNotification) -> 
         escape_notify_send_markup(&summary),
         escape_notify_send_markup(notification.body()),
     )
+}
+
+/// How long `notify-send` may take. It ends at once, unless the session bus does not answer.
+#[cfg(target_os = "linux")]
+const NOTIFY_SEND_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Waits for a command that reports only at its end whether it worked. `notify-send` also starts
+/// where nothing shows notifications.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn wait_for_success(mut child: Child, patience: Duration) -> Result<(), String> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+    let deadline = Instant::now() + patience;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(status.to_string()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("no answer in time".to_string());
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -117,7 +147,7 @@ impl MacOsNotificationSink {
                 return Ok(NotificationDeliveryOutcome::DelegatedToToast);
             }
             let (summary, body) = desktop_notification_summary_and_body(notification);
-            match Command::new("notify-send")
+            let delivered = Command::new("notify-send")
                 .args([
                     "--app-name=Pigeon",
                     "--hint=string:desktop-entry:pigeon",
@@ -129,19 +159,14 @@ impl MacOsNotificationSink {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-            {
-                Ok(mut child) => {
-                    let _ = std::thread::Builder::new()
-                        .name("pigeon-notify-reaper".to_string())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        });
-                    Ok(NotificationDeliveryOutcome::DeliveredNative)
-                }
+                .map_err(|err| err.to_string())
+                .and_then(|child| wait_for_success(child, NOTIFY_SEND_PATIENCE));
+            match delivered {
+                Ok(()) => Ok(NotificationDeliveryOutcome::DeliveredNative),
                 Err(err) => {
                     tracing::debug!(
                         error = %err,
-                        "notify-send unavailable; relying on Pigeon built-in toast notifications"
+                        "notify-send did not deliver; relying on Pigeon built-in toast notifications"
                     );
                     Ok(NotificationDeliveryOutcome::DelegatedToToast)
                 }
@@ -280,6 +305,25 @@ mod tests {
         MacOsNotificationSink, NotificationDeliveryOutcome, desktop_notification_summary_and_body,
         has_macos_bundle_identifier,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn a_notification_counts_as_delivered_only_when_its_command_succeeds() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let run = |script: &str, patience| {
+            let child = Command::new("sh").args(["-c", script]).spawn();
+            super::wait_for_success(child.expect("start sh"), patience)
+        };
+        let patience = Duration::from_secs(30);
+        assert_eq!(run("sleep 0.05", patience), Ok(()));
+        assert!(run("sleep 0.05; exit 1", patience).is_err());
+
+        let started = Instant::now();
+        assert!(run("exec sleep 30", Duration::from_millis(50)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(20), "it was ended");
+    }
 
     #[test]
     fn unbundled_binary_guard_prevents_ns_internal_inconsistency_exception() {

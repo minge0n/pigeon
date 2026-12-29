@@ -161,7 +161,8 @@ impl NotificationTarget {
 }
 
 pub trait NotificationSink: Send + Sync + 'static {
-    /// After an error the notification appears as a toast.
+    /// After an error the notification appears as a toast. Runs away from the main thread, and may
+    /// wait for the system to answer.
     fn deliver(&self, notification: &DesktopNotification, plays_sound: bool) -> Result<(), String>;
     /// Asks macOS for permission, so the first notification is not lost to the question itself.
     fn request_permission(&self) {}
@@ -577,18 +578,43 @@ impl NotificationManager {
         if settings.sound && !style.uses_notification_center() && !findings.alerts.is_empty() {
             sink.play_sound();
         }
-        for alert in findings.alerts {
-            let is_shown_by_system = style.uses_notification_center()
-                && sink
-                    .deliver(&alert, settings.sound)
-                    .inspect_err(
-                        |err| tracing::warn!(error = %err, "could not deliver a notification"),
-                    )
-                    .is_ok();
-            if style.shows_toast() || !is_shown_by_system {
-                show_notification_toast(alert, cx);
+        if style.shows_toast() {
+            for alert in &findings.alerts {
+                show_notification_toast(alert.clone(), cx);
             }
         }
+        if style.uses_notification_center() {
+            Self::deliver(sink, findings.alerts, settings, cx);
+        }
+    }
+
+    fn deliver(
+        sink: Arc<dyn NotificationSink>,
+        alerts: Vec<DesktopNotification>,
+        settings: &NotificationSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let (plays_sound, has_toast) = (settings.sound, settings.style.shows_toast());
+        cx.spawn(async move |_, cx| {
+            for alert in alerts {
+                let sink = sink.clone();
+                let (alert, delivered) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let delivered = sink.deliver(&alert, plays_sound);
+                        (alert, delivered)
+                    })
+                    .await;
+                let Err(err) = delivered else {
+                    continue;
+                };
+                tracing::warn!(error = %err, "could not deliver a notification");
+                if !has_toast {
+                    cx.update(|cx| show_notification_toast(alert, cx));
+                }
+            }
+        })
+        .detach();
     }
 }
 

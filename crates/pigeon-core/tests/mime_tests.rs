@@ -560,3 +560,30 @@ fn comment_display_name_preserves_zwnj_and_zwj_while_stripping_bidi_and_zero_wid
         Some("\u{1F469}\u{200D}\u{1F4BB} Dev")
     );
 }
+
+#[test]
+fn rfc5322_group_addresses_and_display_phrase_comments_parse_cleanly() {
+    let raw = concat!(
+        "From: Kim (Sales) <kim@example.com>\r\n",
+        "To: Team (A): a@x.com, b@x.com;, c@x.com\r\n",
+        "Cc: Undisclosed (hidden):;\r\n",
+        "Reply-To: Spoofed (<boss@corp.com>) <real@example.com>\r\n",
+        "Subject: Group and comment addresses\r\n",
+        "\r\n",
+        "Body\r\n"
+    );
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse group and comment headers");
+
+    assert_eq!(parsed.from.len(), 1);
+    assert_eq!(parsed.from[0].email, "kim@example.com");
+    assert_eq!(parsed.from[0].name.as_deref(), Some("Kim (Sales)"));
+
+    let to_emails: Vec<&str> = parsed.to.iter().map(|a| a.email.as_str()).collect();
+    assert_eq!(to_emails, vec!["a@x.com", "b@x.com", "c@x.com"]);
+
+    assert!(parsed.cc.is_empty(), "empty group must yield no addresses");
+
+    assert_eq!(parsed.reply_to.len(), 1);
+    assert_eq!(parsed.reply_to[0].email, "real@example.com");
+    assert_eq!(parsed.reply_to[0].name.as_deref(), Some("Spoofed"));
+}

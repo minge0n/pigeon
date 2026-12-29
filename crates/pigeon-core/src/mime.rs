@@ -1356,6 +1356,31 @@ fn sanitize_comment_display_name(decoded: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn has_top_level_semicolon(bytes: &[u8]) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+
+    for &b in bytes {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes || paren_depth > 0 => escaped = true,
+            b'"' if paren_depth == 0 => in_quotes = !in_quotes,
+            b'<' if !in_quotes && paren_depth == 0 => angle_depth += 1,
+            b'>' if !in_quotes && paren_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
+            b'(' if !in_quotes => paren_depth += 1,
+            b')' if !in_quotes => paren_depth = paren_depth.saturating_sub(1),
+            b';' if !in_quotes && angle_depth == 0 && paren_depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> Vec<EmailAddress> {
     let mut parts: Vec<&[u8]> = Vec::new();
     let mut in_quotes = false;
@@ -1376,7 +1401,14 @@ fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> V
             b'>' if !in_quotes && paren_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
             b'(' if !in_quotes => paren_depth += 1,
             b')' if !in_quotes => paren_depth = paren_depth.saturating_sub(1),
-            b',' if !in_quotes && angle_depth == 0 && paren_depth == 0 => {
+            b':' if !in_quotes
+                && angle_depth == 0
+                && paren_depth == 0
+                && has_top_level_semicolon(&raw_val[idx + 1..]) =>
+            {
+                start = idx + 1;
+            }
+            b',' | b';' if !in_quotes && angle_depth == 0 && paren_depth == 0 => {
                 parts.push(&raw_val[start..idx]);
                 start = idx + 1;
             }
@@ -1407,10 +1439,30 @@ fn parse_raw_address_header(raw_val: &[u8], fallback_charset: Option<&str>) -> V
                 continue;
             }
             let raw_name = unquote_header_phrase(trim_ascii_ws(&cleaned[..open]));
-            let name = decode_header_bytes(&raw_name, fallback_charset);
-            let name = name.trim();
+            let base_name = decode_header_bytes(&raw_name, fallback_charset);
+            let base_name = base_name.trim();
+            let mut combined = base_name.to_string();
+            for comment in &stripped.comments {
+                let c = trim_ascii_ws(comment);
+                if c.is_empty() {
+                    continue;
+                }
+                let decoded = decode_header_bytes(c, fallback_charset);
+                if let Some(sanitized) = sanitize_comment_display_name(&decoded) {
+                    if base_name.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push(' ');
+                        }
+                        combined.push_str(&sanitized);
+                    } else {
+                        combined.push_str(" (");
+                        combined.push_str(&sanitized);
+                        combined.push(')');
+                    }
+                }
+            }
             out.push(EmailAddress::new(
-                (!name.is_empty()).then_some(name.to_string()),
+                (!combined.is_empty()).then_some(combined),
                 email,
             ));
             continue;

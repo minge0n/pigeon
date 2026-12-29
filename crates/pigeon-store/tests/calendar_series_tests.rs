@@ -5,9 +5,9 @@ use std::thread;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use pigeon_core::ical::Tz;
 use pigeon_core::model::{
-    Account, AccountId, AccountSettings, Calendar, CalendarCapabilities, CalendarId,
+    Account, AccountId, AccountSettings, Calendar, CalendarCapabilities, CalendarEvent, CalendarId,
     CalendarOutboxMutation, CalendarOutboxOp, CalendarSeriesMember, EmailAddress, EventId,
-    ProviderCapabilities, ProviderKind, SyncCursor,
+    EventStatus, ProviderCapabilities, ProviderKind, SyncCursor,
 };
 use pigeon_core::recurrence::{
     EventDraft, EventSeries, NewEventIds, OccurrenceWindow, SeriesError,
@@ -870,4 +870,172 @@ fn daily_since_2010_returns_all_365_occurrences_inside_and_outside_horizon() {
         .filter(|occ| occ.ical_uid == uid)
         .collect();
     assert_eq!(extended_2027.len(), 365);
+}
+
+#[test]
+fn local_edit_on_long_running_series_with_old_cancelled_exception_preserves_2026_occurrences() {
+    let fixture = Fixture::with_unsent_event();
+    let horizon_2026 = OccurrenceWindow {
+        start: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+        end: Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+        display_tz: Tz::UTC,
+    };
+
+    let cases = [
+        (
+            "daily-2013-old-exc@test",
+            Utc.with_ymd_and_hms(2013, 1, 1, 9, 0, 0).unwrap(),
+            Duration::hours(1),
+            "FREQ=DAILY",
+            Utc.with_ymd_and_hms(2013, 1, 8, 9, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 6, 15, 9, 0, 0).unwrap(),
+            365usize,
+        ),
+        (
+            "weekdays-2010-old-exc@test",
+            Utc.with_ymd_and_hms(2010, 1, 4, 9, 0, 0).unwrap(),
+            Duration::hours(1),
+            "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
+            Utc.with_ymd_and_hms(2010, 1, 11, 9, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 6, 15, 9, 0, 0).unwrap(),
+            261usize,
+        ),
+        (
+            "hourly-8-2022-old-exc@test",
+            Utc.with_ymd_and_hms(2022, 1, 1, 8, 0, 0).unwrap(),
+            Duration::minutes(30),
+            "FREQ=HOURLY;INTERVAL=8",
+            Utc.with_ymd_and_hms(2022, 1, 8, 8, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 6, 15, 8, 0, 0).unwrap(),
+            1_095usize,
+        ),
+    ];
+
+    for (uid, start_utc, dur, rrule, old_cancelled_start, edit_slot, expected_2026) in cases {
+        let master = CalendarEvent {
+            id: EventId::new_v7(),
+            calendar_id: fixture.key.calendar_id,
+            account_id: fixture.key.account_id,
+            remote_id_or_href: format!("/calendars/me/work/{uid}.ics"),
+            remote_etag: Some("\"etag-1\"".to_string()),
+            ical_uid: uid.to_string(),
+            recurrence_id_utc: None,
+            sequence: 0,
+            summary: uid.to_string(),
+            description: String::new(),
+            location: None,
+            conference_url: None,
+            start_utc,
+            end_utc: start_utc + dur,
+            timezone_iana: "UTC".to_string(),
+            is_all_day: false,
+            all_day_start_date: None,
+            all_day_end_date: None,
+            rrule: Some(rrule.to_string()),
+            rdates_utc: Vec::new(),
+            exdates_utc: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: None,
+            organizer_dtstamp_utc: None,
+            self_rsvp: None,
+            raw_ics_relpath: None,
+        };
+        let old_cancelled = CalendarEvent {
+            id: EventId::new_v7(),
+            recurrence_id_utc: Some(old_cancelled_start),
+            start_utc: old_cancelled_start,
+            end_utc: old_cancelled_start + dur,
+            rrule: None,
+            status: EventStatus::Cancelled,
+            ..master.clone()
+        };
+
+        let key = CalendarSeriesKey {
+            account_id: fixture.key.account_id,
+            calendar_id: fixture.key.calendar_id,
+            ical_uid: uid.to_string(),
+        };
+        let seeded = EventSeries::from_members(vec![
+            CalendarSeriesMember {
+                event: master,
+                attendees: Vec::new(),
+            },
+            CalendarSeriesMember {
+                event: old_cancelled,
+                attendees: Vec::new(),
+            },
+        ]);
+        fixture
+            .store
+            .change_calendar_series(key.clone(), horizon_2026, move |_| Ok(seeded))
+            .expect("seed long-running series with old cancelled exception");
+
+        let moved_start = edit_slot + Duration::hours(2);
+        let edit_draft = EventDraft {
+            summary: format!("{uid} moved"),
+            description: String::new(),
+            location: None,
+            conference_url: None,
+            start_utc: moved_start,
+            end_utc: moved_start + dur,
+            is_all_day: false,
+            rrule: None,
+            guests: Vec::new(),
+            timezone: Tz::UTC,
+            self_address: EmailAddress::new(None::<String>, "me@example.com"),
+        };
+        fixture
+            .store
+            .change_calendar_series(key, horizon_2026, move |mut series| {
+                series.edit_occurrence(edit_slot, &edit_draft, edit_slot)?;
+                Ok(series)
+            })
+            .expect("local edit on 2026 occurrence");
+
+        let in_2026: Vec<_> = fixture
+            .store
+            .list_calendar_occurrences(&CalendarRangeQuery {
+                window_start: horizon_2026.start,
+                window_end: horizon_2026.end,
+                visible_only: true,
+            })
+            .expect("list 2026 occurrences")
+            .into_iter()
+            .filter(|occ| occ.ical_uid == uid)
+            .collect();
+        assert_eq!(
+            in_2026.len(),
+            expected_2026,
+            "{uid}: expected {expected_2026} occurrences in 2026 after local edit, got {}",
+            in_2026.len()
+        );
+        assert!(
+            in_2026.iter().all(|occ| occ.occurrence_start != edit_slot),
+            "{uid}: original slot must be replaced by moved override"
+        );
+        assert_eq!(
+            in_2026
+                .iter()
+                .filter(|occ| occ.occurrence_start == moved_start)
+                .count(),
+            1,
+            "{uid}: moved override must appear exactly once"
+        );
+
+        let old_slot_rows: Vec<_> = fixture
+            .store
+            .list_calendar_occurrences(&CalendarRangeQuery {
+                window_start: old_cancelled_start - Duration::days(1),
+                window_end: old_cancelled_start + Duration::days(1),
+                visible_only: true,
+            })
+            .expect("list around old cancelled exception")
+            .into_iter()
+            .filter(|occ| occ.ical_uid == uid)
+            .collect();
+        assert!(
+            old_slot_rows.is_empty(),
+            "{uid}: cancelled exception must never emit an occurrence row"
+        );
+    }
 }

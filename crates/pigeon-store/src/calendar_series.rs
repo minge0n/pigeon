@@ -541,16 +541,28 @@ fn hide_series_tx(tx: &Transaction<'_>, key: &CalendarSeriesKey) -> StoreResult<
     Ok(())
 }
 
-/// Makes `members` the whole series, with freshly expanded occurrences.
 fn write_series_tx(
     tx: &Transaction<'_>,
     key: &CalendarSeriesKey,
     members: &[CalendarSeriesMember],
     window: &OccurrenceWindow,
 ) -> StoreResult<()> {
-    let occurrences = EventSeries::from_members(members.to_vec())
-        .occurrences(&covering_window(window, members))
+    let mut occurrences = EventSeries::from_members(members.to_vec())
+        .occurrences(window)
         .map_err(|err| StoreError::Series(err.into()))?;
+    let single: Vec<CalendarSeriesMember> = members
+        .iter()
+        .filter(|member| !is_recurring(&member.event))
+        .cloned()
+        .collect();
+    if !single.is_empty() {
+        let covering = covering_window(window, &single);
+        let singles = EventSeries::from_members(single)
+            .occurrences(&covering)
+            .map_err(|err| StoreError::Series(err.into()))?;
+        occurrences.retain(|item| !singles.iter().any(|s| s.event_id == item.event_id));
+        occurrences.extend(singles);
+    }
     let mut by_event: HashMap<EventId, Vec<CalendarOccurrence>> = HashMap::new();
     let replies = read_occurrence_replies_tx(tx, key)?;
     for mut occurrence in occurrences {

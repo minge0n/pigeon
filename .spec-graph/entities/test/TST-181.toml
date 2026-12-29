@@ -14,7 +14,9 @@ paths = [
   "crates/pigeon-store/tests/blobs_and_keychain.rs",
   "crates/pigeon-store/tests/identity_migration.rs",
   "crates/pigeon-updater/tests/update_flow.rs",
+  "crates/pigeon-updater/tests/portable_update.rs",
   "crates/pigeon-updater/tests/release_signer.rs",
+  "crates/pigeon-updater/tests/public_repo_hygiene.rs",
 ]
 
 [[relations]]

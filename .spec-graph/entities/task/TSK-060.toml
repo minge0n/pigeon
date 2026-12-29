@@ -9,16 +9,18 @@ updated_at = 2026-12-29T19:35:00+09:00
 
 [metadata]
 acceptance = [
-  "app_identity.rs and env_file.rs resolve OS-standard data/config/home directories across macOS, Windows, and Linux with zero macOS path regressions and zero unguarded std::os::unix imports.",
-  "pigeon-store provides native OS credential vault backends for macOS, Windows, and Linux and pigeon::main opens the native vault portably.",
-  "pigeon-updater and pigeon-release-signer support macOS, Windows, and Linux targets with shared Ed25519 verification, OS-gated staging/swap/relaunch/version probes, and zero unguarded Unix/macOS calls.",
-  "Cargo.toml gpui_platform features and crates/pigeon OS adapters compile cleanly across desktop targets and pass formatting, clippy, pre-commit checks, and nextest.",
+  "app_identity.rs and env_file.rs resolve OS-standard data/config/home directories across macOS, Windows, and Linux, ignoring relative XDG paths per spec, with zero macOS path regressions and zero unguarded std::os::unix imports.",
+  "pigeon-store provides native OS credential vault backends for macOS, Windows (with transparent chunking under the 2,560-byte Credential Manager limit), and Linux, enforces owner-only Unix permissions (0700 dirs, 0600 DB/WAL/blobs), and pigeon::main opens the native vault portably.",
+  "pigeon-updater and pigeon-release-signer compile cleanly on macOS, Windows, and Linux with shared Ed25519 verification, inherited $APPIMAGE guard, Cargo dev-build refusal, install-time SHA-256 re-verification, version monotonicity + embedded MAX_SCHEMA_VERSION checks, PIGEON_BUILD_VERSION fallback, Windows verbatim path stripping, symlink rejection, and platform-accurate error wording.",
+  "crates/pigeon OS adapters enforce a strict safe-extension Quick Look allowlist with parent-folder reveal for unsafe files, escape notify-send Pango/HTML markup, reap spawned OS child processes, and embed release metadata.",
+  "CI runs zero-secret Linux and Windows clippy/test jobs alongside macOS, and workspace formatting, clippy, pre-commit checks, hygiene/workflow linters, and nextest pass.",
 ]
 instructions = [
-  "Implement platform-aware directory resolution and portable symlink copying in crates/pigeon-core/src/app_identity.rs and crates/pigeon-ui/src/env_file.rs.",
-  "Wire Windows and Linux native credential vaults in crates/pigeon-store/src/keychain.rs and crates/pigeon/src/main.rs.",
-  "Extend crates/pigeon-updater and pigeon-release-signer for Windows and Linux targets with OS-gated bundle, install, relaunch, and OS version probes.",
-  "Clean up Cargo.toml gpui_platform features and crates/pigeon OS adapters and add unit tests for cross-platform logic.",
+  "Implement platform-aware directory resolution (rejecting relative XDG paths) and portable symlink copying in crates/pigeon-core/src/app_identity.rs and crates/pigeon-ui/src/env_file.rs.",
+  "Wire Windows (with transparent chunking wrapper) and Linux native credential vaults in crates/pigeon-store/src/keychain.rs, enforce owner-only Unix permissions in writer.rs and blobs.rs, and wire pigeon::main.",
+  "Ungate MacOsVersion and harden crates/pigeon-updater and pigeon-release-signer for macOS, Windows, and Linux targets (AppImage/APPDIR guard, Cargo build-dir refusal, install-time SHA-256 and embedded release metadata verification, PIGEON_BUILD_VERSION, verbatim path stripping, symlink rejection, unknown arch None, platform-accurate errors) with cross-platform integration tests.",
+  "Harden crates/pigeon/src/quicklook.rs (safe-preview allowlist, parent reveal, child reaping) and crates/pigeon/src/notifications.rs (markup escaping, child reaping, Linux clippy cleanliness) and embed release metadata in crates/pigeon/src/main.rs.",
+  "Add zero-secret SHA-pinned Linux and Windows jobs to .github/workflows/ci.yml and propagate PIGEON_BUILD_VERSION in release build config.",
 ]
 must_not = [
   "Never touch workspace.rs, settings.rs, reader.rs, composer.rs, actions.rs, or webview.rs.",
@@ -28,18 +30,24 @@ must_not = [
 order = 1.0
 qa = [
   {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh --pre-commit", evidence = "", expected = "Formatting, clippy, house-rules lint, commit lint, and spec-graph pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-updater -p pigeon --locked", evidence = "", expected = "All core, store, updater, and binary tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "Full workspace verification gate, nextest, harnesses, and public_repo_hygiene pass."},
 ]
 references = [
   "Cargo.toml",
+  ".github/workflows/ci.yml",
+  ".github/workflows/release.yml",
+  "scripts/package-macos-app.sh",
   "crates/pigeon-core/src/app_identity.rs",
   "crates/pigeon-ui/src/env_file.rs",
   "crates/pigeon-store/src/keychain.rs",
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-store/src/blobs.rs",
   "crates/pigeon-updater/src/manifest.rs",
   "crates/pigeon-updater/src/bundle.rs",
   "crates/pigeon-updater/src/install.rs",
   "crates/pigeon-updater/src/relaunch.rs",
   "crates/pigeon-updater/src/updater.rs",
+  "crates/pigeon-updater/src/error.rs",
   "crates/pigeon-updater/src/bin/pigeon-release-signer.rs",
   "crates/pigeon/src/main.rs",
   "crates/pigeon/src/quicklook.rs",

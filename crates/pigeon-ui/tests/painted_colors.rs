@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Datelike, Duration as Days, NaiveTime, Utc};
-use gpui::{AppContext, HeadlessAppContext, Hsla, Rgba, px, size};
+use gpui::{AppContext, HeadlessAppContext, Hsla, Keystroke, Rgba, px, size};
 use noon::{NoonColors, ProjectHue, ThemePreference, composite_over};
 use pigeon_core::model::{RecurrenceScope, RsvpStatus};
 use pigeon_ui::thread_list::THREAD_LIST_WIDTH_COMPACT_PX;
@@ -47,6 +47,33 @@ impl Picture {
         longest as f32 / self.rows[0].len() as f32
     }
 
+    /// The longest upright line of one color, in points of the window.
+    fn tallest_line(&self, color: Color) -> f32 {
+        let mut heights = vec![0; self.rows[0].len()];
+        let mut tallest = 0;
+        for row in &self.rows {
+            for (height, pixel) in heights.iter_mut().zip(row) {
+                *height = if is_like(*pixel, color) {
+                    *height + 1
+                } else {
+                    0
+                };
+                tallest = tallest.max(*height);
+            }
+        }
+        tallest as f32 / self.scale()
+    }
+
+    /// How many rows of the conversation list one color would fill.
+    fn list_rows(&self, color: Color) -> f32 {
+        let row = THREAD_LIST_WIDTH_COMPACT_PX * THREAD_ROW_HEIGHT_COMPACT_PX;
+        self.count(color) as f32 / (row * self.scale() * self.scale())
+    }
+
+    fn scale(&self) -> f32 {
+        self.rows.len() as f32 / HEIGHT as f32
+    }
+
     /// Colors that cover at least a hundredth of the window.
     fn surfaces(&self) -> Vec<Color> {
         let mut counts: HashMap<Color, usize> = HashMap::new();
@@ -74,6 +101,16 @@ fn draw(
     options: LaunchOptions,
     prepare: impl FnOnce(&InMemoryDemoBackend),
 ) -> Picture {
+    draw_after(None, theme, options, prepare)
+}
+
+/// Draws the window as it is after a press of `key`.
+fn draw_after(
+    key: Option<&'static str>,
+    theme: ThemePreference,
+    options: LaunchOptions,
+    prepare: impl FnOnce(&InMemoryDemoBackend),
+) -> Picture {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
         Arc::new(noon::NoonAssetSource),
@@ -95,12 +132,16 @@ fn draw(
             cx.new(|cx| PigeonWorkspace::new(backend, options, window, cx))
         })
         .expect("open an offscreen window");
-    for _ in 0..6 {
+    let key = key.map(|key| Keystroke::parse(key).expect("a key"));
+    for frame in 0..6 {
         cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
         cx.update_window(window.into(), |_, window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
+            if let Some(key) = key.clone().filter(|_| frame == 0) {
+                assert!(window.dispatch_keystroke(key, cx), "the key does something");
+            }
         })
         .expect("draw");
     }
@@ -216,12 +257,30 @@ fn each_answer_has_its_own_color(theme: ThemePreference, colors: &NoonColors) {
 fn the_open_conversation_stands_out(theme: ThemePreference, colors: &NoonColors) {
     let picture = draw(theme, LaunchOptions::default(), |_| {});
     let fill = opaque(composite_over(colors.row_open, colors.bg));
-    let row = THREAD_LIST_WIDTH_COMPACT_PX * THREAD_ROW_HEIGHT_COMPACT_PX;
-    let pixels = picture.rows.len() as f32 / HEIGHT as f32;
-    let rows = picture.count(fill) as f32 / (row * pixels * pixels);
+    let rows = picture.list_rows(fill);
     assert!(
         (0.7..1.3).contains(&rows),
         "{theme:?}: {rows} rows are filled"
+    );
+}
+
+/// The demo opens on a conversation of two messages, of which the reader shows the newer one.
+fn the_messages_of_a_conversation_hang_below_it(theme: ThemePreference, colors: &NoonColors) {
+    let picture = |key| draw_after(key, theme, LaunchOptions::default(), |_| {});
+    let (closed, open) = (picture(None), picture(Some("right")));
+    for (name, fill) in [("open", colors.row_open), ("other", colors.tint)] {
+        let fill = opaque(composite_over(fill, colors.bg));
+        let rows = open.list_rows(fill) - closed.list_rows(fill);
+        assert!(
+            (0.7..1.1).contains(&rows),
+            "{theme:?}: the {name} message fills {rows} rows"
+        );
+    }
+    let rail = open.tallest_line(opaque(colors.text_4));
+    let row = THREAD_ROW_HEIGHT_COMPACT_PX;
+    assert!(
+        (row..row * 1.5).contains(&rail),
+        "{theme:?}: the rail is {rail} high, from the first message into the last"
     );
 }
 
@@ -260,6 +319,7 @@ fn main() {
         a_bar_over_five_days_has_no_seams(theme, &colors);
         each_answer_has_its_own_color(theme, &colors);
         the_open_conversation_stands_out(theme, &colors);
+        the_messages_of_a_conversation_hang_below_it(theme, &colors);
     }
     println!("painted colors verified in all three themes");
 }

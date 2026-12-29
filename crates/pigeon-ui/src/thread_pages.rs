@@ -247,6 +247,7 @@ impl PigeonWorkspace {
         if let Some(open_row) = open_row {
             self.keep_open_row(open_row);
         }
+        self.refresh_expanded_threads();
         self.mail.selection.retain_listed(&self.mail.threads);
 
         let is_kept = self.mail.selected.is_some_and(|id| {
@@ -310,7 +311,7 @@ impl PigeonWorkspace {
             self.reload_detail(cx);
         }
         if revealed.is_some() && self.mail.selected == revealed {
-            self.scroll_to_selected();
+            self.scroll_to_selected(cx);
         }
         cx.notify();
     }
@@ -354,7 +355,7 @@ impl PigeonWorkspace {
         }
         self.reload_detail(cx);
         self.note_reading(cx);
-        self.scroll_to_selected();
+        self.scroll_to_selected(cx);
         cx.notify();
     }
 }

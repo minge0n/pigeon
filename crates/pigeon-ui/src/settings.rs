@@ -132,6 +132,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
             "Mail",
             &[
                 ("Next or previous conversation", &["J", "K"]),
+                ("Expand or collapse conversation", &["→", "←"]),
                 ("Select several conversations", &["⇧J", "⇧K"]),
                 ("Mark done or reopen", &["E"]),
                 ("Snooze", &["H"]),

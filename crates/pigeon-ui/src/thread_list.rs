@@ -1,16 +1,17 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Utc};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseButton, MouseDownEvent,
+    AnyElement, App, ClickEvent, Context, Entity, Focusable, Hsla, MouseButton, MouseDownEvent,
     ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, px,
     uniform_list,
 };
 use noon::{
     Badge, BadgeTone, Button, ButtonSize, EmptyBlock, Icon, IconName, MotionDuration, MotionExt,
-    NoonAppExt, NoonColors, Radius, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl,
-    SegmentedSize, TypeScale, tabular_nums,
+    NoonAppExt, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl, SegmentedSize, TypeScale,
+    tabular_nums,
 };
 use pigeon_core::ical::Tz;
 use pigeon_core::model::{
@@ -18,7 +19,7 @@ use pigeon_core::model::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bridge::{MailboxScope, ThreadDetail, ThreadListQuery};
+use crate::bridge::{MailboxScope, MessageSummary, ThreadDetail, ThreadListQuery};
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::folder_actions::drag_label;
 use crate::folder_tree::folder_name;
@@ -26,6 +27,7 @@ use crate::preferences::{MarkAsRead, Preferences};
 use crate::rsvp::answer_badge;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::thread_list_exit::{RowExits, RowOffsets};
+use crate::thread_list_messages::{ListRow, ListRows};
 use crate::thread_list_selection::MultiSelection;
 use crate::thread_list_width::{ListResize, ListWidthChange};
 use crate::thread_pages::{Listing, ThreadPages};
@@ -37,7 +39,7 @@ pub const THREAD_ROW_HEIGHT_COMPACT_PX: f32 = 74.0;
 pub const THREAD_ROW_HEIGHT_ULTRA_DENSE_PX: f32 = 34.0;
 pub const THREAD_LIST_WIDTH_COMPACT_PX: f32 = 380.0;
 pub const THREAD_LIST_WIDTH_ULTRA_DENSE_PX: f32 = 560.0;
-const STATUS_SLOT_PX: f32 = 14.0;
+pub(crate) const STATUS_SLOT_PX: f32 = 14.0;
 /// How long a conversation has to stay open to count as read, when the user wants a moment.
 const READING_TIME: Duration = Duration::from_secs(2);
 /// A narrower list has no room for the word "Inbox" next to its filter.
@@ -47,7 +49,7 @@ const DENSITY_BUTTON_MIN_WIDTH_PX: f32 = 420.0;
 /// A narrower list leaves the number of active conversations to the sidebar.
 const FILTER_COUNT_MIN_WIDTH_PX: f32 = 340.0;
 /// The part of a one-line row that the names of the people get.
-const SENDER_COLUMN_SHARE: f32 = 0.29;
+pub(crate) const SENDER_COLUMN_SHARE: f32 = 0.29;
 /// A narrower list shortens the longest names of its filters.
 const FULL_FILTER_LABELS_MIN_WIDTH_PX: f32 = 500.0;
 
@@ -274,6 +276,8 @@ pub struct MailState {
     pub(crate) width_change: ListWidthChange,
     pub(crate) resize: Option<ListResize>,
     pub threads: Vec<ThreadSummary>,
+    /// The messages of the conversations that are open in the list.
+    pub(crate) expanded: HashMap<ThreadId, Vec<MessageSummary>>,
     pub selected: Option<ThreadId>,
     pub selection: MultiSelection,
     pub detail: Option<ThreadDetail>,
@@ -307,6 +311,7 @@ impl MailState {
             width_change: ListWidthChange::default(),
             resize: None,
             threads: Vec::new(),
+            expanded: HashMap::new(),
             selected: None,
             selection: MultiSelection::default(),
             detail: None,
@@ -446,7 +451,7 @@ impl PigeonWorkspace {
         self.drop_kept_row();
         self.reload_detail(cx);
         self.note_reading(cx);
-        self.scroll_to_selected();
+        self.scroll_to_selected(cx);
         self.ensure_valid_focus(window, cx);
         cx.notify();
     }
@@ -491,11 +496,9 @@ impl PigeonWorkspace {
         }
     }
 
-    pub(crate) fn scroll_to_selected(&self) {
-        if let Some(index) = self.mail.selected_index() {
-            self.mail
-                .scroll
-                .scroll_to_item(index, ScrollStrategy::Center);
+    pub(crate) fn scroll_to_selected(&self, cx: &App) {
+        if let Some(row) = self.current_row(&self.list_rows(cx)) {
+            self.mail.scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
     }
 
@@ -508,22 +511,20 @@ impl PigeonWorkspace {
         if self.mode != WorkspaceMode::Mail || self.mail.threads.is_empty() {
             return;
         }
-        self.clear_multi_selection(cx);
-        let candidates = self.selectable_ids();
-        let Some(last) = candidates.len().checked_sub(1) else {
-            return;
-        };
-        let current = self
+        let rows = self.list_rows(cx);
+        let resting_row = self
             .mail
-            .selected
-            .and_then(|id| candidates.iter().position(|candidate| *candidate == id));
-        let next = match (current, self.mail.resting_at) {
-            (Some(index), _) => index.saturating_add_signed(delta).min(last),
-            (None, Some(index)) if delta < 0 => index.saturating_sub(1).min(last),
-            (None, Some(index)) => index.min(last),
+            .resting_at
+            .map(|index| rows.row_of_thread(index.min(self.mail.threads.len())));
+        let next = match (self.current_row(&rows), resting_row) {
+            (Some(row), _) => row.saturating_add_signed(delta),
+            (None, Some(row)) if delta < 0 => row.saturating_sub(1),
+            (None, Some(row)) => row,
             (None, None) => 0,
         };
-        self.select_thread(candidates[next], window, cx);
+        if let Some(row) = rows.at(next.min(rows.len() - 1)) {
+            self.select_row(row, window, cx);
+        }
     }
 
     pub(crate) fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -612,7 +613,7 @@ impl PigeonWorkspace {
     ) {
         self.mail.width_change.start(self.list_width(window, cx));
         self.density = density;
-        self.scroll_to_selected();
+        self.scroll_to_selected(cx);
         self.ensure_valid_focus(window, cx);
         cx.notify();
     }
@@ -923,6 +924,7 @@ impl PigeonWorkspace {
         if self.mail.threads.is_empty() {
             return self.render_empty_list(cx);
         }
+        let row_count = self.list_rows(cx).len();
 
         div()
             .flex_1()
@@ -930,15 +932,16 @@ impl PigeonWorkspace {
             .child(
                 uniform_list(
                     "thread-list",
-                    self.mail.threads.len(),
+                    row_count,
                     cx.processor(|this, range: Range<usize>, window, cx| {
-                        this.load_more_near(range.end, cx);
-                        let offsets = this.advance_row_exits(&range, cx);
+                        let rows = this.list_rows(cx);
+                        this.load_more_near(rows.threads_above(range.end), cx);
+                        let offsets = this.advance_row_exits(&rows, &range, cx);
                         if offsets.is_some() {
                             window.request_animation_frame();
                         }
                         range
-                            .map(|index| this.render_thread_row(index, offsets.as_ref(), cx))
+                            .map(|row| this.render_list_row(row, &rows, offsets.as_ref(), cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -1082,15 +1085,10 @@ impl PigeonWorkspace {
                         .child(row.sender.clone()),
                 )
                 .when(row.message_count > 1, |el| {
-                    el.child(message_count(thread_id, row.message_count, colors))
+                    el.child(self.render_message_count(thread_id, row.message_count, cx))
                 })
         };
-        let timestamp = div()
-            .flex_shrink_0()
-            .text_size(px(TypeScale::XS))
-            .text_color(if row.unread { colors.text_2 } else { note })
-            .font_features(tabular_nums())
-            .child(row.timestamp.clone());
+        let timestamp = self.render_row_time(row.timestamp.clone(), row.unread, note, cx);
         let sender_weight = if row.unread {
             noon::FontWeight::SEMIBOLD
         } else {
@@ -1188,24 +1186,70 @@ impl PigeonWorkspace {
                         ),
                 )
                 .child(badges)
-                .child(div().w(px(52.0)).flex().justify_end().child(timestamp)),
+                .child(timestamp),
+        }
+    }
+
+    /// When something was sent. The one-line rows keep their times in a column.
+    pub(crate) fn render_row_time(
+        &self,
+        time: impl Into<SharedString>,
+        is_unread: bool,
+        note: Hsla,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex_shrink_0()
+            .when(self.density == ThreadListDensity::UltraDense, |el| {
+                el.w(px(52.0)).flex().justify_end()
+            })
+            .text_size(px(TypeScale::XS))
+            .text_color(if is_unread {
+                cx.noon().colors.text_2
+            } else {
+                note
+            })
+            .font_features(tabular_nums())
+            .child(time.into())
+    }
+
+    fn render_list_row(
+        &self,
+        row: usize,
+        rows: &ListRows,
+        offsets: Option<&RowOffsets>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let place = rows.at(row);
+        let element = match place {
+            Some(ListRow::Thread(index)) => self.render_thread_row(index, rows, cx),
+            Some(ListRow::Message {
+                thread,
+                message_id,
+                is_last,
+            }) => self.render_message_row(thread, message_id, is_last, cx),
+            None => return div().into_any_element(),
+        };
+        match offsets {
+            Some(offsets) => self.place_moving_row(row, rows, element, offsets, cx),
+            None => element,
         }
     }
 
     fn render_thread_row(
-        &mut self,
+        &self,
         index: usize,
-        offsets: Option<&RowOffsets>,
+        rows: &ListRows,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.noon().colors;
-        let Some(summary) = self.mail.threads.get(index) else {
-            return div().into_any_element();
-        };
+        let summary = &self.mail.threads[index];
         let thread_id = summary.id;
         let dragged = self.dragged_threads(summary);
         let is_marked = self.mail.selection.contains(thread_id);
-        let is_open = !is_marked && self.mail.selected == Some(thread_id);
+        let is_selected = !is_marked && self.mail.selected == Some(thread_id);
+        // On one of its messages, that row is the open one.
+        let is_open = is_selected && self.current_row(rows) == Some(rows.row_of_thread(index));
         let is_menu_target = self.menu_thread() == Some(thread_id);
         let content = self.render_row_content(summary, is_marked, is_open, cx);
         let fill = if is_marked {
@@ -1216,7 +1260,7 @@ impl PigeonWorkspace {
             is_menu_target.then_some(colors.surface_2)
         };
 
-        let row = div()
+        div()
             .id(SharedString::from(format!("thread-row-{thread_id}")))
             .debug_selector(move || format!("thread-row-{thread_id}"))
             .relative()
@@ -1248,35 +1292,9 @@ impl PigeonWorkspace {
                         .debug_selector(move || format!("open-thread-row-{thread_id}"))
                         .size_0(),
                 )
-            });
-
-        let row = row.into_any_element();
-        match offsets {
-            Some(offsets) => self.place_moving_row(index, thread_id, row, offsets, cx),
-            None => row,
-        }
+            })
+            .into_any_element()
     }
-}
-
-/// Tells a conversation from a single message, and how long it is.
-fn message_count(thread_id: ThreadId, count: u32, colors: NoonColors) -> impl IntoElement {
-    div()
-        .debug_selector(move || format!("message-count-{thread_id}"))
-        .flex_shrink_0()
-        .h(px(16.0))
-        .min_w(px(18.0))
-        .px(px(5.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(Radius::FULL))
-        .border_1()
-        .border_color(colors.border_strong)
-        .text_size(px(TypeScale::XS2))
-        .font_weight(noon::FontWeight::MEDIUM)
-        .text_color(colors.text_2)
-        .font_features(tabular_nums())
-        .child(count.to_string())
 }
 
 fn invite_badge(status: Option<RsvpStatus>) -> Badge {

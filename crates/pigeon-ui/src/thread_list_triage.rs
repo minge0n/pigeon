@@ -157,7 +157,7 @@ impl PigeonWorkspace {
         };
         let label = triage.bulk_label(changed.len(), turns_on);
         // Opening the next conversation can already reload the list.
-        let before = self.selectable_ids();
+        let before = self.list_before_command();
         if exit.is_some() {
             self.advance_past(&changed, window, cx);
         }
@@ -165,7 +165,7 @@ impl PigeonWorkspace {
         self.reload_snapshot(cx);
         let was_trashed = triage == Triage::Trash && !changed.is_empty();
         if let Some(side) = exit {
-            self.begin_row_exit(&before, changed, side, cx);
+            self.begin_row_exit(before, changed, side, cx);
         }
         if was_trashed {
             self.leave_viewer(window, cx);

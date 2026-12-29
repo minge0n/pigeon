@@ -192,6 +192,18 @@ impl Mailbox {
         self.store_messages(messages)[0]
     }
 
+    /// Adds a message to a conversation, as an answer to its newest one.
+    pub fn answer(&self, thread_id: ThreadId, letter: Letter<'_>) -> MessageId {
+        let stored = self.store.get_thread_detail(thread_id).expect("read");
+        let parent = stored.expect("a thread").messages.pop().expect("a message");
+        let mut reply = self.ingested(self.inbox, letter);
+        reply.message.references = parent.rfc_message_id.iter().cloned().collect();
+        reply.message.in_reply_to = parent.rfc_message_id;
+        let message_id = reply.message.id;
+        assert_eq!(self.store_messages(vec![reply]), [thread_id]);
+        message_id
+    }
+
     pub fn deliver_all(&self, folder: CollectionId, letters: Vec<Letter<'_>>) -> Vec<ThreadId> {
         let letters = letters.into_iter();
         self.store_messages(

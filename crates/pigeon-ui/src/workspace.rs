@@ -1089,6 +1089,17 @@ impl PigeonWorkspace {
         .on_action(cx.listener(|this, _: &NextThread, window, cx| this.select_next(1, window, cx)))
         .on_action(cx.listener(|this, _: &PrevThread, window, cx| this.select_next(-1, window, cx)))
         .on_action(cx.listener(|this, _: &OpenThread, window, cx| this.open_selected(window, cx)))
+        .on_action(
+            cx.listener(|this, _: &ExpandThread, window, cx| {
+                this.expand_selected_thread(window, cx)
+            }),
+        )
+        .on_action(cx.listener(|this, _: &CollapseThread, window, cx| {
+            this.collapse_selected_thread(window, cx)
+        }))
+        .on_action(
+            cx.listener(|this, _: &ToggleThreadMessages, _, cx| this.toggle_selected_thread(cx)),
+        )
         .on_action(cx.listener(|this, _: &FocusMailList, window, cx| {
             this.set_mode(WorkspaceMode::Mail, window, cx)
         }))

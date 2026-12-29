@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use gpui::{AnyElement, ClickEvent, Context, ScrollStrategy, Window, prelude::*};
 use noon::{IconName, SelectionBar, SelectionBarButton, SelectionBarDock};
-use pigeon_core::model::{ThreadId, ThreadSummary};
+use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
 
 use crate::thread_list::MailFolder;
 use crate::thread_list_triage::Triage;
@@ -80,7 +80,7 @@ impl PigeonWorkspace {
             self.mark_range_to(thread_id, window, cx);
         } else {
             self.clear_multi_selection(cx);
-            self.select_thread(thread_id, window, cx);
+            self.select_thread_row(thread_id, window, cx);
             if event.click_count() == 2 {
                 if self.mail.folder == MailFolder::Drafts {
                     self.resume_draft(cx);
@@ -88,6 +88,24 @@ impl PigeonWorkspace {
                     self.view_thread(thread_id, cx);
                 }
             }
+        }
+    }
+
+    /// Conversations are picked as a whole, so a click that picks counts for all of its messages.
+    pub(crate) fn click_message(
+        &mut self,
+        thread_id: ThreadId,
+        message_id: MessageId,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.modifiers();
+        if modifiers.platform || modifiers.shift {
+            self.click_thread(thread_id, event, window, cx);
+        } else {
+            self.clear_multi_selection(cx);
+            self.select_message(thread_id, message_id, window, cx);
         }
     }
 
@@ -182,10 +200,10 @@ impl PigeonWorkspace {
     fn move_cursor_to(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.mail.selected = Some(thread_id);
         self.reload_detail(cx);
-        if let Some(index) = self.mail.selected_index() {
+        if let Some(row) = self.current_row(&self.list_rows(cx)) {
             self.mail
                 .scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
+                .scroll_to_item(row, ScrollStrategy::Nearest);
         }
         self.ensure_valid_focus(window, cx);
         cx.notify();

@@ -92,6 +92,7 @@ pub mod text_input;
 pub mod theme;
 pub mod thread_list;
 mod thread_list_exit;
+mod thread_list_messages;
 pub mod thread_list_selection;
 mod thread_list_triage;
 mod thread_list_width;

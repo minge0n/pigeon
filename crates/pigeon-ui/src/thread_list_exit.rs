@@ -7,6 +7,8 @@ use noon::utils::motion::lerp;
 use noon::{CubicBezier, NoonAppExt};
 use pigeon_core::model::{ThreadId, ThreadSummary};
 
+use crate::bridge::MessageSummary;
+use crate::thread_list_messages::{ListRow, ListRows};
 use crate::workspace::PigeonWorkspace;
 
 const SLIDE: Duration = Duration::from_millis(130);
@@ -26,6 +28,8 @@ pub(crate) enum ExitSide {
 #[derive(Debug)]
 struct LeavingRow {
     thread: ThreadSummary,
+    /// Its messages that were open in the list leave with it.
+    messages: Vec<MessageSummary>,
     side: ExitSide,
     started_at: Instant,
 }
@@ -38,17 +42,28 @@ impl LeavingRow {
         (elapsed.as_secs_f32() / SLIDE.as_secs_f32()).min(1.0)
     }
 
-    /// How much of the row's height is left, from 1.0 to 0.0.
+    fn full_height(&self) -> f32 {
+        1.0 + self.messages.len() as f32
+    }
+
+    /// How much of its height is left, in rows of the list.
     fn height(&self, now: Instant) -> f32 {
         let elapsed = now
             .saturating_duration_since(self.started_at)
             .saturating_sub(COLLAPSE_DELAY);
-        1.0 - CubicBezier::EASE.sample(elapsed.as_secs_f32() / COLLAPSE.as_secs_f32())
+        let closed = CubicBezier::EASE.sample(elapsed.as_secs_f32() / COLLAPSE.as_secs_f32());
+        self.full_height() * (1.0 - closed)
     }
 
     fn is_gone(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.started_at) >= COLLAPSE_DELAY + COLLAPSE
     }
+}
+
+/// The list before a command, with the messages that were open in it.
+pub(crate) struct ListBefore {
+    ids: Vec<ThreadId>,
+    expanded: HashMap<ThreadId, Vec<MessageSummary>>,
 }
 
 /// Rows that a command took out of the list. The list is already without them. They are only
@@ -67,18 +82,19 @@ impl RowExits {
     /// `before` is the list with the rows of `leaving` still in it.
     fn begin(
         &mut self,
-        before: &[ThreadId],
+        mut before: ListBefore,
         mut leaving: HashMap<ThreadId, ThreadSummary>,
         side: ExitSide,
         now: Instant,
     ) {
         let mut open_gap = Vec::new();
-        for id in before {
+        for id in &before.ids {
             if let Some(thread) = leaving.remove(id) {
                 // Rows that this one had just replaced are still above it.
                 open_gap.extend(self.gaps.remove(&Some(*id)).unwrap_or_default());
                 open_gap.push(LeavingRow {
                     thread,
+                    messages: before.expanded.remove(id).unwrap_or_default(),
                     side,
                     started_at: now,
                 });
@@ -121,10 +137,17 @@ impl RowOffsets {
 }
 
 impl PigeonWorkspace {
+    pub(crate) fn list_before_command(&self) -> ListBefore {
+        ListBefore {
+            ids: self.selectable_ids(),
+            expanded: self.mail.expanded.clone(),
+        }
+    }
+
     /// Animates the rows of `changed` that were in the list `before` a command and are not now.
     pub(crate) fn begin_row_exit(
         &mut self,
-        before: &[ThreadId],
+        before: ListBefore,
         changed: Vec<ThreadSummary>,
         side: ExitSide,
         cx: &mut Context<Self>,
@@ -146,6 +169,7 @@ impl PigeonWorkspace {
     /// The gaps that are still open in the visible rows. `None` when every row is in its place.
     pub(crate) fn advance_row_exits(
         &mut self,
+        rows: &ListRows,
         visible: &Range<usize>,
         cx: &Context<Self>,
     ) -> Option<RowOffsets> {
@@ -156,10 +180,14 @@ impl PigeonWorkspace {
             return None;
         }
         // A gap above the visible rows closes out of sight, and must not move them.
-        let gaps = (visible.start..visible.end.min(self.mail.threads.len()))
-            .filter_map(|index| {
-                let rows = exits.gaps.get(&Some(self.mail.threads[index].id))?;
-                Some((index, rows.iter().map(|row| row.height(now)).sum()))
+        let gaps = visible
+            .clone()
+            .filter_map(|row| {
+                let ListRow::Thread(index) = rows.at(row)? else {
+                    return None;
+                };
+                let leaving = exits.gaps.get(&Some(self.mail.threads[index].id))?;
+                Some((row, leaving.iter().map(|it| it.height(now)).sum()))
             })
             .collect();
         Some(RowOffsets(gaps))
@@ -168,23 +196,28 @@ impl PigeonWorkspace {
     /// Puts a row where it is on its way to its place, with the rows it replaces right above it.
     pub(crate) fn place_moving_row(
         &self,
-        index: usize,
-        thread_id: ThreadId,
-        row: AnyElement,
+        row: usize,
+        rows: &ListRows,
+        element: AnyElement,
         offsets: &RowOffsets,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let height = self.density.row_height();
-        let is_last = index + 1 == self.mail.threads.len();
-        let above = self.render_leaving_rows(Some(thread_id), cx);
+        let is_last = row + 1 == rows.len();
+        let above = match rows.at(row) {
+            Some(ListRow::Thread(index)) => {
+                self.render_leaving_rows(Some(self.mail.threads[index].id), cx)
+            }
+            _ => Vec::new(),
+        };
         let below = is_last.then(|| self.render_leaving_rows(None, cx));
         let gap = || div().absolute().left_0().right_0().flex().flex_col();
         div()
             .relative()
             .w_full()
             .h(px(height))
-            .top(px(offsets.above(index) * height))
-            .child(row)
+            .top(px(offsets.above(row) * height))
+            .child(element)
             .child(gap().bottom(px(height)).children(above))
             .children(below.map(|below| gap().top(px(height)).children(below)))
             .into_any_element()
@@ -210,6 +243,12 @@ impl PigeonWorkspace {
                     ExitSide::Left => -1.0,
                 };
                 let thread_id = row.thread.id;
+                let last = row.messages.len().saturating_sub(1);
+                let messages = row.messages.iter().enumerate().map(|(place, message)| {
+                    let content =
+                        self.render_message_row_content(message, place == last, false, cx);
+                    div().h(px(height)).child(content)
+                });
                 div()
                     .debug_selector(move || format!("leaving-row-{thread_id}"))
                     .relative()
@@ -222,10 +261,16 @@ impl PigeonWorkspace {
                             .top_0()
                             .left(px(lerp(0.0, SLIDE_DISTANCE_PX, slide) * direction))
                             .w_full()
-                            .h(px(height))
+                            .h(px(row.full_height() * height))
                             .opacity(1.0 - progress)
                             .bg(colors.surface_2)
-                            .child(self.render_row_content(&row.thread, false, false, cx)),
+                            .child(div().h(px(height)).child(self.render_row_content(
+                                &row.thread,
+                                false,
+                                false,
+                                cx,
+                            )))
+                            .children(messages),
                     )
                     .into_any_element()
             })

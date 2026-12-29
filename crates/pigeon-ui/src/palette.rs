@@ -177,6 +177,13 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             ForwardThread,
         ),
         C::new(
+            "Expand or collapse selected conversation",
+            "thread messages replies list 대화 스레드 메시지 펼치기 접기",
+            IconName::ChevronRight,
+            None,
+            ToggleThreadMessages,
+        ),
+        C::new(
             "Show or hide quoted text",
             "show hide quote 인용문 펼치기",
             IconName::Quote,

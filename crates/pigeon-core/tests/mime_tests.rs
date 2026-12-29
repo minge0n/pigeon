@@ -535,3 +535,28 @@ fn rfc5322_comments_in_address_headers_never_override_mailbox_address() {
     assert_eq!(parsed_legit.to[0].email, "user@example.com");
     assert_eq!(parsed_legit.to[0].name.as_deref(), Some("Alice Smith"));
 }
+
+#[test]
+fn comment_display_name_preserves_zwnj_and_zwj_while_stripping_bidi_and_zero_width_space() {
+    let raw = concat!(
+        "From: ali@example.com (\u{0639}\u{0644}\u{06CC}\u{200C}\u{0631}\u{0636}\u{0627})\r\n",
+        "To: dev@example.com (\u{1F469}\u{200D}\u{1F4BB} \u{202E}Dev\u{200B}\u{FEFF}\u{200E}\u{200F}\u{061C}\u{2066}\u{2069})\r\n",
+        "Subject: Joiner preservation\r\n",
+        "\r\n",
+        "Body\r\n"
+    );
+    let parsed = parse_mime_message(raw.as_bytes()).expect("parse joiner comment headers");
+    assert_eq!(parsed.from.len(), 1);
+    assert_eq!(parsed.from[0].email, "ali@example.com");
+    assert_eq!(
+        parsed.from[0].name.as_deref(),
+        Some("\u{0639}\u{0644}\u{06CC}\u{200C}\u{0631}\u{0636}\u{0627}")
+    );
+
+    assert_eq!(parsed.to.len(), 1);
+    assert_eq!(parsed.to[0].email, "dev@example.com");
+    assert_eq!(
+        parsed.to[0].name.as_deref(),
+        Some("\u{1F469}\u{200D}\u{1F4BB} Dev")
+    );
+}

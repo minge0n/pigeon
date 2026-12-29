@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
+use futures::lock::Mutex;
 use gpui::{Context, RenderImage};
 use noon::ToastTone;
 use pigeon_core::email_ast::ImageSource;
@@ -37,6 +38,9 @@ pub struct ReaderImages {
     allowed_once: HashSet<MessageId>,
     allowed_by_sender: HashSet<MessageId>,
     allows_all: bool,
+    /// Held while an image is decoded. A large one takes far more memory then than it keeps, and a
+    /// message can bring many.
+    decoding: Arc<Mutex<()>>,
 }
 
 impl ReaderImages {
@@ -101,7 +105,12 @@ impl ReaderImages {
     }
 }
 
-fn decode(mime_type: &str, bytes: &[u8]) -> Option<Arc<RenderImage>> {
+async fn decode(
+    decoding: Arc<Mutex<()>>,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Option<Arc<RenderImage>> {
+    let _turn = decoding.lock().await;
     decode_image(mime_type, bytes)
         .inspect_err(|err| tracing::debug!(error = %err, "an image was not decoded"))
         .ok()
@@ -158,13 +167,14 @@ impl PigeonWorkspace {
             .images
             .states
             .insert(key.clone(), ImageState::Loading);
+        let turns = self.reader.images.decoding.clone();
         let fetch = TokioBridge::spawn(cx, async move { proxy.fetch(&url).await });
         cx.spawn(async move |this, cx| {
             let image = match fetch.await {
                 Ok(Ok(image)) => {
-                    let decoding = cx
-                        .background_executor()
-                        .spawn(async move { decode(&image.content_type, &image.bytes) });
+                    let decoding = cx.background_executor().spawn(async move {
+                        decode(turns, &image.content_type, &image.bytes).await
+                    });
                     decoding.await
                 }
                 Ok(Err(err)) => {
@@ -206,6 +216,7 @@ impl PigeonWorkspace {
                 .insert(key.clone(), ImageState::Loading);
         }
         let backend = self.backend.clone();
+        let turns = self.reader.images.decoding.clone();
         cx.spawn(async move |this, cx| {
             let mut resources = cx
                 .background_executor()
@@ -216,8 +227,10 @@ impl PigeonWorkspace {
                     continue;
                 };
                 let resource = resources.remove(reference);
+                let turns = turns.clone();
                 let decoding = cx.background_executor().spawn(async move {
-                    resource.and_then(|resource| decode(&resource.mime_type, &resource.bytes))
+                    let resource = resource?;
+                    decode(turns, &resource.mime_type, &resource.bytes).await
                 });
                 let image = decoding.await;
                 let shown = this.update(cx, |this, cx| {

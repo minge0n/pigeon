@@ -63,6 +63,8 @@ zstd = "0.14"
 
 # Credentials & Memory Hygiene
 apple-native-keyring-store = { version = "1.0", default-features = false, features = ["keychain"] }
+windows-native-keyring-store = { version = "1.1", default-features = false }
+oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "native_crypto"] }
 keyring-core = "1.1"
 zeroize = { version = "1.9", features = ["derive"] }
 

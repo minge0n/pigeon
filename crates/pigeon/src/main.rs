@@ -20,7 +20,10 @@ use pigeon_core::app_identity::ACTIVE_BUNDLE_ID;
 use pigeon_core::ical::resolve_display_timezone;
 use pigeon_core::model::SyncState;
 use pigeon_store::schema::DATABASE_FILE_NAME;
-use pigeon_store::{CredentialVault, MemoryCredentialVault, PimStore, StoreConfig, StoreError};
+use pigeon_store::{
+    CredentialVault, MemoryCredentialVault, PimStore, StoreConfig, StoreError,
+    open_native_credential_vault,
+};
 use pigeon_ui::actions::ShowAbout;
 use pigeon_ui::alert_window::{show_keychain_failure, show_store_failure};
 use pigeon_ui::env_file::DOTENV_FILE_NAME;
@@ -46,8 +49,6 @@ use crate::macos_events::{
 use crate::notifications::MacOsNotificationSink;
 use crate::quicklook::MacOsQuickLookPresenter;
 
-#[cfg(target_os = "macos")]
-use pigeon_store::MacOsKeychainVault;
 #[cfg(target_os = "macos")]
 use pigeon_ui::{DesktopHost, reopen_main_window};
 
@@ -104,18 +105,9 @@ fn open_credential_vault(env: &PigeonEnv) -> Result<Arc<dyn CredentialVault>, St
         return Ok(Arc::new(MemoryCredentialVault::new()));
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let vault = MacOsKeychainVault::new()?;
-        vault.get_password(KEYCHAIN_PROBE_KEY)?;
-        Ok(Arc::new(vault))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(StoreError::Keychain(format!(
-            "{KEYCHAIN_PROBE_KEY}: this system has no Keychain"
-        )))
-    }
+    let vault = open_native_credential_vault()?;
+    vault.get_password(KEYCHAIN_PROBE_KEY)?;
+    Ok(vault)
 }
 
 /// The mailbox of the user, before any account talks to its servers.
@@ -344,7 +336,7 @@ impl Launch {
         match open_credential_vault(&self.env) {
             Ok(vault) => self.open_mailbox(vault, cx),
             Err(err) => {
-                tracing::error!(error = %err, "macOS Keychain unavailable");
+                tracing::error!(error = %err, "system credential vault unavailable");
                 let launch = self.clone();
                 let go_on = move |cx: &mut App| {
                     launch.open_mailbox(Arc::new(MemoryCredentialVault::new()), cx)

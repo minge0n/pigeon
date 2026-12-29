@@ -4,8 +4,8 @@ use pigeon_core::email_ast::{EmailAst, EmailBlock, InlineSpan, InlineStyle};
 use pigeon_core::model::{AccountId, MessageId};
 use pigeon_store::blobs::{BlobStore, RenderedHtmlKind};
 use pigeon_store::keychain::{
-    CredentialVault, MacOsKeychainVault, MemoryCredentialVault, caldav_password_key,
-    imap_password_key,
+    CredentialVault, KeyringCredentialVault, MacOsKeychainVault, MemoryCredentialVault,
+    caldav_oauth_key, caldav_password_key, imap_password_key,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
@@ -169,4 +169,29 @@ fn memory_and_keyring_core_vaults_round_trip_and_redact_debug() {
         .delete_secret(&imap_key)
         .expect("delete in keyring_core store");
     assert_eq!(vault.get_password(&imap_key).expect("after delete"), None);
+}
+
+#[test]
+fn keyring_credential_vault_cascades_caldav_oauth_deletion_and_redacts_debug() {
+    let mock_store: Arc<keyring_core::CredentialStore> =
+        keyring_core::mock::Store::new().expect("create mock keyring store");
+    let vault = KeyringCredentialVault::for_bundle_id(mock_store, "me.mingeon.pigeon");
+    let account_id = AccountId::new_v7();
+    let bare_key = account_id.to_string();
+    let oauth_key = caldav_oauth_key(account_id);
+
+    vault
+        .set_password(&bare_key, "top-secret-password")
+        .expect("store bare");
+    vault
+        .set_password(&oauth_key, "top-secret-oauth-token")
+        .expect("store oauth");
+
+    let debug_repr = format!("{vault:?}");
+    assert!(!debug_repr.contains("top-secret-password"));
+    assert!(!debug_repr.contains("top-secret-oauth-token"));
+
+    vault.delete_secret(&bare_key).expect("cascade delete");
+    assert_eq!(vault.get_password(&bare_key).expect("bare gone"), None);
+    assert_eq!(vault.get_password(&oauth_key).expect("oauth gone"), None);
 }

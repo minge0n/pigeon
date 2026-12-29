@@ -155,16 +155,26 @@ pub trait CredentialVault: Send + Sync + fmt::Debug {
     }
 }
 
-pub struct MacOsKeychainVault {
+pub struct KeyringCredentialVault {
     store: Arc<CredentialStore>,
     service: String,
     legacy_services: Vec<String>,
 }
 
-impl MacOsKeychainVault {
+pub type MacOsKeychainVault = KeyringCredentialVault;
+pub type WindowsCredentialVault = KeyringCredentialVault;
+
+impl KeyringCredentialVault {
     #[cfg(target_os = "macos")]
     pub fn new() -> StoreResult<Self> {
         let store = apple_native_keyring_store::keychain::Store::new()
+            .map_err(|err| StoreError::Keychain(err.to_string()))?;
+        Ok(Self::for_bundle_id(store, ACTIVE_BUNDLE_ID))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn new() -> StoreResult<Self> {
+        let store = windows_native_keyring_store::Store::new()
             .map_err(|err| StoreError::Keychain(err.to_string()))?;
         Ok(Self::for_bundle_id(store, ACTIVE_BUNDLE_ID))
     }
@@ -202,16 +212,16 @@ fn keychain_error(err: KeyringError) -> StoreError {
     StoreError::Keychain(err.to_string())
 }
 
-impl fmt::Debug for MacOsKeychainVault {
+impl fmt::Debug for KeyringCredentialVault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MacOsKeychainVault")
+        f.debug_struct("KeyringCredentialVault")
             .field("service", &self.service)
             .field("legacy_services", &self.legacy_services)
             .finish()
     }
 }
 
-impl CredentialVault for MacOsKeychainVault {
+impl CredentialVault for KeyringCredentialVault {
     fn set_secret(&self, account_key: &str, secret: &[u8]) -> StoreResult<()> {
         self.entry(&self.service, account_key)?
             .set_secret(secret)
@@ -227,7 +237,10 @@ impl CredentialVault for MacOsKeychainVault {
                 continue;
             };
             if let Err(err) = self.set_secret(account_key, &secret) {
-                tracing::warn!(error = %err, "could not copy a saved password to the new Keychain service");
+                tracing::warn!(
+                    error = %err,
+                    "could not copy a saved credential to the active credential service"
+                );
             }
             return Ok(Some(secret));
         }
@@ -250,6 +263,153 @@ impl CredentialVault for MacOsKeychainVault {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn secret_service_attributes<'a>(
+    service: &'a str,
+    account_key: &'a str,
+) -> [(&'static str, &'a str); 2] {
+    [("service", service), ("account", account_key)]
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_secret_service_error(action: &str, err: impl fmt::Display) -> StoreError {
+    StoreError::Keychain(format!(
+        "Linux Secret Service {action} failed ({err}); ensure a Secret Service daemon is running or set PIGEON_MEMORY_VAULT=1"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub struct LinuxSecretServiceVault {
+    keyring: oo7::Keyring,
+    service: String,
+    legacy_services: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSecretServiceVault {
+    pub fn new() -> StoreResult<Self> {
+        let keyring = futures::executor::block_on(async {
+            let keyring = oo7::Keyring::new().await?;
+            keyring.unlock().await?;
+            Ok::<_, oo7::Error>(keyring)
+        })
+        .map_err(|err| linux_secret_service_error("initialization", err))?;
+        Ok(Self::for_bundle_id(keyring, ACTIVE_BUNDLE_ID))
+    }
+
+    pub fn for_bundle_id(keyring: oo7::Keyring, bundle_id: &str) -> Self {
+        Self {
+            keyring,
+            service: keychain_service_for(bundle_id),
+            legacy_services: legacy_bundle_ids_of(bundle_id)
+                .map(keychain_service_for)
+                .collect(),
+        }
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    fn read(&self, service: &str, account_key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
+        let attrs = secret_service_attributes(service, account_key);
+        futures::executor::block_on(async {
+            let items = self.keyring.search_items(&attrs).await?;
+            let Some(item) = items.into_iter().next() else {
+                return Ok::<_, oo7::Error>(None);
+            };
+            if item.is_locked().await? {
+                item.unlock().await?;
+            }
+            let secret = item.secret().await?;
+            Ok(Some(Zeroizing::new(secret.as_bytes().to_vec())))
+        })
+        .map_err(|err| linux_secret_service_error("read", err))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Debug for LinuxSecretServiceVault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinuxSecretServiceVault")
+            .field("service", &self.service)
+            .field("legacy_services", &self.legacy_services)
+            .finish()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CredentialVault for LinuxSecretServiceVault {
+    fn set_secret(&self, account_key: &str, secret: &[u8]) -> StoreResult<()> {
+        let attrs = secret_service_attributes(&self.service, account_key);
+        let label = format!("Pigeon ({account_key})");
+        futures::executor::block_on(self.keyring.create_item(
+            &label,
+            &attrs,
+            oo7::Secret::blob(secret),
+            true,
+        ))
+        .map_err(|err| linux_secret_service_error("write", err))
+    }
+
+    fn get_secret(&self, account_key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
+        if let Some(secret) = self.read(&self.service, account_key)? {
+            return Ok(Some(secret));
+        }
+        for legacy_service in &self.legacy_services {
+            let Some(secret) = self.read(legacy_service, account_key)? else {
+                continue;
+            };
+            if let Err(err) = self.set_secret(account_key, &secret) {
+                tracing::warn!(
+                    error = %err,
+                    "could not copy a saved credential to the active Secret Service entry"
+                );
+            }
+            return Ok(Some(secret));
+        }
+        Ok(None)
+    }
+
+    fn delete_secret(&self, account_key: &str) -> StoreResult<()> {
+        futures::executor::block_on(async {
+            for service in std::iter::once(&self.service).chain(&self.legacy_services) {
+                let attrs = secret_service_attributes(service, account_key);
+                self.keyring.delete(&attrs).await?;
+                if !account_key.contains(':') {
+                    let oauth_key = format!("{account_key}:caldav-oauth");
+                    let oauth_attrs = secret_service_attributes(service, &oauth_key);
+                    self.keyring.delete(&oauth_attrs).await?;
+                }
+            }
+            Ok::<_, oo7::Error>(())
+        })
+        .map_err(|err| linux_secret_service_error("delete", err))
+    }
+}
+
+pub fn open_native_credential_vault() -> StoreResult<Arc<dyn CredentialVault>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Arc::new(KeyringCredentialVault::new()?))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Arc::new(KeyringCredentialVault::new()?))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Arc::new(LinuxSecretServiceVault::new()?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Err(StoreError::Keychain(
+            "no native credential vault is available on this platform; set PIGEON_MEMORY_VAULT=1"
+                .to_string(),
+        ))
     }
 }
 
@@ -301,5 +461,27 @@ impl CredentialVault for MemoryCredentialVault {
             guard.remove(&format!("{account_key}:caldav-oauth"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_secret_service_helpers_build_attributes_and_actionable_errors() {
+        assert_eq!(
+            secret_service_attributes("me.mingeon.pigeon.credentials", "imap:acc-1"),
+            [
+                ("service", "me.mingeon.pigeon.credentials"),
+                ("account", "imap:acc-1"),
+            ]
+        );
+
+        let err = linux_secret_service_error("initialization", "DBUS_SESSION_BUS_ADDRESS not set");
+        let message = err.to_string();
+        assert!(message.contains("Linux Secret Service initialization failed"));
+        assert!(message.contains("DBUS_SESSION_BUS_ADDRESS not set"));
+        assert!(message.contains("PIGEON_MEMORY_VAULT=1"));
     }
 }

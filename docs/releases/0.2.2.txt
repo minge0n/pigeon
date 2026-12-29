@@ -1,0 +1,5 @@
+- Shows files attached from Gmail Web and Apple Mail reliably instead of hiding them as inline images, matches calendar .ics invites across the conversation list and reader, and repairs previously hidden attachments automatically on launch.
+- Adds an in-conversation Attachments panel (from the conversation header or Command Palette) to browse every file across a thread, preview with Quick Look, jump to the source message, or Save All without stopping when one download fails.
+- Lets you expand the conversation list with one click or drag its divider (double-click to reset) while keeping comfortable room for the reader.
+- Unlocks the Guests invite list for events on writable shared or company Google Calendars, and hides read-only calendars from the event picker.
+- Keeps a closed or hidden main window out of the way when desktop notifications arrive or when you open and close a notification viewer, while sliding toast stacks down cleanly, holding them on hover, and renewing duplicates in place.

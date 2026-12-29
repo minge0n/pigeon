@@ -3,17 +3,24 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
+use tokio::sync::mpsc;
 
+use crate::chat::{AiChatSession, ChatTurnEvent, ChatTurnOutcome, run_chat_turn_with_provider};
 use crate::error::AiError;
 use crate::json_extract::parse_structured_json;
 use crate::provider::AiProvider;
+use crate::provider::agy_cli::AgyCliProvider;
 use crate::provider::anthropic::AnthropicProvider;
+use crate::provider::chatgpt_oauth::{ChatGptOAuthCredentials, ChatGptOAuthProvider};
 use crate::provider::claude_cli::ClaudeAgentCliProvider;
 use crate::provider::gemini::GeminiProvider;
 use crate::provider::openai::OpenAiCompatibleProvider;
 use crate::secret::SecretString;
 use crate::settings::{AiCapability, AiProviderConfig, AiProviderKind, AiSettings};
-use crate::types::{AiRequest, AiResponse, AiStream, ProviderAvailability, StructuredAiResponse};
+use crate::tools::PigeonToolExecutor;
+use crate::types::{
+    AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, StructuredAiResponse,
+};
 
 #[async_trait]
 pub trait CredentialStore: Send + Sync {
@@ -109,6 +116,24 @@ impl ProviderFactory for DefaultProviderFactory {
                 })?;
                 Ok(Arc::new(GeminiProvider::new(base_url, model, key)?))
             }
+            AiProviderConfig::ChatGptOAuth {
+                auth_base_url,
+                api_base_url,
+                model,
+                ..
+            } => {
+                let raw = api_key.ok_or_else(|| AiError::AuthRequired {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: "missing ChatGPT OAuth credentials".to_owned(),
+                })?;
+                let credentials = ChatGptOAuthCredentials::from_secret_json(&raw)?;
+                Ok(Arc::new(ChatGptOAuthProvider::new(
+                    auth_base_url,
+                    api_base_url,
+                    model,
+                    credentials,
+                )?))
+            }
             AiProviderConfig::ClaudeAgentCli {
                 binary_path,
                 model,
@@ -116,6 +141,17 @@ impl ProviderFactory for DefaultProviderFactory {
             } => Ok(Arc::new(ClaudeAgentCliProvider::new(
                 binary_path.clone(),
                 model.clone(),
+                *timeout_secs,
+            ))),
+            AiProviderConfig::AgyCli {
+                binary_path,
+                model,
+                effort,
+                timeout_secs,
+            } => Ok(Arc::new(AgyCliProvider::new(
+                binary_path.clone(),
+                model.clone(),
+                *effort,
                 *timeout_secs,
             ))),
         }
@@ -194,6 +230,33 @@ impl AiRuntime {
         }
         let provider = self.build_provider(&settings.provider).await?;
         provider.probe().await
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<AiModelInfo>, AiError> {
+        let settings = self.settings();
+        if !settings.enabled {
+            return Err(AiError::Disabled);
+        }
+        let provider = self.build_provider(&settings.provider).await?;
+        provider.list_models().await
+    }
+
+    pub async fn run_chat_turn(
+        &self,
+        session: &mut AiChatSession,
+        user_message: impl Into<String>,
+        executor: Arc<dyn PigeonToolExecutor>,
+        event_tx: Option<mpsc::Sender<ChatTurnEvent>>,
+    ) -> Result<ChatTurnOutcome, AiError> {
+        let provider = self.resolve_provider_for(AiCapability::SidebarChat).await?;
+        run_chat_turn_with_provider(
+            provider.as_ref(),
+            session,
+            user_message.into(),
+            executor,
+            event_tx,
+        )
+        .await
     }
 
     async fn resolve_provider_for(

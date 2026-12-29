@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod chat;
 mod error;
 mod json_extract;
 mod provider;
@@ -7,12 +8,22 @@ mod runtime;
 mod secret;
 mod settings;
 pub mod tasks;
+mod tools;
 mod types;
 
+pub use chat::{
+    AiChatSession, ChatTurnConfig, ChatTurnEvent, ChatTurnOutcome, DEFAULT_MAX_TOOL_ROUNDS,
+    DEFAULT_SIDEBAR_CHAT_SYSTEM_PROMPT,
+};
 pub use error::AiError;
 pub use json_extract::parse_structured_json;
 pub use provider::AiProvider;
+pub use provider::agy_cli::{AGY_DENY_ALL_SETTINGS, AgyCliProvider};
 pub use provider::anthropic::AnthropicProvider;
+pub use provider::chatgpt_oauth::{
+    ChatGptOAuthCredentials, ChatGptOAuthProvider, SIWC_DEFAULT_AGENT_NAME, SIWC_DYNAMIC_CLIENT_ID,
+    SIWC_RESOURCE, SIWC_SCOPE, SiwcAuthConfig, SiwcAuthFlow,
+};
 pub use provider::claude_cli::ClaudeAgentCliProvider;
 pub use provider::gemini::GeminiProvider;
 pub use provider::openai::OpenAiCompatibleProvider;
@@ -22,12 +33,19 @@ pub use runtime::{
 };
 pub use secret::SecretString;
 pub use settings::{
-    AiCapability, AiProviderConfig, AiProviderKind, AiSettings, DEFAULT_ANTHROPIC_BASE_URL,
-    DEFAULT_ANTHROPIC_MODEL, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS, DEFAULT_GEMINI_BASE_URL,
-    DEFAULT_GEMINI_MODEL, DEFAULT_LM_STUDIO_BASE_URL, DEFAULT_OLLAMA_BASE_URL,
-    DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
+    AgyEffort, AiCapability, AiProviderConfig, AiProviderKind, AiSettings,
+    DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_MODEL, DEFAULT_CHATGPT_API_BASE_URL,
+    DEFAULT_CHATGPT_AUTH_BASE_URL, DEFAULT_CHATGPT_MODEL, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS,
+    DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_LM_STUDIO_BASE_URL,
+    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
+};
+pub use tools::{
+    PendingChatAction, PigeonReadToolCall, PigeonToolCall, PigeonToolCatalog, PigeonToolExecutor,
+    PigeonToolId, PigeonToolOutput, TriageAction, parse_pigeon_tool_call,
 };
 pub use types::{
-    AiMessage, AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, JsonSchemaSpec,
-    ProviderAvailability, StructuredAiResponse, TokenUsage,
+    AiMessage, AiModelInfo, AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent,
+    ChatTranscriptMessage, JsonSchemaSpec, ProviderAvailability, ProviderToolTurnRequest,
+    ProviderToolTurnResponse, StructuredAiResponse, TokenUsage, ToolCallRequest, ToolDefinition,
+    ToolResultMessage, ToolSafety,
 };

@@ -14,7 +14,9 @@ use crate::provider::sse::SseParser;
 use crate::secret::SecretString;
 use crate::settings::AiProviderKind;
 use crate::types::{
-    AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ProviderAvailability, TokenUsage,
+    AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ChatTranscriptMessage,
+    ProviderAvailability, ProviderToolTurnRequest, ProviderToolTurnResponse, TokenUsage,
+    ToolCallRequest,
 };
 
 #[derive(Debug)]
@@ -100,6 +102,103 @@ impl GeminiProvider {
         if let Some(schema) = &request.response_schema {
             gen_config.insert("responseMimeType".to_owned(), json!("application/json"));
             gen_config.insert("responseSchema".to_owned(), schema.schema.clone());
+        }
+        if !gen_config.is_empty() {
+            body["generationConfig"] = serde_json::Value::Object(gen_config);
+        }
+
+        body
+    }
+
+    fn build_tool_turn_payload(&self, request: &ProviderToolTurnRequest) -> serde_json::Value {
+        let mut contents: Vec<serde_json::Value> = Vec::new();
+        let mut pending_responses: Vec<serde_json::Value> = Vec::new();
+
+        let flush_responses = |contents: &mut Vec<serde_json::Value>,
+                               pending: &mut Vec<serde_json::Value>| {
+            if !pending.is_empty() {
+                contents.push(json!({
+                    "role": "user",
+                    "parts": std::mem::take(pending),
+                }));
+            }
+        };
+
+        for msg in &request.messages {
+            match msg {
+                ChatTranscriptMessage::User { content } => {
+                    flush_responses(&mut contents, &mut pending_responses);
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [{ "text": content }],
+                    }));
+                }
+                ChatTranscriptMessage::Assistant { text, tool_calls } => {
+                    flush_responses(&mut contents, &mut pending_responses);
+                    let mut parts = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(json!({ "text": text }));
+                    }
+                    for call in tool_calls {
+                        parts.push(json!({
+                            "functionCall": {
+                                "name": call.name,
+                                "args": call.arguments,
+                            }
+                        }));
+                    }
+                    contents.push(json!({
+                        "role": "model",
+                        "parts": parts,
+                    }));
+                }
+                ChatTranscriptMessage::ToolResult(res) => {
+                    pending_responses.push(json!({
+                        "functionResponse": {
+                            "name": res.tool_name,
+                            "response": {
+                                "call_id": res.call_id,
+                                "is_error": res.is_error,
+                                "result": res.content,
+                            }
+                        }
+                    }));
+                }
+            }
+        }
+        flush_responses(&mut contents, &mut pending_responses);
+
+        let declarations: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect();
+
+        let mut body = json!({
+            "contents": contents,
+            "tools": [{ "functionDeclarations": declarations }],
+        });
+
+        if let Some(sys) = &request.system_prompt
+            && !sys.trim().is_empty()
+        {
+            body["systemInstruction"] = json!({
+                "parts": [{ "text": sys }]
+            });
+        }
+
+        let mut gen_config = serde_json::Map::new();
+        if let Some(max_tokens) = request.max_tokens {
+            gen_config.insert("maxOutputTokens".to_owned(), json!(max_tokens));
+        }
+        if let Some(temp) = request.temperature {
+            gen_config.insert("temperature".to_owned(), json!(temp));
         }
         if !gen_config.is_empty() {
             body["generationConfig"] = serde_json::Value::Object(gen_config);
@@ -265,6 +364,49 @@ impl AiProvider for GeminiProvider {
             }),
         }
     }
+
+    async fn complete_tool_turn(
+        &self,
+        request: &ProviderToolTurnRequest,
+    ) -> Result<ProviderToolTurnResponse, AiError> {
+        let payload = self.build_tool_turn_payload(request);
+        let response = self
+            .client
+            .post(self.generate_url())
+            .header("x-goog-api-key", self.api_key.expose())
+            .timeout(request_timeout(request.timeout_ms))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::Gemini, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::Gemini, response).await);
+        }
+
+        let parsed: GeminiResponse = response
+            .json()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::Gemini, err))?;
+
+        let (text, tool_calls, finish_reason) = extract_gemini_tool_candidate(&parsed);
+        Ok(ProviderToolTurnResponse {
+            text,
+            tool_calls,
+            model: self.model.clone(),
+            usage: TokenUsage {
+                input_tokens: parsed
+                    .usage_metadata
+                    .as_ref()
+                    .and_then(|u| u.prompt_token_count),
+                output_tokens: parsed
+                    .usage_metadata
+                    .as_ref()
+                    .and_then(|u| u.candidates_token_count),
+            },
+            finish_reason,
+        })
+    }
 }
 
 async fn handle_gemini_chunk(
@@ -299,18 +441,33 @@ async fn handle_gemini_chunk(
 }
 
 fn extract_gemini_candidate(parsed: &GeminiResponse) -> (String, Option<String>) {
+    let (text, _calls, reason) = extract_gemini_tool_candidate(parsed);
+    (text, reason)
+}
+
+fn extract_gemini_tool_candidate(
+    parsed: &GeminiResponse,
+) -> (String, Vec<ToolCallRequest>, Option<String>) {
     let Some(candidate) = parsed.candidates.first() else {
-        return (String::new(), None);
+        return (String::new(), Vec::new(), None);
     };
     let mut text = String::new();
+    let mut calls = Vec::new();
     if let Some(content) = &candidate.content {
-        for part in &content.parts {
+        for (idx, part) in content.parts.iter().enumerate() {
             if let Some(segment) = &part.text {
                 text.push_str(segment);
             }
+            if let Some(fc) = &part.function_call {
+                calls.push(ToolCallRequest {
+                    call_id: format!("gemini_call_{}", idx + 1),
+                    name: fc.name.clone(),
+                    arguments: fc.args.clone().unwrap_or_else(|| json!({})),
+                });
+            }
         }
     }
-    (text, candidate.finish_reason.clone())
+    (text, calls, candidate.finish_reason.clone())
 }
 
 #[derive(Deserialize)]
@@ -335,8 +492,16 @@ struct GeminiContent {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiPart {
     text: Option<String>,
+    function_call: Option<GeminiFunctionCall>,
+}
+
+#[derive(Deserialize)]
+struct GeminiFunctionCall {
+    name: String,
+    args: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

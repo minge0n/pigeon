@@ -1,0 +1,1217 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::RwLock;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::rand as lc_rand;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use url::Url;
+
+use crate::error::AiError;
+use crate::provider::AiProvider;
+use crate::provider::http_common::{
+    build_http_client, map_http_error, map_reqwest_error, normalize_base_url, request_timeout,
+};
+use crate::provider::sse::SseParser;
+use crate::secret::SecretString;
+use crate::settings::{
+    AiProviderKind, DEFAULT_CHATGPT_API_BASE_URL, DEFAULT_CHATGPT_AUTH_BASE_URL,
+};
+use crate::types::{
+    AiModelInfo, AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ChatTranscriptMessage,
+    ProviderAvailability, ProviderToolTurnRequest, ProviderToolTurnResponse, TokenUsage,
+    ToolCallRequest,
+};
+
+pub const SIWC_DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
+pub const SIWC_DEFAULT_AGENT_NAME: &str = "Pigeon";
+pub const SIWC_SCOPE: &str =
+    "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+pub const SIWC_RESOURCE: &str = "https://api.openai.com/v1";
+
+const CALLBACK_SUCCESS_HTML: &str =
+    "<!doctype html><html><body><p>Signed in to Pigeon. You can close this tab.</p></body></html>";
+const MAX_CALLBACK_HEAD_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatGptOAuthCredentials {
+    pub access_token: SecretString,
+    pub refresh_token: Option<SecretString>,
+    pub client_id: String,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for ChatGptOAuthCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatGptOAuthCredentials")
+            .field("access_token", &self.access_token)
+            .field("refresh_token", &self.refresh_token)
+            .field("client_id", &self.client_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCredentialsWire {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    expires_at: Option<DateTime<Utc>>,
+}
+
+impl ChatGptOAuthCredentials {
+    pub fn to_secret_json(&self) -> Result<SecretString, AiError> {
+        if !is_valid_persisted_client_id(&self.client_id) {
+            return Err(AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "ChatGPT OAuth client_id must be a persisted oaiapp_ identifier".to_owned(),
+            });
+        }
+        let wire = StoredCredentialsWire {
+            access_token: self.access_token.expose().to_owned(),
+            refresh_token: self
+                .refresh_token
+                .as_ref()
+                .map(|tok| tok.expose().to_owned()),
+            client_id: self.client_id.clone(),
+            expires_at: self.expires_at,
+        };
+        let encoded = serde_json::to_string(&wire).map_err(|err| {
+            AiError::InvalidRequest(format!("failed to encode ChatGPT OAuth credentials: {err}"))
+        })?;
+        Ok(SecretString::new(encoded))
+    }
+
+    pub fn from_secret_json(raw: &SecretString) -> Result<Self, AiError> {
+        let trimmed = raw.expose().trim();
+        if trimmed.is_empty() {
+            return Err(AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "missing ChatGPT OAuth credentials".to_owned(),
+            });
+        }
+        let wire: StoredCredentialsWire =
+            serde_json::from_str(trimmed).map_err(|err| AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: format!("invalid stored ChatGPT OAuth credentials: {err}"),
+            })?;
+        if wire.access_token.trim().is_empty() {
+            return Err(AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "stored ChatGPT OAuth access token is empty".to_owned(),
+            });
+        }
+        if !is_valid_persisted_client_id(&wire.client_id) {
+            return Err(AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "stored ChatGPT OAuth client_id must be an oaiapp_ identifier".to_owned(),
+            });
+        }
+        Ok(Self {
+            access_token: SecretString::new(wire.access_token),
+            refresh_token: wire
+                .refresh_token
+                .filter(|s| !s.trim().is_empty())
+                .map(SecretString::new),
+            client_id: wire.client_id,
+            expires_at: wire.expires_at,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiwcAuthConfig {
+    pub auth_base_url: String,
+    pub api_base_url: String,
+    pub existing_client_id: Option<String>,
+    pub agent_name_hint: String,
+    pub ext_agent_host_id: String,
+    pub resource: String,
+}
+
+impl SiwcAuthConfig {
+    pub fn new(ext_agent_host_id: impl Into<String>) -> Self {
+        Self {
+            auth_base_url: DEFAULT_CHATGPT_AUTH_BASE_URL.to_owned(),
+            api_base_url: DEFAULT_CHATGPT_API_BASE_URL.to_owned(),
+            existing_client_id: None,
+            agent_name_hint: SIWC_DEFAULT_AGENT_NAME.to_owned(),
+            ext_agent_host_id: ext_agent_host_id.into(),
+            resource: SIWC_RESOURCE.to_owned(),
+        }
+    }
+}
+
+pub struct SiwcAuthFlow {
+    listener: TcpListener,
+    auth_base_url: String,
+    resource: String,
+    redirect_uri: String,
+    authorize_url: String,
+    state: String,
+    code_verifier: SecretString,
+    existing_client_id: Option<String>,
+}
+
+impl SiwcAuthFlow {
+    pub async fn start(config: SiwcAuthConfig) -> Result<Self, AiError> {
+        let auth_base_url =
+            normalize_base_url(&config.auth_base_url, AiProviderKind::ChatGptOAuth)?;
+        let _ = normalize_base_url(&config.api_base_url, AiProviderKind::ChatGptOAuth)?;
+
+        let persisted_client_id = config
+            .existing_client_id
+            .filter(|id| is_valid_persisted_client_id(id));
+
+        if persisted_client_id.is_none() && config.ext_agent_host_id.trim().is_empty() {
+            return Err(AiError::InvalidRequest(
+                "ext_agent_host_id is required for initial Sign in with ChatGPT flow".to_owned(),
+            ));
+        }
+
+        let listener =
+            TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(|err| AiError::Transport {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: format!("failed to bind OAuth loopback listener: {err}"),
+                })?;
+        let port = listener
+            .local_addr()
+            .map_err(|err| AiError::Transport {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: format!("failed to inspect OAuth loopback address: {err}"),
+            })?
+            .port();
+        let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+
+        let code_verifier = generate_random_urlsafe(32)?;
+        let code_challenge = pkce_s256(&code_verifier);
+        let state = generate_random_urlsafe(32)?;
+
+        let mut url = Url::parse(&format!("{auth_base_url}/api/accounts/authorize"))
+            .map_err(|err| AiError::InvalidRequest(format!("invalid authorize URL: {err}")))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("response_type", "code");
+            pairs.append_pair("redirect_uri", &redirect_uri);
+            pairs.append_pair("scope", SIWC_SCOPE);
+            pairs.append_pair("resource", &config.resource);
+            pairs.append_pair("state", &state);
+            pairs.append_pair("code_challenge", &code_challenge);
+            pairs.append_pair("code_challenge_method", "S256");
+
+            if let Some(client_id) = &persisted_client_id {
+                pairs.append_pair("client_id", client_id);
+            } else {
+                pairs.append_pair("client_id", SIWC_DYNAMIC_CLIENT_ID);
+                pairs.append_pair("agent_name_hint", &config.agent_name_hint);
+                pairs.append_pair("ext_agent_host_id", &config.ext_agent_host_id);
+            }
+        }
+
+        Ok(Self {
+            listener,
+            auth_base_url,
+            resource: config.resource,
+            redirect_uri,
+            authorize_url: url.into(),
+            state,
+            code_verifier: SecretString::new(code_verifier),
+            existing_client_id: persisted_client_id,
+        })
+    }
+
+    pub fn authorize_url(&self) -> &str {
+        &self.authorize_url
+    }
+
+    pub fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    pub async fn wait_for_callback(
+        self,
+        timeout: Duration,
+    ) -> Result<ChatGptOAuthCredentials, AiError> {
+        let callback = tokio::time::timeout(timeout, self.receive_callback())
+            .await
+            .map_err(|_| AiError::Timeout {
+                provider: AiProviderKind::ChatGptOAuth,
+            })??;
+
+        let client = build_http_client(AiProviderKind::ChatGptOAuth)?;
+        exchange_authorization_code(
+            &client,
+            &self.auth_base_url,
+            &callback.client_id,
+            &callback.code,
+            self.code_verifier.expose(),
+            &self.redirect_uri,
+            &self.resource,
+        )
+        .await
+    }
+
+    async fn receive_callback(&self) -> Result<CallbackGrant, AiError> {
+        loop {
+            let (mut stream, _) =
+                self.listener
+                    .accept()
+                    .await
+                    .map_err(|err| AiError::Transport {
+                        provider: AiProviderKind::ChatGptOAuth,
+                        detail: format!("OAuth loopback accept failed: {err}"),
+                    })?;
+
+            let Some(target) = read_request_target(&mut stream).await else {
+                let _ =
+                    write_html_response(&mut stream, 400, "Bad Request", "Invalid request.").await;
+                continue;
+            };
+
+            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                let _ = write_html_response(&mut stream, 400, "Bad Request", "Invalid URL.").await;
+                continue;
+            };
+
+            if parsed.path() != "/callback" {
+                let _ = write_html_response(&mut stream, 404, "Not Found", "Not found.").await;
+                continue;
+            }
+
+            let params: HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+
+            if let Some(err_code) = params.get("error") {
+                let detail = params
+                    .get("error_description")
+                    .cloned()
+                    .unwrap_or_else(|| err_code.clone());
+                let _ = write_html_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "Sign-in failed. You can close this tab and try again in Pigeon.",
+                )
+                .await;
+                return Err(AiError::AuthRequired {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail,
+                });
+            }
+
+            let received_state = params.get("state").map(String::as_str).unwrap_or("");
+            if verify_slices_are_equal(received_state.as_bytes(), self.state.as_bytes()).is_err() {
+                let _ = write_html_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "Sign-in state mismatch. You can close this tab.",
+                )
+                .await;
+                return Err(AiError::AuthRequired {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: "OAuth state mismatch".to_owned(),
+                });
+            }
+
+            let Some(code) = params.get("code").filter(|c| !c.trim().is_empty()).cloned() else {
+                let _ = write_html_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "Missing authorization code.",
+                )
+                .await;
+                return Err(AiError::AuthRequired {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: "missing OAuth authorization code".to_owned(),
+                });
+            };
+
+            let resolved_client_id = params
+                .get("client_id")
+                .cloned()
+                .or_else(|| self.existing_client_id.clone());
+
+            let Some(client_id) = resolved_client_id.filter(|id| is_valid_persisted_client_id(id))
+            else {
+                let _ = write_html_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    "Missing valid OAuth client identifier.",
+                )
+                .await;
+                return Err(AiError::AuthRequired {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: "callback did not provide a persisted oaiapp_ client_id".to_owned(),
+                });
+            };
+
+            let _ = write_raw_html_response(&mut stream, 200, "OK", CALLBACK_SUCCESS_HTML).await;
+
+            return Ok(CallbackGrant { code, client_id });
+        }
+    }
+}
+
+struct CallbackGrant {
+    code: String,
+    client_id: String,
+}
+
+pub struct ChatGptOAuthProvider {
+    client: Client,
+    auth_base_url: String,
+    api_base_url: String,
+    model: String,
+    resource: String,
+    credentials: RwLock<ChatGptOAuthCredentials>,
+    refresh_lock: AsyncMutex<()>,
+}
+
+impl fmt::Debug for ChatGptOAuthProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatGptOAuthProvider")
+            .field("auth_base_url", &self.auth_base_url)
+            .field("api_base_url", &self.api_base_url)
+            .field("model", &self.model)
+            .field("credentials", &self.credentials())
+            .finish()
+    }
+}
+
+impl ChatGptOAuthProvider {
+    pub fn new(
+        auth_base_url: impl Into<String>,
+        api_base_url: impl Into<String>,
+        model: impl Into<String>,
+        credentials: ChatGptOAuthCredentials,
+    ) -> Result<Self, AiError> {
+        if credentials.access_token.is_empty() {
+            return Err(AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "missing ChatGPT OAuth access token".to_owned(),
+            });
+        }
+        if !is_valid_persisted_client_id(&credentials.client_id) {
+            return Err(AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "ChatGPT OAuth client_id must be a persisted oaiapp_ identifier".to_owned(),
+            });
+        }
+        let auth_base_url =
+            normalize_base_url(&auth_base_url.into(), AiProviderKind::ChatGptOAuth)?;
+        let api_base_url = normalize_base_url(&api_base_url.into(), AiProviderKind::ChatGptOAuth)?;
+        let client = build_http_client(AiProviderKind::ChatGptOAuth)?;
+        Ok(Self {
+            client,
+            auth_base_url,
+            api_base_url,
+            model: model.into(),
+            resource: SIWC_RESOURCE.to_owned(),
+            credentials: RwLock::new(credentials),
+            refresh_lock: AsyncMutex::new(()),
+        })
+    }
+
+    pub fn credentials(&self) -> ChatGptOAuthCredentials {
+        self.credentials
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub async fn refresh_tokens(&self) -> Result<ChatGptOAuthCredentials, AiError> {
+        let initial_access = self.credentials().access_token;
+        let _guard = self.refresh_lock.lock().await;
+
+        let current = self.credentials();
+        if current.access_token != initial_access {
+            return Ok(current);
+        }
+
+        let refresh_token =
+            current
+                .refresh_token
+                .as_ref()
+                .ok_or_else(|| AiError::AuthRequired {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    detail: "missing refresh token for ChatGPT OAuth".to_owned(),
+                })?;
+
+        let form_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "refresh_token")
+            .append_pair("client_id", &current.client_id)
+            .append_pair("refresh_token", refresh_token.expose())
+            .append_pair("resource", &self.resource)
+            .finish();
+
+        let response = self
+            .client
+            .post(format!("{}/api/accounts/oauth/token", self.auth_base_url))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .timeout(request_timeout(Some(20_000)))
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
+        }
+
+        let token_resp: OAuthTokenResponse = response
+            .json()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        let next_client_id = token_resp
+            .client_id
+            .filter(|id| is_valid_persisted_client_id(id))
+            .unwrap_or(current.client_id);
+        let next_refresh = token_resp
+            .refresh_token
+            .filter(|s| !s.trim().is_empty())
+            .map(SecretString::new)
+            .or(current.refresh_token);
+        let next_creds = ChatGptOAuthCredentials {
+            access_token: SecretString::new(token_resp.access_token),
+            refresh_token: next_refresh,
+            client_id: next_client_id,
+            expires_at: token_resp
+                .expires_in
+                .map(|secs| Utc::now() + chrono::Duration::seconds(secs as i64)),
+        };
+
+        {
+            let mut writer = self
+                .credentials
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *writer = next_creds.clone();
+        }
+
+        Ok(next_creds)
+    }
+
+    fn responses_url(&self) -> String {
+        format!("{}/responses", self.api_base_url)
+    }
+
+    fn models_url(&self) -> String {
+        format!("{}/models", self.api_base_url)
+    }
+
+    fn access_token(&self) -> SecretString {
+        self.credentials().access_token
+    }
+
+    fn build_request_payload(&self, request: &AiRequest, stream: bool) -> serde_json::Value {
+        let mut system_parts = Vec::new();
+        if let Some(sys) = &request.system_prompt
+            && !sys.trim().is_empty()
+        {
+            system_parts.push(sys.as_str());
+        }
+
+        let mut input = Vec::with_capacity(request.messages.len());
+        for msg in &request.messages {
+            match msg.role {
+                AiRole::System => system_parts.push(msg.content.as_str()),
+                AiRole::User => input.push(json!({
+                    "role": "user",
+                    "content": msg.content,
+                })),
+                AiRole::Assistant => input.push(json!({
+                    "role": "assistant",
+                    "content": msg.content,
+                })),
+            }
+        }
+
+        let mut body = json!({
+            "model": self.model,
+            "input": input,
+            "store": false,
+            "stream": stream,
+        });
+
+        if !system_parts.is_empty() {
+            body["instructions"] = json!(system_parts.join("\n\n"));
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_output_tokens"] = json!(max_tokens);
+        }
+        if let Some(temp) = request.temperature {
+            body["temperature"] = json!(temp);
+        }
+        if let Some(schema) = &request.response_schema {
+            body["text"] = json!({
+                "format": {
+                    "type": "json_schema",
+                    "name": schema.name,
+                    "strict": schema.strict,
+                    "schema": schema.schema,
+                }
+            });
+        }
+
+        body
+    }
+
+    fn build_tool_turn_payload(&self, request: &ProviderToolTurnRequest) -> serde_json::Value {
+        let mut input = Vec::new();
+        for msg in &request.messages {
+            match msg {
+                ChatTranscriptMessage::User { content } => {
+                    input.push(json!({
+                        "role": "user",
+                        "content": content,
+                    }));
+                }
+                ChatTranscriptMessage::Assistant { text, tool_calls } => {
+                    if !text.is_empty() {
+                        input.push(json!({
+                            "role": "assistant",
+                            "content": text,
+                        }));
+                    }
+                    for call in tool_calls {
+                        let arguments = serde_json::to_string(&call.arguments)
+                            .unwrap_or_else(|_| "{}".to_owned());
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": call.call_id,
+                            "name": call.name,
+                            "arguments": arguments,
+                        }));
+                    }
+                }
+                ChatTranscriptMessage::ToolResult(result) => {
+                    let output =
+                        serde_json::to_string(&result.content).unwrap_or_else(|_| "{}".to_owned());
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": result.call_id,
+                        "output": output,
+                    }));
+                }
+            }
+        }
+
+        let tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect();
+
+        let mut body = json!({
+            "model": self.model,
+            "input": input,
+            "tools": tools,
+            "store": false,
+            "stream": false,
+        });
+
+        if let Some(sys) = &request.system_prompt
+            && !sys.trim().is_empty()
+        {
+            body["instructions"] = json!(sys);
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_output_tokens"] = json!(max_tokens);
+        }
+        if let Some(temp) = request.temperature {
+            body["temperature"] = json!(temp);
+        }
+
+        body
+    }
+}
+
+#[async_trait]
+impl AiProvider for ChatGptOAuthProvider {
+    fn kind(&self) -> AiProviderKind {
+        AiProviderKind::ChatGptOAuth
+    }
+
+    async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+        let payload = self.build_request_payload(request, false);
+        let token = self.access_token();
+        let response = self
+            .client
+            .post(self.responses_url())
+            .bearer_auth(token.expose())
+            .timeout(request_timeout(request.timeout_ms))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
+        }
+
+        let parsed: ResponsesApiResponse = response
+            .json()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        let (text, _calls) = extract_responses_output(&parsed);
+        Ok(AiResponse {
+            text,
+            model: parsed.model.unwrap_or_else(|| self.model.clone()),
+            usage: TokenUsage {
+                input_tokens: parsed.usage.as_ref().and_then(|u| u.input_tokens),
+                output_tokens: parsed.usage.as_ref().and_then(|u| u.output_tokens),
+            },
+            finish_reason: parsed.status,
+        })
+    }
+
+    async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
+        let payload = self.build_request_payload(request, true);
+        let token = self.access_token();
+        let response = self
+            .client
+            .post(self.responses_url())
+            .bearer_auth(token.expose())
+            .timeout(request_timeout(request.timeout_ms))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
+        }
+
+        let (tx, rx) = mpsc::channel(32);
+        let default_model = self.model.clone();
+        let producer = tokio::spawn(async move {
+            let mut bytes_stream = response.bytes_stream();
+            let mut parser = SseParser::default();
+            let mut accumulated = String::new();
+            let mut model = default_model;
+            let mut usage = TokenUsage::default();
+            let mut finish_reason = None;
+
+            while let Some(chunk_res) = bytes_stream.next().await {
+                let bytes = match chunk_res {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let _ = tx
+                            .send(AiStreamEvent::Error(map_reqwest_error(
+                                AiProviderKind::ChatGptOAuth,
+                                err,
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+                for ev in parser.push(&bytes) {
+                    if ev.data.trim() == "[DONE]" {
+                        break;
+                    }
+                    if handle_responses_sse_event(
+                        ev.event.as_deref(),
+                        &ev.data,
+                        &mut accumulated,
+                        &mut model,
+                        &mut usage,
+                        &mut finish_reason,
+                        &tx,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+            }
+
+            if let Some(ev) = parser.finish()
+                && ev.data.trim() != "[DONE]"
+                && handle_responses_sse_event(
+                    ev.event.as_deref(),
+                    &ev.data,
+                    &mut accumulated,
+                    &mut model,
+                    &mut usage,
+                    &mut finish_reason,
+                    &tx,
+                )
+                .await
+            {
+                return;
+            }
+
+            let _ = tx
+                .send(AiStreamEvent::Done(AiResponse {
+                    text: accumulated,
+                    model,
+                    usage,
+                    finish_reason,
+                }))
+                .await;
+        });
+
+        Ok(AiStream::from_channel(rx, Some(producer)))
+    }
+
+    async fn probe(&self) -> Result<ProviderAvailability, AiError> {
+        let token = self.access_token();
+        let response = self
+            .client
+            .get(self.models_url())
+            .bearer_auth(token.expose())
+            .timeout(request_timeout(Some(10_000)))
+            .send()
+            .await;
+
+        match response {
+            Ok(resp) if resp.status().is_success() => Ok(ProviderAvailability {
+                available: true,
+                authenticated: true,
+                detail: None,
+            }),
+            Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => Ok(ProviderAvailability {
+                available: true,
+                authenticated: false,
+                detail: Some("ChatGPT OAuth session expired or rejected".to_owned()),
+            }),
+            Ok(resp) => Ok(ProviderAvailability {
+                available: false,
+                authenticated: false,
+                detail: Some(format!("HTTP {}", resp.status().as_u16())),
+            }),
+            Err(err) => Ok(ProviderAvailability {
+                available: false,
+                authenticated: false,
+                detail: Some(err.without_url().to_string()),
+            }),
+        }
+    }
+
+    async fn list_models(&self) -> Result<Vec<AiModelInfo>, AiError> {
+        let token = self.access_token();
+        let response = self
+            .client
+            .get(self.models_url())
+            .bearer_auth(token.expose())
+            .timeout(request_timeout(Some(15_000)))
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
+        }
+
+        let parsed: ModelsListResponse = response
+            .json()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        let models = parsed
+            .data
+            .into_iter()
+            .filter(|entry| is_model_visible(entry.visibility.as_deref()))
+            .map(|entry| AiModelInfo {
+                id: entry.id,
+                display_name: entry.display_name,
+                owned_by: entry.owned_by,
+            })
+            .collect();
+        Ok(models)
+    }
+
+    async fn complete_tool_turn(
+        &self,
+        request: &ProviderToolTurnRequest,
+    ) -> Result<ProviderToolTurnResponse, AiError> {
+        let payload = self.build_tool_turn_payload(request);
+        let token = self.access_token();
+        let response = self
+            .client
+            .post(self.responses_url())
+            .bearer_auth(token.expose())
+            .timeout(request_timeout(request.timeout_ms))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
+        }
+
+        let parsed: ResponsesApiResponse = response
+            .json()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        let (text, tool_calls) = extract_responses_output(&parsed);
+        Ok(ProviderToolTurnResponse {
+            text,
+            tool_calls,
+            model: parsed.model.unwrap_or_else(|| self.model.clone()),
+            usage: TokenUsage {
+                input_tokens: parsed.usage.as_ref().and_then(|u| u.input_tokens),
+                output_tokens: parsed.usage.as_ref().and_then(|u| u.output_tokens),
+            },
+            finish_reason: parsed.status,
+        })
+    }
+}
+
+async fn exchange_authorization_code(
+    client: &Client,
+    auth_base_url: &str,
+    client_id: &str,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    resource: &str,
+) -> Result<ChatGptOAuthCredentials, AiError> {
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", client_id)
+        .append_pair("code", code)
+        .append_pair("code_verifier", code_verifier)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("resource", resource)
+        .finish();
+
+    let response = client
+        .post(format!("{auth_base_url}/api/accounts/oauth/token"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .timeout(request_timeout(Some(20_000)))
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+    if !response.status().is_success() {
+        return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
+    }
+
+    let token_resp: OAuthTokenResponse = response
+        .json()
+        .await
+        .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+    let persisted_client_id = token_resp
+        .client_id
+        .filter(|id| is_valid_persisted_client_id(id))
+        .unwrap_or_else(|| client_id.to_owned());
+
+    if !is_valid_persisted_client_id(&persisted_client_id) {
+        return Err(AiError::AuthRequired {
+            provider: AiProviderKind::ChatGptOAuth,
+            detail: "token exchange did not produce a valid oaiapp_ client_id".to_owned(),
+        });
+    }
+
+    Ok(ChatGptOAuthCredentials {
+        access_token: SecretString::new(token_resp.access_token),
+        refresh_token: token_resp
+            .refresh_token
+            .filter(|s| !s.trim().is_empty())
+            .map(SecretString::new),
+        client_id: persisted_client_id,
+        expires_at: token_resp
+            .expires_in
+            .map(|secs| Utc::now() + chrono::Duration::seconds(secs as i64)),
+    })
+}
+
+async fn handle_responses_sse_event(
+    event_name: Option<&str>,
+    data: &str,
+    accumulated: &mut String,
+    model: &mut String,
+    usage: &mut TokenUsage,
+    finish_reason: &mut Option<String>,
+    tx: &mpsc::Sender<AiStreamEvent>,
+) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+        return false;
+    };
+    let event_type = val.get("type").and_then(|v| v.as_str()).or(event_name);
+
+    match event_type {
+        Some("response.output_text.delta") | Some("response.function_call_arguments.delta") => {
+            if let Some(delta) = val.get("delta").and_then(|v| v.as_str())
+                && !delta.is_empty()
+            {
+                accumulated.push_str(delta);
+                if tx
+                    .send(AiStreamEvent::Delta(delta.to_owned()))
+                    .await
+                    .is_err()
+                {
+                    return true;
+                }
+            }
+        }
+        Some("response.completed") => {
+            if let Some(resp) = val.get("response") {
+                if let Some(m) = resp.get("model").and_then(|v| v.as_str()) {
+                    *model = m.to_owned();
+                }
+                if let Some(status) = resp.get("status").and_then(|v| v.as_str()) {
+                    *finish_reason = Some(status.to_owned());
+                }
+                if let Some(u) = resp.get("usage") {
+                    if let Some(inp) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+                        usage.input_tokens = Some(inp);
+                    }
+                    if let Some(out) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                        usage.output_tokens = Some(out);
+                    }
+                }
+            }
+        }
+        Some("response.failed") | Some("error") => {
+            let detail = val
+                .pointer("/response/error/message")
+                .or_else(|| val.pointer("/error/message"))
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("ChatGPT Responses stream error")
+                .to_owned();
+            let _ = tx
+                .send(AiStreamEvent::Error(AiError::ProviderHttp {
+                    provider: AiProviderKind::ChatGptOAuth,
+                    status: 500,
+                    detail,
+                }))
+                .await;
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+fn extract_responses_output(parsed: &ResponsesApiResponse) -> (String, Vec<ToolCallRequest>) {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+
+    for (idx, item) in parsed.output.iter().enumerate() {
+        match item.item_type.as_deref() {
+            Some("message") => {
+                for content in &item.content {
+                    if matches!(
+                        content.content_type.as_deref(),
+                        Some("output_text") | Some("text")
+                    ) && let Some(t) = &content.text
+                    {
+                        text.push_str(t);
+                    }
+                }
+            }
+            Some("function_call") => {
+                if let Some(name) = &item.name {
+                    let call_id = item
+                        .call_id
+                        .clone()
+                        .or_else(|| item.id.clone())
+                        .unwrap_or_else(|| format!("call_{idx}"));
+                    let arguments = item
+                        .arguments
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .unwrap_or_else(|| json!({}));
+                    tool_calls.push(ToolCallRequest {
+                        call_id,
+                        name: name.clone(),
+                        arguments,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if text.is_empty()
+        && let Some(fallback) = &parsed.output_text
+    {
+        text.push_str(fallback);
+    }
+
+    (text, tool_calls)
+}
+
+fn is_valid_persisted_client_id(client_id: &str) -> bool {
+    let trimmed = client_id.trim();
+    trimmed != SIWC_DYNAMIC_CLIENT_ID
+        && trimmed.starts_with("oaiapp_")
+        && trimmed.len() > "oaiapp_".len()
+}
+
+fn is_model_visible(visibility: Option<&str>) -> bool {
+    match visibility {
+        None => true,
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "hide" | "hidden" | "none" | "private"
+        ),
+    }
+}
+
+fn generate_random_urlsafe(byte_len: usize) -> Result<String, AiError> {
+    let mut bytes = vec![0u8; byte_len];
+    lc_rand::fill(&mut bytes).map_err(|_| AiError::Transport {
+        provider: AiProviderKind::ChatGptOAuth,
+        detail: "failed to generate cryptographic random bytes".to_owned(),
+    })?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn pkce_s256(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+async fn read_request_target(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_CALLBACK_HEAD_BYTES {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let first_line = head.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    if !method.eq_ignore_ascii_case("GET") {
+        return None;
+    }
+    parts.next().map(str::to_owned)
+}
+
+async fn write_html_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    reason: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let html = format!("<!doctype html><html><body><p>{message}</p></body></html>");
+    write_raw_html_response(stream, status, reason, &html).await
+}
+
+async fn write_raw_html_response(
+    stream: &mut tokio::net::TcpStream,
+    status: u16,
+    reason: &str,
+    html: &str,
+) -> std::io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        html.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+#[derive(Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelsListResponse {
+    #[serde(default)]
+    data: Vec<ModelListEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelListEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    owned_by: Option<String>,
+    #[serde(default)]
+    visibility: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesApiResponse {
+    model: Option<String>,
+    status: Option<String>,
+    output_text: Option<String>,
+    #[serde(default)]
+    output: Vec<ResponsesOutputItem>,
+    usage: Option<ResponsesUsage>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesOutputItem {
+    #[serde(rename = "type")]
+    item_type: Option<String>,
+    id: Option<String>,
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: Option<String>,
+    #[serde(default)]
+    content: Vec<ResponsesContentItem>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesContentItem {
+    #[serde(rename = "type")]
+    content_type: Option<String>,
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResponsesUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}

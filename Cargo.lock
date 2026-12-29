@@ -5106,12 +5106,15 @@ name = "pigeon-ai"
 version = "0.2.1"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "futures",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

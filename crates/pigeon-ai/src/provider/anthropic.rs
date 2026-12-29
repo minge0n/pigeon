@@ -14,7 +14,9 @@ use crate::provider::sse::SseParser;
 use crate::secret::SecretString;
 use crate::settings::AiProviderKind;
 use crate::types::{
-    AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ProviderAvailability, TokenUsage,
+    AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ChatTranscriptMessage,
+    ProviderAvailability, ProviderToolTurnRequest, ProviderToolTurnResponse, TokenUsage,
+    ToolCallRequest,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -109,6 +111,88 @@ impl AnthropicProvider {
                 "type": "tool",
                 "name": schema.name,
             });
+        }
+
+        body
+    }
+
+    fn build_tool_turn_payload(&self, request: &ProviderToolTurnRequest) -> serde_json::Value {
+        let mut messages: Vec<serde_json::Value> = Vec::new();
+        let mut pending_tool_results: Vec<serde_json::Value> = Vec::new();
+
+        let flush_tool_results =
+            |messages: &mut Vec<serde_json::Value>, pending: &mut Vec<serde_json::Value>| {
+                if !pending.is_empty() {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": std::mem::take(pending),
+                    }));
+                }
+            };
+
+        for msg in &request.messages {
+            match msg {
+                ChatTranscriptMessage::User { content } => {
+                    flush_tool_results(&mut messages, &mut pending_tool_results);
+                    messages.push(json!({ "role": "user", "content": content }));
+                }
+                ChatTranscriptMessage::Assistant { text, tool_calls } => {
+                    flush_tool_results(&mut messages, &mut pending_tool_results);
+                    let mut blocks = Vec::new();
+                    if !text.is_empty() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    for call in tool_calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.call_id,
+                            "name": call.name,
+                            "input": call.arguments,
+                        }));
+                    }
+                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+                ChatTranscriptMessage::ToolResult(res) => {
+                    let content_str =
+                        serde_json::to_string(&res.content).unwrap_or_else(|_| "{}".to_owned());
+                    pending_tool_results.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": res.call_id,
+                        "content": content_str,
+                        "is_error": res.is_error,
+                    }));
+                }
+            }
+        }
+        flush_tool_results(&mut messages, &mut pending_tool_results);
+
+        let tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                })
+            })
+            .collect();
+
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "messages": messages,
+            "tools": tools,
+            "stream": false,
+        });
+
+        if let Some(sys) = &request.system_prompt
+            && !sys.trim().is_empty()
+        {
+            body["system"] = json!(sys);
+        }
+        if let Some(temp) = request.temperature {
+            body["temperature"] = json!(temp);
         }
 
         body
@@ -271,6 +355,61 @@ impl AiProvider for AnthropicProvider {
             }),
         }
     }
+
+    async fn complete_tool_turn(
+        &self,
+        request: &ProviderToolTurnRequest,
+    ) -> Result<ProviderToolTurnResponse, AiError> {
+        let payload = self.build_tool_turn_payload(request);
+        let response = self
+            .client
+            .post(self.messages_url())
+            .header("x-api-key", self.api_key.expose())
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .timeout(request_timeout(request.timeout_ms))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::Anthropic, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::Anthropic, response).await);
+        }
+
+        let parsed: AnthropicResponse = response
+            .json()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::Anthropic, err))?;
+
+        let mut text = String::new();
+        let mut tool_calls = Vec::new();
+        for (idx, block) in parsed.content.into_iter().enumerate() {
+            match block {
+                AnthropicBlock::Text { text: chunk } => text.push_str(&chunk),
+                AnthropicBlock::ToolUse { id, name, input } => {
+                    if let Some(tool_name) = name {
+                        tool_calls.push(ToolCallRequest {
+                            call_id: id.unwrap_or_else(|| format!("toolu_{idx}")),
+                            name: tool_name,
+                            arguments: input,
+                        });
+                    }
+                }
+                AnthropicBlock::Other => {}
+            }
+        }
+
+        Ok(ProviderToolTurnResponse {
+            text,
+            tool_calls,
+            model: parsed.model.unwrap_or_else(|| self.model.clone()),
+            usage: TokenUsage {
+                input_tokens: parsed.usage.as_ref().and_then(|u| u.input_tokens),
+                output_tokens: parsed.usage.as_ref().and_then(|u| u.output_tokens),
+            },
+            finish_reason: parsed.stop_reason,
+        })
+    }
 }
 
 async fn handle_anthropic_sse_event(
@@ -348,7 +487,7 @@ fn extract_anthropic_text(
 ) -> Result<String, AiError> {
     if expects_structured
         && let Some(input) = parsed.content.iter().find_map(|block| match block {
-            AnthropicBlock::ToolUse { input } => Some(input),
+            AnthropicBlock::ToolUse { input, .. } => Some(input),
             AnthropicBlock::Text { .. } | AnthropicBlock::Other => None,
         })
     {
@@ -383,6 +522,10 @@ enum AnthropicBlock {
         text: String,
     },
     ToolUse {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
         input: serde_json::Value,
     },
     #[serde(other)]

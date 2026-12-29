@@ -1,0 +1,396 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tempfile::TempDir;
+use tokio::process::Command;
+
+use crate::error::AiError;
+use crate::provider::AiProvider;
+use crate::provider::cli_common::{
+    CliRunSpec, complete_cli_react_tool_turn, format_stdin_prompt, non_empty_detail,
+    prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_stream, user_home_dir,
+};
+use crate::settings::{AgyEffort, AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
+use crate::types::{
+    AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, ProviderToolTurnRequest,
+    ProviderToolTurnResponse,
+};
+
+pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"permissions":{"deny":["read_file(*)","write_file(*)","edit_file(*)","command(*)","mcp(*)","read_url(*)","web_search(*)","browser(*)","unsandboxed(*)"]}}"#;
+
+#[derive(Clone, Debug)]
+pub struct AgyCliProvider {
+    binary_path: Option<PathBuf>,
+    model: Option<String>,
+    effort: Option<AgyEffort>,
+    timeout_secs: u64,
+}
+
+impl AgyCliProvider {
+    pub fn new(
+        binary_path: Option<PathBuf>,
+        model: Option<String>,
+        effort: Option<AgyEffort>,
+        timeout_secs: u64,
+    ) -> Self {
+        Self {
+            binary_path,
+            model,
+            effort,
+            timeout_secs: if timeout_secs == 0 {
+                DEFAULT_CLAUDE_CLI_TIMEOUT_SECS
+            } else {
+                timeout_secs
+            },
+        }
+    }
+
+    fn resolve_binary(&self) -> Result<PathBuf, AiError> {
+        resolve_binary(
+            self.binary_path.as_deref(),
+            "agy",
+            agy_binary_candidates(),
+            standard_agy_dirs(),
+        )
+    }
+
+    fn request_timeout(&self, request: &AiRequest) -> Duration {
+        match request.timeout_ms {
+            Some(ms) => Duration::from_millis(ms.max(1)),
+            None => Duration::from_secs(self.timeout_secs),
+        }
+    }
+
+    fn build_command(
+        &self,
+        binary: &Path,
+        sandbox_dir: &Path,
+        request: &AiRequest,
+        stream: bool,
+    ) -> Result<Command, AiError> {
+        let mut cmd = prepare_sandboxed_command(binary, sandbox_dir);
+
+        cmd.arg("-p")
+            .arg("--mode")
+            .arg("plan")
+            .arg("--sandbox")
+            .arg("--disable-slash-commands")
+            .arg("--settings")
+            .arg(AGY_DENY_ALL_SETTINGS);
+
+        if stream {
+            cmd.arg("--output-format").arg("stream-json");
+        } else {
+            cmd.arg("--output-format").arg("json");
+        }
+
+        if let Some(model) = &self.model {
+            cmd.arg("--model").arg(model);
+        }
+
+        if let Some(effort) = self.effort {
+            cmd.arg("--effort").arg(effort.as_str());
+        }
+
+        if let Some(schema) = &request.response_schema {
+            let schema_json = serde_json::to_string(&schema.schema).map_err(|err| {
+                AiError::InvalidRequest(format!("invalid response JSON schema: {err}"))
+            })?;
+            cmd.arg("--json-schema").arg(schema_json);
+        }
+
+        Ok(cmd)
+    }
+}
+
+#[async_trait]
+impl AiProvider for AgyCliProvider {
+    fn kind(&self) -> AiProviderKind {
+        AiProviderKind::AgyCli
+    }
+
+    async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+        let binary = self.resolve_binary()?;
+        let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create sandbox temp dir: {err}"),
+        })?;
+        let prompt = format_stdin_prompt(request);
+        let timeout = self.request_timeout(request);
+        let cmd = self.build_command(&binary, sandbox_dir.path(), request, false)?;
+
+        let spec = CliRunSpec {
+            provider: AiProviderKind::AgyCli,
+            cli_label: "agy CLI",
+            default_model: self.model.clone().unwrap_or_else(|| "agy-cli".to_owned()),
+            expects_structured: request.response_schema.is_some(),
+        };
+        run_cli_complete(cmd, sandbox_dir, &prompt, timeout, &spec).await
+    }
+
+    async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
+        let binary = self.resolve_binary()?;
+        let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create sandbox temp dir: {err}"),
+        })?;
+        let prompt = format_stdin_prompt(request);
+        let cmd = self.build_command(&binary, sandbox_dir.path(), request, true)?;
+        let spec = CliRunSpec {
+            provider: AiProviderKind::AgyCli,
+            cli_label: "agy CLI",
+            default_model: self.model.clone().unwrap_or_else(|| "agy-cli".to_owned()),
+            expects_structured: request.response_schema.is_some(),
+        };
+
+        run_cli_stream(cmd, sandbox_dir, &prompt, spec).await
+    }
+
+    async fn probe(&self) -> Result<ProviderAvailability, AiError> {
+        let binary = match self.resolve_binary() {
+            Ok(path) => path,
+            Err(AiError::CliNotFound { binary }) => {
+                return Ok(ProviderAvailability {
+                    available: false,
+                    authenticated: false,
+                    detail: Some(format!("binary not found: {binary}")),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create sandbox temp dir: {err}"),
+        })?;
+
+        let mut cmd = Command::new(&binary);
+        cmd.args(["login", "--status"])
+            .current_dir(sandbox_dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(err)) => {
+                return Ok(ProviderAvailability {
+                    available: false,
+                    authenticated: false,
+                    detail: Some(err.to_string()),
+                });
+            }
+            Err(_) => {
+                return Ok(ProviderAvailability {
+                    available: true,
+                    authenticated: false,
+                    detail: Some("agy login --status timed out".to_owned()),
+                });
+            }
+        };
+
+        if output.status.success() {
+            return Ok(ProviderAvailability {
+                available: true,
+                authenticated: true,
+                detail: None,
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = non_empty_detail(&stderr, &stdout, output.status.code(), "agy CLI");
+        Err(AiError::AuthRequired {
+            provider: AiProviderKind::AgyCli,
+            detail,
+        })
+    }
+
+    async fn list_models(&self) -> Result<Vec<AiModelInfo>, AiError> {
+        let binary = self.resolve_binary()?;
+        let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create sandbox temp dir: {err}"),
+        })?;
+
+        let mut cmd = Command::new(&binary);
+        cmd.arg("models")
+            .current_dir(sandbox_dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .map_err(|_| AiError::Timeout {
+                provider: AiProviderKind::AgyCli,
+            })?
+            .map_err(|err| AiError::Subprocess {
+                detail: format!("failed running agy models: {err}"),
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            let detail = non_empty_detail(&stderr, &stdout, output.status.code(), "agy CLI");
+            return Err(crate::provider::cli_common::classify_cli_error(
+                AiProviderKind::AgyCli,
+                detail,
+            ));
+        }
+
+        Ok(parse_agy_models_output(&stdout))
+    }
+
+    async fn complete_tool_turn(
+        &self,
+        request: &ProviderToolTurnRequest,
+    ) -> Result<ProviderToolTurnResponse, AiError> {
+        complete_cli_react_tool_turn(self, request).await
+    }
+}
+
+fn agy_binary_candidates() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &["agy.exe", "agy.cmd", "agy.bat", "agy"]
+    }
+    #[cfg(not(windows))]
+    {
+        &["agy"]
+    }
+}
+
+fn standard_agy_dirs() -> Vec<PathBuf> {
+    let Some(home) = user_home_dir() else {
+        return Vec::new();
+    };
+    vec![
+        home.join(".local").join("bin"),
+        home.join(".local").join("share").join("agy"),
+    ]
+}
+
+fn parse_agy_models_output(stdout: &str) -> Vec<AiModelInfo> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let array = json_val
+            .as_array()
+            .or_else(|| json_val.get("models").and_then(|v| v.as_array()))
+            .or_else(|| json_val.get("data").and_then(|v| v.as_array()));
+        if let Some(items) = array {
+            let mut out = Vec::new();
+            for item in items {
+                if let Some(id) = item.as_str() {
+                    out.push(AiModelInfo {
+                        id: id.to_owned(),
+                        display_name: None,
+                        owned_by: Some("antigravity".to_owned()),
+                    });
+                } else if let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    out.push(AiModelInfo {
+                        id: id.to_owned(),
+                        display_name: item
+                            .get("display_name")
+                            .or_else(|| item.get("displayName"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned),
+                        owned_by: item
+                            .get("owned_by")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                            .or_else(|| Some("antigravity".to_owned())),
+                    });
+                }
+            }
+            return out;
+        }
+    }
+
+    let mut models = Vec::new();
+    for line in trimmed.lines() {
+        let cleaned = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("available models")
+            || lower.starts_with("model") && cleaned.contains("  ")
+            || cleaned.chars().all(|c| c == '-' || c == '=')
+        {
+            continue;
+        }
+        let Some(token) = cleaned.split_whitespace().next() else {
+            continue;
+        };
+        let id = token.trim_matches(['`', ',']);
+        if !id.is_empty() && !models.iter().any(|m: &AiModelInfo| m.id == id) {
+            models.push(AiModelInfo {
+                id: id.to_owned(),
+                display_name: None,
+                owned_by: Some("antigravity".to_owned()),
+            });
+        }
+    }
+    models
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::{agy_binary_candidates, parse_agy_models_output};
+    use crate::provider::cli_common::locate_binary_in_dirs;
+
+    #[test]
+    fn locates_executable_agy_candidate_in_user_dirs() {
+        let empty = TempDir::new().expect("empty dir");
+        let share_dir = TempDir::new().expect("share dir");
+        let candidate_name = agy_binary_candidates()[0];
+        let bin_path = share_dir.path().join(candidate_name);
+        std::fs::write(&bin_path, "stub").expect("write stub");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, perms).expect("chmod 755");
+        }
+
+        assert_eq!(
+            locate_binary_in_dirs(
+                [empty.path().to_path_buf(), share_dir.path().to_path_buf()],
+                agy_binary_candidates(),
+            ),
+            Some(bin_path)
+        );
+    }
+
+    #[test]
+    fn parses_both_json_and_text_agy_models_output() {
+        let json_models = parse_agy_models_output(
+            r#"{"models":[{"id":"gemini-4-neon","display_name":"Gemini 4 Neon"}]}"#,
+        );
+        assert_eq!(json_models.len(), 1);
+        assert_eq!(json_models[0].id, "gemini-4-neon");
+        assert_eq!(
+            json_models[0].display_name.as_deref(),
+            Some("Gemini 4 Neon")
+        );
+
+        let text_models = parse_agy_models_output(
+            "Available models:\n- gemini-4-neon (default)\n- gemini-4-carbon\n",
+        );
+        let ids: Vec<&str> = text_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini-4-neon", "gemini-4-carbon"]);
+    }
+}

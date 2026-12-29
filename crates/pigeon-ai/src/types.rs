@@ -173,3 +173,74 @@ pub struct ProviderAvailability {
     pub authenticated: bool,
     pub detail: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelInfo {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub owned_by: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSafety {
+    ReadOnly,
+    RequiresConfirmation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+    pub safety: ToolSafety,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallRequest {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultMessage {
+    pub call_id: String,
+    pub tool_name: String,
+    pub content: serde_json::Value,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum ChatTranscriptMessage {
+    User {
+        content: String,
+    },
+    Assistant {
+        text: String,
+        #[serde(default)]
+        tool_calls: Vec<ToolCallRequest>,
+    },
+    ToolResult(ToolResultMessage),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderToolTurnRequest {
+    pub capability: AiCapability,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<ChatTranscriptMessage>,
+    pub tools: Vec<ToolDefinition>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderToolTurnResponse {
+    pub text: String,
+    pub tool_calls: Vec<ToolCallRequest>,
+    pub model: String,
+    pub usage: TokenUsage,
+    pub finish_reason: Option<String>,
+}

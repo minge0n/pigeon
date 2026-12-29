@@ -14,7 +14,9 @@ use crate::provider::sse::SseParser;
 use crate::secret::SecretString;
 use crate::settings::AiProviderKind;
 use crate::types::{
-    AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ProviderAvailability, TokenUsage,
+    AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ChatTranscriptMessage,
+    ProviderAvailability, ProviderToolTurnRequest, ProviderToolTurnResponse, TokenUsage,
+    ToolCallRequest,
 };
 
 #[derive(Debug)]
@@ -84,6 +86,91 @@ impl OpenAiCompatibleProvider {
                     "schema": schema.schema,
                 }
             });
+        }
+        body
+    }
+
+    fn build_tool_turn_payload(&self, request: &ProviderToolTurnRequest) -> serde_json::Value {
+        let mut messages = Vec::new();
+        if let Some(sys) = &request.system_prompt
+            && !sys.trim().is_empty()
+        {
+            messages.push(json!({ "role": "system", "content": sys }));
+        }
+        for msg in &request.messages {
+            match msg {
+                ChatTranscriptMessage::User { content } => {
+                    messages.push(json!({ "role": "user", "content": content }));
+                }
+                ChatTranscriptMessage::Assistant { text, tool_calls } => {
+                    if tool_calls.is_empty() {
+                        messages.push(json!({ "role": "assistant", "content": text }));
+                    } else {
+                        let calls: Vec<serde_json::Value> = tool_calls
+                            .iter()
+                            .map(|call| {
+                                let args_str = serde_json::to_string(&call.arguments)
+                                    .unwrap_or_else(|_| "{}".to_owned());
+                                json!({
+                                    "id": call.call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": call.name,
+                                        "arguments": args_str,
+                                    }
+                                })
+                            })
+                            .collect();
+                        let content = if text.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            json!(text)
+                        };
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": content,
+                            "tool_calls": calls,
+                        }));
+                    }
+                }
+                ChatTranscriptMessage::ToolResult(res) => {
+                    let content =
+                        serde_json::to_string(&res.content).unwrap_or_else(|_| "{}".to_owned());
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": res.call_id,
+                        "content": content,
+                    }));
+                }
+            }
+        }
+
+        let tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                })
+            })
+            .collect();
+
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": false,
+        });
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        if let Some(temp) = request.temperature {
+            body["temperature"] = json!(temp);
         }
         body
     }
@@ -267,6 +354,69 @@ impl AiProvider for OpenAiCompatibleProvider {
             }),
         }
     }
+
+    async fn complete_tool_turn(
+        &self,
+        request: &ProviderToolTurnRequest,
+    ) -> Result<ProviderToolTurnResponse, AiError> {
+        let payload = self.build_tool_turn_payload(request);
+        let req_builder = self
+            .apply_auth(self.client.post(self.completions_url()))
+            .timeout(request_timeout(request.timeout_ms))
+            .json(&payload);
+
+        let response = req_builder
+            .send()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::OpenAiCompatible, err))?;
+
+        if !response.status().is_success() {
+            return Err(map_http_error(AiProviderKind::OpenAiCompatible, response).await);
+        }
+
+        let parsed: OpenAiResponse = response
+            .json()
+            .await
+            .map_err(|err| map_reqwest_error(AiProviderKind::OpenAiCompatible, err))?;
+
+        let first = parsed.choices.into_iter().next();
+        let (text, tool_calls, finish_reason) = match first {
+            Some(choice) => {
+                let calls = choice
+                    .message
+                    .tool_calls
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, tc)| {
+                        let arguments = serde_json::from_str(&tc.function.arguments)
+                            .unwrap_or_else(|_| json!({}));
+                        ToolCallRequest {
+                            call_id: tc.id.unwrap_or_else(|| format!("call_{idx}")),
+                            name: tc.function.name,
+                            arguments,
+                        }
+                    })
+                    .collect();
+                (
+                    choice.message.content.unwrap_or_default(),
+                    calls,
+                    choice.finish_reason,
+                )
+            }
+            None => (String::new(), Vec::new(), None),
+        };
+
+        Ok(ProviderToolTurnResponse {
+            text,
+            tool_calls,
+            model: parsed.model.unwrap_or_else(|| self.model.clone()),
+            usage: TokenUsage {
+                input_tokens: parsed.usage.as_ref().and_then(|u| u.prompt_tokens),
+                output_tokens: parsed.usage.as_ref().and_then(|u| u.completion_tokens),
+            },
+            finish_reason,
+        })
+    }
 }
 
 async fn handle_openai_chunk(
@@ -324,6 +474,21 @@ struct OpenAiChoice {
 #[derive(Deserialize)]
 struct OpenAiChoiceMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiToolCall>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiToolCall {
+    id: Option<String>,
+    function: OpenAiToolFunction,
+}
+
+#[derive(Deserialize)]
+struct OpenAiToolFunction {
+    name: String,
+    #[serde(default)]
+    arguments: String,
 }
 
 #[derive(Deserialize)]

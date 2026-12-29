@@ -1,4 +1,9 @@
 #![deny(unsafe_code)]
+// Windows opens a console for every other program.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 #[cfg(target_os = "macos")]
 mod desktop;
@@ -8,6 +13,7 @@ mod notifications;
 mod quicklook;
 
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;

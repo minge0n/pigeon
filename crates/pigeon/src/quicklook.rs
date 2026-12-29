@@ -176,17 +176,19 @@ fn windows_explorer_path() -> PathBuf {
     root.join("explorer.exe")
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn is_qa_background_enabled(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+}
+
 #[cfg(not(target_os = "macos"))]
 fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
     let is_headless_unix = cfg!(not(target_os = "windows"))
         && std::env::var_os("DISPLAY").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_none();
-    let is_qa_background = std::env::var("PIGEON_QA_BACKGROUND").is_ok_and(|v| {
-        !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no"
-        )
-    });
+    let is_qa_background =
+        std::env::var("PIGEON_QA_BACKGROUND").is_ok_and(|v| is_qa_background_enabled(&v));
     if is_qa_background || is_headless_unix {
         tracing::debug!(
             path = %path.display(),
@@ -378,7 +380,7 @@ mod tests {
 
     use super::{
         MacOsQuickLookPresenter, QuickLookOutcome, ViewerLaunch, external_viewer_spec,
-        prepare_quicklook_paths, windows_explorer_raw_arg,
+        is_qa_background_enabled, prepare_quicklook_paths, windows_explorer_raw_arg,
     };
 
     #[test]
@@ -515,6 +517,22 @@ mod tests {
                 external_viewer_spec("windows", path),
                 None,
                 "external_viewer_spec must reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn qa_background_flag_matches_env_file_boolean_semantics() {
+        for enabled in ["1", " 1 ", "true", "TRUE", " True "] {
+            assert!(
+                is_qa_background_enabled(enabled),
+                "expected {enabled:?} to enable QA background mode"
+            );
+        }
+        for disabled in ["", "   ", "0", "false", "FALSE", "no", "off", "yes", "2"] {
+            assert!(
+                !is_qa_background_enabled(disabled),
+                "expected {disabled:?} to leave QA background mode disabled"
             );
         }
     }

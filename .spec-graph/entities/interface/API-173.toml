@@ -1,0 +1,27 @@
+schema = 1
+id = "API-173"
+type = "interface"
+title = "Calendar Invite Hydration in Connectors and Automatic Self-Heal Pipeline"
+description = "GmailApiDriver fetches bounded <= 256 KiB calendar parts during full-message sync and hydration and deduplicates duplicate ICS content; MicrosoftGraphMailDriver selects meetingMessageType, fetches <= 256 KiB .ics attachment bytes into synthetic MIME, and fetches raw MIME ($value) for meetingMessageType messages without .ics attachments; synthesize_body_only_rfc5322 emits Content-Type: text/calendar; charset=UTF-8; method=... when known or parsed from ICS; IMAP protocol classifies .ics filenames as calendar parts; PimStore::messages_missing_calendar_invites locates affected BodyCached messages; AccountCoordinator exposes rehydrate_message and runs a bounded self-heal batch on first sync guarded by an in-memory per-session HashSet<MessageId>; SqliteMailUiBackend::load_thread_detail triggers background rehydration when a BodyCached message has a calendar attachment and no invite_links."
+status = "active"
+created_at = 2026-12-29T22:35:00+09:00
+updated_at = 2026-12-29T22:35:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-core/src/mime.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/pigeon-connector/src/microsoft_graph/driver.rs",
+  "crates/pigeon-connector/src/imap_smtp/protocol.rs",
+  "crates/pigeon-connector/src/imap_smtp/connector.rs",
+  "crates/pigeon-connector/src/coordinator.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "REQ-173"
+type = "implements"

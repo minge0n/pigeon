@@ -1,0 +1,81 @@
+schema = 1
+id = "TSK-055"
+type = "task"
+title = "Fix Missing RSVP Calendar Invite Card on Gmail format=full & Microsoft Graph + Self-Heal Stored Invitations"
+description = "Fetch bounded calendar .ics attachment bytes during Gmail format=full and Microsoft Graph sync/hydration, fall back to raw MIME ($value) for Microsoft Graph meetingMessageType requests, preserve method=... in synthetic text/calendar MIME, align IMAP .ics filename classification, and automatically self-heal already-stored BodyCached invite messages on coordinator startup/first sync and on-open in load_thread_detail."
+status = "active"
+created_at = 2026-12-29T22:35:00+09:00
+updated_at = 2026-12-29T22:35:00+09:00
+
+[metadata]
+acceptance = [
+  "Gmail format=full messages with text/calendar and application/ics attachmentId parts (<= 256 KiB) fetch and deduplicate calendar ICS bytes, populating invite_links, threads.has_calendar_invite, and EmailAst.calendar_banner while preserving 0.2.2 has_attachments rules.",
+  "Microsoft Graph includes meetingMessageType in MESSAGE_FULL_SELECT_FIELDS, fetches <= 256 KiB .ics attachment bytes into synthetic MIME, and fetches raw MIME ($value) for meetingMessageType messages lacking .ics attachments.",
+  "Synthetic MIME preserves Content-Type: text/calendar; charset=UTF-8; method=... when known or parsed from ICS, and IMAP classifies .ics filenames as calendar parts.",
+  "Already-stored BodyCached messages with is_calendar_invite=1 attachments and zero invite_links self-heal via a bounded startup/first-sync coordinator batch and load_thread_detail fallback without looping on malformed .ics payloads.",
+]
+instructions = [
+  "Update synthetic MIME method preservation in crates/pigeon-connector/src/driver.rs and .ics filename classification in crates/pigeon-connector/src/imap_smtp/protocol.rs and connector.rs.",
+  "Fetch bounded calendar parts in crates/pigeon-connector/src/google_api/gmail.rs and crates/pigeon-connector/src/microsoft_graph/{mail.rs,driver.rs}.",
+  "Add PimStore::messages_missing_calendar_invites, AccountCoordinator force rehydration and bounded startup repair guarded by a per-session HashSet<MessageId>, and SqliteMailUiBackend::load_thread_detail on-open fallback.",
+  "Add DEC-010 end-to-end tests driving AccountCoordinator and SqliteMailUiBackend, record redacted evidence in .spec-graph/evidence/TSK-055.md, and keep TSK-055 active with empty qa[].evidence until independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never touch macOS Keychain, production pim.sqlite3, or the running Pigeon.app.",
+  "Never skip pre-push verification or steal macOS window focus during tests.",
+]
+order = 22.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test two_tier_sync_hydration_tests --locked", evidence = "", expected = "Gmail, Microsoft Graph, and self-heal calendar invite tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test invite_card --locked", evidence = "", expected = "Invite card and load_thread_detail self-heal fallback tests pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full locked pre-push verification gate passes."},
+]
+references = [
+  "crates/pigeon-core/src/mime.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/microsoft_graph/mail.rs",
+  "crates/pigeon-connector/src/microsoft_graph/driver.rs",
+  "crates/pigeon-connector/src/imap_smtp/protocol.rs",
+  "crates/pigeon-connector/src/imap_smtp/connector.rs",
+  "crates/pigeon-connector/src/coordinator.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-store/src/folder_copies.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "PHS-011"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-173"
+type = "covers"
+
+[[relations]]
+to = "ACT-173"
+type = "covers"
+
+[[relations]]
+to = "API-173"
+type = "covers"
+
+[[relations]]
+to = "TST-173"
+type = "covers"
+
+[[relations]]
+to = "REQ-173"
+type = "delivers"
+
+[[relations]]
+to = "ACT-173"
+type = "delivers"
+
+[[relations]]
+to = "API-173"
+type = "delivers"
+
+[[relations]]
+to = "TST-173"
+type = "delivers"

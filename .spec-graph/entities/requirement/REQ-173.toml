@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-173"
+type = "requirement"
+title = "Hydrate Calendar Invites on Gmail format=full and Microsoft Graph with Automatic Self-Heal"
+description = "Calendar invitations synced via Gmail REST format=full (where text/calendar and application/ics parts carry body.attachmentId without inline body.data) and Microsoft Graph (both .ics attachments and native Exchange meetingMessageType messages) must populate synthetic or raw RFC 5322 text/calendar parts so invite_links, EmailAst.calendar_banner, threads.has_calendar_invite, and the RSVP invite card render reliably. Synthetic MIME must preserve the iTIP method parameter, IMAP must recognize .ics filenames, and already-stored BodyCached messages with calendar attachments but zero invite_links must self-heal automatically on coordinator startup/first sync and on-open fallback without looping on malformed .ics payloads."
+status = "active"
+created_at = 2026-12-29T22:35:00+09:00
+updated_at = 2026-12-29T22:35:00+09:00
+
+[metadata]
+source = "Diagnosis of missing RSVP invite card on Gmail format=full and Microsoft Graph invitations in v0.2.2"
+
+[[relations]]
+to = "ACT-173"
+type = "has_criterion"

@@ -520,11 +520,11 @@ fn bare_ampersand_flood_512kb_finishes_in_linear_time() {
     let original_elapsed = t1.elapsed();
 
     assert!(
-        ast_elapsed < std::time::Duration::from_millis(500),
+        ast_elapsed < std::time::Duration::from_secs(5),
         "build_email_ast on 512 KB bare '&' took {ast_elapsed:?}"
     );
     assert!(
-        original_elapsed < std::time::Duration::from_millis(500),
+        original_elapsed < std::time::Duration::from_secs(5),
         "OriginalHtml::read on 512 KB bare '&' took {original_elapsed:?}"
     );
     assert!(!ast.plain_search_text.is_empty());

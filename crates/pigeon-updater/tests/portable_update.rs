@@ -1,6 +1,8 @@
 use std::fs;
 #[cfg(not(target_os = "macos"))]
 use std::path::PathBuf;
+#[cfg(not(target_os = "macos"))]
+use std::process::Command;
 
 use pigeon_updater::{
     COMPILED_APP_VERSION, EmbeddedReleaseMetadata, ReleaseSigningKey, Sha256Digest, UpdateTarget,
@@ -366,4 +368,151 @@ async fn linux_appimage_self_update_verifies_signed_schema_and_rejects_tampering
         .expect("stage AppImage");
     staged.install().expect("install AppImage");
     assert_eq!(fs::read(&installed_path).expect("updated"), next_appimage);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn portable_updater_unpacks_packaged_release_archive_from_signed_multi_os_manifest() {
+    let dir = TempDir::new().expect("dir");
+    let installed_path = dir.path().join("app").join(installed_binary_name());
+    fs::create_dir_all(installed_path.parent().expect("parent")).expect("app dir");
+    fs::write(&installed_path, portable_binary_bytes("0.2.3", 5)).expect("write initial");
+
+    let target = UpdateTarget::for_this_build()[0];
+    let next_version = Version::parse("0.3.0").expect("version");
+    let next_binary = portable_binary_bytes("0.3.0", 5);
+    let package_name = format!("Pigeon-0.3.0-{}", target.name());
+    let stage_root = dir.path().join("stage");
+    let pkg_dir = stage_root.join(&package_name);
+    fs::create_dir_all(&pkg_dir).expect("pkg dir");
+    fs::write(pkg_dir.join(installed_binary_name()), &next_binary).expect("write packaged bin");
+    fs::write(pkg_dir.join("LICENSE"), b"MIT").expect("license");
+
+    let (archive_name, archive_path) = if cfg!(windows) {
+        let name = format!("{package_name}.zip");
+        let path = dir.path().join(&name);
+        let tar_bin = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("SYSTEMROOT"))
+            .map(|root| PathBuf::from(root).join("System32").join("tar.exe"))
+            .filter(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("tar"));
+        let output = Command::new(tar_bin)
+            .args(["-a", "-cf"])
+            .arg(&path)
+            .arg("-C")
+            .arg(&stage_root)
+            .arg(&package_name)
+            .output()
+            .expect("create windows zip");
+        assert!(
+            output.status.success(),
+            "tar -a -cf failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (name, path)
+    } else {
+        fs::write(
+            pkg_dir.join("Pigeon.desktop"),
+            b"[Desktop Entry]\nName=Pigeon\n",
+        )
+        .expect("desktop");
+        fs::write(pkg_dir.join("pigeon.svg"), b"<svg/>").expect("svg");
+        let name = format!("{package_name}.tar.gz");
+        let path = dir.path().join(&name);
+        let output = Command::new("tar")
+            .args(["-czf"])
+            .arg(&path)
+            .arg("-C")
+            .arg(&stage_root)
+            .arg(&package_name)
+            .output()
+            .expect("create linux tar.gz");
+        assert!(
+            output.status.success(),
+            "tar -czf failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (name, path)
+    };
+
+    let archive_bytes = fs::read(&archive_path).expect("read archive");
+    let archive_sha = digest(&archive_bytes);
+    let key = ReleaseSigningKey::generate().expect("key");
+    let payload = signing_payload(
+        &next_version,
+        target,
+        archive_sha,
+        archive_bytes.len() as u64,
+    );
+    let schema_payload = schema_signing_payload(
+        &next_version,
+        target,
+        archive_sha,
+        archive_bytes.len() as u64,
+        5,
+    );
+
+    let server = MockServer::start().await;
+    let dummy_sha = digest(b"other-platform");
+    let mac_payload = signing_payload(&next_version, UpdateTarget::MacosAarch64, dummy_sha, 14);
+    let mac_schema =
+        schema_signing_payload(&next_version, UpdateTarget::MacosAarch64, dummy_sha, 14, 5);
+    let manifest = json!({
+        "version": "0.3.0",
+        "pub_date": "2026-12-30T00:00:00Z",
+        "notes": "Multi-OS release.",
+        "min_macos_version": "14.0",
+        "max_schema_version": 5,
+        "artifacts": {
+            "macos-aarch64": {
+                "url": format!("{}/Pigeon-0.3.0-macos-aarch64.zip", server.uri()),
+                "sha256": dummy_sha.to_string(),
+                "size_bytes": 14,
+                "ed25519_signature": key.sign(&mac_payload),
+                "max_schema_version": 5,
+                "max_schema_signature": key.sign(&mac_schema),
+            },
+            target.name(): {
+                "url": format!("{}/{archive_name}", server.uri()),
+                "sha256": archive_sha.to_string(),
+                "size_bytes": archive_bytes.len() as u64,
+                "ed25519_signature": key.sign(&payload),
+                "max_schema_version": 5,
+                "max_schema_signature": key.sign(&schema_payload),
+            }
+        }
+    });
+
+    Mock::given(path("/latest.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&manifest))
+        .mount(&server)
+        .await;
+    Mock::given(path(format!("/{archive_name}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive_bytes))
+        .mount(&server)
+        .await;
+
+    let bundle = AppBundle::containing(&installed_path).expect("bundle");
+    let config = UpdaterConfig {
+        stable_feed_url: format!("{}/latest.json", server.uri()),
+        alpha_feed_url: format!("{}/alpha/latest.json", server.uri()),
+        public_key: key.public_key().expect("pubkey"),
+        current_version: Version::parse("0.2.3").expect("current"),
+        mailbox_schema_version: 5,
+        trusted_bundle_ids: TRUSTED_BUNDLE_IDS.iter().map(ToString::to_string).collect(),
+        pinned_team_ids: Vec::new(),
+        codesign: PathBuf::from("/usr/bin/codesign"),
+        allow_http_loopback: true,
+    };
+    let updater = Updater::new(config, bundle).expect("updater");
+    let UpdateCheck::Available(update) = updater.check(UpdateChannel::Stable).await.expect("check")
+    else {
+        panic!("expected multi-OS update to be offered");
+    };
+    let staged = updater
+        .download_and_stage(&update, |_| {})
+        .await
+        .expect("stage packaged archive");
+    staged.install().expect("install packaged archive");
+    assert_eq!(fs::read(&installed_path).expect("installed"), next_binary);
 }

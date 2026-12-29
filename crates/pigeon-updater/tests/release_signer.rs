@@ -8,7 +8,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use pigeon_updater::{DEFAULT_UPDATER_PUBLIC_KEY, UpdateManifest};
+use pigeon_updater::{
+    DEFAULT_UPDATER_PUBLIC_KEY, UpdateManifest, UpdatePublicKey, UpdateTarget,
+    format_embedded_release_metadata, schema_signing_payload, signing_payload,
+};
 #[cfg(target_os = "macos")]
 use pigeon_updater::{UpdateChannel, UpdateCheck, Updater, UpdaterConfig};
 use semver::Version;
@@ -280,6 +283,14 @@ const PACKAGE_UPDATE_RELEASE: &str = concat!(
 const NOTARIZE_MACOS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../scripts/notarize-macos.sh"
+);
+const PACKAGE_LINUX_RELEASE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/package-linux-release.sh"
+);
+const PACKAGE_WINDOWS_RELEASE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../scripts/package-windows-release.sh"
 );
 const PUBLISH_ALPHA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -2362,4 +2373,502 @@ fn curated_release_highlights_feed_plain_updater_notes_and_top_markdown_section(
     }
     assert!(live_md.starts_with("### Highlights\n"), "{live_md}");
     assert!(live_md.contains("Settings → General"), "{live_md}");
+}
+
+fn workspace_schema_version() -> i32 {
+    let schema_rs = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../pigeon-store/src/schema.rs"),
+    )
+    .expect("read schema.rs");
+    schema_rs
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("pub const SCHEMA_VERSION: i32 = ")?
+                .strip_suffix(';')?
+                .parse::<i32>()
+                .ok()
+        })
+        .expect("SCHEMA_VERSION constant")
+}
+
+fn workspace_stable_version() -> Version {
+    Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version")
+}
+
+fn synthetic_elf_binary(version: &Version, max_schema_version: i32) -> Vec<u8> {
+    let mut bytes = b"\x7fELF\x02\x01\x01\x00synthetic-linux-pigeon".to_vec();
+    bytes.extend_from_slice(&format_embedded_release_metadata(
+        version,
+        max_schema_version,
+    ));
+    bytes
+}
+
+fn synthetic_pe_binary(version: &Version, max_schema_version: i32) -> Vec<u8> {
+    let mut bytes = b"MZ\x90\x00synthetic-windows-pigeon".to_vec();
+    bytes.extend_from_slice(&format_embedded_release_metadata(
+        version,
+        max_schema_version,
+    ));
+    bytes
+}
+
+#[test]
+fn linux_and_windows_packaging_scripts_build_verified_archives_and_reject_mismatches() {
+    let dir = TempDir::new().expect("dir");
+    let version = workspace_stable_version();
+    let schema = workspace_schema_version();
+    let out_dir = dir.path().join("out");
+
+    let linux_bin = dir.path().join("pigeon");
+    fs::write(&linux_bin, synthetic_elf_binary(&version, schema)).expect("write linux bin");
+    succeed(
+        Command::new("bash")
+            .arg(PACKAGE_LINUX_RELEASE)
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env("PIGEON_TARGET", "linux-x86_64")
+            .env("PIGEON_PREBUILT_BIN", &linux_bin)
+            .env("PIGEON_UPDATE_DIR", &out_dir)
+            .env("PIGEON_SKIP_VERIFY_EXEC", "1")
+            .output()
+            .expect("package-linux-release.sh"),
+    );
+
+    let linux_archive = out_dir.join(format!("Pigeon-{version}-linux-x86_64.tar.gz"));
+    let linux_bytes = fs::read(&linux_archive).expect("read linux archive");
+    assert!(
+        linux_bytes.starts_with(&[0x1f, 0x8b]),
+        "linux archive must be gzip"
+    );
+    let tar_listing = succeed(
+        Command::new("tar")
+            .args(["-tzf"])
+            .arg(&linux_archive)
+            .output()
+            .expect("tar -tzf"),
+    );
+    for expected in [
+        format!("Pigeon-{version}-linux-x86_64/pigeon"),
+        format!("Pigeon-{version}-linux-x86_64/Pigeon.desktop"),
+        format!("Pigeon-{version}-linux-x86_64/pigeon.svg"),
+        format!("Pigeon-{version}-linux-x86_64/LICENSE"),
+        format!("Pigeon-{version}-linux-x86_64/THIRD_PARTY_NOTICES.md"),
+    ] {
+        assert!(
+            tar_listing.lines().any(|line| line == expected),
+            "missing {expected} in:\n{tar_listing}"
+        );
+    }
+
+    let bad_linux_bin = dir.path().join("pigeon-bad");
+    fs::write(
+        &bad_linux_bin,
+        synthetic_elf_binary(&Version::parse("9.9.9").expect("v"), schema),
+    )
+    .expect("write bad linux bin");
+    let linux_err = fail(
+        Command::new("bash")
+            .arg(PACKAGE_LINUX_RELEASE)
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env("PIGEON_TARGET", "linux-x86_64")
+            .env("PIGEON_PREBUILT_BIN", &bad_linux_bin)
+            .env("PIGEON_UPDATE_DIR", &out_dir)
+            .env("PIGEON_SKIP_VERIFY_EXEC", "1")
+            .output()
+            .expect("package-linux-release.sh bad"),
+    );
+    assert!(
+        linux_err.contains("missing embedded release metadata"),
+        "{linux_err}"
+    );
+
+    let win_bin = dir.path().join("pigeon.exe");
+    fs::write(&win_bin, synthetic_pe_binary(&version, schema)).expect("write win bin");
+    succeed(
+        Command::new("bash")
+            .arg(PACKAGE_WINDOWS_RELEASE)
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env("PIGEON_TARGET", "windows-x86_64")
+            .env("PIGEON_PREBUILT_BIN", &win_bin)
+            .env("PIGEON_UPDATE_DIR", &out_dir)
+            .env("PIGEON_SKIP_VERIFY_EXEC", "1")
+            .output()
+            .expect("package-windows-release.sh"),
+    );
+
+    let win_archive = out_dir.join(format!("Pigeon-{version}-windows-x86_64.zip"));
+    let win_bytes = fs::read(&win_archive).expect("read win archive");
+    assert!(
+        win_bytes.starts_with(b"PK\x03\x04"),
+        "windows archive must be PKZIP"
+    );
+    let zip_listing = succeed(
+        Command::new("python3")
+            .args([
+                "-c",
+                "import sys, zipfile; print('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))",
+            ])
+            .arg(&win_archive)
+            .output()
+            .expect("inspect zip"),
+    );
+    for expected in [
+        format!("Pigeon-{version}-windows-x86_64/pigeon.exe"),
+        format!("Pigeon-{version}-windows-x86_64/LICENSE"),
+        format!("Pigeon-{version}-windows-x86_64/THIRD_PARTY_NOTICES.md"),
+    ] {
+        assert!(
+            zip_listing.lines().any(|line| line == expected),
+            "missing {expected} in:\n{zip_listing}"
+        );
+    }
+
+    let non_pe = dir.path().join("not-pe.exe");
+    fs::write(&non_pe, synthetic_elf_binary(&version, schema)).expect("write non-pe");
+    let win_err = fail(
+        Command::new("bash")
+            .arg(PACKAGE_WINDOWS_RELEASE)
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env("PIGEON_TARGET", "windows-x86_64")
+            .env("PIGEON_PREBUILT_BIN", &non_pe)
+            .env("PIGEON_UPDATE_DIR", &out_dir)
+            .env("PIGEON_SKIP_VERIFY_EXEC", "1")
+            .output()
+            .expect("package-windows-release.sh non-pe"),
+    );
+    assert!(win_err.contains("not a Windows PE executable"), "{win_err}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn package_update_release_merges_linux_and_windows_extra_artifacts_into_latest_json() {
+    let release = Release::new();
+    let version = workspace_stable_version();
+    let schema = workspace_schema_version();
+    let macos_target = if cfg!(target_arch = "aarch64") {
+        "macos-aarch64"
+    } else {
+        "macos-x86_64"
+    };
+
+    let stage_dir = release.folder.path().join("platform-stage");
+    let linux_bin = release.folder.path().join("pigeon");
+    let win_bin = release.folder.path().join("pigeon.exe");
+    fs::write(&linux_bin, synthetic_elf_binary(&version, schema)).expect("linux bin");
+    fs::write(&win_bin, synthetic_pe_binary(&version, schema)).expect("win bin");
+
+    succeed(
+        Command::new("bash")
+            .arg(PACKAGE_LINUX_RELEASE)
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env("PIGEON_TARGET", "linux-x86_64")
+            .env("PIGEON_PREBUILT_BIN", &linux_bin)
+            .env("PIGEON_UPDATE_DIR", &stage_dir)
+            .env("PIGEON_SKIP_VERIFY_EXEC", "1")
+            .output()
+            .expect("linux pkg"),
+    );
+    succeed(
+        Command::new("bash")
+            .arg(PACKAGE_WINDOWS_RELEASE)
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env("PIGEON_TARGET", "windows-x86_64")
+            .env("PIGEON_PREBUILT_BIN", &win_bin)
+            .env("PIGEON_UPDATE_DIR", &stage_dir)
+            .env("PIGEON_SKIP_VERIFY_EXEC", "1")
+            .output()
+            .expect("win pkg"),
+    );
+
+    let app = release.folder.path().join("Pigeon.app");
+    let macos_dir = app.join("Contents/MacOS");
+    fs::create_dir_all(&macos_dir).expect("app dirs");
+    fs::write(macos_dir.join("pigeon"), "#!/bin/sh\necho Pigeon\n").expect("mac binary");
+    fs::set_permissions(macos_dir.join("pigeon"), fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>me.mingeon.pigeon</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{version}</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>PigeonMaxSchemaVersion</key><integer>{schema}</integer>
+  <key>PigeonUpdaterPublicKey</key><string>{}</string>
+</dict>
+</plist>
+"#,
+        release.public_key
+    );
+    fs::write(app.join("Contents/Info.plist"), plist).expect("plist");
+
+    let linux_archive = stage_dir.join(format!("Pigeon-{version}-linux-x86_64.tar.gz"));
+    let win_archive = stage_dir.join(format!("Pigeon-{version}-windows-x86_64.zip"));
+    let extra = format!(
+        "linux-x86_64={}\nwindows-x86_64={}\n",
+        linux_archive.display(),
+        win_archive.display()
+    );
+    let update_dir = release.folder.path().join("out");
+
+    succeed(
+        Command::new("bash")
+            .arg(PACKAGE_UPDATE_RELEASE)
+            .env("PIGEON_APP_BUNDLE", &app)
+            .env("PIGEON_RELEASE_SIGNER", SIGNER)
+            .env("PIGEON_UPDATE_DIR", &update_dir)
+            .env("PIGEON_UPDATER_SIGNING_KEY_FILE", &release.key_file)
+            .env("PIGEON_UPDATER_PUBKEY", &release.public_key)
+            .env("PIGEON_CODESIGN_IDENTITY", "-")
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env("PIGEON_EXTRA_ARTIFACTS", &extra)
+            .env_remove("APPLE_NOTARY_KEY_P8")
+            .env_remove("APPLE_NOTARY_KEY_PATH")
+            .env_remove("APPLE_NOTARY_KEY_ID")
+            .env_remove("APPLE_NOTARY_ISSUER_ID")
+            .env_remove("APPLE_ID")
+            .env_remove("APPLE_TEAM_ID")
+            .env_remove("APPLE_APP_SPECIFIC_PASSWORD")
+            .output()
+            .expect("package-update-release.sh"),
+    );
+
+    let manifest =
+        UpdateManifest::parse(&fs::read(update_dir.join("latest.json")).expect("latest.json"))
+            .expect("manifest");
+    let pubkey: UpdatePublicKey = release.public_key.parse().expect("pubkey");
+    assert_eq!(manifest.version, version);
+    assert_eq!(manifest.max_schema_version, schema);
+    assert_eq!(manifest.artifacts.len(), 3);
+
+    for (target_name, filename) in [
+        (macos_target, format!("Pigeon-{version}-{macos_target}.zip")),
+        (
+            "linux-x86_64",
+            format!("Pigeon-{version}-linux-x86_64.tar.gz"),
+        ),
+        (
+            "windows-x86_64",
+            format!("Pigeon-{version}-windows-x86_64.zip"),
+        ),
+    ] {
+        assert!(update_dir.join(&filename).is_file(), "missing {filename}");
+        let artifact = manifest.artifacts.get(target_name).expect(target_name);
+        assert!(
+            artifact
+                .url
+                .ends_with(&format!("/releases/download/v{version}/{filename}")),
+            "unexpected url for {target_name}: {}",
+            artifact.url
+        );
+        let target: UpdateTarget = target_name.parse().expect("target");
+        let sha = artifact.sha256.parse().expect("sha256");
+        let payload = signing_payload(&version, target, sha, artifact.size_bytes);
+        pubkey
+            .verify(&payload, &artifact.ed25519_signature)
+            .expect("valid artifact signature");
+        assert_eq!(artifact.max_schema_version, Some(schema));
+        let schema_sig = artifact
+            .max_schema_signature
+            .as_deref()
+            .expect("max_schema_signature");
+        let schema_payload =
+            schema_signing_payload(&version, target, sha, artifact.size_bytes, schema);
+        pubkey
+            .verify(&schema_payload, schema_sig)
+            .expect("valid schema signature");
+    }
+
+    let mismatched = stage_dir.join("Pigeon-9.9.9-linux-x86_64.tar.gz");
+    fs::write(&mismatched, b"wrong-version").expect("wrong version");
+    let err = fail(
+        Command::new("bash")
+            .arg(PACKAGE_UPDATE_RELEASE)
+            .env("PIGEON_APP_BUNDLE", &app)
+            .env("PIGEON_RELEASE_SIGNER", SIGNER)
+            .env("PIGEON_UPDATE_DIR", &update_dir)
+            .env("PIGEON_UPDATER_SIGNING_KEY_FILE", &release.key_file)
+            .env("PIGEON_UPDATER_PUBKEY", &release.public_key)
+            .env("PIGEON_CODESIGN_IDENTITY", "-")
+            .env("PIGEON_RELEASE_CHANNEL", "stable")
+            .env(
+                "PIGEON_EXTRA_ARTIFACTS",
+                format!("linux-x86_64={}", mismatched.display()),
+            )
+            .env_remove("APPLE_NOTARY_KEY_P8")
+            .env_remove("APPLE_NOTARY_KEY_PATH")
+            .env_remove("APPLE_NOTARY_KEY_ID")
+            .env_remove("APPLE_NOTARY_ISSUER_ID")
+            .env_remove("APPLE_ID")
+            .env_remove("APPLE_TEAM_ID")
+            .env_remove("APPLE_APP_SPECIFIC_PASSWORD")
+            .output()
+            .expect("package-update-release.sh mismatch"),
+    );
+    assert!(err.contains("does not match expected prefix"), "{err}");
+}
+
+#[test]
+fn publish_alpha_uploads_linux_and_windows_assets_and_prunes_legacy_tarballs() {
+    let published = AlphaRelease::with_version("0.3.1-alpha.9");
+    let feed_assets = published.state.path().join("releases/alpha/assets");
+    fs::write(
+        feed_assets.join("Pigeon-0.3.1-alpha.8-linux-x86_64.tar.gz"),
+        "legacy-tar",
+    )
+    .expect("legacy tar");
+    fs::write(
+        feed_assets.join("Pigeon-0.3.1-alpha.8-windows-x86_64.zip"),
+        "legacy-win-zip",
+    )
+    .expect("legacy win zip");
+
+    let build = Release::new();
+    let version = "0.3.1-alpha.10";
+    let mac_dmg = format!("Pigeon-{version}-macos-aarch64.dmg");
+    let mac_zip = format!("Pigeon-{version}-macos-aarch64.zip");
+    let linux_tar = format!("Pigeon-{version}-linux-x86_64.tar.gz");
+    let win_zip = format!("Pigeon-{version}-windows-x86_64.zip");
+    fs::write(build.folder.path().join(&mac_dmg), "mac-dmg").expect("mac dmg");
+    fs::write(build.folder.path().join(&mac_zip), "mac-zip").expect("mac zip");
+    fs::write(build.folder.path().join(&linux_tar), "linux-tar").expect("linux tar");
+    fs::write(build.folder.path().join(&win_zip), "win-zip").expect("win zip");
+
+    for (target, file) in [
+        ("macos-aarch64", &mac_zip),
+        ("linux-x86_64", &linux_tar),
+        ("windows-x86_64", &win_zip),
+    ] {
+        succeed(
+            Command::new(SIGNER)
+                .current_dir(build.folder.path())
+                .args(["sign", "--archive", file, "--key"])
+                .arg(&build.key_file)
+                .args(["--version", version, "--target", target])
+                .args([
+                    "--url",
+                    &format!(
+                        "https://github.com/owner/pigeon/releases/download/alpha-{version}/{file}"
+                    ),
+                ])
+                .args(["--max-schema-version", "5"])
+                .output()
+                .expect("sign"),
+        );
+    }
+
+    let path = std::env::var("PATH").expect("PATH");
+    succeed(
+        Command::new("bash")
+            .arg(PUBLISH_ALPHA)
+            .env(
+                "PATH",
+                format!("{}:{path}", published.state.path().display()),
+            )
+            .env("STATE", published.state.path())
+            .env("GH_REPO", "owner/pigeon")
+            .env("PIGEON_RELEASE_COMMIT", "abc123")
+            .env("PIGEON_UPDATE_DIR", build.folder.path())
+            .env("PIGEON_RELEASE_SIGNER", SIGNER)
+            .output()
+            .expect("publish-alpha-release.sh"),
+    );
+
+    assert_eq!(
+        published.assets_for("alpha-0.3.1-alpha.10"),
+        [
+            linux_tar.as_str(),
+            mac_dmg.as_str(),
+            mac_zip.as_str(),
+            win_zip.as_str(),
+        ]
+    );
+    assert_eq!(published.assets_for("alpha"), ["latest.json"]);
+
+    // Removing a signed platform asset referenced by latest.json must fail before uploading.
+    let broken = AlphaRelease::with_version("0.3.1-alpha.9");
+    fs::remove_file(build.folder.path().join(&linux_tar)).expect("remove linux tar");
+    let err = fail(
+        Command::new("bash")
+            .arg(PUBLISH_ALPHA)
+            .env("PATH", format!("{}:{path}", broken.state.path().display()))
+            .env("STATE", broken.state.path())
+            .env("GH_REPO", "owner/pigeon")
+            .env("PIGEON_RELEASE_COMMIT", "abc123")
+            .env("PIGEON_UPDATE_DIR", build.folder.path())
+            .env("PIGEON_RELEASE_SIGNER", SIGNER)
+            .output()
+            .expect("publish-alpha-release.sh missing asset"),
+    );
+    assert!(err.contains("missing from"), "{err}");
+    assert_eq!(broken.changes(), [""; 0]);
+}
+
+#[test]
+fn release_workflow_isolates_signing_secrets_from_multi_os_build_jobs() {
+    for job_header in [
+        "  verify:\n",
+        "  verify-linux:\n",
+        "  verify-windows:\n",
+        "  build-macos:\n",
+        "  build-linux:\n",
+        "  build-windows:\n",
+        "  release:\n",
+    ] {
+        assert!(
+            RELEASE_WORKFLOW.contains(job_header),
+            "missing job {job_header:?} in release.yml"
+        );
+    }
+
+    let build_start = RELEASE_WORKFLOW
+        .find("  build-macos:\n")
+        .expect("build-macos");
+    let release_start = RELEASE_WORKFLOW.find("  release:\n").expect("release");
+    let build_jobs = &RELEASE_WORKFLOW[build_start..release_start];
+    for forbidden in [
+        "PIGEON_UPDATER_SIGNING_KEY",
+        "APPLE_CERTIFICATE",
+        "APPLE_NOTARY",
+        "APPLE_APP_SPECIFIC_PASSWORD",
+        "PIGEON_CODESIGN_IDENTITY",
+        "contents: write",
+    ] {
+        assert!(
+            !build_jobs.contains(forbidden),
+            "build jobs must never access {forbidden}"
+        );
+    }
+
+    let release_job = &RELEASE_WORKFLOW[release_start..];
+    assert!(
+        !release_job.contains("cargo build"),
+        "release signing/publishing job must never run cargo build"
+    );
+    let stable_start = release_job
+        .find("- name: Publish the Stable release")
+        .expect("stable publish step");
+    let alpha_start = release_job
+        .find("- name: Publish the alpha release")
+        .expect("alpha publish step");
+    let stable_step = &release_job[stable_start..alpha_start];
+    for expected in [
+        "Pigeon-${TAG#v}-macos-aarch64.dmg",
+        "Pigeon-${TAG#v}-macos-aarch64.zip",
+        "Pigeon-${TAG#v}-linux-x86_64.tar.gz",
+        "Pigeon-${TAG#v}-windows-x86_64.zip",
+    ] {
+        let asset_pos = stable_step
+            .find(expected)
+            .unwrap_or_else(|| panic!("missing {expected} in Stable publish step"));
+        let manifest_pos = stable_step
+            .find("target/release/update/latest.json")
+            .expect("latest.json upload");
+        assert!(
+            asset_pos < manifest_pos,
+            "{expected} must upload before latest.json"
+        );
+    }
 }

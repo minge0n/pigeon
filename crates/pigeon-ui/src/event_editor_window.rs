@@ -32,6 +32,7 @@ use crate::secondary_windows::{
     SubjectWindow, WindowSubject, show_window, tell_main_window, windows_of, with_window_actions,
 };
 use crate::settings::SettingsTab;
+use crate::visit::close_window;
 use crate::windows::{bring_forward, secondary_window_options, show_settings};
 
 const WINDOW_SIZE: Size<Pixels> = size(px(540.0), px(620.0));
@@ -77,7 +78,7 @@ pub(crate) fn open_event_editor(
         EventEditorTarget::Edit(event) => Some(event.as_ref()),
     };
     if let Some(event) = existing.filter(|event| !event.is_writable) {
-        open_event_viewer(backend, event.clone(), cx);
+        open_event_viewer(backend, event.clone(), cx).detach();
         return;
     }
     let calendars: Vec<Calendar> = backend
@@ -128,7 +129,8 @@ pub(crate) fn open_event_editor(
         move |cx| secondary_window_options(title, WINDOW_SIZE, WINDOW_MIN_SIZE, cx),
         move |window, cx| EventEditorWindow::new(backend, context, target, window, cx),
         cx,
-    );
+    )
+    .detach();
 }
 
 /// Closes the event editors that have nothing to lose. One with typed changes comes forward and
@@ -240,7 +242,7 @@ impl EventEditorWindow {
     ) {
         let existing = editor.read(cx).existing().cloned();
         match (event, existing) {
-            (EventEditorEvent::Dismissed, _) => window.remove_window(),
+            (EventEditorEvent::Dismissed, _) => close_window(window, cx),
             (
                 EventEditorEvent::Save {
                     request: None,
@@ -251,7 +253,7 @@ impl EventEditorWindow {
                 if let Some(event) = existing {
                     remember_reminder(&event.ical_uid, *reminder, cx);
                 }
-                window.remove_window();
+                close_window(window, cx);
             }
             (
                 EventEditorEvent::Save {
@@ -326,7 +328,7 @@ impl EventEditorWindow {
         match change.apply(scope, self.backend.as_ref()) {
             Ok(applied) => {
                 note_applied_change(applied, cx);
-                window.remove_window();
+                close_window(window, cx);
             }
             Err(err) => self.editor.update(cx, |editor, cx| {
                 editor.show_error(calendar_error_message(err), cx)

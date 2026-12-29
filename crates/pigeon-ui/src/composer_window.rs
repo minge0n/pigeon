@@ -19,6 +19,7 @@ use crate::secondary_windows::{
     windows_of, with_window_actions,
 };
 use crate::settings::SettingsTab;
+use crate::visit::close_window;
 use crate::windows::{secondary_window_options, show_settings};
 
 const WINDOW_SIZE: Size<Pixels> = size(px(680.0), px(560.0));
@@ -49,7 +50,8 @@ pub(crate) fn open_composer_window(
         |cx| secondary_window_options("New Message", WINDOW_SIZE, WINDOW_MIN_SIZE, cx),
         move |window, cx| ComposerWindow::new(backend, accounts, start, window, cx),
         cx,
-    );
+    )
+    .detach();
 }
 
 impl ComposerWindow {
@@ -128,7 +130,7 @@ impl ComposerWindow {
             move |workspace, _, cx| workspace.on_message_finished(outcome, cx),
             cx,
         );
-        window.remove_window();
+        close_window(window, cx);
     }
 }
 
@@ -171,7 +173,7 @@ impl HeldDrafts {
             let is_gone = gone.iter().any(|thread| thread.id == thread_id);
             let updated = handle.update(cx, |this, window, cx| {
                 if is_gone {
-                    window.remove_window();
+                    close_window(window, cx);
                 } else {
                     this.composer.update(cx, Composer::release_draft);
                 }

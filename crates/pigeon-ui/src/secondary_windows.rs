@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    App, Context, Div, EntityId, Global, Render, Stateful, Window, WindowHandle, WindowOptions,
-    prelude::*,
+    AnyWindowHandle, App, Context, Div, EntityId, Global, Render, Stateful, Task, Window,
+    WindowHandle, WindowOptions, prelude::*,
 };
 use pigeon_core::model::{EventId, MessageId, ThreadId};
 
@@ -13,6 +13,7 @@ use crate::event_editor_window::EventEditorWindow;
 use crate::event_viewer::EventViewerWindow;
 use crate::theme::{follow_system_appearance, toggle_appearance};
 use crate::thread_viewer::ThreadViewerWindow;
+use crate::visit::close_window;
 use crate::windows::{bring_forward, find_window};
 use crate::workspace::PigeonWorkspace;
 
@@ -54,42 +55,51 @@ fn window_showing<T: SubjectWindow>(subject: WindowSubject, cx: &App) -> Option<
 }
 
 /// Brings the window that shows `subject` forward, or opens one with `build`. Without a subject
-/// every call opens a new window.
+/// every call opens a new window. The task ends once the window is in front of the others, and has
+/// nothing to return when it is still on its way from an earlier call or could not open.
 pub(crate) fn show_window<T: SubjectWindow>(
     subject: Option<WindowSubject>,
     options: impl FnOnce(&App) -> WindowOptions + 'static,
     build: impl FnOnce(&mut Window, &mut Context<T>) -> T + 'static,
     cx: &mut App,
-) {
+) -> Task<Option<AnyWindowHandle>> {
     // Finding and updating a window must wait until the caller's own window is released.
-    cx.defer(move |cx| {
+    cx.spawn(async move |cx| {
         if let Some(subject) = subject {
-            if let Some(window) = window_showing::<T>(subject, cx) {
+            let shown = cx.update(|cx| {
+                let window = window_showing::<T>(subject, cx)?;
                 window
                     .update(cx, |_, window, cx| bring_forward(window, cx))
-                    .ok();
-                return;
+                    .ok()?;
+                Some(window.into())
+            });
+            if shown.is_some() {
+                return shown;
             }
-            if !cx.default_global::<OpeningWindows>().0.insert(subject) {
-                return;
+            if !cx.update(|cx| cx.default_global::<OpeningWindows>().0.insert(subject)) {
+                return None;
             }
         }
-        let options = options(cx);
-        let opened = cx.open_window(options, move |window, cx| {
-            follow_system_appearance(window, cx);
-            cx.new(|cx| build(window, cx))
+        let opened = cx.update(|cx| {
+            let options = options(cx);
+            cx.open_window(options, move |window, cx| {
+                follow_system_appearance(window, cx);
+                window.on_window_should_close(cx, |window, cx| {
+                    close_window(window, cx);
+                    false
+                });
+                cx.new(|cx| build(window, cx))
+            })
         });
-        cx.spawn(async move |cx| {
-            let opened = opened.await;
-            if let Some(subject) = subject {
-                cx.update(|cx| cx.default_global::<OpeningWindows>().0.remove(&subject));
-            }
-            if let Err(err) = opened {
-                tracing::error!(error = %err, "could not open a window");
-            }
-        })
-        .detach();
-    });
+        let opened = opened.await;
+        if let Some(subject) = subject {
+            cx.update(|cx| cx.default_global::<OpeningWindows>().0.remove(&subject));
+        }
+        opened
+            .inspect_err(|err| tracing::error!(error = %err, "could not open a window"))
+            .ok()
+            .map(Into::into)
+    })
 }
 
 /// Closes every composer, editor and viewer, and drops what is not saved in them.

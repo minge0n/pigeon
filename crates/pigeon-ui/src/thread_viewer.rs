@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Entity, Focusable, Pixels, Render, Size, Subscription, Window, div, prelude::*,
-    px, size,
+    AnyWindowHandle, App, Context, Entity, Focusable, Pixels, Render, Size, Subscription, Task,
+    Window, div, prelude::*, px, size,
 };
 use noon::{NoonAppExt, ToastTone, TypeScale};
 use pigeon_core::model::{ThreadId, ThreadSummary};
@@ -18,6 +18,7 @@ use crate::secondary_windows::{
     SubjectWindow, WindowSubject, WindowTitle, show_window, tell_main_window, with_window_actions,
 };
 use crate::settings::SettingsTab;
+use crate::visit::close_window;
 use crate::windows::{secondary_window_options, show_settings};
 use crate::workspace::PigeonWorkspace;
 
@@ -37,13 +38,13 @@ pub(crate) fn open_thread_viewer(
     backend: Arc<dyn MailUiBackend>,
     thread_id: ThreadId,
     cx: &mut App,
-) {
+) -> Task<Option<AnyWindowHandle>> {
     show_window(
         Some(WindowSubject::Thread(thread_id)),
         |cx| secondary_window_options("Conversation", WINDOW_SIZE, WINDOW_MIN_SIZE, cx),
         move |window, cx| ThreadViewerWindow::new(backend, thread_id, window, cx),
         cx,
-    );
+    )
 }
 
 impl ThreadViewerWindow {
@@ -100,7 +101,7 @@ impl Render for ThreadViewerWindow {
 
 impl PigeonWorkspace {
     pub(crate) fn view_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
-        open_thread_viewer(self.backend.clone(), thread_id, cx);
+        open_thread_viewer(self.backend.clone(), thread_id, cx).detach();
     }
 
     fn viewed_subject(&self) -> String {
@@ -144,7 +145,7 @@ impl PigeonWorkspace {
                 cx,
             );
         }
-        window.remove_window();
+        close_window(window, cx);
     }
 
     fn dismiss_in_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -153,7 +154,7 @@ impl PigeonWorkspace {
         } else if self.reader.text.clear() {
             cx.notify();
         } else {
-            window.remove_window();
+            close_window(window, cx);
         }
     }
 
@@ -203,7 +204,7 @@ impl PigeonWorkspace {
             )
             .children(overlay)
             .child(toasts)
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, cx| close_window(window, cx)))
             .on_action(
                 cx.listener(|this, _: &Dismiss, window, cx| this.dismiss_in_viewer(window, cx)),
             )

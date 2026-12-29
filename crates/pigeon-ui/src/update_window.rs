@@ -23,6 +23,7 @@ use crate::release_notes::{ReleaseNote, parse_release_notes, render_release_note
 use crate::secondary_windows::{SubjectWindow, WindowSubject, show_window, with_window_actions};
 use crate::settings::SettingsTab;
 use crate::updater_ui::{UpdateStatus, UpdaterController, megabytes, percent};
+use crate::visit::close_window;
 use crate::windows::{find_window, show_settings, window_options};
 
 const WINDOW_SIZE: Size<Pixels> = size(px(540.0), px(460.0));
@@ -70,7 +71,8 @@ fn open_update_window(takes_focus: bool, cx: &mut App) {
         move |cx| update_window_options(takes_focus, cx),
         move |window, cx| UpdateWindow::new(backend, controller, window, cx),
         cx,
-    );
+    )
+    .detach();
 }
 
 fn update_window_options(takes_focus: bool, cx: &App) -> WindowOptions {
@@ -316,7 +318,7 @@ impl UpdateWindow {
         }
         match self.next_step(cx) {
             Some(step) if step.state == StepState::Ready => (step.act)(cx),
-            None if self.has_final_answer(cx) => window.remove_window(),
+            None if self.has_final_answer(cx) => close_window(window, cx),
             _ => {}
         }
     }
@@ -494,7 +496,7 @@ impl UpdateWindow {
             } else {
                 Button::outline(SECONDARY, close_label)
             };
-            close.on_click(|_, window, _| window.remove_window())
+            close.on_click(|_, window, cx| close_window(window, cx))
         };
         div()
             .debug_selector(|| "update-window-footer".to_string())
@@ -618,8 +620,8 @@ impl Render for UpdateWindow {
             .bg(colors.bg)
             .text_color(colors.text_1)
             .text_size(px(TypeScale::SM))
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
-            .on_action(cx.listener(|_, _: &Dismiss, window, _| window.remove_window()))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, cx| close_window(window, cx)))
+            .on_action(cx.listener(|_, _: &Dismiss, window, cx| close_window(window, cx)))
             .on_action(cx.listener(|this, _: &ConfirmItem, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|_, _: &NextControl, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &PrevControl, window, cx| window.focus_prev(cx)))

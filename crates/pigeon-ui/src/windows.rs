@@ -2,9 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Context, DisplayId, Global, Pixels, PlatformDisplay, SharedString, Size, Task,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, point, prelude::*, px,
-    size,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Global, Pixels, PlatformDisplay,
+    SharedString, Size, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    point, prelude::*, px, size,
 };
 use pigeon_core::model::{Account, AccountId};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use crate::secondary_windows::close_secondary_windows;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::theme::follow_system_appearance;
 use crate::thread_viewer::open_thread_viewer;
+use crate::visit;
 use crate::workspace::PigeonWorkspace;
 
 const MAIN_WINDOW_SIZE: Size<Pixels> = size(px(1440.0), px(900.0));
@@ -432,6 +433,10 @@ fn show_settings_then(
         };
         cx.open_window(window_options, move |window, cx| {
             follow_system_appearance(window, cx);
+            window.on_window_should_close(cx, |window, cx| {
+                visit::close_window(window, cx);
+                false
+            });
             cx.new(|cx| {
                 let mut settings = SettingsWindow::new(backend, tab, window, cx);
                 then(&mut settings, window, cx);
@@ -452,6 +457,7 @@ pub(crate) fn in_main_window(
     command: impl FnOnce(&mut PigeonWorkspace, &mut Window, &mut Context<PigeonWorkspace>) + 'static,
     cx: &mut App,
 ) {
+    visit::end_visit(cx);
     activate_app(cx);
     cx.defer(move |cx| {
         if let Some(workspace) = find_window::<PigeonWorkspace>(cx) {
@@ -482,39 +488,56 @@ pub(crate) fn writing_backend(cx: &App) -> Option<Arc<dyn MailUiBackend>> {
     (!backend.mail_accounts().is_empty()).then_some(backend)
 }
 
+type OpenViewer = Box<dyn FnOnce(&mut App) -> Task<Option<AnyWindowHandle>>>;
+
+/// How to open the viewer of what a notification is about. `None` when it is gone, or when
+/// notifications open in the main window.
+fn notification_viewer(target: NotificationTarget, cx: &App) -> Option<OpenViewer> {
+    if Preferences::global(cx).notification_click != NotificationClick::ViewerWindow {
+        return None;
+    }
+    let backend = cx.try_global::<MainWindowHost>()?.backend.clone()?;
+    match target {
+        NotificationTarget::Thread(thread_id) => {
+            backend.thread_summary(thread_id)?;
+            Some(Box::new(move |cx| {
+                open_thread_viewer(backend, thread_id, cx)
+            }))
+        }
+        NotificationTarget::Event {
+            event_id,
+            start_utc,
+        } => {
+            let event = find_occurrence(backend.as_ref(), event_id, start_utc)?;
+            Some(Box::new(move |cx| open_event_viewer(backend, event, cx)))
+        }
+    }
+}
+
 /// Opens what a notification is about, in a window of its own or in the main one. When it is gone,
 /// the main window comes forward.
 pub(crate) fn show_notification_target(target: NotificationTarget, cx: &mut App) {
-    let backend = cx
-        .try_global::<MainWindowHost>()
-        .and_then(|host| host.backend.clone())
-        .filter(|_| Preferences::global(cx).notification_click == NotificationClick::ViewerWindow);
-    if let Some(backend) = backend {
-        match target {
-            NotificationTarget::Thread(thread_id)
-                if backend.thread_summary(thread_id).is_some() =>
-            {
-                activate_app(cx);
-                open_thread_viewer(backend, thread_id, cx);
-                return;
+    let Some(open_viewer) = notification_viewer(target, cx) else {
+        in_main_window(
+            move |workspace, window, cx| workspace.show_notification_target(target, window, cx),
+            cx,
+        );
+        return;
+    };
+    let came_from = visit::arrive(cx);
+    let opened = open_viewer(cx);
+    cx.spawn(async move |cx| {
+        let viewer = opened.await;
+        cx.update(|cx| {
+            // macOS raises the key window of an app that comes forward. That is the viewer by now,
+            // and was the main window before.
+            activate_app(cx);
+            if let Some(viewer) = viewer {
+                visit::begin_visit(came_from, viewer, cx);
             }
-            NotificationTarget::Event {
-                event_id,
-                start_utc,
-            } => {
-                if let Some(event) = find_occurrence(backend.as_ref(), event_id, start_utc) {
-                    activate_app(cx);
-                    open_event_viewer(backend, event, cx);
-                    return;
-                }
-            }
-            NotificationTarget::Thread(_) => {}
-        }
-    }
-    in_main_window(
-        move |workspace, window, cx| workspace.show_notification_target(target, window, cx),
-        cx,
-    );
+        });
+    })
+    .detach();
 }
 
 pub(crate) enum AccountChange {

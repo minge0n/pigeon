@@ -336,7 +336,7 @@ impl PigeonWorkspace {
     }
 
     pub(crate) fn view_event(&mut self, event: CalendarEventCardVm, cx: &mut Context<Self>) {
-        open_event_viewer(self.backend.clone(), event, cx);
+        open_event_viewer(self.backend.clone(), event, cx).detach();
     }
 
     /// One click shows what an event is about. Two open it in a window of its own.

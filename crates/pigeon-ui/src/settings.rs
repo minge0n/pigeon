@@ -33,6 +33,7 @@ use crate::signatures;
 use crate::theme::toggle_appearance;
 use crate::thread_list::{ThreadListDensity, inbox_filter_label};
 use crate::updater_ui::render_software_update_section;
+use crate::visit::close_window;
 use crate::windows::reveal_in_finder;
 use crate::work_schedule_settings::WorkHourFields;
 
@@ -659,10 +660,10 @@ impl Render for SettingsWindow {
                     this.root_focus.focus(window, cx);
                     cx.notify();
                 } else {
-                    window.remove_window();
+                    close_window(window, cx);
                 }
             }))
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, cx| close_window(window, cx)))
             .on_action(|_: &ToggleTheme, _, cx| toggle_appearance(cx))
             .on_action(cx.listener(|this, _: &SyncNow, window, cx| this.sync(None, window, cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {

@@ -97,6 +97,7 @@ mod thread_pages;
 pub mod thread_viewer;
 pub mod update_window;
 pub mod updater_ui;
+mod visit;
 pub mod webview;
 pub mod windows;
 mod work_schedule_settings;
@@ -155,6 +156,7 @@ pub use thread_list::{
 };
 pub use thread_viewer::ThreadViewerWindow;
 pub use update_window::UpdateWindow;
+pub use visit::{CameFrom, Desktop, DesktopHost, reopen_main_window};
 pub use windows::{
     BackgroundQa, SavedWindowBounds, ScreenshotQa, activate_app, open_launch_window,
     open_main_window, show_account_editor, show_add_account, show_main_window, show_settings,

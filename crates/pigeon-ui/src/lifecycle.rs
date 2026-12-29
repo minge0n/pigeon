@@ -7,6 +7,7 @@ use pigeon_connector::coordinator::PowerFocusState;
 
 use crate::alert_window::{AlertButton, AlertContent, AlertWindow};
 use crate::bridge::MailUiBackend;
+use crate::visit;
 use crate::windows::{bring_forward, open_alert_window};
 
 /// A send that takes no longer than this ends without a word.
@@ -85,8 +86,11 @@ pub fn on_power_change(change: PowerChange, cx: &mut App) {
 
 /// Follows a window of the app. Moving from one of them to another is not leaving the app.
 pub(crate) fn follow_activation<T: 'static>(window: &mut Window, cx: &mut Context<T>) {
-    cx.observe_window_activation(window, |_, _, cx| cx.defer(report_power_focus))
-        .detach();
+    cx.observe_window_activation(window, |_, window, cx| {
+        visit::on_activation_change(window, cx);
+        cx.defer(report_power_focus);
+    })
+    .detach();
 }
 
 /// Ends the process. Everything unsaved must be stored by then.

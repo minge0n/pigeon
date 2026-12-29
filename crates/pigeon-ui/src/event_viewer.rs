@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, ClickEvent, Context, Entity, FocusHandle, Focusable, Pixels, Render, Size, Subscription,
-    Task, Window, div, prelude::*, px, size,
+    AnyWindowHandle, App, ClickEvent, Context, Entity, FocusHandle, Focusable, Pixels, Render,
+    Size, Subscription, Task, Window, div, prelude::*, px, size,
 };
 use noon::{Button, ButtonSize, IconName, ModalOverlay, NoonAppExt, TypeScale};
 
@@ -28,6 +28,7 @@ use crate::secondary_windows::{
     with_window_actions,
 };
 use crate::settings::SettingsTab;
+use crate::visit::close_window;
 use crate::windows::{secondary_window_options, show_settings};
 use noon::ToastTone;
 
@@ -52,7 +53,7 @@ pub(crate) fn open_event_viewer(
     backend: Arc<dyn MailUiBackend>,
     event: CalendarEventCardVm,
     cx: &mut App,
-) {
+) -> Task<Option<AnyWindowHandle>> {
     let subject = WindowSubject::Event(event.event_id, event.start_utc);
     let title = event.summary.clone();
     show_window(
@@ -60,7 +61,7 @@ pub(crate) fn open_event_viewer(
         move |cx| secondary_window_options(title, WINDOW_SIZE, WINDOW_MIN_SIZE, cx),
         move |window, cx| EventViewerWindow::new(backend, event, window, cx),
         cx,
-    );
+    )
 }
 
 impl EventViewerWindow {
@@ -157,7 +158,7 @@ impl EventViewerWindow {
         match change.apply(scope, self.backend.as_ref()) {
             Ok(applied) => {
                 note_applied_change(applied, cx);
-                window.remove_window();
+                close_window(window, cx);
             }
             Err(err) => {
                 self.error = Some(calendar_error_message(err));
@@ -171,7 +172,7 @@ impl EventViewerWindow {
             self.root_focus.focus(window, cx);
             cx.notify();
         } else {
-            window.remove_window();
+            close_window(window, cx);
         }
     }
 
@@ -273,7 +274,7 @@ impl Render for EventViewerWindow {
             .bg(colors.bg)
             .text_color(colors.text_1)
             .text_size(px(TypeScale::SM))
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, cx| close_window(window, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &ConfirmItem, _, cx| {
                 if this.event(cx).is_writable {

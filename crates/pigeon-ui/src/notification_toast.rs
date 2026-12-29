@@ -1,9 +1,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, EntityId, Global, Pixels, Render, Size, Subscription,
-    Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, div, point, prelude::*, px, size,
+    App, Bounds, ClickEvent, Context, Entity, EntityId, Global, MouseMoveEvent, Pixels, Render,
+    Size, Subscription, Task, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 use noon::{
     FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt, OVERLAY_RISE_PX,
@@ -181,7 +181,7 @@ fn free_place(cx: &mut App) -> usize {
 
 fn hold_toasts(under_pointer: EntityId, cx: &mut App) {
     let stack = cx.default_global::<ToastStack>();
-    if stack.place_of(under_pointer).is_none() {
+    if stack.is_under_pointer(under_pointer) || stack.place_of(under_pointer).is_none() {
         return;
     }
     stack.pointer = Pointer::On(under_pointer);
@@ -380,15 +380,22 @@ impl NotificationToast {
         }
     }
 
-    fn on_hover(&mut self, is_hovered: bool, cx: &mut Context<Self>) {
-        let id = cx.entity_id();
-        cx.defer(move |cx| {
-            if is_hovered {
-                hold_toasts(id, cx);
-            } else {
-                leave_toast(id, cx);
-            }
-        });
+    /// GPUI ends the hover when a press turns into a drag, and does not report the exit after that.
+    /// A drag must not hold the stack again.
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button.is_none() {
+            let id = cx.entity_id();
+            cx.defer(move |cx| hold_toasts(id, cx));
+        }
+    }
+
+    /// Only the end of a hover counts. GPUI keeps the last position of a pointer that left the
+    /// window, so the next redraw reports a hover again.
+    fn on_hover(&mut self, is_hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !is_hovered {
+            let id = cx.entity_id();
+            cx.defer(move |cx| leave_toast(id, cx));
+        }
     }
 
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -446,7 +453,8 @@ impl Render for NotificationToast {
             .text_color(colors.text_1)
             .overflow_hidden()
             .cursor_pointer()
-            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| this.on_hover(*is_hovered, cx)))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(Self::on_hover))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open(window, cx)))
             .child(
                 div()
@@ -489,7 +497,7 @@ impl Render for NotificationToast {
 mod tests {
     use std::cmp::Reverse;
 
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, MouseButton, MouseExitEvent, TestAppContext, VisualTestContext};
     use pigeon_core::model::{MessageId, ThreadId};
 
     use super::*;
@@ -588,6 +596,17 @@ mod tests {
         toast.run_until_parked();
     }
 
+    /// The pointer leaves the window from `part` without a move outside of it, as on macOS.
+    fn exit_from(part: &'static str, subject: &str, cx: &mut TestAppContext) {
+        let mut toast = with_toast(subject, cx);
+        let part = toast.debug_bounds(part).expect("a part of the toast");
+        toast.simulate_mouse_move(part.center(), None, Modifiers::none());
+        toast.simulate_event(MouseExitEvent {
+            position: point(TOAST_SIZE.width + px(1.0), part.center().y),
+            ..MouseExitEvent::default()
+        });
+    }
+
     #[gpui::test]
     fn the_whole_stack_stands_still_while_the_pointer_is_on_one_of_them(cx: &mut TestAppContext) {
         start(cx);
@@ -615,6 +634,52 @@ mod tests {
         assert_eq!(stacked(cx), ["5", "7", "6"], "the newest that waited");
         cx.executor().advance_clock(LIFETIME);
         assert!(stacked(cx).is_empty(), "time runs again");
+    }
+
+    #[gpui::test]
+    fn the_stack_goes_on_after_the_pointer_exits_from_the_close_button(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["First", "Second"], cx);
+        cx.executor().advance_clock(LIFETIME / 2);
+        exit_from("notification-toast-close", "Second", cx);
+        cx.executor().advance_clock(LEAVE_GRACE);
+        assert_eq!(stacked(cx), ["First", "Second"]);
+        cx.executor().advance_clock(LIFETIME / 2);
+        assert!(stacked(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_renewal_after_the_pointer_exits_does_not_hold_the_stack(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["First", "Second"], cx);
+        exit_from("notification-toast", "Second", cx);
+        notify(&["Second"], cx);
+        cx.executor().advance_clock(LEAVE_GRACE);
+        cx.executor().advance_clock(LIFETIME / 2);
+        notify(&["Second"], cx);
+        cx.executor().advance_clock(LIFETIME / 2);
+        assert_eq!(stacked(cx), ["Second"], "the renewed one has a full turn");
+        cx.executor().advance_clock(LIFETIME / 2);
+        assert!(stacked(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_press_that_is_dragged_off_a_toast_does_not_hold_the_stack(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["First"], cx);
+        enter("First", cx);
+        let mut toast = with_toast("First", cx);
+        let card = toast.debug_bounds("notification-toast").expect("a card");
+        let nearby = card.center() + point(px(10.0), px(0.0));
+        let outside = card.bottom_right() + point(px(20.0), px(20.0));
+        toast.simulate_mouse_down(card.center(), MouseButton::Left, Modifiers::none());
+        for position in [nearby, card.center(), outside] {
+            toast.simulate_mouse_move(position, MouseButton::Left, Modifiers::none());
+        }
+        toast.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        cx.executor().advance_clock(LEAVE_GRACE);
+        cx.executor().advance_clock(LIFETIME);
+        assert!(stacked(cx).is_empty());
     }
 
     #[gpui::test]

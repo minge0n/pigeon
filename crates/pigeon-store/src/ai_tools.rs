@@ -24,6 +24,8 @@ const MAX_THREAD_MESSAGES_LIMIT: usize = 50;
 const DEFAULT_CONTACT_SEARCH_LIMIT: usize = 15;
 const MAX_CONTACT_SEARCH_LIMIT: usize = 50;
 const MAX_FREE_SLOTS_RETURNED: usize = 50;
+pub const MAX_CALENDAR_QUERY_DAYS: i64 = 90;
+pub const MAX_CALENDAR_EVENTS_RETURNED: usize = 200;
 pub(crate) const MAX_MESSAGE_BODY_CHARS: usize = 4_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +346,7 @@ impl StorePigeonToolExecutor {
     ) -> Result<Value, String> {
         let tz = resolve_context_tz(self.workspace_context.user_timezone.as_deref());
         let (window_start, window_end) = parse_iso_window(start_iso, end_iso, tz)?;
+        validate_calendar_window_span(window_start, window_end)?;
         let filter_calendar_id = calendar_id
             .as_deref()
             .map(str::trim)
@@ -359,12 +362,17 @@ impl StorePigeonToolExecutor {
             tz,
         )?;
 
-        let mut items = Vec::with_capacity(occurrences.len());
+        let mut items = Vec::with_capacity(occurrences.len().min(MAX_CALENDAR_EVENTS_RETURNED));
+        let mut total_occurrences = 0usize;
         for occ in occurrences {
             let Some(event) = events_by_id.get(&occ.event_id) else {
                 continue;
             };
             if event.status == EventStatus::Cancelled {
+                continue;
+            }
+            total_occurrences += 1;
+            if items.len() >= MAX_CALENDAR_EVENTS_RETURNED {
                 continue;
             }
             let attendees = self
@@ -397,7 +405,12 @@ impl StorePigeonToolExecutor {
             }));
         }
 
-        Ok(json!({ "events": items }))
+        let truncated = total_occurrences > items.len();
+        Ok(json!({
+            "events": items,
+            "total_occurrences": total_occurrences,
+            "truncated": truncated,
+        }))
     }
 
     fn execute_find_free_slots(
@@ -411,6 +424,7 @@ impl StorePigeonToolExecutor {
         }
         let tz = resolve_context_tz(self.workspace_context.user_timezone.as_deref());
         let (window_start, window_end) = parse_iso_window(start_iso, end_iso, tz)?;
+        validate_calendar_window_span(window_start, window_end)?;
         let slots = compute_free_slots(
             &self.store,
             window_start,
@@ -594,6 +608,7 @@ pub(crate) fn compute_free_slots(
     if window_end <= window_start {
         return Err("end_iso must be after start_iso".to_owned());
     }
+    validate_calendar_window_span(window_start, window_end)?;
     if duration_minutes == 0 {
         return Err("duration_minutes must be greater than 0".to_owned());
     }
@@ -785,6 +800,18 @@ fn resolve_context_tz(raw: Option<&str>) -> Tz {
         .filter(|s| !s.is_empty())
         .and_then(|name| Tz::from_str(name).ok())
         .unwrap_or(Tz::UTC)
+}
+
+fn validate_calendar_window_span(
+    window_start: DateTime<Utc>,
+    window_end: DateTime<Utc>,
+) -> Result<(), String> {
+    if window_end - window_start > Duration::days(MAX_CALENDAR_QUERY_DAYS) {
+        return Err(format!(
+            "calendar query range cannot exceed {MAX_CALENDAR_QUERY_DAYS} days; query at most {MAX_CALENDAR_QUERY_DAYS} days at a time"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_iso_day_or_datetime(raw: &str) -> Option<NaiveDate> {

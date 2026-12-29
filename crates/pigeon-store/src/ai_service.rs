@@ -1,29 +1,34 @@
 use std::collections::BTreeSet;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use pigeon_ai::tasks::{
     CalendarExtractionInput, CompiledMailSearch, ComposeDraft, DraftReplyInput,
-    ExtractedCalendarDraft, FreeCalendarSlot, NaturalSearchInput, RewriteSelectionInput,
-    RewriteTransform, RewrittenText, ThreadBriefInput, ThreadBriefMessage, ThreadCatchUpBrief,
+    DraftReplyThreadMessage, ExtractedCalendarDraft, FreeCalendarSlot, MAX_THREAD_BRIEF_MESSAGES,
+    MAX_THREAD_BRIEF_TOTAL_CHARS, NaturalSearchInput, RewriteSelectionInput, RewriteTransform,
+    RewrittenText, ThreadBriefInput, ThreadBriefMessage, ThreadCatchUpBrief,
     compile_natural_search, draft_reply, extract_event_from_email, rewrite_selection,
     summarize_thread,
 };
 use pigeon_ai::{
     AiCapability, AiChatSession, AiError, AiModelInfo, AiProviderConfig, AiProviderKind, AiRuntime,
     AiSettings, ChatTurnEvent, ChatTurnOutcome, DEFAULT_CHATGPT_API_BASE_URL,
-    DEFAULT_CHATGPT_AUTH_BASE_URL, DefaultProviderFactory, ProviderAvailability, ProviderFactory,
-    SecretString, SiwcAuthConfig, SiwcAuthFlow,
+    DEFAULT_CHATGPT_AUTH_BASE_URL, DefaultProviderFactory, PersistedChatSession,
+    ProviderAvailability, ProviderFactory, SecretString, SiwcAuthConfig, SiwcAuthFlow,
 };
-use pigeon_core::model::{EmailAddress, MessageId, ThreadId};
+use pigeon_core::model::{EmailAddress, Message, MessageId, ThreadId};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::ai_credentials::{
-    AI_CHATGPT_OAUTH_SLOT, AI_CREDENTIAL_SLOTS, AI_SIWC_CLIENT_ID_META_KEY,
-    AI_SIWC_HOST_ID_META_KEY, VaultAiCredentialStore,
+    AI_CHATGPT_OAUTH_SLOT, AI_CREDENTIAL_SLOTS, AI_CUSTOM_SERVER_ORIGIN_META_KEY,
+    AI_CUSTOM_SERVER_SLOT, AI_SIWC_CLIENT_ID_META_KEY, AI_SIWC_HOST_ID_META_KEY,
+    VaultAiCredentialStore, normalized_url_origin,
 };
+use crate::ai_sessions::{AiSessionStore, ChatSessionSummary};
 use crate::ai_tools::{
     AiWorkspaceContext, MAX_MESSAGE_BODY_CHARS, StorePigeonToolExecutor, compute_free_slots,
     extract_message_plain_text,
@@ -34,6 +39,9 @@ use crate::writer::PimStore;
 
 const SENT_VOICE_SAMPLE_LIMIT: usize = 5;
 const SENT_VOICE_SAMPLE_MAX_CHARS: usize = 600;
+const SUMMARY_HEAD_CONTEXT_MESSAGES: usize = 5;
+const DRAFT_REPLY_HISTORY_LIMIT: usize = 12;
+const AGY_EPHEMERAL_PRUNE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatGptAccountStatus {
@@ -113,6 +121,7 @@ pub struct PimAiService {
     store: PimStore,
     credentials: Arc<VaultAiCredentialStore>,
     runtime: Arc<AiRuntime>,
+    sessions: AiSessionStore,
 }
 
 impl PimAiService {
@@ -123,12 +132,12 @@ impl PimAiService {
 
     pub fn with_vault(store: PimStore, vault: Arc<dyn CredentialVault>) -> StoreResult<Self> {
         let settings = store.get_ai_settings()?;
-        Ok(Self::with_providers(
-            store,
-            vault,
-            settings,
-            Arc::new(DefaultProviderFactory::default()),
-        ))
+        let sessions = AiSessionStore::for_store(&store);
+        let _ = sessions.prune_agy_ephemeral(AGY_EPHEMERAL_PRUNE_AGE);
+        let factory = Arc::new(DefaultProviderFactory::with_harness_root(
+            sessions.harnesses_dir(),
+        ));
+        Ok(Self::with_providers(store, vault, settings, factory))
     }
 
     pub fn with_providers(
@@ -137,13 +146,43 @@ impl PimAiService {
         settings: AiSettings,
         providers: Arc<dyn ProviderFactory>,
     ) -> Self {
+        let sessions = AiSessionStore::for_store(&store);
         let credentials = Arc::new(VaultAiCredentialStore::new(vault));
         let runtime = AiRuntime::with_factory(settings, credentials.clone(), providers);
         Self {
             store,
             credentials,
             runtime: Arc::new(runtime),
+            sessions,
         }
+    }
+
+    pub fn sessions(&self) -> &AiSessionStore {
+        &self.sessions
+    }
+
+    pub fn save_chat_session(&self, session: &PersistedChatSession) -> StoreResult<()> {
+        self.sessions.save_session(session)
+    }
+
+    pub fn load_chat_session(&self, id: &str) -> StoreResult<Option<PersistedChatSession>> {
+        self.sessions.load_session(id)
+    }
+
+    pub fn load_latest_chat_session(&self) -> StoreResult<Option<PersistedChatSession>> {
+        self.sessions.load_latest_session()
+    }
+
+    pub fn list_chat_sessions(&self) -> StoreResult<Vec<ChatSessionSummary>> {
+        self.sessions.list_sessions()
+    }
+
+    pub fn delete_chat_session(&self, id: &str) -> StoreResult<()> {
+        self.sessions.delete_session(id)
+    }
+
+    pub fn clear_chat_sessions(&self) -> StoreResult<()> {
+        self.sessions.clear_sessions()
     }
 
     pub fn settings(&self) -> AiSettings {
@@ -152,6 +191,30 @@ impl PimAiService {
 
     /// Turning AI off takes effect even when the choice cannot be saved.
     pub fn update_settings(&self, next: &AiSettings) -> StoreResult<()> {
+        let previous_settings = self.settings();
+        if let AiProviderConfig::OpenAiCompatible {
+            base_url,
+            credential_key: Some(slot),
+            ..
+        } = &next.provider
+            && slot == AI_CUSTOM_SERVER_SLOT
+        {
+            let next_origin = normalized_url_origin(base_url);
+            let prev_origin = self
+                .store
+                .get_custom_server_origin()?
+                .or_else(|| custom_server_origin_of(&previous_settings.provider));
+            if let Some(prev) = prev_origin {
+                if next_origin.as_deref() != Some(prev.as_str()) {
+                    self.credentials.delete_secret(AI_CUSTOM_SERVER_SLOT)?;
+                    self.store
+                        .set_custom_server_origin(next_origin.as_deref().unwrap_or(""))?;
+                }
+            } else if let Some(origin) = next_origin {
+                self.store.set_custom_server_origin(&origin)?;
+            }
+        }
+
         let saved = self.store.set_ai_settings(next);
         if saved.is_ok() || !next.enabled {
             self.runtime.update_settings(next.clone());
@@ -166,13 +229,23 @@ impl PimAiService {
         for slot in slots.chain(settings.provider.credential_key()) {
             self.credentials.delete_secret(slot)?;
         }
-        for key in [AI_SIWC_CLIENT_ID_META_KEY, AI_SIWC_HOST_ID_META_KEY] {
+        for key in [
+            AI_SIWC_CLIENT_ID_META_KEY,
+            AI_SIWC_HOST_ID_META_KEY,
+            AI_CUSTOM_SERVER_ORIGIN_META_KEY,
+        ] {
             self.store.set_meta(key, "")?;
         }
+        self.sessions.wipe_all()?;
         self.update_settings(&AiSettings::default())
     }
 
     pub fn save_api_key(&self, slot: &str, secret: SecretString) -> StoreResult<()> {
+        if slot == AI_CUSTOM_SERVER_SLOT
+            && let Some(origin) = custom_server_origin_of(&self.settings().provider)
+        {
+            self.store.set_custom_server_origin(&origin)?;
+        }
         self.credentials.save_secret(slot, &secret)
     }
 
@@ -320,9 +393,17 @@ impl PimAiService {
             .map_err(|err| AiError::InvalidRequest(format!("store read failed: {err}")))?
             .ok_or_else(|| AiError::InvalidRequest(format!("message not found: {message_id}")))?;
 
+        let (reference_now_rfc3339, message_sent_at_rfc3339) = match Tz::from_str(user_tz.trim()) {
+            Ok(tz) => (
+                now.with_timezone(&tz).to_rfc3339(),
+                Some(message.sent_at.with_timezone(&tz).to_rfc3339()),
+            ),
+            Err(_) => (now.to_rfc3339(), Some(message.sent_at.to_rfc3339())),
+        };
+
         let input = CalendarExtractionInput {
-            reference_now_rfc3339: now.to_rfc3339(),
-            message_sent_at_rfc3339: Some(message.sent_at.to_rfc3339()),
+            reference_now_rfc3339,
+            message_sent_at_rfc3339,
             user_timezone: user_tz.to_owned(),
             subject: message.subject.clone(),
             sender: message.from.first().map(format_address),
@@ -343,11 +424,28 @@ impl PimAiService {
             .map_err(|err| AiError::InvalidRequest(format!("store read failed: {err}")))?
             .ok_or_else(|| AiError::InvalidRequest(format!("thread not found: {thread_id}")))?;
 
-        let messages = detail
-            .messages
-            .iter()
-            .enumerate()
-            .map(|(idx, msg)| ThreadBriefMessage {
+        let total_messages = detail.messages.len();
+        let (selected_indices, omitted_message_count): (Vec<usize>, usize) =
+            if total_messages <= MAX_THREAD_BRIEF_MESSAGES {
+                ((0..total_messages).collect(), 0)
+            } else {
+                let head = SUMMARY_HEAD_CONTEXT_MESSAGES.min(MAX_THREAD_BRIEF_MESSAGES);
+                let tail = MAX_THREAD_BRIEF_MESSAGES - head;
+                let tail_start = total_messages.saturating_sub(tail);
+                let mut indices = Vec::with_capacity(MAX_THREAD_BRIEF_MESSAGES);
+                indices.extend(0..head);
+                indices.extend(tail_start..total_messages);
+                (indices, tail_start.saturating_sub(head))
+            };
+
+        let mut remaining_chars = MAX_THREAD_BRIEF_TOTAL_CHARS;
+        let mut messages = Vec::with_capacity(selected_indices.len());
+        for idx in selected_indices {
+            let msg = &detail.messages[idx];
+            let max_for_msg = remaining_chars.min(MAX_MESSAGE_BODY_CHARS);
+            let body_plain = extract_message_plain_text(&self.store, msg, max_for_msg);
+            remaining_chars = remaining_chars.saturating_sub(body_plain.chars().count());
+            messages.push(ThreadBriefMessage {
                 message_id: msg.id.to_string(),
                 message_index: idx + 1,
                 sender: msg
@@ -356,14 +454,14 @@ impl PimAiService {
                     .map(format_address)
                     .unwrap_or_else(|| "unknown".to_owned()),
                 sent_at: msg.sent_at.to_rfc3339(),
-                body_plain: extract_message_plain_text(&self.store, msg, MAX_MESSAGE_BODY_CHARS),
-            })
-            .collect();
+                body_plain,
+            });
+        }
 
         let input = ThreadBriefInput {
             thread_subject: detail.thread.subject,
             messages,
-            omitted_message_count: 0,
+            omitted_message_count,
         };
         summarize_thread(&self.runtime, &input).await
     }
@@ -417,15 +515,44 @@ impl PimAiService {
             .map_err(|err| AiError::InvalidRequest(format!("store read failed: {err}")))?
             .ok_or_else(|| AiError::InvalidRequest(format!("thread not found: {thread_id}")))?;
 
+        let own_emails: Vec<String> = self
+            .store
+            .get_account(detail.thread.account_id)
+            .map_err(|err| AiError::InvalidRequest(format!("store read failed: {err}")))?
+            .map(|acc| acc.primary_email.trim().to_ascii_lowercase())
+            .filter(|email| !email.is_empty())
+            .into_iter()
+            .collect();
+
         let target_message = detail
             .messages
             .iter()
             .rev()
-            .find(|msg| !msg.is_draft)
+            .find(|msg| !msg.is_draft && !message_is_from_self(msg, &own_emails))
+            .or_else(|| detail.messages.iter().rev().find(|msg| !msg.is_draft))
             .or_else(|| detail.messages.last())
             .ok_or_else(|| {
                 AiError::InvalidRequest(format!("thread has no messages: {thread_id}"))
             })?;
+
+        let non_draft_messages: Vec<&Message> =
+            detail.messages.iter().filter(|m| !m.is_draft).collect();
+        let history_start = non_draft_messages
+            .len()
+            .saturating_sub(DRAFT_REPLY_HISTORY_LIMIT);
+        let thread_messages: Vec<DraftReplyThreadMessage> = non_draft_messages[history_start..]
+            .iter()
+            .map(|msg| DraftReplyThreadMessage {
+                sender: msg
+                    .from
+                    .first()
+                    .map(format_address)
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                sent_at: msg.sent_at.to_rfc3339(),
+                from_self: message_is_from_self(msg, &own_emails),
+                body_plain: extract_message_plain_text(&self.store, msg, MAX_MESSAGE_BODY_CHARS),
+            })
+            .collect();
 
         let sent_style_samples = if include_sent_voice_samples {
             self.store
@@ -469,7 +596,7 @@ impl PimAiService {
                 MAX_MESSAGE_BODY_CHARS,
             ),
             user_intent: instructions.to_owned(),
-            thread_messages: Vec::new(),
+            thread_messages,
             sent_style_samples,
             free_calendar_slots,
         };
@@ -516,5 +643,26 @@ fn format_address(addr: &EmailAddress) -> String {
     {
         Some(name) => format!("{name} <{}>", addr.email),
         None => addr.email.clone(),
+    }
+}
+
+fn message_is_from_self(msg: &Message, own_emails: &[String]) -> bool {
+    if own_emails.is_empty() || msg.from.is_empty() {
+        return false;
+    }
+    msg.from.iter().all(|addr| {
+        let sender = addr.email.trim().to_ascii_lowercase();
+        own_emails.iter().any(|own| own == &sender)
+    })
+}
+
+fn custom_server_origin_of(provider: &AiProviderConfig) -> Option<String> {
+    match provider {
+        AiProviderConfig::OpenAiCompatible {
+            base_url,
+            credential_key: Some(slot),
+            ..
+        } if slot == AI_CUSTOM_SERVER_SLOT => normalized_url_origin(base_url),
+        _ => None,
     }
 }

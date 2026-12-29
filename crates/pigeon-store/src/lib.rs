@@ -2,6 +2,7 @@
 
 pub mod ai_credentials;
 pub mod ai_service;
+pub mod ai_sessions;
 pub mod ai_tools;
 pub mod blobs;
 pub mod cal_queries;
@@ -20,11 +21,17 @@ pub mod search;
 pub mod writer;
 
 pub use ai_credentials::{
-    AI_CHATGPT_OAUTH_SLOT, AI_CUSTOM_SERVER_SLOT, AI_SETTINGS_META_KEY, AI_SIWC_CLIENT_ID_META_KEY,
-    AI_SIWC_HOST_ID_META_KEY, VaultAiCredentialStore, ai_credential_key,
+    AI_CHATGPT_OAUTH_SLOT, AI_CUSTOM_SERVER_ORIGIN_META_KEY, AI_CUSTOM_SERVER_SLOT,
+    AI_SETTINGS_META_KEY, AI_SIWC_CLIENT_ID_META_KEY, AI_SIWC_HOST_ID_META_KEY,
+    VaultAiCredentialStore, ai_credential_key, custom_server_credential_slot,
+    normalized_url_origin,
 };
 pub use ai_service::{ChatGptAccountStatus, ChatTurnStream, PendingChatGptSignIn, PimAiService};
-pub use ai_tools::{AiWorkspaceContext, ComputedFreeSlot, StorePigeonToolExecutor};
+pub use ai_sessions::{AI_SESSIONS_DIR_NAME, AiSessionStore, ChatSessionSummary};
+pub use ai_tools::{
+    AiWorkspaceContext, ComputedFreeSlot, MAX_CALENDAR_EVENTS_RETURNED, MAX_CALENDAR_QUERY_DAYS,
+    StorePigeonToolExecutor,
+};
 pub use blobs::{BlobStore, RenderedHtmlKind, StoredBlob};
 pub use cal_queries::{
     CalendarOccurrenceWithEvent, CalendarRangeQuery, ConflictQuery, SHORT_SPAN_BOUND_MS,

@@ -1524,3 +1524,518 @@ async fn a_search_counts_days_on_the_calendar_of_the_user() {
 
     assert!(server.requests()[0].body.contains("2026-06-02"));
 }
+
+#[tokio::test]
+async fn extract_event_passes_message_sent_at_in_user_timezone_when_extracted_days_later() {
+    let fixture = seed_fixture();
+    let server = MockHttpServer::start(vec![MockJsonResponse::ok(serde_json::json!({
+        "model": "gpt-5.2",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": serde_json::json!({
+                    "found": true,
+                    "title": "Q3 Kickoff",
+                    "start": "2026-06-02T10:00:00+09:00",
+                    "end": "2026-06-02T11:00:00+09:00",
+                    "all_day": false,
+                    "location": null,
+                    "conference_url": null,
+                    "attendees": [],
+                    "confidence": 0.95,
+                    "source_quote": "tomorrow"
+                }).to_string()
+            }
+        }]
+    }))])
+    .await;
+
+    let service = PimAiService::new(fixture.store.clone()).expect("service");
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::OpenAiCompatible {
+                base_url: format!("{}/v1", server.base_url),
+                model: "gpt-5.2".to_owned(),
+                credential_key: None,
+                requires_api_key: false,
+            },
+            ..Default::default()
+        })
+        .expect("enable");
+
+    let extracted_on = Utc.with_ymd_and_hms(2026, 6, 11, 0, 0, 0).unwrap();
+    let draft = service
+        .extract_calendar_event_from_message(fixture.kickoff_msg_id, extracted_on, "Asia/Seoul")
+        .await
+        .expect("extract succeeds");
+    assert!(draft.found);
+
+    let req_body = &server.requests()[0].body;
+    assert!(
+        req_body.contains("2026-06-01T17:00:00+09:00"),
+        "expected message sent_at converted to Asia/Seoul (+09:00) in prompt, got: {req_body}"
+    );
+    assert!(
+        req_body.contains("2026-06-11T09:00:00+09:00"),
+        "expected current now converted to Asia/Seoul (+09:00) in prompt, got: {req_body}"
+    );
+}
+
+#[tokio::test]
+async fn draft_reply_targets_correspondent_when_user_sent_last_message() {
+    let fixture = seed_fixture();
+    let t_self = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    fixture
+        .store
+        .apply_mail_sync_batch(
+            fixture.account_id,
+            MailSyncBatch {
+                upserted_messages: vec![IngestMessage {
+                    message: Message {
+                        id: MessageId::new_v7(),
+                        thread_id: fixture.kickoff_thread_id,
+                        account_id: fixture.account_id,
+                        remote_id: "msg-kickoff-self-3".to_owned(),
+                        rfc_message_id: Some("<kickoff-3@pigeon.test>".to_owned()),
+                        header_fingerprint: "fp-kickoff-3".to_owned(),
+                        orphaned_at: None,
+                        in_reply_to: Some("<kickoff-2@pigeon.test>".to_owned()),
+                        references: vec![
+                            "<kickoff-1@pigeon.test>".to_owned(),
+                            "<kickoff-2@pigeon.test>".to_owned(),
+                        ],
+                        from: vec![EmailAddress::new(Some("Mingeon"), "me@pigeon.test")],
+                        to: vec![EmailAddress::new(Some("Alex Park"), "alex@partner.test")],
+                        cc: Vec::new(),
+                        bcc: Vec::new(),
+                        reply_to: Vec::new(),
+                        subject: "Re: Q3 Kickoff Plan & 회의록".to_owned(),
+                        novel_snippet: "Thanks, let me check my calendar.".to_owned(),
+                        plain_search_text: "Thanks, let me check my calendar.".to_owned(),
+                        sent_at: t_self,
+                        received_at: t_self,
+                        is_unread: false,
+                        is_starred: false,
+                        is_draft: false,
+                        is_optimistic_send: false,
+                        body_cache_state: BodyCacheState::BodyCached,
+                        sanitized_html_relpath: None,
+                        quoted_html_relpath: None,
+                        raw_eml_relpath: None,
+                    },
+                    remote_thread_id: Some("rt-kickoff".to_owned()),
+                    collection_ids: vec![(fixture.sent_id, Some(20))],
+                    attachments: Vec::new(),
+                    invite_links: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )
+        .expect("append self-authored message");
+
+    let server = MockHttpServer::start(vec![MockJsonResponse::ok(serde_json::json!({
+        "model": "gpt-5.2",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": serde_json::json!({
+                    "subject": "Re: Q3 Kickoff Plan & 회의록",
+                    "body": "Hi Alex, confirming our plan."
+                }).to_string()
+            }
+        }]
+    }))])
+    .await;
+
+    let service = PimAiService::new(fixture.store.clone()).expect("service");
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::OpenAiCompatible {
+                base_url: format!("{}/v1", server.base_url),
+                model: "gpt-5.2".to_owned(),
+                credential_key: None,
+                requires_api_key: false,
+            },
+            ..Default::default()
+        })
+        .expect("enable");
+
+    service
+        .draft_reply(
+            fixture.kickoff_thread_id,
+            "Follow up with Alex",
+            false,
+            None,
+        )
+        .await
+        .expect("draft reply succeeds");
+
+    let req_body = &server.requests()[0].body;
+    assert!(
+        req_body.contains("Reply target sender: Alex Park <alex@partner.test>"),
+        "expected reply target to be external correspondent, got: {req_body}"
+    );
+    assert!(
+        req_body.contains("[From you]"),
+        "expected self-authored message tag in thread history"
+    );
+    assert!(
+        req_body.contains("[From correspondent]"),
+        "expected correspondent message tag in thread history"
+    );
+}
+
+#[tokio::test]
+async fn calendar_tools_reject_wide_windows_and_cap_recurring_event_bloat() {
+    let fixture = seed_fixture();
+    let base_start = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    let mut upserted_events = Vec::new();
+    for series_idx in 0..25u32 {
+        let ev_id = EventId::new_v7();
+        let start = base_start + chrono::Duration::minutes(i64::from(series_idx));
+        let end = start + chrono::Duration::minutes(30);
+        upserted_events.push(IngestCalendarEvent {
+            event: CalendarEvent {
+                id: ev_id,
+                calendar_id: fixture.calendar_id,
+                account_id: fixture.account_id,
+                remote_id_or_href: format!("/cal/daily-{series_idx}.ics"),
+                remote_etag: Some(format!("etag-{series_idx}")),
+                ical_uid: format!("daily-series-{series_idx}@pigeon.test"),
+                recurrence_id_utc: None,
+                sequence: 0,
+                summary: format!("Daily Standup #{series_idx}"),
+                description: String::new(),
+                location: None,
+                conference_url: None,
+                start_utc: start,
+                end_utc: end,
+                timezone_iana: "UTC".to_owned(),
+                is_all_day: false,
+                all_day_start_date: None,
+                all_day_end_date: None,
+                rrule: Some("FREQ=DAILY;COUNT=20".to_owned()),
+                rdates_utc: Vec::new(),
+                exdates_utc: Vec::new(),
+                status: EventStatus::Confirmed,
+                organizer: None,
+                organizer_dtstamp_utc: None,
+                self_rsvp: None,
+                raw_ics_relpath: None,
+            },
+            attendees: vec![],
+            occurrences: vec![],
+        });
+    }
+    fixture
+        .store
+        .apply_calendar_sync_batch(
+            fixture.account_id,
+            CalendarSyncBatch {
+                calendars: vec![],
+                upserted_events,
+                deleted_remote_ids_or_hrefs: vec![],
+                updated_calendar_cursors: vec![],
+            },
+        )
+        .expect("seed 25 recurring series");
+
+    let executor =
+        StorePigeonToolExecutor::new(fixture.store.clone(), AiWorkspaceContext::default());
+
+    let wide_err = executor
+        .execute_read_tool(PigeonReadToolCall::ListCalendarEvents {
+            start_iso: "0001-01-01T00:00:00Z".to_owned(),
+            end_iso: "9999-12-31T23:59:59Z".to_owned(),
+            calendar_id: None,
+        })
+        .await
+        .expect_err("0001..9999 range must be rejected");
+    assert!(
+        wide_err.contains("90 days"),
+        "expected clean 90-day limit message, got: {wide_err}"
+    );
+
+    let wide_free_err = executor
+        .execute_read_tool(PigeonReadToolCall::FindFreeSlots {
+            start_iso: "2026-01-01T00:00:00Z".to_owned(),
+            end_iso: "2027-01-01T00:00:00Z".to_owned(),
+            duration_minutes: 30,
+        })
+        .await
+        .expect_err("365-day find_free_slots must be rejected");
+    assert!(wide_free_err.contains("90 days"));
+
+    let bounded = executor
+        .execute_read_tool(PigeonReadToolCall::ListCalendarEvents {
+            start_iso: "2026-06-01T00:00:00Z".to_owned(),
+            end_iso: "2026-06-25T00:00:00Z".to_owned(),
+            calendar_id: None,
+        })
+        .await
+        .expect("24-day window succeeds");
+    assert_eq!(bounded["truncated"], true);
+    let events = bounded["events"].as_array().expect("events array");
+    assert_eq!(events.len(), 200);
+}
+
+#[tokio::test]
+async fn summarize_thread_bounds_403_message_thread_to_40_messages_and_80k_chars() {
+    let fixture = seed_fixture();
+    let thread_root_mid = "<mega-thread-root@partner.test>";
+    let base_time = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
+    let body_chunk = "B".repeat(3_000);
+    let mut upserted_messages = Vec::new();
+    let first_id = MessageId::new_v7();
+    let mega_tid = ThreadId::new_v7();
+    for idx in 0..403usize {
+        let msg_id = if idx == 0 {
+            first_id
+        } else {
+            MessageId::new_v7()
+        };
+        upserted_messages.push(IngestMessage {
+            message: Message {
+                id: msg_id,
+                account_id: fixture.account_id,
+                thread_id: mega_tid,
+                remote_id: format!("mega-{idx}"),
+                rfc_message_id: if idx == 0 {
+                    Some(thread_root_mid.to_owned())
+                } else {
+                    Some(format!("<mega-{idx}@partner.test>"))
+                },
+                header_fingerprint: format!("fp-mega-{idx}"),
+                orphaned_at: None,
+                in_reply_to: if idx == 0 {
+                    None
+                } else {
+                    Some(thread_root_mid.to_owned())
+                },
+                references: if idx == 0 {
+                    vec![]
+                } else {
+                    vec![thread_root_mid.to_owned()]
+                },
+                subject: "Mega Thread".to_owned(),
+                from: vec![EmailAddress::new(None::<&str>, "alice@partner.test")],
+                to: vec![EmailAddress::new(None::<&str>, "me@pigeon.test")],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                sent_at: base_time + chrono::Duration::minutes(idx as i64),
+                received_at: base_time + chrono::Duration::minutes(idx as i64),
+                is_unread: false,
+                is_starred: false,
+                is_draft: false,
+                is_optimistic_send: false,
+                novel_snippet: format!("Message {idx}"),
+                plain_search_text: format!("MSG_{idx:03} {body_chunk}"),
+                body_cache_state: BodyCacheState::BodyCached,
+                raw_eml_relpath: None,
+                sanitized_html_relpath: None,
+                quoted_html_relpath: None,
+            },
+            remote_thread_id: Some("mega-thread".to_owned()),
+            collection_ids: vec![(fixture.inbox_id, Some(1000 + idx as u32))],
+            attachments: vec![],
+            invite_links: vec![],
+        });
+    }
+    fixture
+        .store
+        .apply_mail_sync_batch(
+            fixture.account_id,
+            MailSyncBatch {
+                upserted_messages,
+                ..Default::default()
+            },
+        )
+        .expect("seed 403-message thread");
+
+    let mega_thread_id = fixture
+        .store
+        .get_message(first_id)
+        .expect("read msg")
+        .expect("msg exists")
+        .thread_id;
+
+    let server = MockHttpServer::start(vec![MockJsonResponse::ok(serde_json::json!({
+        "model": "gpt-5.2",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": serde_json::json!({
+                    "summary": "Long thread summarized.",
+                    "decisions": [],
+                    "open_questions": [],
+                    "action_items": []
+                }).to_string()
+            }
+        }]
+    }))])
+    .await;
+
+    let service = PimAiService::new(fixture.store.clone()).expect("service");
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::OpenAiCompatible {
+                base_url: format!("{}/v1", server.base_url),
+                model: "gpt-5.2".to_owned(),
+                credential_key: None,
+                requires_api_key: false,
+            },
+            ..Default::default()
+        })
+        .expect("enable");
+
+    let brief = service
+        .summarize_thread(mega_thread_id)
+        .await
+        .expect("summarize bounded mega thread");
+    assert_eq!(brief.summary, "Long thread summarized.");
+
+    let req_body = &server.requests()[0].body;
+    assert_eq!(
+        req_body.matches("message_id: ").count(),
+        40,
+        "summarize_thread must send at most 40 messages"
+    );
+    assert!(
+        req_body.contains("363 middle message(s) omitted"),
+        "must report omitted message count"
+    );
+    assert!(
+        req_body.len() < 95_000,
+        "request body must stay bounded under 80k body chars + framing, got {} bytes",
+        req_body.len()
+    );
+}
+
+#[test]
+fn custom_server_origin_change_clears_stored_api_key() {
+    let dir = tempdir().expect("tempdir");
+    let vault = Arc::new(MemoryCredentialVault::new());
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+    let store = PimStore::open(config, vault).expect("open store");
+    let service = PimAiService::new(store).expect("service");
+
+    let host_a = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: "https://host-a.example.com/v1".to_owned(),
+            model: "custom-model".to_owned(),
+            credential_key: Some(pigeon_store::AI_CUSTOM_SERVER_SLOT.to_owned()),
+            requires_api_key: true,
+        },
+        ..AiSettings::default()
+    };
+    service.update_settings(&host_a).expect("set host A");
+    service
+        .save_api_key(
+            pigeon_store::AI_CUSTOM_SERVER_SLOT,
+            SecretString::new("sk-host-a-secret"),
+        )
+        .expect("save key for host A");
+    assert!(
+        service
+            .has_credential(pigeon_store::AI_CUSTOM_SERVER_SLOT)
+            .expect("has key")
+    );
+
+    let host_a_different_path = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: "https://host-a.example.com/v2".to_owned(),
+            model: "custom-model".to_owned(),
+            credential_key: Some(pigeon_store::AI_CUSTOM_SERVER_SLOT.to_owned()),
+            requires_api_key: true,
+        },
+        ..AiSettings::default()
+    };
+    service
+        .update_settings(&host_a_different_path)
+        .expect("same origin path change");
+    assert!(
+        service
+            .has_credential(pigeon_store::AI_CUSTOM_SERVER_SLOT)
+            .expect("key preserved on same origin")
+    );
+
+    let host_b = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: "https://host-b.example.com/v1".to_owned(),
+            model: "custom-model".to_owned(),
+            credential_key: Some(pigeon_store::AI_CUSTOM_SERVER_SLOT.to_owned()),
+            requires_api_key: true,
+        },
+        ..AiSettings::default()
+    };
+    service.update_settings(&host_b).expect("switch to host B");
+    assert!(
+        !service
+            .has_credential(pigeon_store::AI_CUSTOM_SERVER_SLOT)
+            .expect("key must be cleared when origin changes")
+    );
+}
+
+#[test]
+fn ai_sessions_store_persists_chats_with_0600_and_reset_wipes_chats_and_agy_harness() {
+    let dir = tempdir().expect("tempdir");
+    let vault = Arc::new(MemoryCredentialVault::new());
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+    let store = PimStore::open(config, vault).expect("open store");
+    let service = PimAiService::new(store).expect("service");
+
+    let mut chat = AiChatSession::new();
+    chat.clear_pending_actions();
+    let persisted = chat.to_persisted("session-001", "Quarterly Review", 1_000, 2_000);
+    service
+        .save_chat_session(&persisted)
+        .expect("save chat session");
+
+    let expected_root = dir.path().join("ai-sessions");
+    assert_eq!(service.sessions().root(), expected_root.as_path());
+    let chat_file = expected_root.join("chats").join("session-001.json");
+    assert!(chat_file.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&chat_file)
+            .expect("chat file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let loaded = service
+        .load_latest_chat_session()
+        .expect("load latest")
+        .expect("session present");
+    assert_eq!(loaded, persisted);
+    assert_eq!(service.list_chat_sessions().expect("list").len(), 1);
+
+    let agy_harness_file = expected_root
+        .join("harnesses")
+        .join("agy")
+        .join("pigeon-agy")
+        .join("conversations")
+        .join("trace.json");
+    std::fs::create_dir_all(agy_harness_file.parent().expect("parent")).expect("mkdir harness");
+    std::fs::write(&agy_harness_file, b"{}").expect("write harness trace");
+    assert!(agy_harness_file.exists());
+
+    service.reset().expect("reset wipes all AI sessions");
+    assert!(
+        !expected_root.exists(),
+        "reset must remove_dir_all <data_dir>/ai-sessions including chats and harnesses/agy"
+    );
+    assert!(service.list_chat_sessions().expect("empty list").is_empty());
+    assert_eq!(service.load_latest_chat_session().expect("no latest"), None);
+}

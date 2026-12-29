@@ -85,6 +85,7 @@ The code is in [`lifecycle.rs`](../crates/pigeon-ui/src/lifecycle.rs), [`notific
 - **Sync pace.** Accounts sync fastest while a Pigeon window is in front, slower behind other apps, and slowest in Low Power Mode and while the Mac goes to sleep.
 - **Quit.** Pigeon sends held messages first. After 0.7 seconds it says what it waits for. If a server does not answer, it asks, and the messages stay in the outbox for the next launch.
 - **Notifications.** One background task compares the mailbox with what it saw before. It gives new mail and ended snoozes to Notification Center, and sets the Dock badge in the same step. GPUI owns the only `UNUserNotificationCenterDelegate`, and reports clicks from there.
+- **Notification visits.** A click that opens a viewer leaves the main window hidden, minimized or behind the other apps. [`visit.rs`](../crates/pigeon-ui/src/visit.rs) follows the windows used after the click, and the app from before the click comes back to the front before the last of them closes. AppKit would otherwise bring the main window forward. [`desktop.rs`](../crates/pigeon/src/desktop.rs) is the AppKit side, and stays off in background checks.
 - **Reminders.** A plan of the next 31 days comes from the `VALARM` parts of each calendar file, or from the default reminder. Relative alarms count from the start or the end of an event. `ACTION:EMAIL` is the server's job. Pigeon announces each alarm once, also after a restart. It never changes the alarms in the file.
 
 ## 8. What is on disk

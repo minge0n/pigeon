@@ -1,16 +1,18 @@
 use gpui::{
     AnyElement, App, Context, Entity, SharedString, Subscription, Window, div, prelude::*, px,
 };
-use noon::SettingRow;
+use noon::{SettingRow, Switch};
 use pigeon_core::model::{AccountId, AccountSettings};
 
 use crate::account_identity::mailbox_text;
 use crate::bridge::MailUiBackend;
+use crate::platform_text::host;
 use crate::preferences::{
     AfterFiling, MarkAsRead, MessageView, Preferences, RECENT_BODY_COUNTS, UNDO_SEND_DELAYS_SECS,
 };
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::settings::{SettingsWindow, choice_control, setting_switch};
+use crate::webview::supports_embedded_webview;
 
 const SENDER_FIELD_WIDTH: f32 = 300.0;
 
@@ -71,6 +73,34 @@ pub(crate) fn apply_recent_body_count(backend: &dyn MailUiBackend, cx: &App) {
     }
 }
 
+fn render_simplified_view_row(preferences: &Preferences) -> AnyElement {
+    let row = SettingRow::new("Simplified view");
+    if !supports_embedded_webview() {
+        let always_on = Switch::new("setting-simplified-text")
+            .checked(true)
+            .disabled(true);
+        let always_on = div()
+            .debug_selector(|| "setting-simplified-text".to_string())
+            .child(always_on);
+        return row
+            .description(concat!("Messages always open in this view on ", host!(os)))
+            .control(always_on)
+            .into_any_element();
+    }
+    row.control(setting_switch(
+        "setting-simplified-text",
+        preferences.message_view == MessageView::Clean,
+        |preferences, is_on| {
+            preferences.message_view = if is_on {
+                MessageView::Clean
+            } else {
+                MessageView::OriginalHtml
+            }
+        },
+    ))
+    .into_any_element()
+}
+
 impl SettingsWindow {
     pub(crate) fn refresh_sender_field(&mut self, cx: &mut Context<Self>) {
         let accounts = self.backend.mail_accounts();
@@ -112,19 +142,7 @@ impl SettingsWindow {
             }));
         self.render_card(
             vec![
-                SettingRow::new("Simplified view")
-                    .control(setting_switch(
-                        "setting-simplified-text",
-                        preferences.message_view == MessageView::Clean,
-                        |preferences, is_on| {
-                            preferences.message_view = if is_on {
-                                MessageView::Clean
-                            } else {
-                                MessageView::OriginalHtml
-                            }
-                        },
-                    ))
-                    .into_any_element(),
+                render_simplified_view_row(preferences),
                 SettingRow::new("Mark as read")
                     .control(choice_control(
                         "mark-read",

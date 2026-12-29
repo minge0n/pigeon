@@ -29,7 +29,7 @@ use crate::remote_sources::has_remote_images;
 use crate::theme::ThemeMode;
 use crate::webview::{
     InlineCidResource, SandboxedMessageDocument, SandboxedPage, WebViewSlotElement,
-    declares_dark_mode,
+    declares_dark_mode, supports_embedded_webview,
 };
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
@@ -50,7 +50,8 @@ const INLINE_IMAGE_PATIENCE: Duration = Duration::from_millis(300);
 /// How many buttons the controls of the view may take. The ones of a dark theme count also while
 /// they are hidden, so that the toolbar stays as it is.
 pub(crate) fn view_control_slots(detail: &ThreadDetail, cx: &App) -> usize {
-    match (has_html_message(detail), ThemeMode::current(cx).is_dark()) {
+    let has_two_views = supports_embedded_webview() && has_html_message(detail);
+    match (has_two_views, ThemeMode::current(cx).is_dark()) {
         (false, _) => 0,
         (true, false) => 1,
         (true, true) => 2,
@@ -677,13 +678,13 @@ impl PigeonWorkspace {
     }
 
     /// The switches for the original light colors in a dark theme, and for the simplified view.
-    /// `None` for a conversation without HTML.
+    /// `None` for a conversation without HTML, and where only the simplified view exists.
     pub(crate) fn render_view_controls(
         &self,
         detail: &ThreadDetail,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !has_html_message(detail) {
+        if !supports_embedded_webview() || !has_html_message(detail) {
             return None;
         }
         let shows_page = self.reader.html_view;

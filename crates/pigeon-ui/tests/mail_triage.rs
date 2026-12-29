@@ -12,7 +12,9 @@ use pigeon_core::mime::parse_mime_message;
 use pigeon_core::model::{
     AccountSettings, DirtyEvent, EmailAddress, SystemRole, ThreadId, ThreadSummary,
 };
-use pigeon_ui::webview::{MailtoTarget, WebViewBridgeEvent, WindowWebViewRegistry};
+use pigeon_ui::webview::{
+    MailtoTarget, WebViewBridgeEvent, WindowWebViewRegistry, supports_embedded_webview,
+};
 use pigeon_ui::{ComposerWindow, composer::AUTOSAVE_DELAY};
 use pigeon_ui::{
     InMemoryDemoBackend, LaunchOptions, MailFolder, MailUiBackend, MailboxScope, PigeonWorkspace,
@@ -181,7 +183,7 @@ async fn command_and_shift_clicks_pick_rows_and_escape_drops_them(cx: &mut TestA
     let command = app.cx.update(|_, cx| Modifiers::secondary_key(cx));
     app.click_row(2, command);
     assert_eq!(app.picked(), [ids[0], ids[2]]);
-    app.click_row(0, Modifiers::command());
+    app.click_row(0, command);
     assert_eq!(app.picked(), [ids[2]], "one left is the current row");
     app.click_row(0, Modifiers::shift());
     assert_eq!(app.picked(), ids[..3]);
@@ -306,7 +308,10 @@ async fn remote_images_stay_blocked_until_the_user_allows_them(cx: &mut TestAppC
         app.workspace
             .read_with(app.cx, |ws, _| ws.reader().allows_remote_images(message_id))
     };
-    let web_view_allows = |app: &mut Harness| {
+    let page_allows = |app: &mut Harness| {
+        if !supports_embedded_webview() {
+            return Some(allows(app));
+        }
         app.cx.update(|window, cx| {
             let slot = WindowWebViewRegistry::slot_for_window(window.window_handle(), cx)?;
             slot.read(cx).loaded_remote_images_allowed()
@@ -314,11 +319,11 @@ async fn remote_images_stay_blocked_until_the_user_allows_them(cx: &mut TestAppC
     };
 
     assert!(app.cx.debug_bounds("remote-images-banner").is_some());
-    assert_eq!(web_view_allows(&mut app), Some(false));
+    assert_eq!(page_allows(&mut app), Some(false));
     app.workspace
         .update(app.cx, |ws, cx| ws.allow_images_once(&[message_id], cx));
     app.cx.run_until_parked();
-    assert_eq!(web_view_allows(&mut app), Some(true));
+    assert_eq!(page_allows(&mut app), Some(true));
     assert!(app.cx.debug_bounds("remote-images-banner").is_none());
     assert!(!app.backend.sender_preference(&sender).allow_remote_images);
 
@@ -370,7 +375,11 @@ async fn sender_and_message_menus_copy_and_compose(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn a_message_menu_answers_that_message_and_not_the_newest(cx: &mut TestAppContext) {
     let mut app = open_demo(cx);
-    app.right_click_on("message-row-0");
+    app.right_click_on(if supports_embedded_webview() {
+        "message-row-0"
+    } else {
+        "message-0-closed"
+    });
     app.choose("Reply");
     assert_eq!(app.recipients()[0].email, "alice@acme.dev");
 }

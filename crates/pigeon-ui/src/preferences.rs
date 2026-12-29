@@ -18,6 +18,7 @@ use crate::event_reminders::EventReminders;
 use crate::platform_text::HAS_SYSTEM_NOTIFICATIONS;
 use crate::theme::apply_theme_preference;
 use crate::thread_list::ThreadListDensity;
+use crate::webview::supports_embedded_webview;
 use crate::windows::SavedWindowBounds;
 
 pub const PREFERENCES_FILE_NAME: &str = "preferences.json";
@@ -278,6 +279,11 @@ fn write_preferences(file: &Path, preferences: &Preferences) -> io::Result<()> {
 }
 
 impl Preferences {
+    /// Whether HTML mail opens in the design of its sender, which needs a web view.
+    pub(crate) fn opens_original_html(&self) -> bool {
+        supports_embedded_webview() && self.message_view == MessageView::OriginalHtml
+    }
+
     pub fn init(cx: &mut App) {
         cx.set_global(PreferenceStore::default());
     }

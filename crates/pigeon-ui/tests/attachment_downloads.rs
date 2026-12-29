@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{TestAppContext, VisualTestContext};
 use pigeon_ui::{InMemoryDemoBackend, QuickLookHost, QuickLookPresenter, StagedAttachmentPreview};
 use pigeon_ui::{ThreadViewerWindow, WorkspaceMode};
+use support::names::ATTACHMENT_IS_HERE;
 use support::{Letter, Mailbox, click, only_window, open_demo, open_workspace, shows};
 
 /// Stands in for Quick Look.
@@ -34,13 +35,13 @@ fn a_downloaded_attachment_stays_on_this_mac(cx: &mut TestAppContext) {
     assert!(shows(cx, "attachment-not-downloaded"));
 
     click(cx, "attachment-chip");
-    assert!(shows(cx, "attachment-on-this-mac"));
+    assert!(shows(cx, ATTACHMENT_IS_HERE));
     let names = quick_look.0.lock().expect("shown").clone();
     assert_eq!(names.len(), 1, "it opens as soon as it is here: {names:?}");
 
     cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
-    assert!(shows(&mut viewer, "attachment-on-this-mac"));
+    assert!(shows(&mut viewer, ATTACHMENT_IS_HERE));
 }
 
 #[gpui::test]

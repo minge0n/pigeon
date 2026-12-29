@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+use pigeon_ui::webview::supports_embedded_webview;
 use pigeon_ui::{
     InMemoryDemoBackend, LaunchOptions, MailUiBackend, OnboardingWindow, SettingsTab,
     SettingsWindow, open_launch_window, show_settings,
@@ -71,7 +72,6 @@ fn settings_describe_only_what_their_title_leaves_open(cx: &mut TestAppContext) 
             "setting-mail-notifications",
             "Mail notifications",
         ),
-        (Mail, "setting-simplified-text", "Simplified view"),
         (Mail, "undo-send-5s", "Undo send"),
         (
             Mail,
@@ -89,6 +89,9 @@ fn settings_describe_only_what_their_title_leaves_open(cx: &mut TestAppContext) 
         assert!(!describes(tab, control, row), "{row}");
     }
     assert!(describes(Calendar, "reminder-None", "Default reminder"));
+    let has_choice = supports_embedded_webview();
+    let is_explained = describes(Mail, "setting-simplified-text", "Simplified view");
+    assert_eq!(is_explained, !has_choice, "a switch that is stuck says why");
 }
 
 #[test]

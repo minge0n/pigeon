@@ -78,6 +78,10 @@ impl SandboxedConversation {
 
     /// `picture_keys` has one key for each message. Only the page that Pigeon writes knows them, so
     /// a message whose pictures are blocked cannot use the permission of another one.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "only the web view of macOS shows pages")
+    )]
     pub(crate) fn html(&self, generation: u64, picture_keys: &[String]) -> String {
         let letters = self.messages.iter().zip(&self.envelopes).zip(picture_keys);
         let body = letters

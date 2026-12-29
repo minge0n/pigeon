@@ -7,6 +7,7 @@ use gpui::{
     size,
 };
 use pigeon_ui::PigeonWorkspace;
+use pigeon_ui::webview::supports_embedded_webview;
 use support::{Letter, Mailbox, open_workspace, prefer_simplified_text};
 
 struct Reader<'a> {
@@ -183,6 +184,7 @@ async fn a_complex_design_opens_in_the_reader_and_html_only_on_request(cx: &mut 
 
     reader.cx.simulate_keystrokes("secondary-shift-o");
     reader.cx.run_until_parked();
-    assert!(reader.find("body-text-0").is_none());
-    assert!(reader.find("reader-page-header").is_some());
+    let has_page = supports_embedded_webview();
+    assert_eq!(reader.find("body-text-0").is_none(), has_page);
+    assert_eq!(reader.find("reader-page-header").is_some(), has_page);
 }

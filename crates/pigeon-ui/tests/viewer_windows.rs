@@ -8,7 +8,6 @@ use std::sync::Arc;
 use gpui::{
     Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext,
 };
-use pigeon_ui::webview::WindowWebViewRegistry;
 use pigeon_ui::{
     BackgroundQa, ComposerWindow, InMemoryDemoBackend, MailUiBackend, PigeonWorkspace, SettingsTab,
     ThreadListQuery, ThreadViewerWindow, WorkspaceMode,
@@ -152,13 +151,15 @@ fn escape_and_command_w_close_only_the_viewer(cx: &mut TestAppContext) {
     assert_eq!(windows_of::<PigeonWorkspace>(cx).len(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn closing_a_viewer_lets_go_of_its_web_page(cx: &mut TestAppContext) {
     let (_, cx) = open_demo(InMemoryDemoBackend::seeded(), WorkspaceMode::Mail, cx);
     cx.simulate_keystrokes("secondary-o");
     let (_, mut window) = only_window::<ThreadViewerWindow>(cx);
     let page = window.update(|window, cx| {
-        let slot = WindowWebViewRegistry::slot_for_window(window.window_handle(), cx);
+        let slot =
+            pigeon_ui::webview::WindowWebViewRegistry::slot_for_window(window.window_handle(), cx);
         slot.expect("the mail is on a page").downgrade()
     });
     window.simulate_keystrokes("secondary-w");

@@ -12,7 +12,7 @@ use crate::platform_text::host;
 use crate::reader::{has_html_message, newest_message_id, previewable_attachments};
 use crate::reader_body::{MessageBodyHost, QuoteKey, outer_quote_keys};
 use crate::reader_images::sender_of;
-use crate::webview::{MailtoTarget, parse_mailto_url};
+use crate::webview::{MailtoTarget, parse_mailto_url, supports_embedded_webview};
 use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::{MenuPlacement, MenuSpec};
 
@@ -257,13 +257,16 @@ impl PigeonWorkspace {
             )
             .keys("M"),
             MenuSpec::Separator,
-            MenuSpec::item(
+        ];
+        if supports_embedded_webview() {
+            let view = MenuSpec::item(
                 label(self.reader.html_view, "Original View", "Simplified View"),
                 IconName::FileText,
                 Self::toggle_html_view,
-            )
-            .keys("⇧⌘O")
-            .disabled(!has_html),
+            );
+            entries.push(view.keys("⇧⌘O").disabled(!has_html));
+        }
+        entries.extend([
             MenuSpec::item(quotes.label, IconName::Quote, Self::toggle_latest_quotes)
                 .keys("X")
                 .disabled(!quotes.is_enabled),
@@ -274,7 +277,7 @@ impl PigeonWorkspace {
             )
             .keys("⌘S"),
             MenuSpec::Separator,
-        ];
+        ]);
         entries.extend(self.filing_entries(std::slice::from_ref(summary)));
         if self.viewed_thread.is_none() {
             let open = MenuSpec::item(

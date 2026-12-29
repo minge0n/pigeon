@@ -10,6 +10,7 @@ use pigeon_ai::AiCapability;
 use crate::actions::*;
 use crate::ai;
 use crate::text_input::{TextInput, TextInputEvent};
+use crate::webview::supports_embedded_webview;
 
 const LABEL_MATCH_BONUS: u32 = 10;
 /// Below every score of a whole phrase.
@@ -399,6 +400,9 @@ impl CommandPalette {
         let input = cx.new(|cx| TextInput::new("Type a command", window, cx).with_borderless(true));
         let subscription = cx.subscribe_in(&input, window, Self::on_input_event);
         let mut commands = palette_commands();
+        if !supports_embedded_webview() {
+            commands.retain(|command| !command.action.partial_eq(&ToggleOriginalHtml));
+        }
         commands.extend(ai_commands(cx));
         let matches = (0..commands.len()).collect();
         Self {

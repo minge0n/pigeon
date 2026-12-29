@@ -374,6 +374,7 @@ async fn folder_keys_stay_text_while_someone_types(cx: &mut TestAppContext) {
     assert_eq!(backend.folder_counts().spam, spam_before + 1);
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 async fn original_html_answers_to_its_command_key_only(cx: &mut TestAppContext) {
     let (workspace, cx) = open_workspace(cx, demo_backend);

@@ -24,7 +24,7 @@ use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group}
 use crate::composer::{ComposeRequest, draft_from_saved_message};
 use crate::conversation_summary::{ConversationSummary, EventExtraction};
 use crate::invite_card::FailedReply;
-use crate::preferences::{MessageView, Preferences};
+use crate::preferences::Preferences;
 use crate::reader_attachments::AttachmentDownloads;
 use crate::reader_body::{BodyRenderer, QuoteKey};
 use crate::reader_images::{ReaderImages, sender_of};
@@ -1351,7 +1351,7 @@ impl PigeonWorkspace {
         self.reader.expands_all = false;
         self.reader.lists_all_messages = false;
         self.reader.original = OriginalView::default();
-        self.reader.html_view = Preferences::global(cx).message_view == MessageView::OriginalHtml;
+        self.reader.html_view = Preferences::global(cx).opens_original_html();
         cx.notify();
     }
 }

@@ -19,7 +19,6 @@ use crate::actions::{
     ToggleMyDayDrawer, ToggleOriginalHtml, TogglePin, ToggleQuotes, ToggleRead, ToggleSidebar,
     ToggleStar, ToggleThreadListDensity, UndoLastAction,
 };
-use crate::bridge::TokioRuntime;
 use crate::conversation_page::{ConversationMessage, SandboxedConversation};
 pub use crate::dark_rules::declares_dark_mode;
 use crate::remote_sources::{PictureOrigin, through_image_proxy};
@@ -37,6 +36,12 @@ pub const TRANSPARENT_1X1_PNG: &[u8] = &[
     0x02, 0x00, 0x01, 0xE5, 0x27, 0xDE, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
     0x42, 0x60, 0x82,
 ];
+
+/// Whether a window can hold a web view. GPUI only places native views into the windows of macOS, so
+/// mail always opens in the reader of Pigeon elsewhere.
+pub const fn supports_embedded_webview() -> bool {
+    cfg!(target_os = "macos")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineCidResource {
@@ -1945,7 +1950,9 @@ impl WebViewSlot {
 
         #[cfg(target_os = "macos")]
         let (native_view, sandbox) = {
-            let tokio_handle = cx.try_global::<TokioRuntime>().map(TokioRuntime::handle);
+            let tokio_handle = cx
+                .try_global::<crate::bridge::TokioRuntime>()
+                .map(crate::bridge::TokioRuntime::handle);
             // WebKit only works on the main thread, where every window of the app is.
             let sandbox = objc2::MainThreadMarker::new().map(|mtm| {
                 SandboxedWebView::new(

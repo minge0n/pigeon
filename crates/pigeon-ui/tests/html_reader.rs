@@ -1,4 +1,6 @@
-//! Mail in the design of its sender, with the controls of the reader around it.
+//! Mail in the design of its sender, with the controls of the reader around it. Only macOS has a web
+//! view for it.
+#![cfg(target_os = "macos")]
 
 mod support;
 

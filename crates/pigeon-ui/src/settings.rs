@@ -39,6 +39,7 @@ use crate::theme::toggle_appearance;
 use crate::thread_list::{ThreadListDensity, inbox_filter_label};
 use crate::updater_ui::render_software_update_section;
 use crate::visit::close_window;
+use crate::webview::supports_embedded_webview;
 use crate::windows::reveal_in_finder;
 use crate::work_schedule_settings::WorkHourFields;
 
@@ -105,6 +106,9 @@ const AI_SHORTCUTS: [(&str, AiCapability); 2] = [
     ("Writing help", AiCapability::ComposeAssist),
 ];
 
+/// Listed only where mail has two views.
+const MESSAGE_VIEW_SHORTCUT: &str = "Original or simplified view";
+
 const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
     &[
         (
@@ -168,7 +172,7 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
                 (concat!(host!(preview_file), " attachment"), &["space"]),
                 ("Show or hide quoted text", &["X"]),
                 ("Copy selected text", &["⌘C"]),
-                ("Original or simplified view", &["⇧⌘O"]),
+                (MESSAGE_VIEW_SHORTCUT, &["⇧⌘O"]),
                 ("Undo mail or calendar action", &["⌘Z"]),
             ],
         ),
@@ -653,6 +657,9 @@ impl SettingsWindow {
                 .gap(px(20.0))
                 .children(groups.iter().map(|(title, shortcuts)| {
                     let shortcuts = shortcuts.iter().filter(|(label, _)| {
+                        if *label == MESSAGE_VIEW_SHORTCUT {
+                            return supports_embedded_webview();
+                        }
                         let mut ai_shortcuts = AI_SHORTCUTS.iter();
                         let needs = ai_shortcuts.find(|(it, _)| it == label);
                         needs.is_none_or(|(_, capability)| ai::offers(*capability, cx))

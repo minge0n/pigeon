@@ -43,7 +43,7 @@ use crate::mail_settings::apply_recent_body_count;
 use crate::notifications::NotificationTarget;
 use crate::outbox_status::{OUTBOX_STRIP_HEIGHT, OutboxWatch};
 use crate::palette::{CommandPalette, PaletteEvent};
-use crate::preferences::{MessageView, PreferenceStore, Preferences};
+use crate::preferences::{PreferenceStore, Preferences};
 use crate::reader::ReaderState;
 use crate::right_rail::{RailContent, RightRail};
 use crate::secondary_windows::follow_mailbox;
@@ -54,7 +54,7 @@ use crate::sync_problem::known_problem;
 use crate::theme::{ThemeMode, toggle_appearance};
 use crate::thread_list::{MailFolder, MailState, ThreadListDensity};
 use crate::updater_ui::UpdaterController;
-use crate::webview::{WebViewBridgeEvent, WindowWebViewRegistry};
+use crate::webview::{WebViewBridgeEvent, WindowWebViewRegistry, supports_embedded_webview};
 use crate::windows::{
     AccountChange, SavedWindowBounds, is_background_qa, open_onboarding_replacing,
     show_account_editor, show_add_account, show_google_reconnect, show_microsoft_reconnect,
@@ -209,7 +209,7 @@ pub struct PigeonWorkspace {
 /// The choices in Settings that change how the open conversation looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadingChoices {
-    message_view: MessageView,
+    opens_original_html: bool,
     always_loads_images: bool,
     strips_link_tracking: bool,
 }
@@ -217,7 +217,7 @@ struct ReadingChoices {
 impl ReadingChoices {
     fn of(preferences: &Preferences) -> Self {
         Self {
-            message_view: preferences.message_view,
+            opens_original_html: preferences.opens_original_html(),
             always_loads_images: preferences.always_load_remote_images,
             strips_link_tracking: preferences.strip_link_tracking,
         }
@@ -365,7 +365,7 @@ impl PigeonWorkspace {
         if options.select_invite {
             self.select_first_invite(window, cx);
         }
-        if options.open_html_view {
+        if options.open_html_view && supports_embedded_webview() {
             self.reader.html_view = true;
         }
         if options.show_toast {
@@ -550,8 +550,8 @@ impl PigeonWorkspace {
         if choices == previous {
             return;
         }
-        if choices.message_view != previous.message_view {
-            self.reader.html_view = choices.message_view == MessageView::OriginalHtml;
+        if choices.opens_original_html != previous.opens_original_html {
+            self.reader.html_view = choices.opens_original_html;
         }
         self.load_reader_images(cx);
         cx.notify();
@@ -1220,7 +1220,11 @@ impl PigeonWorkspace {
         let root = message_action!(root, ExportMessage, Self::export_focused_message);
         let root = message_action!(root, QuickLookAttachment, Self::quick_look);
         let root = message_action!(root, ShowAttachments, Self::show_attachments);
-        let root = message_action!(root, ToggleOriginalHtml, Self::toggle_html_view);
+        let root = if supports_embedded_webview() {
+            message_action!(root, ToggleOriginalHtml, Self::toggle_html_view)
+        } else {
+            root
+        };
         let root = message_action!(root, ReplyThread, |this, _, cx| {
             this.open_reply(ComposeMode::Reply, cx)
         });

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use gpui::{Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px, size};
 use pigeon_core::model::ThreadId;
+use pigeon_ui::webview::supports_embedded_webview;
 use pigeon_ui::{
     MailUiBackend, PigeonWorkspace, QuickLookHost, QuickLookPresenter, StagedAttachmentPreview,
     ThreadViewerWindow,
@@ -174,6 +175,7 @@ fn jumping_opens_the_closed_message_and_scrolls_to_it(cx: &mut TestAppContext) {
     assert!(top(cx, "attachment-chip") < bar);
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn jumping_puts_the_message_on_the_page_of_the_original_view(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();
@@ -327,11 +329,17 @@ fn the_button_stays_away_where_it_has_nothing_to_add(cx: &mut TestAppContext) {
     };
     mailbox.attach_to(without_files, 0, vec![logo]);
     let (workspace, cx) = open(&mailbox, cx);
-    assert!(shows(cx, "attachment-chip"), "the file is already on top");
-    assert!(!shows(cx, BUTTON));
+    assert!(shows(cx, "attachment-chip"));
+    let is_on_top = supports_embedded_webview();
+    assert_eq!(!shows(cx, BUTTON), is_on_top, "the file is on the page");
 
     click(cx, &format!("thread-row-{without_files}"));
-    assert!(shows(cx, "message-row-1"));
+    let newest = if is_on_top {
+        "message-row-1"
+    } else {
+        "message-1-open"
+    };
+    assert!(shows(cx, newest));
     assert!(!shows(cx, BUTTON));
     cx.simulate_keystrokes("secondary-k");
     cx.simulate_input("show attachments");
@@ -371,6 +379,16 @@ fn a_viewer_window_has_the_list_too(cx: &mut TestAppContext) {
 
     click(&mut viewer, BUTTON);
     click(&mut viewer, "jump-to-message-1");
-    assert!(shows(&mut viewer, "open-message-row-1"));
-    assert!(shows(cx, "open-message-row-2"), "the main window stays");
+    let is_open = |cx: &mut VisualTestContext, index: usize| {
+        shows(
+            cx,
+            &if supports_embedded_webview() {
+                format!("open-message-row-{index}")
+            } else {
+                format!("message-{index}-open")
+            },
+        )
+    };
+    assert!(is_open(&mut viewer, 1));
+    assert!(is_open(cx, 2) && !is_open(cx, 1), "the main window stays");
 }

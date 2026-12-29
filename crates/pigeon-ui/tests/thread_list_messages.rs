@@ -10,7 +10,7 @@ use gpui::{
     point, px, size,
 };
 use pigeon_core::model::{MessageId, ThreadId};
-use pigeon_ui::webview::WindowWebViewRegistry;
+use pigeon_ui::webview::{WindowWebViewRegistry, supports_embedded_webview};
 use pigeon_ui::{MarkAsRead, PigeonWorkspace, ThreadViewerWindow};
 use support::{
     Letter, Mailbox, StoredFile, click, eventually, only_window, open_workspace, prefer,
@@ -124,6 +124,7 @@ fn the_message_count_opens_the_messages_in_place(cx: &mut TestAppContext) {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn a_message_in_the_list_opens_in_the_original_view(cx: &mut TestAppContext) {
     let mailbox = Mailbox::open();
@@ -204,7 +205,10 @@ fn the_keyboard_opens_walks_and_closes_the_messages(cx: &mut TestAppContext) {
     assert!(!is_on_thread(cx, long));
     assert_eq!(highlighted(cx, &messages), [0]);
     cx.simulate_keystrokes("down j");
-    assert_eq!(on_the_page(cx), [messages[2]]);
+    assert_eq!(highlighted(cx, &messages), [2]);
+    if supports_embedded_webview() {
+        assert_eq!(on_the_page(cx), [messages[2]]);
+    }
     cx.simulate_keystrokes("down");
     assert!(is_on_thread(cx, below), "the next conversation comes next");
     cx.simulate_keystrokes("up up");
@@ -329,7 +333,11 @@ fn the_keys_for_the_list_do_nothing_in_a_window_without_one(cx: &mut TestAppCont
     cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     viewer.simulate_keystrokes("right right");
-    assert_eq!(on_the_page(&mut viewer), [messages[2]]);
+    if supports_embedded_webview() {
+        assert_eq!(on_the_page(&mut viewer), [messages[2]]);
+    } else {
+        assert!(shows(&mut viewer, "message-2-open") && shows(&mut viewer, "message-1-closed"));
+    }
 }
 
 #[gpui::test]

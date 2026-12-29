@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use pigeon_core::model::{SenderPreference, SignatureTemplate};
-use pigeon_ui::{InMemoryDemoBackend, MailUiBackend, SettingsTab, SettingsWindow, WorkspaceMode};
+use pigeon_ui::{
+    InMemoryDemoBackend, MailUiBackend, PigeonEnv, SettingsTab, SettingsWindow, WorkspaceMode,
+};
 use pigeon_updater::UpdateChannel;
 use support::{click, open_demo, open_settings, prefer, shows, windows_of};
 
-/// The first nine keep the numbers that they had before there was AI.
-const EVERY_TAB: [(&str, SettingsTab); 10] = [
+/// The first nine keep the numbers that they had before there was AI or Advanced.
+const EVERY_TAB: [(&str, SettingsTab); 11] = [
     ("General", SettingsTab::General),
     ("Accounts", SettingsTab::Accounts),
     ("Mail", SettingsTab::Mail),
@@ -22,12 +24,14 @@ const EVERY_TAB: [(&str, SettingsTab); 10] = [
     ("Shortcuts", SettingsTab::Shortcuts),
     ("Developer", SettingsTab::Developer),
     ("AI", SettingsTab::Ai),
+    ("Advanced", SettingsTab::Advanced),
 ];
 
 fn open(cx: &mut TestAppContext) -> (Entity<SettingsWindow>, VisualTestContext) {
     let backend = InMemoryDemoBackend::seeded();
     let (_, cx) = open_demo(backend.clone(), WorkspaceMode::Mail, cx);
     prefer(cx, |it| it.update_channel = Some(UpdateChannel::Alpha));
+    cx.set_global(PigeonEnv::from_pairs([("HOME", "/nobody")]));
     open_settings(Arc::new(backend), SettingsTab::General, cx)
 }
 
@@ -51,7 +55,7 @@ fn every_tab_opens_by_click_by_arrow_and_by_number(cx: &mut TestAppContext) {
         SettingsTab::General,
         "it goes round"
     );
-    cx.simulate_keystrokes("up up");
+    cx.simulate_keystrokes("up up up");
     assert_eq!(tab(&settings, &mut cx), SettingsTab::Developer);
     for ((_, expected), number) in EVERY_TAB.into_iter().zip(1..=9) {
         cx.simulate_keystrokes(&format!("cmd-{number}"));
@@ -121,7 +125,7 @@ fn the_content_sits_beside_the_sidebar_and_fits(cx: &mut TestAppContext) {
         assert_eq!(sidebar.left(), px(0.0));
         assert_eq!(body.left(), sidebar.right(), "{label}");
         assert_eq!(body.right(), window_size.width, "{label}");
-        let last_tab = cx.debug_bounds("tab-AI").expect("the last tab");
+        let last_tab = cx.debug_bounds("tab-Advanced").expect("the last tab");
         assert!(last_tab.bottom() < sidebar.bottom());
         assert_eq!(shows(&mut cx, "developer-tab"), label == "Developer");
     }

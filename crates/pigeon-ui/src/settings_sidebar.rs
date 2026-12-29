@@ -20,6 +20,7 @@ fn icon(tab: SettingsTab) -> IconName {
         SettingsTab::Privacy => IconName::Shield,
         SettingsTab::Shortcuts => IconName::Keyboard,
         SettingsTab::Developer => IconName::Code,
+        SettingsTab::Advanced => IconName::Sliders,
     }
 }
 

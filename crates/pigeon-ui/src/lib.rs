@@ -5,6 +5,7 @@ mod account_identity;
 mod account_settings;
 pub mod account_setup;
 pub mod actions;
+pub mod advanced_settings;
 pub mod ai;
 pub mod ai_chat;
 mod ai_chat_history;
@@ -126,6 +127,7 @@ pub use account_setup::{
     validate_imap_caldav_request,
 };
 pub use actions::{MenuState, app_menus, bind_keys, register_app_actions, register_app_menus};
+pub use advanced_settings::AdvancedSettings;
 pub use bridge::{
     AccountServers, AccountServiceStatus, AccountSyncDetails, AccountTransportDiagnostic,
     AccountVerificationError, BackendError, BridgeError, CalendarConflictVm, CalendarEventCardVm,

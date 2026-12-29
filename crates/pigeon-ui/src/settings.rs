@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, Render, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, FocusHandle, Focusable, Render, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 use noon::{
     Button, ButtonSize, DarkStyle, FontWeight, Kbd, NoonAppExt, Radius, Segment, SegmentedControl,
@@ -21,6 +21,7 @@ use crate::actions::{
     AddAccount, CTX_SETTINGS, CloseWindow, Dismiss, NextControl, NextSettingsTab, OpenSettings,
     PrevControl, PrevSettingsTab, ShowSettingsTab, SyncNow, ToggleTheme,
 };
+use crate::advanced_settings::{AdvancedSettings, AdvancedSettingsEvent, action_bar};
 use crate::ai::{self, AiFeatures};
 use crate::ai_settings::AiPanel;
 use crate::bridge::{AccountSyncDetails, MailUiBackend};
@@ -54,12 +55,14 @@ pub enum SettingsTab {
     /// Only for alpha testers.
     Developer,
     Ai,
+    /// Only for a mailbox with settings files, so the demo has none.
+    Advanced,
 }
 
 impl SettingsTab {
     /// From top to bottom. The place of a tab is also its number on the keyboard, so a new one goes
     /// last.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::General,
         Self::Accounts,
         Self::Mail,
@@ -70,6 +73,7 @@ impl SettingsTab {
         Self::Shortcuts,
         Self::Developer,
         Self::Ai,
+        Self::Advanced,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -84,6 +88,7 @@ impl SettingsTab {
             Self::Ai => "AI",
             Self::Shortcuts => "Shortcuts",
             Self::Developer => "Developer",
+            Self::Advanced => "Advanced",
         }
     }
 }
@@ -185,6 +190,28 @@ const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
 pub(crate) const SETTINGS_GUTTER: f32 = 46.0;
 const COLUMN_MAX_WIDTH: f32 = 620.0;
 
+struct AdvancedTab {
+    editor: Entity<AdvancedSettings>,
+    _events: [Subscription; 2],
+}
+
+impl AdvancedTab {
+    fn new(window: &mut Window, cx: &mut Context<SettingsWindow>) -> Option<Self> {
+        let env = cx.try_global::<PigeonEnv>()?.clone();
+        let editor = cx.new(|cx| AdvancedSettings::new(env, window, cx));
+        let events = [
+            cx.observe(&editor, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
+                AdvancedSettingsEvent::Submitted => this.save_advanced(window, cx),
+            }),
+        ];
+        Some(Self {
+            editor,
+            _events: events,
+        })
+    }
+}
+
 pub struct SettingsWindow {
     pub(crate) backend: Arc<dyn MailUiBackend>,
     tab: SettingsTab,
@@ -203,6 +230,7 @@ pub struct SettingsWindow {
     pub(crate) trusted_senders: TrustedSenders,
     pub(crate) ai: AiPanel,
     pub(crate) developer: DeveloperPanel,
+    advanced: Option<AdvancedTab>,
     pub(crate) confirming: Option<(AccountId, AccountQuestion)>,
     pub(crate) account_menu: Option<AccountMenu>,
     pub(crate) error: Option<SharedString>,
@@ -243,7 +271,7 @@ impl SettingsWindow {
         });
         let mut settings = Self {
             backend,
-            tab,
+            tab: SettingsTab::General,
             root_focus: cx.focus_handle(),
             form: None,
             accounts: Vec::new(),
@@ -259,6 +287,7 @@ impl SettingsWindow {
             trusted_senders: TrustedSenders::new(window, cx),
             ai: AiPanel::new(window, cx),
             developer: DeveloperPanel::new(cx),
+            advanced: AdvancedTab::new(window, cx),
             confirming: None,
             account_menu: None,
             error: None,
@@ -274,8 +303,7 @@ impl SettingsWindow {
         };
         settings.reload(window, cx);
         settings.refresh_diagnostics(window, cx);
-        settings.refresh_ai_tab(window, cx);
-        settings.focus_tab(window, cx);
+        settings.select_tab(tab, window, cx);
         settings
     }
 
@@ -288,7 +316,10 @@ impl SettingsWindow {
     }
 
     pub fn select_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.tab = tab;
+        self.tab = match tab {
+            SettingsTab::Advanced if self.advanced.is_none() => SettingsTab::General,
+            tab => tab,
+        };
         self.form = None;
         self.cancel_question();
         self.account_menu = None;
@@ -317,8 +348,62 @@ impl SettingsWindow {
         let shows_developer = self.shows_developer_tab(cx);
         SettingsTab::ALL
             .into_iter()
-            .filter(|tab| *tab != SettingsTab::Developer || shows_developer)
+            .filter(|tab| match tab {
+                SettingsTab::Developer => shows_developer,
+                SettingsTab::Advanced => self.advanced.is_some(),
+                _ => true,
+            })
             .collect()
+    }
+
+    pub fn advanced(&self) -> Option<&Entity<AdvancedSettings>> {
+        self.advanced.as_ref().map(|tab| &tab.editor)
+    }
+
+    fn save_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.advanced().cloned() else {
+            return;
+        };
+        if let Some(env) = editor.update(cx, |editor, cx| editor.save(window, cx)) {
+            self.backend.use_oauth_clients_of(&env);
+        }
+    }
+
+    fn discard_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.root_focus.focus(window, cx);
+        if let Some(editor) = self.advanced().cloned() {
+            editor.update(cx, |editor, cx| editor.reload(window, cx));
+        }
+    }
+
+    fn render_advanced_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editor = self.advanced()?.read(cx);
+        let has_edits = editor.has_edits(cx);
+        let problem = editor.problem();
+        let is_problem = problem.is_some();
+        let status = problem.unwrap_or_else(|| editor.status(cx));
+        let discard = has_edits.then(|| {
+            self.panel_button(
+                "advanced-discard",
+                Button::outline("advanced-discard", "Discard Changes"),
+                Self::discard_advanced,
+                cx,
+            )
+        });
+        let save = self.panel_button(
+            "advanced-save",
+            Button::primary("advanced-save", "Save Changes").disabled(!has_edits),
+            Self::save_advanced,
+            cx,
+        );
+        let buttons = discard.into_iter().chain([save]);
+        let bar = action_bar(
+            status,
+            is_problem,
+            buttons.map(IntoElement::into_any_element),
+            cx,
+        );
+        Some(bar.px(px(SETTINGS_GUTTER)).into_any_element())
     }
 
     fn focus_tab(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,29 +441,12 @@ impl SettingsWindow {
         title: &'static str,
         content: impl IntoElement,
         cx: &App,
-    ) -> gpui::Div {
-        let colors = cx.noon().colors;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(TypeScale::XS))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.text_3)
-                    .child(title),
-            )
-            .child(content.into_any_element())
+    ) -> Div {
+        section(title, content, cx)
     }
 
-    pub(crate) fn render_card(&self, rows: Vec<AnyElement>, cx: &App) -> gpui::Div {
-        div()
-            .px(px(16.0))
-            .rounded(px(Radius::LG))
-            .border_1()
-            .border_color(cx.noon().colors.border)
-            .children(rows)
+    pub(crate) fn render_card(&self, rows: Vec<AnyElement>, cx: &App) -> Div {
+        card(rows, cx)
     }
 
     fn render_general(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -604,6 +672,32 @@ impl SettingsWindow {
     }
 }
 
+/// A titled part of a page of settings.
+pub(crate) fn section(title: &'static str, content: impl IntoElement, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(TypeScale::XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.noon().colors.text_3)
+                .child(title),
+        )
+        .child(content)
+}
+
+/// The frame around the rows of a section.
+pub(crate) fn card(rows: Vec<AnyElement>, cx: &App) -> Div {
+    div()
+        .px(px(16.0))
+        .rounded(px(Radius::LG))
+        .border_1()
+        .border_color(cx.noon().colors.border)
+        .children(rows)
+}
+
 /// One choice out of a few, which is saved as soon as it is made.
 pub(crate) fn choice_control<T, L, const N: usize>(
     id: &'static str,
@@ -672,7 +766,11 @@ impl Render for SettingsWindow {
             SettingsTab::Ai => self.render_ai(cx),
             SettingsTab::Shortcuts => self.render_shortcuts(cx),
             SettingsTab::Developer => self.render_developer(cx),
+            SettingsTab::Advanced => div().children(self.advanced().cloned()).into_any_element(),
         };
+        let actions = (current == SettingsTab::Advanced)
+            .then(|| self.render_advanced_actions(cx))
+            .flatten();
         let developer_question = self.render_developer_question(cx);
 
         div()
@@ -740,7 +838,8 @@ impl Render for SettingsWindow {
                             .py(px(20.0))
                             .child(div().w_full().max_w(px(COLUMN_MAX_WIDTH)).child(content))
                             .into_any_element(),
-                    }),
+                    })
+                    .children(actions),
             )
             .children(self.render_account_menu_scrim(cx))
             .children(developer_question)

@@ -183,7 +183,7 @@ impl ManagedEnvKey {
     pub const fn description(self) -> &'static str {
         match self {
             Self::DataDir => {
-                "Where Pigeon keeps mail and attachments. A new folder is used the next time Pigeon opens."
+                "Where Pigeon keeps mail and attachments, starting with the next launch"
             }
             Self::MemoryVault => {
                 "Pigeon forgets passwords and sign-ins when it quits. Turn this on only while the system Keychain is locked or unavailable."

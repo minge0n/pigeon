@@ -95,7 +95,7 @@ jobs:
       github.repository == 'minge0n/pigeon' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: read
@@ -257,15 +257,62 @@ jobs:
           REMAP_CFLAGS="-ffile-prefix-map=${HOME}=/build/home -ffile-prefix-map=${CARGO_HOME_DIR}=/build/cargo -ffile-prefix-map=${ROOT_DIR}=/build/pigeon"
           export CFLAGS="${CFLAGS:+${CFLAGS} }${REMAP_CFLAGS}"
           cargo build --release --locked --bin pigeon
-          cargo build --release --locked -p pigeon-updater --bin pigeon-release-signer
+          VERIFY_OUT="$(./target/release/pigeon --verify-bundle)"
+          echo "$VERIFY_OUT"
+          grep -qxF "Pigeon ${PIGEON_BUILD_VERSION}" <<< "$VERIFY_OUT"
+          grep -qxF "data_identity = \"${PIGEON_BUNDLE_ID}\"" <<< "$VERIFY_OUT"
 
-      - name: Upload macOS prebuilt binaries
+      - name: Upload macOS prebuilt binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pigeon-macos-aarch64
-          path: |
-            target/release/pigeon
-            target/release/pigeon-release-signer
+          path: target/release/pigeon
+          if-no-files-found: error
+          retention-days: 1
+
+  # Build the Ed25519 manifest signer in its own zero-secret job with a minimal crate graph,
+  # isolated from the full desktop app build and its OAuth secrets.
+  build-signer:
+    needs: [verify, verify-linux, verify-windows]
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-signer-macos"
+          cache-all-crates: false
+          cache-workspace-crates: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Compile release signer binary
+        run: cargo build --release --locked -p pigeon-updater --bin pigeon-release-signer
+
+      - name: Upload release signer binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pigeon-release-signer-macos
+          path: target/release/pigeon-release-signer
           if-no-files-found: error
           retention-days: 1
 
@@ -276,7 +323,7 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     environment: release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
@@ -400,7 +447,7 @@ jobs:
           retention-days: 1
 
   release:
-    needs: [verify, verify-linux, verify-windows, build-macos, build-linux, build-windows]
+    needs: [verify, verify-linux, verify-windows, build-macos, build-linux, build-windows, build-signer]
     if: >-
       github.repository == 'minge0n/pigeon' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
@@ -499,12 +546,19 @@ jobs:
           rustup toolchain install
           rustc --version
 
-      - name: Download macOS prebuilt binaries
+      - name: Download macOS prebuilt binary
         if: steps.secrets_check.outputs.proceed == 'true'
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: pigeon-macos-aarch64
           path: target/release
+
+      - name: Download release signer binary
+        if: steps.secrets_check.outputs.proceed == 'true'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: pigeon-release-signer-macos
+          path: ${{ runner.temp }}/signer
 
       - name: Download Linux release archive
         if: steps.secrets_check.outputs.proceed == 'true'
@@ -522,7 +576,7 @@ jobs:
 
       - name: Restore executable permissions on prebuilt binaries
         if: steps.secrets_check.outputs.proceed == 'true'
-        run: chmod +x target/release/pigeon target/release/pigeon-release-signer
+        run: chmod +x target/release/pigeon "$RUNNER_TEMP/signer/pigeon-release-signer"
 
       - name: Import the Apple certificate
         if: steps.secrets_check.outputs.proceed == 'true'
@@ -656,7 +710,8 @@ jobs:
           PIGEON_EXTRA_ARTIFACTS="$(printf 'linux-x86_64=%s\nwindows-x86_64=%s\n' "$linux_archive" "$windows_archive")"
           export PIGEON_EXTRA_ARTIFACTS
           export PIGEON_PREBUILT_BIN="$PWD/target/release/pigeon"
-          export PIGEON_RELEASE_SIGNER="$PWD/target/release/pigeon-release-signer"
+          export PIGEON_SKIP_VERIFY_EXEC=1
+          export PIGEON_RELEASE_SIGNER="$RUNNER_TEMP/signer/pigeon-release-signer"
           export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/updater-notes.txt"
           export PIGEON_RELEASE_DOWNLOAD_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$release_tag"
           ./scripts/package-update-release.sh
@@ -714,7 +769,7 @@ jobs:
           PIGEON_RELEASE_COMMIT: ${{ github.sha }}
         run: |
           export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/notes.md"
-          export PIGEON_RELEASE_SIGNER="$PWD/target/release/pigeon-release-signer"
+          export PIGEON_RELEASE_SIGNER="$RUNNER_TEMP/signer/pigeon-release-signer"
           ./scripts/publish-alpha-release.sh
 
       - name: Shred and delete ephemeral signing artifacts

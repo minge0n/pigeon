@@ -22,6 +22,7 @@
 #                             sign later updates. Default: any Apple team, because the Ed25519 key
 #                             authorizes updates.
 #   PIGEON_PREBUILT_BIN       Path to a prebuilt pigeon binary (skips cargo build for post-Cargo signing).
+#   PIGEON_SKIP_VERIFY_EXEC   Set to 1 to skip running --verify-bundle on the signed app binary.
 #   PIGEON_GOOGLE_CLIENT_ID               Optional Google Desktop OAuth client ID (compiled in only; never written to Info.plist).
 #   PIGEON_GOOGLE_CLIENT_SECRET           Optional Google Desktop OAuth client secret (compiled in only; never written to Info.plist).
 #   PIGEON_GOOGLE_CALENDAR_CLIENT_ID      Optional fallback Google Desktop OAuth client ID (compiled in only; never written to Info.plist).
@@ -183,15 +184,19 @@ echo "==> Verifying code signature..."
 codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR"
 codesign -dvvv "$BUNDLE_DIR" 2>&1
 
-echo "==> Smoke-testing signed bundle launch under AMFI..."
-VERIFY_OUT="$("$MACOS_DIR/$BIN_NAME" --verify-bundle)"
-echo "$VERIFY_OUT"
+if [[ "${PIGEON_SKIP_VERIFY_EXEC:-0}" == 1 ]]; then
+    echo "==> Skipping signed bundle execution check (PIGEON_SKIP_VERIFY_EXEC=1)."
+else
+    echo "==> Smoke-testing signed bundle launch under AMFI..."
+    VERIFY_OUT="$("$MACOS_DIR/$BIN_NAME" --verify-bundle)"
+    echo "$VERIFY_OUT"
 
-expect_output() {
-    grep -qxF "$1" <<< "$VERIFY_OUT" || fail "Signed bundle did not report '$1'"
-}
-expect_output "Pigeon ${VERSION}"
-expect_output "bundle_id = Some(\"${BUNDLE_ID}\")"
-expect_output "data_identity = \"${BUNDLE_ID}\""
+    expect_output() {
+        grep -qxF "$1" <<< "$VERIFY_OUT" || fail "Signed bundle did not report '$1'"
+    }
+    expect_output "Pigeon ${VERSION}"
+    expect_output "bundle_id = Some(\"${BUNDLE_ID}\")"
+    expect_output "data_identity = \"${BUNDLE_ID}\""
+fi
 
 echo "==> Successfully built, signed, and verified ${BUNDLE_DIR}"

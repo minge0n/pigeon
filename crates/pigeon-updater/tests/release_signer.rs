@@ -1426,7 +1426,7 @@ fn package_update_release_produces_headless_udzo_dmg_alongside_zip_and_manifest(
     fs::write(app.join("Contents/Info.plist"), plist).expect("plist");
 
     let update_dir = release.folder.path().join("out");
-    let output = Command::new("bash")
+    let output = Command::new("/bin/bash")
         .arg(PACKAGE_UPDATE_RELEASE)
         .env("PIGEON_APP_BUNDLE", &app)
         .env("PIGEON_RELEASE_SIGNER", SIGNER)
@@ -2614,7 +2614,7 @@ fn package_update_release_merges_linux_and_windows_extra_artifacts_into_latest_j
     let update_dir = release.folder.path().join("out");
 
     succeed(
-        Command::new("bash")
+        Command::new("/bin/bash")
             .arg(PACKAGE_UPDATE_RELEASE)
             .env("PIGEON_APP_BUNDLE", &app)
             .env("PIGEON_RELEASE_SIGNER", SIGNER)
@@ -2684,7 +2684,7 @@ fn package_update_release_merges_linux_and_windows_extra_artifacts_into_latest_j
     let mismatched = stage_dir.join("Pigeon-9.9.9-linux-x86_64.tar.gz");
     fs::write(&mismatched, b"wrong-version").expect("wrong version");
     let err = fail(
-        Command::new("bash")
+        Command::new("/bin/bash")
             .arg(PACKAGE_UPDATE_RELEASE)
             .env("PIGEON_APP_BUNDLE", &app)
             .env("PIGEON_RELEASE_SIGNER", SIGNER)
@@ -2813,6 +2813,7 @@ fn release_workflow_isolates_signing_secrets_from_multi_os_build_jobs() {
         "  verify-linux:\n",
         "  verify-windows:\n",
         "  build-macos:\n",
+        "  build-signer:\n",
         "  build-linux:\n",
         "  build-windows:\n",
         "  release:\n",
@@ -2823,10 +2824,40 @@ fn release_workflow_isolates_signing_secrets_from_multi_os_build_jobs() {
         );
     }
 
+    assert!(
+        !RELEASE_WORKFLOW.contains("ubuntu-latest"),
+        "release.yml must pin ubuntu-24.04 instead of ubuntu-latest"
+    );
+    let ci_workflow = include_str!("../../../.github/workflows/ci.yml");
+    assert!(
+        !ci_workflow.contains("ubuntu-latest"),
+        "ci.yml must pin ubuntu-24.04 instead of ubuntu-latest"
+    );
+
     let build_start = RELEASE_WORKFLOW
         .find("  build-macos:\n")
         .expect("build-macos");
+    let signer_start = RELEASE_WORKFLOW
+        .find("  build-signer:\n")
+        .expect("build-signer");
+    let linux_start = RELEASE_WORKFLOW
+        .find("  build-linux:\n")
+        .expect("build-linux");
     let release_start = RELEASE_WORKFLOW.find("  release:\n").expect("release");
+
+    let build_macos_job = &RELEASE_WORKFLOW[build_start..signer_start];
+    assert!(
+        !build_macos_job.contains("pigeon-release-signer"),
+        "build-macos must not build or upload pigeon-release-signer"
+    );
+
+    let build_signer_job = &RELEASE_WORKFLOW[signer_start..linux_start];
+    assert!(
+        !build_signer_job.contains("environment: release")
+            && !build_signer_job.contains("secrets."),
+        "build-signer must run with zero secrets and no release environment"
+    );
+
     let build_jobs = &RELEASE_WORKFLOW[build_start..release_start];
     for forbidden in [
         "PIGEON_UPDATER_SIGNING_KEY",
@@ -2846,6 +2877,25 @@ fn release_workflow_isolates_signing_secrets_from_multi_os_build_jobs() {
     assert!(
         !release_job.contains("cargo build"),
         "release signing/publishing job must never run cargo build"
+    );
+    let sign_start = release_job
+        .find("- name: Sign, notarize, and package")
+        .expect("sign step");
+    let decide_start = release_job
+        .find("- name: Decide if installed copies may get this build")
+        .expect("decide step");
+    let sign_step = &release_job[sign_start..decide_start];
+    assert!(
+        sign_step.contains("export PIGEON_SKIP_VERIFY_EXEC=1"),
+        "privileged release signing step must set PIGEON_SKIP_VERIFY_EXEC=1"
+    );
+    assert!(
+        !sign_step.contains("target/release/pigeon-release-signer"),
+        "release signing step must use the isolated build-signer artifact, not build-macos"
+    );
+    assert!(
+        !release_job.contains("--verify-bundle") && !release_job.contains("Contents/MacOS/pigeon"),
+        "privileged release job must never execute built pigeon app binaries"
     );
     let stable_start = release_job
         .find("- name: Publish the Stable release")

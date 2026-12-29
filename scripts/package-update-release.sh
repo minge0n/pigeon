@@ -197,7 +197,7 @@ else
 fi
 echo "    $DMG"
 echo "    $ARCHIVE"
-for extra_file in "${EXTRA_SIGNED_FILES[@]}"; do
+for extra_file in ${EXTRA_SIGNED_FILES[@]+"${EXTRA_SIGNED_FILES[@]}"}; do
     echo "    $extra_file"
 done
 echo "    $MANIFEST"

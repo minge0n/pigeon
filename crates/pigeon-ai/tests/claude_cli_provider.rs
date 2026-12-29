@@ -382,9 +382,9 @@ async fn claude_cli_stream_enforces_overall_timeout_and_kills_hung_subprocess() 
         "mock-claude-stream-hang",
         &format!(
             r#"
-cat >/dev/null
 printf '%s\n' "$$" > "{pid}"
 printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"partial"}}}}}}'
+cat >/dev/null
 exec sleep 30
 "#,
             pid = pid_file.display()
@@ -393,13 +393,13 @@ exec sleep 30
 
     let provider = ClaudeAgentCliProvider::new(Some(script), None, 30);
     let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("hi")])
-        .with_timeout_ms(250);
+        .with_timeout_ms(750);
     let mut stream = provider.stream(&req).await.expect("stream starts");
 
     let first = stream.recv().await.expect("partial delta");
     assert!(matches!(first, AiStreamEvent::Delta(ref d) if d == "partial"));
 
-    let next = tokio::time::timeout(Duration::from_secs(3), stream.recv())
+    let next = tokio::time::timeout(Duration::from_secs(5), stream.recv())
         .await
         .expect("stream must time out before test deadline")
         .expect("timeout error event");

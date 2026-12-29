@@ -13,16 +13,19 @@ acceptance = [
   "ACT-177: AI Provider Settings for Six Provider Modes.",
   "ACT-178: Agentic AI Chat Panel With Confirmed Actions.",
   "ACT-179: In-Context AI Actions in Reader, Search and Composer.",
+  "ACT-180: Advanced Settings and Startup Recovery Without a Mailbox.",
 ]
 instructions = [
   "Drive every UI test through SqliteMailUiBackend and PimAiService with a scripted ProviderFactory, so the real tool loop and store run (DEC-010).",
   "Keep AI state in one GPUI global that every window observes, and let dropping a view cancel its provider work.",
   "Wave 5B: persist AI Chat through AiSessionStore, add Clear AI History, and close the UI findings P1-2, P2-13 to P2-16, P3-18, P3-19, P3-22 and P3-23 of the first Opus 5.6 audit.",
+  "Wave 7B: add Settings, Advanced on the managed .env files and a recovery window that shares its editor and retries a failed launch.",
   "Keep TSK-059 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
 ]
 must_not = [
   "Never render, register, probe or fetch anything about AI while it is off.",
   "Never send mail, invite guests or change a mailbox without a click by the user.",
+  "Never show, prefill or log an OAuth client that was compiled into the build.",
   "Never open a browser, touch the login Keychain or steal macOS focus in tests.",
 ]
 order = 22.0
@@ -170,4 +173,36 @@ type = "delivers"
 
 [[relations]]
 to = "TST-179"
+type = "delivers"
+
+[[relations]]
+to = "REQ-180"
+type = "covers"
+
+[[relations]]
+to = "ACT-180"
+type = "covers"
+
+[[relations]]
+to = "API-180"
+type = "covers"
+
+[[relations]]
+to = "TST-180"
+type = "covers"
+
+[[relations]]
+to = "REQ-180"
+type = "delivers"
+
+[[relations]]
+to = "ACT-180"
+type = "delivers"
+
+[[relations]]
+to = "API-180"
+type = "delivers"
+
+[[relations]]
+to = "TST-180"
 type = "delivers"

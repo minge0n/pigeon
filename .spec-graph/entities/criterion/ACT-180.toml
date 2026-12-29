@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-180"
+type = "criterion"
+title = "Advanced Settings and Startup Recovery — Acceptance"
+description = "Given the Advanced tab, or a launch whose credential vault or mail store does not open, when the user edits a value and saves, or picks Open Advanced Settings and Save & Retry Launch, then the change is stored atomically with mode 0600, a value from the shell or a working-directory .env is marked as the one in use, built-in OAuth clients are never shown, sign-in uses new clients at once, and a repaired launch opens the mailbox while a failed one says why in place."
+status = "active"
+created_at = 2026-12-29T23:55:00+09:00
+updated_at = 2026-12-29T23:55:00+09:00
+
+[metadata]
+given = "the Advanced tab, or a launch whose credential vault or mail store does not open"
+when = "the user edits a value and saves, or picks Open Advanced Settings and Save & Retry Launch"
+then = "the change is stored atomically with mode 0600, a value from the shell or a working-directory .env is marked as the one in use, built-in OAuth clients are never shown, sign-in uses new clients at once, and a repaired launch opens the mailbox while a failed one says why in place"

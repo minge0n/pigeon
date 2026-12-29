@@ -1,0 +1,17 @@
+schema = 1
+id = "API-180"
+type = "interface"
+title = "Advanced Settings Editor and Recovery Window"
+description = "AdvancedSettings edits PigeonEnv without a store or a vault. SettingsWindow hosts it as a tab and RecoveryWindow hosts it after a failed launch. Launch in the pigeon binary opens the vault and the mailbox, reports a StartupFailure, and tries again with the saved PigeonEnv."
+status = "active"
+created_at = 2026-12-29T23:55:00+09:00
+updated_at = 2026-12-29T23:55:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-ui/src/env_file.rs",
+]
+
+[[relations]]
+to = "REQ-180"
+type = "implements"

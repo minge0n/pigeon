@@ -15,6 +15,8 @@ use crate::error::{StoreError, StoreResult};
 
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 pub const EMAIL_AST_CACHE_VERSION: u32 = 2;
+const MAX_BLOB_FILENAME_BYTES: usize = 200;
+const MAX_BLOB_EXTENSION_BYTES: usize = 48;
 
 #[derive(Serialize)]
 struct CachedEmailAstRef<'a> {
@@ -207,7 +209,7 @@ impl BlobStore {
         filename: &str,
         bytes: &[u8],
     ) -> StoreResult<StoredBlob> {
-        let nfc_name = normalize_filename_nfc(filename);
+        let nfc_name = cap_blob_filename(&normalize_filename_nfc(filename));
         if nfc_name.contains(':') || !is_safe_path_segment(&nfc_name) {
             return Err(StoreError::InvalidBlobPath(nfc_name));
         }
@@ -312,6 +314,46 @@ impl BlobStore {
 
     pub fn total_bytes(&self) -> u64 {
         dir_size_recursive(&self.root)
+    }
+}
+
+fn truncate_utf8_trimmed(text: &str, max_bytes: usize) -> &str {
+    text[..text.floor_char_boundary(max_bytes)]
+        .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
+}
+
+fn cap_blob_filename(nfc_name: &str) -> String {
+    if nfc_name.len() <= MAX_BLOB_FILENAME_BYTES {
+        return nfc_name.to_string();
+    }
+    cap_blob_filename_to(nfc_name, MAX_BLOB_FILENAME_BYTES)
+}
+
+fn cap_blob_filename_to(nfc_name: &str, max_bytes: usize) -> String {
+    let candidate = if let Some((stem, ext)) = nfc_name.rsplit_once('.')
+        && !ext.is_empty()
+        && ext.len() <= MAX_BLOB_EXTENSION_BYTES
+        && ext.len() + 1 < max_bytes
+    {
+        let max_stem_bytes = max_bytes - ext.len() - 1;
+        let shortened_stem = truncate_utf8_trimmed(stem, max_stem_bytes);
+        if shortened_stem.is_empty() {
+            format!("attachment.{ext}")
+        } else {
+            format!("{shortened_stem}.{ext}")
+        }
+    } else {
+        let cut = truncate_utf8_trimmed(nfc_name, max_bytes);
+        match cut.rsplit_once('.') {
+            Some((head, tail)) => format!("{head}_{tail}"),
+            None => cut.to_string(),
+        }
+    };
+    let normalized = normalize_filename_nfc(&candidate);
+    if normalized.len() <= MAX_BLOB_FILENAME_BYTES {
+        normalized
+    } else {
+        cap_blob_filename_to(nfc_name, max_bytes.saturating_sub(1))
     }
 }
 

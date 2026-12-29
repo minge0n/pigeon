@@ -182,6 +182,101 @@ fn attachment_storage_contains_windows_hostile_filenames_inside_blob_root() {
     }
 }
 
+#[test]
+fn write_attachment_caps_overlong_filenames_preserving_extension_and_utf8_boundaries() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let blobs = BlobStore::new(temp.path().join("blobs")).expect("blob store");
+    let account_id = AccountId::new_v7();
+
+    let long_double_ext = format!("{}.exe.pdf", "a".repeat(260));
+    let long_hangul = format!("{}.pdf", "가".repeat(120));
+    let reserved_after_cut = format!("CON{}a.txt", " ".repeat(200));
+    let long_reserved_prefix = format!("CON.{}.pdf", "a".repeat(250));
+    let long_overlong_ext = format!("{}.exe.{}", "a".repeat(196), "b".repeat(60));
+
+    for (idx, raw_name) in [
+        &long_double_ext,
+        &long_hangul,
+        &reserved_after_cut,
+        &long_reserved_prefix,
+        &long_overlong_ext,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let payload = format!("overlong-payload-{idx}").into_bytes();
+        let stored = blobs
+            .write_attachment(account_id, raw_name, &payload)
+            .unwrap_or_else(|err| panic!("write_attachment failed for case {idx}: {err}"));
+        let stored_name = stored.relpath.rsplit('/').next().expect("filename segment");
+        assert!(
+            stored_name.len() <= 200,
+            "stored filename must be <= 200 bytes, got {} bytes: {stored_name}",
+            stored_name.len()
+        );
+        assert_eq!(
+            pigeon_core::model::normalize_filename_nfc(stored_name),
+            stored_name,
+            "capped filename must remain NFC-normalized and idempotent"
+        );
+        assert_eq!(
+            blobs
+                .read_attachment(&stored.relpath, Some(&stored.sha256_hex))
+                .expect("read back overlong attachment"),
+            payload
+        );
+        blobs
+            .delete_blob(&stored.relpath)
+            .expect("delete overlong attachment");
+        assert!(
+            !blobs
+                .resolve_path(&stored.relpath)
+                .expect("resolve deleted path")
+                .exists()
+        );
+    }
+
+    let double_ext_stored = blobs
+        .write_attachment(account_id, &long_double_ext, b"pdf-bytes")
+        .expect("write double ext");
+    let double_ext_name = double_ext_stored.relpath.rsplit('/').next().unwrap();
+    assert!(
+        double_ext_name.ends_with(".pdf")
+            && !double_ext_name.ends_with(".exe")
+            && !double_ext_name.ends_with(".exe."),
+        "expected preserved .pdf extension, got {double_ext_name}"
+    );
+
+    let reserved_stored = blobs
+        .write_attachment(account_id, &reserved_after_cut, b"txt-bytes")
+        .expect("write reserved after cut");
+    assert!(
+        reserved_stored.relpath.ends_with("/_CON.txt"),
+        "expected _CON.txt, got {}",
+        reserved_stored.relpath
+    );
+
+    let reserved_prefix_stored = blobs
+        .write_attachment(account_id, &long_reserved_prefix, b"pdf-bytes-2")
+        .expect("write reserved prefix");
+    let reserved_prefix_name = reserved_prefix_stored.relpath.rsplit('/').next().unwrap();
+    assert!(
+        reserved_prefix_name.starts_with("_CON.")
+            && reserved_prefix_name.ends_with(".pdf")
+            && reserved_prefix_name.len() <= 200,
+        "expected _CON.*.pdf <= 200 bytes, got {reserved_prefix_name}"
+    );
+
+    let overlong_ext_stored = blobs
+        .write_attachment(account_id, &long_overlong_ext, b"bin-bytes")
+        .expect("write overlong ext");
+    let overlong_ext_name = overlong_ext_stored.relpath.rsplit('/').next().unwrap();
+    assert!(
+        !overlong_ext_name.ends_with(".exe"),
+        "must not expose .exe extension when capping overlong extension: {overlong_ext_name}"
+    );
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct TestCredential {
     username: String,

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
@@ -8,6 +8,7 @@ use pigeon_core::app_identity::{ACTIVE_BUNDLE_ID, keychain_service_for, legacy_b
 use pigeon_core::model::AccountId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{StoreError, StoreResult};
@@ -161,8 +162,175 @@ pub struct KeyringCredentialVault {
     legacy_services: Vec<String>,
 }
 
+pub const CHUNK_SIZE_BYTES: usize = 2_000;
+pub const MAX_CHUNKED_SECRET_BYTES: usize = 64 * 1024;
+const MAX_CHUNKS: usize = MAX_CHUNKED_SECRET_BYTES.div_ceil(CHUNK_SIZE_BYTES);
+const CHUNK_SENTINEL_PREFIX: &[u8] = b"__pigeon_chunked_v1__:";
+
 pub type MacOsKeychainVault = KeyringCredentialVault;
-pub type WindowsCredentialVault = KeyringCredentialVault;
+pub type WindowsCredentialVault = ChunkedCredentialVault<KeyringCredentialVault>;
+
+fn chunk_key(account_key: &str, index: usize) -> String {
+    format!("{account_key}#chunk:{index}")
+}
+
+fn secret_sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn parse_chunk_sentinel(raw: &[u8]) -> Option<StoreResult<(usize, &str)>> {
+    let rest = raw.strip_prefix(CHUNK_SENTINEL_PREFIX)?;
+    let Ok(text) = std::str::from_utf8(rest) else {
+        return Some(Err(StoreError::Keychain(
+            "corrupt chunked credential header".to_string(),
+        )));
+    };
+    let Some((count_text, hash)) = text.split_once(':') else {
+        return Some(Err(StoreError::Keychain(
+            "malformed chunked credential header".to_string(),
+        )));
+    };
+    let Ok(count) = count_text.parse::<usize>() else {
+        return Some(Err(StoreError::Keychain(
+            "invalid chunk count in credential header".to_string(),
+        )));
+    };
+    let hash_valid = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    if count == 0 || count > MAX_CHUNKS || !hash_valid {
+        return Some(Err(StoreError::Keychain(
+            "out-of-range chunked credential header".to_string(),
+        )));
+    }
+    Some(Ok((count, hash)))
+}
+
+#[derive(Debug)]
+pub struct ChunkedCredentialVault<V> {
+    inner: V,
+}
+
+impl<V> ChunkedCredentialVault<V> {
+    pub fn new(inner: V) -> Self {
+        Self { inner }
+    }
+
+    pub fn inner(&self) -> &V {
+        &self.inner
+    }
+}
+
+impl<V: CredentialVault> ChunkedCredentialVault<V> {
+    fn existing_chunk_count(&self, account_key: &str) -> usize {
+        let Ok(Some(existing)) = self.inner.get_secret(account_key) else {
+            return 0;
+        };
+        match parse_chunk_sentinel(&existing) {
+            Some(Ok((count, _))) => count,
+            _ => 0,
+        }
+    }
+
+    fn delete_chunks_from(
+        &self,
+        account_key: &str,
+        start: usize,
+        known_end: usize,
+    ) -> StoreResult<()> {
+        for index in start..known_end {
+            self.inner.delete_secret(&chunk_key(account_key, index))?;
+        }
+        let mut index = known_end.max(start);
+        while index < MAX_CHUNKS {
+            let key = chunk_key(account_key, index);
+            if self.inner.get_secret(&key)?.is_none() {
+                break;
+            }
+            self.inner.delete_secret(&key)?;
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn delete_key_and_chunks(&self, account_key: &str) -> StoreResult<()> {
+        let known_chunks = self.existing_chunk_count(account_key);
+        self.inner.delete_secret(account_key)?;
+        self.delete_chunks_from(account_key, 0, known_chunks)
+    }
+}
+
+impl<V: CredentialVault> CredentialVault for ChunkedCredentialVault<V> {
+    fn set_secret(&self, account_key: &str, secret: &[u8]) -> StoreResult<()> {
+        if secret.len() > MAX_CHUNKED_SECRET_BYTES {
+            return Err(StoreError::Keychain(format!(
+                "credential exceeds maximum size of {MAX_CHUNKED_SECRET_BYTES} bytes"
+            )));
+        }
+        let previous_chunks = self.existing_chunk_count(account_key);
+        if secret.len() <= CHUNK_SIZE_BYTES && !secret.starts_with(CHUNK_SENTINEL_PREFIX) {
+            self.inner.set_secret(account_key, secret)?;
+            self.delete_chunks_from(account_key, 0, previous_chunks)?;
+            return Ok(());
+        }
+
+        let chunks: Vec<&[u8]> = secret.chunks(CHUNK_SIZE_BYTES).collect();
+        for (index, chunk) in chunks.iter().enumerate() {
+            self.inner
+                .set_secret(&chunk_key(account_key, index), chunk)?;
+        }
+        let digest = secret_sha256_hex(secret);
+        let sentinel = format!(
+            "{}{}:{digest}",
+            std::str::from_utf8(CHUNK_SENTINEL_PREFIX).unwrap_or("__pigeon_chunked_v1__:"),
+            chunks.len()
+        );
+        self.inner.set_secret(account_key, sentinel.as_bytes())?;
+        self.delete_chunks_from(account_key, chunks.len(), previous_chunks)?;
+        Ok(())
+    }
+
+    fn get_secret(&self, account_key: &str) -> StoreResult<Option<Zeroizing<Vec<u8>>>> {
+        let Some(raw) = self.inner.get_secret(account_key)? else {
+            return Ok(None);
+        };
+        let Some(parsed) = parse_chunk_sentinel(&raw) else {
+            return Ok(Some(raw));
+        };
+        let (chunk_count, expected_hash) = parsed?;
+        let mut assembled = Zeroizing::new(Vec::with_capacity(chunk_count * CHUNK_SIZE_BYTES));
+        for index in 0..chunk_count {
+            let Some(chunk) = self.inner.get_secret(&chunk_key(account_key, index))? else {
+                return Err(StoreError::Keychain(format!(
+                    "missing credential chunk {index} of {chunk_count}"
+                )));
+            };
+            if assembled.len().saturating_add(chunk.len()) > MAX_CHUNKED_SECRET_BYTES {
+                return Err(StoreError::Keychain(
+                    "reassembled credential exceeds maximum size".to_string(),
+                ));
+            }
+            assembled.extend_from_slice(&chunk);
+        }
+        if !secret_sha256_hex(&assembled).eq_ignore_ascii_case(expected_hash) {
+            return Err(StoreError::Keychain(
+                "chunked credential checksum mismatch".to_string(),
+            ));
+        }
+        Ok(Some(assembled))
+    }
+
+    fn delete_secret(&self, account_key: &str) -> StoreResult<()> {
+        self.delete_key_and_chunks(account_key)?;
+        if !account_key.contains(':') {
+            self.delete_key_and_chunks(&format!("{account_key}:caldav-oauth"))?;
+        }
+        Ok(())
+    }
+}
 
 impl KeyringCredentialVault {
     #[cfg(target_os = "macos")]
@@ -398,7 +566,9 @@ pub fn open_native_credential_vault() -> StoreResult<Arc<dyn CredentialVault>> {
     }
     #[cfg(target_os = "windows")]
     {
-        Ok(Arc::new(KeyringCredentialVault::new()?))
+        Ok(Arc::new(WindowsCredentialVault::new(
+            KeyringCredentialVault::new()?,
+        )))
     }
     #[cfg(target_os = "linux")]
     {

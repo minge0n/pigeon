@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use pigeon_core::email_ast::EmailAst;
@@ -56,7 +58,7 @@ pub struct BlobStore {
 impl BlobStore {
     pub fn new(root: impl Into<PathBuf>) -> StoreResult<Self> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
+        create_private_dir_all(&root)?;
         Ok(Self { root })
     }
 
@@ -256,7 +258,7 @@ impl BlobStore {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(&self.root)?;
+                create_private_dir_all(&self.root)?;
                 return Ok(());
             }
             Err(err) => return Err(StoreError::Io(err)),
@@ -275,7 +277,7 @@ impl BlobStore {
                 Err(err) => return Err(StoreError::Io(err)),
             }
         }
-        fs::create_dir_all(&self.root)?;
+        create_private_dir_all(&self.root)?;
         Ok(())
     }
 
@@ -357,6 +359,13 @@ fn verify_checksum(bytes: &[u8], expected: Option<&str>) -> StoreResult<()> {
     Ok(())
 }
 
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 fn atomic_write(dest: &Path, bytes: &[u8]) -> StoreResult<()> {
     let parent = dest
         .parent()
@@ -366,7 +375,11 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> StoreResult<()> {
     let tmp_name = format!(".tmp-{}", Uuid::now_v7());
     let tmp_path = parent.join(tmp_name);
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())

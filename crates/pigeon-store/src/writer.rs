@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -302,6 +306,7 @@ impl StoreWriter {
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+            tighten_owner_only_dir(parent)?;
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WriterCommand>();
@@ -473,7 +478,65 @@ impl Drop for StoreWriter {
     }
 }
 
+fn tighten_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path.as_os_str());
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn precreate_owner_only_db_file(db_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(db_path)
+        {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+    Ok(())
+}
+
+fn tighten_sqlite_files(db_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let candidates = [
+            db_path.to_path_buf(),
+            append_os_suffix(db_path, "-wal"),
+            append_os_suffix(db_path, "-shm"),
+        ];
+        for path in candidates {
+            match fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db_path;
+    Ok(())
+}
+
 fn open_and_migrate_writer(db_path: &std::path::Path) -> StoreResult<Connection> {
+    precreate_owner_only_db_file(db_path)?;
     let mut conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
@@ -481,6 +544,7 @@ fn open_and_migrate_writer(db_path: &std::path::Path) -> StoreResult<Connection>
     configure_writer_connection(&conn)?;
     migrate(&mut conn)?;
     reconcile_split_threads_on_startup(&mut conn)?;
+    tighten_sqlite_files(db_path)?;
     Ok(conn)
 }
 

@@ -28,10 +28,11 @@ pub use invite_states::{InviteKey, InviteRevision, InviteStatus, MailedAnswer, M
 #[cfg(target_os = "linux")]
 pub use keychain::LinuxSecretServiceVault;
 pub use keychain::{
-    CalDavOAuthCredentials, CredentialVault, KeyringCredentialVault, MacOsKeychainVault,
-    MemoryCredentialVault, WindowsCredentialVault, caldav_oauth_key, caldav_password_key,
-    get_vault_json, imap_password_key, microsoft_oauth_key, open_native_credential_vault,
-    set_vault_json, smtp_password_key,
+    CHUNK_SIZE_BYTES, CalDavOAuthCredentials, ChunkedCredentialVault, CredentialVault,
+    KeyringCredentialVault, MAX_CHUNKED_SECRET_BYTES, MacOsKeychainVault, MemoryCredentialVault,
+    WindowsCredentialVault, caldav_oauth_key, caldav_password_key, get_vault_json,
+    imap_password_key, microsoft_oauth_key, open_native_credential_vault, set_vault_json,
+    smtp_password_key,
 };
 pub use mail_queries::{
     FolderScope, MailboxFolderCounts, ThreadDetail, ThreadListPage, ThreadListQuery,

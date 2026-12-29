@@ -775,20 +775,48 @@ async fn mail_and_calendar_scope_and_userinfo_endpoint() {
 
 fn generate_localhost_tls() -> (TlsAcceptor, Vec<u8>) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut params = CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
-    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let key_pair = KeyPair::generate().expect("keypair");
-    let cert = params.self_signed(&key_pair).expect("self-signed cert");
-    let cert_der = cert.der().to_vec();
-    let key_der = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
+    let mut ca_params = CertificateParams::new(Vec::new()).expect("CA params");
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Google OAuth test CA");
+    let ca_key = KeyPair::generate().expect("CA key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("CA cert");
+    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+    let mut server_params =
+        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("server cert params");
+    server_params.is_ca = rcgen::IsCa::NoCa;
+    server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let today = Utc::now().date_naive();
+    let day = |date: chrono::NaiveDate| {
+        use chrono::Datelike;
+        rcgen::date_time_ymd(date.year(), date.month() as u8, date.day() as u8)
+    };
+    server_params.not_before = day(today - chrono::Days::new(2));
+    server_params.not_after = day(today + chrono::Days::new(300));
+    let server_key = KeyPair::generate().expect("server key");
+    let server_cert = server_params
+        .signed_by(&server_key, &issuer)
+        .expect("server cert");
+
+    let key_der = PrivateKeyDer::Pkcs8(server_key.serialize_der().into());
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("tls versions")
         .with_no_client_auth()
-        .with_single_cert(vec![cert.der().clone()], key_der)
+        .with_single_cert(vec![server_cert.der().clone()], key_der)
         .expect("tls server config");
-    (TlsAcceptor::from(Arc::new(server_cfg)), cert_der)
+    (
+        TlsAcceptor::from(Arc::new(server_cfg)),
+        ca_cert.der().to_vec(),
+    )
 }
 
 async fn spawn_xoauth2_imap_server(

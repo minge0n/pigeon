@@ -1,0 +1,33 @@
+schema = 1
+id = "TST-183"
+type = "test"
+title = "Guards for Untrusted Content in pigeon-ui — Tests"
+description = "Hostile images, deep nesting on a small stack, disguised names, links of AI answers and other schemes, saved and previewed files, calendar hosts from DNS, and notifications that the system does not show."
+status = "active"
+created_at = 2026-12-30T04:22:53+09:00
+updated_at = 2026-12-30T04:22:53+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-ui -p pigeon --locked"
+paths = [
+  "crates/pigeon-ui/src/account_identity.rs",
+  "crates/pigeon-ui/src/attachment_files.rs",
+  "crates/pigeon-ui/src/external_urls.rs",
+  "crates/pigeon-ui/src/reader_body.rs",
+  "crates/pigeon-ui/src/reader_image_decode.rs",
+  "crates/pigeon-ui/tests/ai_chat.rs",
+  "crates/pigeon-ui/tests/app_windows.rs",
+  "crates/pigeon-ui/tests/attachment_downloads.rs",
+  "crates/pigeon-ui/tests/conversation_attachments.rs",
+  "crates/pigeon-ui/tests/notification_toasts.rs",
+  "crates/pigeon-ui/tests/remote_images.rs",
+  "crates/pigeon/src/quicklook.rs",
+]
+
+[[relations]]
+to = "ACT-183"
+type = "verifies"
+
+[[relations]]
+to = "API-183"
+type = "verifies"

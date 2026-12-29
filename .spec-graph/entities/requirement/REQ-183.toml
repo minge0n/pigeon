@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-183"
+type = "requirement"
+title = "Untrusted Content Cannot Reach Past the UI"
+description = "Mail, invitations, DNS records, and AI answers are untrusted. Showing them must not read local or network files, exhaust memory or the stack, disguise who a person is, open a link that nobody confirmed or that is not a web page, hand a password to a host that the user did not see, or pass on a file without the origin mark of the system."
+status = "active"
+created_at = 2026-12-30T04:22:53+09:00
+updated_at = 2026-12-30T04:22:53+09:00
+
+[metadata]
+source = "Pre-Release Security Audit, Wave S2: P1-8, P1-9, P2-14, P2-15, P2-17, P2-18, P2-21, P2-22, P2-23"
+
+[[relations]]
+to = "ACT-183"
+type = "has_criterion"

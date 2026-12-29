@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-183"
+type = "criterion"
+title = "Untrusted Content in the UI — Acceptance"
+description = "SVG images and images that decode to more than 64 MiB show as unavailable; a message with 120 nested lists or 250 nested quotes draws on a 1 MiB stack with all of its text; names and addresses show no direction, invisible, or control characters; only http and https links open outside Pigeon, and a link in an AI answer opens only after a confirmation with its full address; saved files carry the origin mark of the system, and programs and scripts have no preview; a calendar host that DNS names is shown, and gets the password only after consent when it is outside the domain of the address; and Linux starts with system notifications."
+status = "active"
+created_at = 2026-12-30T04:22:53+09:00
+updated_at = 2026-12-30T04:22:53+09:00
+
+[metadata]
+given = "Mail, an invitation, a DNS record, or an AI answer that an attacker wrote"
+when = "Pigeon shows it, or the user clicks, saves, previews, or signs in"
+then = "Nothing outside the message is read, memory and stack stay bounded, and the user sees the real address, link, or host before anything leaves Pigeon"

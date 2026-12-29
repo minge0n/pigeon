@@ -1,0 +1,84 @@
+schema = 1
+id = "TSK-062"
+type = "task"
+title = "0.3.x Security Wave S2: Untrusted Content in the UI"
+description = "Close the UI findings of the Pre-Release Security Audit (P1-8, P1-9, P2-14, P2-15, P2-17, P2-18, P2-21, P2-22, P2-23) on macOS, Windows, and Linux."
+status = "active"
+created_at = 2026-12-30T04:22:53+09:00
+updated_at = 2026-12-30T04:22:53+09:00
+
+[metadata]
+acceptance = [
+  "SVG is refused, and every other mail image is decoded within 8192 by 8192 pixels and 64 MiB over all frames, before GPUI sees it.",
+  "Reader blocks nest at most 32 deep. Deeper ones are laid out flat, and none of their text is lost.",
+  "Names and addresses of people lose direction, invisible, and control characters in the reader, the composer, notifications, and the cards of AI Chat.",
+  "clippy forbids App::open_url outside open_external_web_url, which takes only http and https.",
+  "A link in an AI answer opens only from a confirmation that shows its full address.",
+  "Saved attachments and messages are marked as downloaded. A program or a script is not previewed and never revealed on its own.",
+  "A CalDAV host from DNS is shown. One outside the domain of the address stays out of the request until the user turns it on.",
+  "Linux starts with system notifications, and a notification that the system cannot show appears as a toast.",
+]
+instructions = [
+  "Hand GPUI decoded frames, so that what was checked is what is drawn.",
+  "Mark files where they are written, in reader_files.rs.",
+]
+must_not = [
+  "Never change the default notification style of macOS or Windows.",
+  "Never run macOS security CLI or touch ~/Library/Application Support/me.mingeon.pigeon/pim.sqlite3.",
+  "Never steal macOS focus during checks or tests.",
+]
+order = 3.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "The full macOS gate passes."},
+  {command = "cargo clippy --workspace --all-targets --locked -- -D warnings (Linux and x86_64-pc-windows-msvc)", evidence = "", expected = "No warning on either system."},
+]
+references = [
+  "clippy.toml",
+  "crates/pigeon-ui/src/account_identity.rs",
+  "crates/pigeon-ui/src/account_setup.rs",
+  "crates/pigeon-ui/src/ai_chat.rs",
+  "crates/pigeon-ui/src/external_urls.rs",
+  "crates/pigeon-ui/src/notifications.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/reader_body.rs",
+  "crates/pigeon-ui/src/reader_files.rs",
+  "crates/pigeon-ui/src/reader_images.rs",
+  "crates/pigeon/src/notifications.rs",
+  "crates/pigeon/src/quicklook.rs",
+]
+
+[[relations]]
+to = "PHS-015"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-183"
+type = "covers"
+
+[[relations]]
+to = "ACT-183"
+type = "covers"
+
+[[relations]]
+to = "API-183"
+type = "covers"
+
+[[relations]]
+to = "TST-183"
+type = "covers"
+
+[[relations]]
+to = "REQ-183"
+type = "delivers"
+
+[[relations]]
+to = "ACT-183"
+type = "delivers"
+
+[[relations]]
+to = "API-183"
+type = "delivers"
+
+[[relations]]
+to = "TST-183"
+type = "delivers"

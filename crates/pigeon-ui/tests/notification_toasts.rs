@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::Utc;
 use gpui::{Entity, TestAppContext, VisualTestContext, WindowHandle, px};
 use pigeon_core::model::ThreadId;
-use pigeon_ui::notifications::DesktopNotification;
+use pigeon_ui::notifications::{DesktopNotification, NotificationHost, NotificationSink};
 use pigeon_ui::{
     BackgroundQa, EventViewerWindow, InMemoryDemoBackend, LaunchOptions, NotificationClick,
     NotificationStyle, NotificationToast, PigeonWorkspace, SqliteMailUiBackend, ThreadViewerWindow,
@@ -26,14 +26,12 @@ struct App {
     _backend: Arc<SqliteMailUiBackend>,
 }
 
-/// The app in a background check, with toasts as they are by default.
+/// The app in a background check, with toasts.
 fn start(mailbox: Mailbox, cx: &mut TestAppContext) -> App {
     let backend = mailbox.backend(cx);
     cx.update(|cx| cx.set_global(BackgroundQa));
     let desktop = start_notifications(backend.clone(), cx);
-    prefer(cx, |it| {
-        it.notification_style = NotificationStyle::default()
-    });
+    prefer(cx, |it| it.notification_style = NotificationStyle::Toast);
     let shared = backend.clone();
     cx.update(|cx| open_launch_window(shared, LaunchOptions::default(), cx).detach());
     cx.run_until_parked();
@@ -207,6 +205,27 @@ fn the_style_decides_who_shows_a_notification(cx: &mut TestAppContext) {
                 .expect("close the toast");
         }
     }
+}
+
+/// Stands in for a Linux desktop without `notify-send`.
+struct NoService;
+
+impl NotificationSink for NoService {
+    fn deliver(&self, _: &DesktopNotification, _: bool) -> Result<(), String> {
+        Err("no service".to_string())
+    }
+}
+
+#[gpui::test]
+fn what_the_system_cannot_show_appears_as_a_toast(cx: &mut TestAppContext) {
+    let app = start(Mailbox::open(), cx);
+    cx.update(|cx| NotificationHost::configure(Arc::new(NoService), cx));
+    prefer(cx, |it| {
+        it.notification_style = NotificationStyle::NotificationCenter
+    });
+    app.receive("News");
+    toast(cx);
+    assert_eq!(windows_of::<NotificationToast>(cx).len(), 1);
 }
 
 #[gpui::test]

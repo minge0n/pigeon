@@ -80,13 +80,15 @@ pub enum NotificationClick {
 }
 
 /// Where notifications appear. macOS keeps its own banners in the top right corner, and Windows only
-/// has the toasts of Pigeon.
+/// has the toasts of Pigeon. Linux starts with those of the system, because no window can pick its
+/// place on Wayland, and one that opens can take the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationStyle {
     /// A toast of Pigeon in the bottom right corner of the screen.
-    #[default]
+    #[cfg_attr(not(target_os = "linux"), default)]
     Toast,
+    #[cfg_attr(target_os = "linux", default)]
     NotificationCenter,
     Both,
 }

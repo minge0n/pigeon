@@ -161,6 +161,7 @@ impl NotificationTarget {
 }
 
 pub trait NotificationSink: Send + Sync + 'static {
+    /// After an error the notification appears as a toast.
     fn deliver(&self, notification: &DesktopNotification, plays_sound: bool) -> Result<(), String>;
     /// Asks macOS for permission, so the first notification is not lost to the question itself.
     fn request_permission(&self) {}
@@ -577,12 +578,14 @@ impl NotificationManager {
             sink.play_sound();
         }
         for alert in findings.alerts {
-            if style.uses_notification_center()
-                && let Err(err) = sink.deliver(&alert, settings.sound)
-            {
-                tracing::warn!(error = %err, "could not deliver a notification");
-            }
-            if style.shows_toast() {
+            let is_shown_by_system = style.uses_notification_center()
+                && sink
+                    .deliver(&alert, settings.sound)
+                    .inspect_err(
+                        |err| tracing::warn!(error = %err, "could not deliver a notification"),
+                    )
+                    .is_ok();
+            if style.shows_toast() || !is_shown_by_system {
                 show_notification_toast(alert, cx);
             }
         }

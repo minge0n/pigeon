@@ -88,7 +88,7 @@ Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail
 - **Settings -> Advanced & startup recovery**: `Settings -> Advanced` lets you view, edit, and clear Pigeon's managed `.env` overrides (`PIGEON_DATA_DIR`, OAuth client credentials, `TZ`, `RUST_LOG`, update feed URLs, and `PIGEON_MEMORY_VAULT`) directly in the app without opening a text editor. If startup fails because of a bad data path or a locked credential vault, launch `pigeon --settings` or `pigeon --settings=advanced` (or `pigeon --open-settings=advanced`) to open Settings directly in recovery mode without needing the mailbox or credential store.
 - Command Palette (`Cmd+K`) matches English, Korean, and Hangul Choseong queries (such as `ㅋㄹㄷ`).
 - My Day (`Cmd+Shift+D`) opens an agenda drawer next to your inbox.
-- Desktop notifications appear as non-focusing bottom-right toasts and integrate with macOS Notification Center and the Dock unread badge.
+- Desktop notifications appear as non-focusing bottom-right toasts and integrate with macOS Notification Center and the Dock unread badge. On Linux they go to the notification service of the desktop by default.
 - Calendar offers `Day`, `Work Week`, `Week`, and `Month` views with continuous multi-day event spans, configurable work days and work hours, mini-calendar event dots, and Green/Amber/Red `RSVP` states.
 - Signatures (in Settings -> Signatures) support both HTML and plain-text templates per account.
 

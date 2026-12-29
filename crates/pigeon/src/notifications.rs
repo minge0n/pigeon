@@ -161,8 +161,13 @@ impl NotificationSink for MacOsNotificationSink {
         if self.is_badge_only {
             return Ok(());
         }
-        self.deliver_with_outcome(notification, plays_sound)
-            .map(|_| ())
+        match self.deliver_with_outcome(notification, plays_sound)? {
+            NotificationDeliveryOutcome::DelegatedToToast => {
+                Err("this system does not show notifications for Pigeon".to_string())
+            }
+            NotificationDeliveryOutcome::DeliveredNative
+            | NotificationDeliveryOutcome::SkippedUnbundled => Ok(()),
+        }
     }
 
     fn request_permission(&self) {

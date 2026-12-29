@@ -1,6 +1,7 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
@@ -18,7 +19,11 @@ use crate::types::{
     ProviderToolTurnResponse,
 };
 
-pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"permissions":{"deny":["read_file(*)","write_file(*)","edit_file(*)","command(*)","mcp(*)","read_url(*)","web_search(*)","browser(*)","unsandboxed(*)"]}}"#;
+pub const AGY_APP_DATA_DIR_NAME: &str = "pigeon-agy";
+const AGY_UNIFIED_SESSION_MARKER: &str = "antigravity-oauth-token-unified-session";
+const AGY_EPHEMERAL_SUBDIRS: [&str; 4] = ["conversations", "brain", "annotations", "log"];
+
+pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)","unsandboxed(*)"]}}"#;
 
 #[derive(Clone, Debug)]
 pub struct AgyCliProvider {
@@ -26,6 +31,7 @@ pub struct AgyCliProvider {
     model: Option<String>,
     effort: Option<AgyEffort>,
     timeout_secs: u64,
+    state_dir: Option<PathBuf>,
 }
 
 impl AgyCliProvider {
@@ -44,7 +50,13 @@ impl AgyCliProvider {
             } else {
                 timeout_secs
             },
+            state_dir: None,
         }
+    }
+
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
     }
 
     fn resolve_binary(&self) -> Result<PathBuf, AiError> {
@@ -63,16 +75,49 @@ impl AgyCliProvider {
         }
     }
 
+    fn prepare_isolated_state_dir(&self) -> Result<(PathBuf, Option<TempDir>), AiError> {
+        let (root, guard) = match &self.state_dir {
+            Some(path) => (path.clone(), None),
+            None => {
+                let tmp = TempDir::new().map_err(|err| AiError::Subprocess {
+                    detail: format!("failed to create isolated agy state dir: {err}"),
+                })?;
+                let path = tmp.path().to_path_buf();
+                (path, Some(tmp))
+            }
+        };
+
+        let config_dir = root.join("config");
+        let app_data_dir = root.join(AGY_APP_DATA_DIR_NAME);
+        fs::create_dir_all(&config_dir).map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create agy config dir: {err}"),
+        })?;
+        fs::create_dir_all(&app_data_dir).map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create agy app data dir: {err}"),
+        })?;
+
+        let home = user_home_dir();
+        sync_unified_session_marker(home.as_deref(), &app_data_dir);
+
+        Ok((root, guard))
+    }
+
     fn build_command(
         &self,
         binary: &Path,
         sandbox_dir: &Path,
+        state_dir: &Path,
         request: &AiRequest,
         stream: bool,
     ) -> Result<Command, AiError> {
         let mut cmd = prepare_sandboxed_command(binary, sandbox_dir);
 
-        cmd.arg("-p")
+        cmd.arg("--gemini_dir")
+            .arg(state_dir)
+            .arg("--app_data_dir")
+            .arg(AGY_APP_DATA_DIR_NAME)
+            .arg("--no-server")
+            .arg("-p")
             .arg("--mode")
             .arg("plan")
             .arg("--sandbox")
@@ -116,9 +161,10 @@ impl AiProvider for AgyCliProvider {
         let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
             detail: format!("failed to create sandbox temp dir: {err}"),
         })?;
+        let (state_dir, state_guard) = self.prepare_isolated_state_dir()?;
         let prompt = format_stdin_prompt(request);
         let timeout = self.request_timeout(request);
-        let cmd = self.build_command(&binary, sandbox_dir.path(), request, false)?;
+        let cmd = self.build_command(&binary, sandbox_dir.path(), &state_dir, request, false)?;
 
         let spec = CliRunSpec {
             provider: AiProviderKind::AgyCli,
@@ -126,7 +172,7 @@ impl AiProvider for AgyCliProvider {
             default_model: self.model.clone().unwrap_or_else(|| "agy-cli".to_owned()),
             expects_structured: request.response_schema.is_some(),
         };
-        run_cli_complete(cmd, sandbox_dir, &prompt, timeout, &spec).await
+        run_cli_complete(cmd, sandbox_dir, state_guard, &prompt, timeout, &spec).await
     }
 
     async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
@@ -134,8 +180,10 @@ impl AiProvider for AgyCliProvider {
         let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
             detail: format!("failed to create sandbox temp dir: {err}"),
         })?;
+        let (state_dir, state_guard) = self.prepare_isolated_state_dir()?;
         let prompt = format_stdin_prompt(request);
-        let cmd = self.build_command(&binary, sandbox_dir.path(), request, true)?;
+        let timeout = self.request_timeout(request);
+        let cmd = self.build_command(&binary, sandbox_dir.path(), &state_dir, request, true)?;
         let spec = CliRunSpec {
             provider: AiProviderKind::AgyCli,
             cli_label: "agy CLI",
@@ -143,7 +191,7 @@ impl AiProvider for AgyCliProvider {
             expects_structured: request.response_schema.is_some(),
         };
 
-        run_cli_stream(cmd, sandbox_dir, &prompt, spec).await
+        run_cli_stream(cmd, sandbox_dir, state_guard, &prompt, timeout, spec).await
     }
 
     async fn probe(&self) -> Result<ProviderAvailability, AiError> {
@@ -162,9 +210,14 @@ impl AiProvider for AgyCliProvider {
         let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
             detail: format!("failed to create sandbox temp dir: {err}"),
         })?;
+        let (state_dir, _state_guard) = self.prepare_isolated_state_dir()?;
 
         let mut cmd = Command::new(&binary);
-        cmd.args(["login", "--status"])
+        cmd.arg("--gemini_dir")
+            .arg(&state_dir)
+            .arg("--app_data_dir")
+            .arg(AGY_APP_DATA_DIR_NAME)
+            .args(["login", "--status"])
             .current_dir(sandbox_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -211,9 +264,15 @@ impl AiProvider for AgyCliProvider {
         let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
             detail: format!("failed to create sandbox temp dir: {err}"),
         })?;
+        let (state_dir, _state_guard) = self.prepare_isolated_state_dir()?;
 
         let mut cmd = Command::new(&binary);
-        cmd.arg("models")
+        cmd.arg("--gemini_dir")
+            .arg(&state_dir)
+            .arg("--app_data_dir")
+            .arg(AGY_APP_DATA_DIR_NAME)
+            .arg("--no-server")
+            .arg("models")
             .current_dir(sandbox_dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -247,6 +306,68 @@ impl AiProvider for AgyCliProvider {
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
         complete_cli_react_tool_turn(self, request).await
+    }
+}
+
+pub fn prune_agy_ephemeral_artifacts(
+    state_dir: &Path,
+    max_age: Duration,
+) -> std::io::Result<usize> {
+    let app_data_dir = state_dir.join(AGY_APP_DATA_DIR_NAME);
+    if !app_data_dir.exists() {
+        return Ok(0);
+    }
+
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for subdir in AGY_EPHEMERAL_SUBDIRS {
+        let dir = app_data_dir.join(subdir);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let should_remove = if max_age.is_zero() {
+                true
+            } else {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= max_age)
+            };
+            if !should_remove {
+                continue;
+            }
+            let outcome = if path.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+            if outcome.is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn sync_unified_session_marker(home: Option<&Path>, app_data_dir: &Path) {
+    let dst = app_data_dir.join(AGY_UNIFIED_SESSION_MARKER);
+    let source_exists = home.is_some_and(|home_dir| {
+        home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join(AGY_UNIFIED_SESSION_MARKER)
+            .exists()
+    });
+    if source_exists {
+        if !dst.exists() {
+            let _ = fs::write(&dst, b"");
+        }
+    } else if dst.exists() {
+        let _ = fs::remove_file(&dst);
     }
 }
 
@@ -345,9 +466,14 @@ fn parse_agy_models_output(stdout: &str) -> Vec<AiModelInfo> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tempfile::TempDir;
 
-    use super::{agy_binary_candidates, parse_agy_models_output};
+    use super::{
+        AGY_APP_DATA_DIR_NAME, AGY_UNIFIED_SESSION_MARKER, agy_binary_candidates,
+        parse_agy_models_output, prune_agy_ephemeral_artifacts, sync_unified_session_marker,
+    };
     use crate::provider::cli_common::locate_binary_in_dirs;
 
     #[test]
@@ -392,5 +518,50 @@ mod tests {
         );
         let ids: Vec<&str> = text_models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["gemini-4-neon", "gemini-4-carbon"]);
+    }
+
+    #[test]
+    fn mirrors_unified_session_marker_presence_without_reading_contents() {
+        let fake_home = TempDir::new().expect("home");
+        let isolated = TempDir::new().expect("isolated");
+        let source_dir = fake_home.path().join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&source_dir).expect("create source dir");
+        let source_marker = source_dir.join(AGY_UNIFIED_SESSION_MARKER);
+        let target_marker = isolated.path().join(AGY_UNIFIED_SESSION_MARKER);
+
+        sync_unified_session_marker(Some(fake_home.path()), isolated.path());
+        assert!(!target_marker.exists());
+
+        std::fs::write(&source_marker, b"do-not-copy-contents").expect("write source marker");
+        sync_unified_session_marker(Some(fake_home.path()), isolated.path());
+        assert!(target_marker.exists());
+        assert_eq!(
+            std::fs::read(&target_marker).expect("read target marker"),
+            b""
+        );
+
+        std::fs::remove_file(&source_marker).expect("remove source marker");
+        sync_unified_session_marker(Some(fake_home.path()), isolated.path());
+        assert!(!target_marker.exists());
+    }
+
+    #[test]
+    fn prunes_ephemeral_agy_subdirectories_only() {
+        let state = TempDir::new().expect("state");
+        let app_data = state.path().join(AGY_APP_DATA_DIR_NAME);
+        std::fs::create_dir_all(app_data.join("conversations").join("c1")).expect("conv");
+        std::fs::create_dir_all(app_data.join("brain").join("b1")).expect("brain");
+        std::fs::create_dir_all(app_data.join("log")).expect("log");
+        std::fs::write(app_data.join("log").join("run.log"), "hi").expect("log file");
+        std::fs::write(app_data.join(AGY_UNIFIED_SESSION_MARKER), b"").expect("marker");
+
+        let pruned_future = prune_agy_ephemeral_artifacts(state.path(), Duration::from_secs(3600))
+            .expect("prune future");
+        assert_eq!(pruned_future, 0);
+
+        let pruned_all =
+            prune_agy_ephemeral_artifacts(state.path(), Duration::ZERO).expect("prune all");
+        assert_eq!(pruned_all, 3);
+        assert!(app_data.join(AGY_UNIFIED_SESSION_MARKER).exists());
     }
 }

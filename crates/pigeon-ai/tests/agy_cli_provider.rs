@@ -75,7 +75,27 @@ fi
 
     let recorded_args = std::fs::read_to_string(&args_log).expect("read args");
     let arg_lines: Vec<&str> = recorded_args.lines().collect();
-    assert!(arg_lines.contains(&"-p"));
+    let p_pos = arg_lines
+        .iter()
+        .position(|a| *a == "-p")
+        .expect("-p must be present");
+    let gemini_dir_pos = arg_lines
+        .iter()
+        .position(|a| *a == "--gemini_dir")
+        .expect("--gemini_dir must precede -p");
+    assert!(gemini_dir_pos < p_pos, "--gemini_dir must come before -p");
+    let app_data_pos = arg_lines
+        .iter()
+        .position(|a| *a == "--app_data_dir")
+        .expect("--app_data_dir must precede -p");
+    assert!(app_data_pos < p_pos, "--app_data_dir must come before -p");
+    assert_eq!(arg_lines.get(app_data_pos + 1), Some(&"pigeon-agy"));
+    let no_server_pos = arg_lines
+        .iter()
+        .position(|a| *a == "--no-server")
+        .expect("--no-server must precede -p");
+    assert!(no_server_pos < p_pos, "--no-server must come before -p");
+
     assert!(arg_lines.contains(&"--sandbox"));
     assert!(arg_lines.contains(&"--disable-slash-commands"));
 
@@ -101,12 +121,10 @@ fi
     for required_deny in [
         "read_file(*)",
         "write_file(*)",
-        "edit_file(*)",
         "command(*)",
         "mcp(*)",
         "read_url(*)",
-        "web_search(*)",
-        "browser(*)",
+        "execute_url(*)",
         "unsandboxed(*)",
     ] {
         assert!(
@@ -187,6 +205,13 @@ async fn agy_cli_probe_checks_login_status_lists_models_and_kills_child_on_strea
             r#"
 touch "{marker}"
 printf '%s\n' "$*" >> "{auth_args}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --gemini_dir|--app_data_dir) shift 2 ;;
+        --no-server) shift ;;
+        *) break ;;
+    esac
+done
 if [ "${{1:-}}" = "login" ] && [ "${{2:-}}" = "--status" ]; then
     printf '%s\n' 'Not logged in' >&2
     exit 1
@@ -230,13 +255,22 @@ exit 1
         }
     ));
     let logged = std::fs::read_to_string(&auth_args).expect("read auth args");
-    assert_eq!(logged.trim(), "login --status");
+    assert!(logged.contains("--gemini_dir "));
+    assert!(logged.contains("--app_data_dir pigeon-agy login --status"));
 
     let ready_script = write_mock_agy(
         dir.path(),
         "mock-agy-ready",
         &format!(
             r#"
+printf '%s\n' "$*" >> "{auth_args}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --gemini_dir|--app_data_dir) shift 2 ;;
+        --no-server) shift ;;
+        *) break ;;
+    esac
+done
 if [ "${{1:-}}" = "login" ] && [ "${{2:-}}" = "--status" ]; then
     printf '%s\n' 'Logged in as user@example.com'
     exit 0
@@ -252,6 +286,7 @@ printf '%s\n' "$$" > "{pid}"
 printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"chunk"}}}}}}'
 exec sleep 30
 "#,
+            auth_args = auth_args.display(),
             pid = pid_file.display(),
         ),
     );
@@ -266,6 +301,11 @@ exec sleep 30
     assert_eq!(
         ids,
         vec!["gemini-4-neon", "gemini-4-carbon", "gemini-helium"]
+    );
+    let logged_all = std::fs::read_to_string(&auth_args).expect("read all args");
+    assert!(
+        logged_all.contains("--app_data_dir pigeon-agy --no-server models"),
+        "expected isolated --no-server models invocation, got:\n{logged_all}"
     );
 
     let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("hi")]);
@@ -313,4 +353,59 @@ async fn agy_cli_reports_missing_binary_cleanly() {
     let availability = provider.probe().await.expect("probe returns unavailable");
     assert!(!availability.available);
     assert!(!availability.authenticated);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_cli_isolates_explicit_state_dir_and_uses_temp_dir_when_unconfigured() {
+    let dir = TempDir::new().expect("tempdir");
+    let explicit_state = dir.path().join("pigeon-harness").join("agy");
+    let args_log = dir.path().join("state_args.log");
+
+    let script = write_mock_agy(
+        dir.path(),
+        "mock-agy-state",
+        &format!(
+            r#"
+printf '%s\n' "$*" > "{args}"
+cat >/dev/null
+printf '%s\n' '{{"type":"result","is_error":false,"result":"Isolated OK"}}'
+"#,
+            args = args_log.display(),
+        ),
+    );
+
+    let req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")]);
+
+    let configured =
+        AgyCliProvider::new(Some(script.clone()), None, None, 10).with_state_dir(&explicit_state);
+    let resp = configured
+        .complete(&req)
+        .await
+        .expect("configured complete");
+    assert_eq!(resp.text, "Isolated OK");
+    assert!(explicit_state.join("config").is_dir());
+    assert!(explicit_state.join("pigeon-agy").is_dir());
+    let configured_args = std::fs::read_to_string(&args_log).expect("read args");
+    assert!(
+        configured_args.contains(&format!("--gemini_dir {}", explicit_state.display())),
+        "expected explicit state_dir in args, got: {configured_args}"
+    );
+
+    let ephemeral = AgyCliProvider::new(Some(script), None, None, 10);
+    let resp2 = ephemeral.complete(&req).await.expect("ephemeral complete");
+    assert_eq!(resp2.text, "Isolated OK");
+    let ephemeral_args = std::fs::read_to_string(&args_log).expect("read args");
+    assert!(ephemeral_args.contains("--gemini_dir "));
+    assert!(
+        !ephemeral_args.contains(&explicit_state.display().to_string()),
+        "unconfigured provider must use a fresh temp dir"
+    );
+    if let Some(home) = std::env::var_os("HOME") {
+        let real_gemini = PathBuf::from(home).join(".gemini");
+        assert!(
+            !ephemeral_args.contains(&real_gemini.display().to_string()),
+            "unconfigured provider must never target ~/.gemini"
+        );
+    }
 }

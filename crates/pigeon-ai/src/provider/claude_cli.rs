@@ -11,6 +11,7 @@ use crate::provider::AiProvider;
 use crate::provider::cli_common::{
     CliRunSpec, complete_cli_react_tool_turn, format_stdin_prompt, looks_like_auth_failure,
     non_empty_detail, prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_stream,
+    user_home_dir,
 };
 use crate::settings::{AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
 use crate::types::{
@@ -43,7 +44,7 @@ impl ClaudeAgentCliProvider {
             self.binary_path.as_deref(),
             "claude",
             binary_candidates(),
-            Vec::new(),
+            standard_claude_dirs(),
         )
     }
 
@@ -63,8 +64,15 @@ impl ClaudeAgentCliProvider {
     ) -> Result<Command, AiError> {
         let mut cmd = prepare_sandboxed_command(binary, sandbox_dir);
 
-        cmd.arg("-p");
-        cmd.arg("--tools").arg("");
+        cmd.arg("-p")
+            .arg("--no-session-persistence")
+            .arg("--tools")
+            .arg("")
+            .arg("--strict-mcp-config")
+            .arg("--setting-sources")
+            .arg("")
+            .arg("--disable-slash-commands")
+            .arg("--no-chrome");
 
         if stream {
             cmd.arg("--output-format")
@@ -113,7 +121,7 @@ impl AiProvider for ClaudeAgentCliProvider {
                 .unwrap_or_else(|| "claude-agent-cli".to_owned()),
             expects_structured: request.response_schema.is_some(),
         };
-        run_cli_complete(cmd, sandbox_dir, &prompt, timeout, &spec).await
+        run_cli_complete(cmd, sandbox_dir, None, &prompt, timeout, &spec).await
     }
 
     async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
@@ -122,6 +130,7 @@ impl AiProvider for ClaudeAgentCliProvider {
             detail: format!("failed to create sandbox temp dir: {err}"),
         })?;
         let prompt = format_stdin_prompt(request);
+        let timeout = self.request_timeout(request);
         let cmd = self.build_command(&binary, sandbox_dir.path(), request, true)?;
         let spec = CliRunSpec {
             provider: AiProviderKind::ClaudeAgentCli,
@@ -133,7 +142,7 @@ impl AiProvider for ClaudeAgentCliProvider {
             expects_structured: request.response_schema.is_some(),
         };
 
-        run_cli_stream(cmd, sandbox_dir, &prompt, spec).await
+        run_cli_stream(cmd, sandbox_dir, None, &prompt, timeout, spec).await
     }
 
     async fn probe(&self) -> Result<ProviderAvailability, AiError> {
@@ -236,11 +245,41 @@ fn binary_candidates() -> &'static [&'static str] {
     }
 }
 
+fn standard_claude_dirs() -> Vec<PathBuf> {
+    let home = user_home_dir();
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    standard_claude_dirs_from(home.as_deref(), appdata.as_deref())
+}
+
+fn standard_claude_dirs_from(home: Option<&Path>, appdata: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(home) = home {
+            dirs.push(home.join(".local").join("bin"));
+        }
+        if let Some(appdata) = appdata {
+            dirs.push(appdata.join("npm"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = appdata;
+        if let Some(home) = home {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".claude").join("local"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
 
-    use super::binary_candidates;
+    use super::{binary_candidates, standard_claude_dirs_from};
     use crate::provider::cli_common::locate_binary_in_dirs;
 
     #[test]
@@ -277,5 +316,36 @@ mod tests {
             ),
             Some(bin_path)
         );
+    }
+
+    #[test]
+    fn finder_fallback_dirs_discover_claude_outside_minimal_path() {
+        let fake_home = TempDir::new().expect("home dir");
+        let local_bin = fake_home.path().join(".local").join("bin");
+        std::fs::create_dir_all(&local_bin).expect("mkdir .local/bin");
+        let candidate = local_bin.join(binary_candidates()[0]);
+        std::fs::write(&candidate, "#!/bin/sh\n").expect("write stub");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&candidate).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&candidate, perms).expect("chmod 755");
+        }
+
+        let fallback = standard_claude_dirs_from(Some(fake_home.path()), None);
+        assert_eq!(
+            locate_binary_in_dirs(fallback, binary_candidates()),
+            Some(candidate)
+        );
+
+        #[cfg(not(windows))]
+        {
+            let dirs = standard_claude_dirs_from(Some(fake_home.path()), None);
+            assert!(dirs.contains(&fake_home.path().join(".claude").join("local")));
+            assert!(dirs.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+            assert!(dirs.contains(&std::path::PathBuf::from("/usr/local/bin")));
+        }
     }
 }

@@ -72,11 +72,20 @@ fi
     let recorded_args = std::fs::read_to_string(&args_log).expect("read args");
     let arg_lines: Vec<&str> = recorded_args.lines().collect();
     assert!(arg_lines.contains(&"-p"));
+    assert!(arg_lines.contains(&"--no-session-persistence"));
+    assert!(arg_lines.contains(&"--strict-mcp-config"));
+    assert!(arg_lines.contains(&"--disable-slash-commands"));
+    assert!(arg_lines.contains(&"--no-chrome"));
     let tools_pos = arg_lines
         .iter()
         .position(|a| *a == "--tools")
         .expect("--tools flag must be present");
     assert_eq!(arg_lines.get(tools_pos + 1), Some(&""));
+    let setting_sources_pos = arg_lines
+        .iter()
+        .position(|a| *a == "--setting-sources")
+        .expect("--setting-sources flag must be present");
+    assert_eq!(arg_lines.get(setting_sources_pos + 1), Some(&""));
     assert!(!recorded_args.contains(secret_email));
 
     let recorded_stdin = std::fs::read_to_string(&stdin_log).expect("read stdin");
@@ -280,4 +289,85 @@ async fn claude_cli_reports_missing_binary_cleanly() {
     let availability = provider.probe().await.expect("probe returns unavailable");
     assert!(!availability.available);
     assert!(!availability.authenticated);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_handles_broken_pipe_auth_failure_stdin_timeout_and_output_cap() {
+    let dir = TempDir::new().expect("tempdir");
+
+    let early_exit_script = write_mock_cli(
+        dir.path(),
+        "mock-claude-early-exit",
+        r#"
+printf '%s\n' 'Not logged in. Please run claude auth login.' >&2
+exit 1
+"#,
+    );
+    let large_prompt = "x".repeat(256 * 1024);
+    let early_provider = ClaudeAgentCliProvider::new(Some(early_exit_script), None, 5);
+    let req = AiRequest::new(
+        AiCapability::ThreadSummary,
+        vec![AiMessage::user(&large_prompt)],
+    );
+    let err = early_provider
+        .complete(&req)
+        .await
+        .expect_err("early exit unauthenticated must fail");
+    assert!(
+        matches!(
+            err,
+            AiError::AuthRequired {
+                provider: AiProviderKind::ClaudeAgentCli,
+                ..
+            }
+        ),
+        "expected AuthRequired, got {err:?}"
+    );
+
+    let hung_stdin_script = write_mock_cli(
+        dir.path(),
+        "mock-claude-hung-stdin",
+        r#"
+exec sleep 30
+"#,
+    );
+    let hung_provider = ClaudeAgentCliProvider::new(Some(hung_stdin_script), None, 1);
+    let hung_req = AiRequest::new(
+        AiCapability::ThreadSummary,
+        vec![AiMessage::user(&large_prompt)],
+    )
+    .with_timeout_ms(200);
+    let timeout_err = hung_provider
+        .complete(&hung_req)
+        .await
+        .expect_err("hung stdin child must time out");
+    assert!(
+        matches!(
+            timeout_err,
+            AiError::Timeout {
+                provider: AiProviderKind::ClaudeAgentCli
+            }
+        ),
+        "expected Timeout, got {timeout_err:?}"
+    );
+
+    let runaway_script = write_mock_cli(
+        dir.path(),
+        "mock-claude-runaway-output",
+        r#"
+cat >/dev/null
+dd if=/dev/zero bs=1048576 count=6 2>/dev/null | tr '\0' 'a'
+"#,
+    );
+    let runaway_provider = ClaudeAgentCliProvider::new(Some(runaway_script), None, 10);
+    let small_req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")]);
+    let cap_err = runaway_provider
+        .complete(&small_req)
+        .await
+        .expect_err("runaway output exceeding 4 MiB must fail");
+    assert!(
+        matches!(cap_err, AiError::Subprocess { ref detail } if detail.contains("exceeded")),
+        "expected output cap Subprocess error, got {cap_err:?}"
+    );
 }

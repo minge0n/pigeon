@@ -2,7 +2,7 @@ pub mod agy_cli;
 pub mod anthropic;
 pub mod chatgpt_oauth;
 pub mod claude_cli;
-mod cli_common;
+pub(crate) mod cli_common;
 pub mod gemini;
 mod http_common;
 pub mod openai;

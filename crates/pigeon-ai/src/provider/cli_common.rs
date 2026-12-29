@@ -1,12 +1,16 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+
+pub const MAX_CLI_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const CLI_READ_CHUNK_BYTES: usize = 8 * 1024;
 
 use crate::error::AiError;
 use crate::json_extract::parse_structured_json;
@@ -122,42 +126,141 @@ pub struct CliRunSpec {
     pub expects_structured: bool,
 }
 
+enum BoundedReadError {
+    Io(std::io::Error),
+    LimitExceeded,
+}
+
+async fn read_bounded<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; CLI_READ_CHUNK_BYTES];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(BoundedReadError::Io)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(BoundedReadError::LimitExceeded);
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn write_stdin_allowing_early_exit(
+    mut stdin: tokio::process::ChildStdin,
+    payload: &[u8],
+    cli_label: &'static str,
+) -> Result<(), AiError> {
+    if let Err(err) = stdin.write_all(payload).await
+        && err.kind() != ErrorKind::BrokenPipe
+    {
+        return Err(AiError::Subprocess {
+            detail: format!("failed to write prompt to {cli_label} stdin: {err}"),
+        });
+    }
+    let _ = stdin.shutdown().await;
+    Ok(())
+}
+
 pub async fn run_cli_complete(
     mut cmd: Command,
     sandbox_dir: TempDir,
+    extra_guard: Option<TempDir>,
     prompt: &str,
     timeout: Duration,
     spec: &CliRunSpec,
 ) -> Result<AiResponse, AiError> {
     let _sandbox_guard = sandbox_dir;
+    let _extra_guard = extra_guard;
     let mut child = cmd.spawn().map_err(|err| AiError::Subprocess {
         detail: format!("failed to spawn {}: {err}", spec.cli_label),
     })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .map_err(|err| AiError::Subprocess {
-                detail: format!("failed to write prompt to {} stdin: {err}", spec.cli_label),
-            })?;
-        let _ = stdin.shutdown().await;
-    }
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().ok_or_else(|| AiError::Subprocess {
+        detail: format!("{} stdout unavailable", spec.cli_label),
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| AiError::Subprocess {
+        detail: format!("{} stderr unavailable", spec.cli_label),
+    })?;
 
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| AiError::Timeout {
-            provider: spec.provider,
-        })?
-        .map_err(|err| AiError::Subprocess {
+    let io_and_wait = async {
+        let stdin_fut = async {
+            if let Some(stdin) = stdin {
+                write_stdin_allowing_early_exit(stdin, prompt.as_bytes(), spec.cli_label).await?;
+            }
+            Ok::<(), AiError>(())
+        };
+        let stdout_fut = async {
+            read_bounded(stdout, MAX_CLI_OUTPUT_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedReadError::LimitExceeded => AiError::Subprocess {
+                        detail: format!(
+                            "{} stdout exceeded {} bytes limit",
+                            spec.cli_label, MAX_CLI_OUTPUT_BYTES
+                        ),
+                    },
+                    BoundedReadError::Io(io_err) => AiError::Subprocess {
+                        detail: format!("failed reading {} stdout: {io_err}", spec.cli_label),
+                    },
+                })
+        };
+        let stderr_fut = async {
+            read_bounded(stderr, MAX_CLI_OUTPUT_BYTES)
+                .await
+                .map_err(|err| match err {
+                    BoundedReadError::LimitExceeded => AiError::Subprocess {
+                        detail: format!(
+                            "{} stderr exceeded {} bytes limit",
+                            spec.cli_label, MAX_CLI_OUTPUT_BYTES
+                        ),
+                    },
+                    BoundedReadError::Io(io_err) => AiError::Subprocess {
+                        detail: format!("failed reading {} stderr: {io_err}", spec.cli_label),
+                    },
+                })
+        };
+
+        let (_, stdout_bytes, stderr_bytes) = tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
+        let status = child.wait().await.map_err(|err| AiError::Subprocess {
             detail: format!("failed waiting for {}: {err}", spec.cli_label),
         })?;
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), AiError>((
+            status,
+            stdout_bytes,
+            stderr_bytes,
+        ))
+    };
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let (status, stdout_bytes, stderr_bytes) =
+        match tokio::time::timeout(timeout, io_and_wait).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(AiError::Timeout {
+                    provider: spec.provider,
+                });
+            }
+        };
 
-    if !output.status.success() {
-        let detail = non_empty_detail(&stderr, &stdout, output.status.code(), spec.cli_label);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+
+    if !status.success() {
+        let detail = non_empty_detail(&stderr, &stdout, status.code(), spec.cli_label);
         return Err(classify_cli_error(spec.provider, detail));
     }
 
@@ -173,7 +276,9 @@ pub async fn run_cli_complete(
 pub async fn run_cli_stream(
     mut cmd: Command,
     sandbox_dir: TempDir,
+    extra_guard: Option<TempDir>,
     prompt: &str,
+    timeout: Duration,
     spec: CliRunSpec,
 ) -> Result<AiStream, AiError> {
     let CliRunSpec {
@@ -186,149 +291,138 @@ pub async fn run_cli_stream(
         detail: format!("failed to spawn {cli_label}: {err}"),
     })?;
 
-    let mut stdin = child.stdin.take().ok_or_else(|| AiError::Subprocess {
+    let stdin = child.stdin.take().ok_or_else(|| AiError::Subprocess {
         detail: format!("{cli_label} stdin unavailable"),
     })?;
-    let stdout = child.stdout.take().ok_or_else(|| AiError::Subprocess {
+    let mut stdout = child.stdout.take().ok_or_else(|| AiError::Subprocess {
         detail: format!("{cli_label} stdout unavailable"),
     })?;
-    let mut stderr = child.stderr.take();
+    let stderr = child.stderr.take().ok_or_else(|| AiError::Subprocess {
+        detail: format!("{cli_label} stderr unavailable"),
+    })?;
 
-    stdin
-        .write_all(prompt.as_bytes())
-        .await
-        .map_err(|err| AiError::Subprocess {
-            detail: format!("failed to write prompt to {cli_label} stdin: {err}"),
-        })?;
-    let _ = stdin.shutdown().await;
-    drop(stdin);
-
+    let prompt_bytes = prompt.as_bytes().to_vec();
     let (tx, rx) = mpsc::channel(32);
     let producer = tokio::spawn(async move {
         let _sandbox_guard = sandbox_dir;
-        let mut lines = BufReader::new(stdout).lines();
+        let _extra_guard = extra_guard;
+
+        let stdin_task = tokio::spawn(async move {
+            tokio::time::timeout(
+                timeout,
+                write_stdin_allowing_early_exit(stdin, &prompt_bytes, cli_label),
+            )
+            .await
+        });
+        let stderr_task =
+            tokio::spawn(async move { read_bounded(stderr, MAX_CLI_OUTPUT_BYTES).await });
+
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut read_chunk = [0u8; CLI_READ_CHUNK_BYTES];
+        let mut total_stdout_bytes = 0usize;
         let mut accumulated = String::new();
         let mut usage = TokenUsage::default();
         let mut final_result_text: Option<String> = None;
         let mut saw_stream_delta = false;
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                continue;
+        loop {
+            let n = match stdout.read(&mut read_chunk).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = child.kill().await;
+                    let _ = tx
+                        .send(AiStreamEvent::Error(AiError::Subprocess {
+                            detail: format!("failed reading {cli_label} stdout: {err}"),
+                        }))
+                        .await;
+                    return;
+                }
             };
-
-            match val.get("type").and_then(|v| v.as_str()) {
-                Some("stream_event") => {
-                    if let Some(delta) = val
-                        .pointer("/event/delta/text")
-                        .or_else(|| val.pointer("/event/delta/partial_json"))
-                        .and_then(|v| v.as_str())
-                        && !delta.is_empty()
-                    {
-                        saw_stream_delta = true;
-                        accumulated.push_str(delta);
-                        if tx
-                            .send(AiStreamEvent::Delta(delta.to_owned()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                Some("content_block_delta") | Some("delta") | Some("text_delta") => {
-                    if let Some(delta) = val
-                        .pointer("/delta/text")
-                        .or_else(|| val.pointer("/delta/partial_json"))
-                        .or_else(|| {
-                            val.get("delta")
-                                .and_then(|v| v.as_str())
-                                .map(|_| &val["delta"])
-                        })
-                        .or_else(|| val.get("text"))
-                        .and_then(|v| v.as_str())
-                        && !delta.is_empty()
-                    {
-                        saw_stream_delta = true;
-                        accumulated.push_str(delta);
-                        if tx
-                            .send(AiStreamEvent::Delta(delta.to_owned()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                Some("assistant") if !saw_stream_delta => {
-                    if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array())
-                    {
-                        for block in blocks {
-                            if let Some(text) = block.get("text").and_then(|v| v.as_str())
-                                && !text.is_empty()
-                            {
-                                accumulated.push_str(text);
-                                if tx
-                                    .send(AiStreamEvent::Delta(text.to_owned()))
-                                    .await
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                Some("result") => {
-                    if val
-                        .get("is_error")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        let detail = val
-                            .get("result")
-                            .or_else(|| val.get("error"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("CLI returned an error")
-                            .to_owned();
-                        let _ = tx
-                            .send(AiStreamEvent::Error(classify_cli_error(provider, detail)))
-                            .await;
-                        return;
-                    }
-                    if let Some(u) = val.get("usage") {
-                        usage.input_tokens = u.get("input_tokens").and_then(|v| v.as_u64());
-                        usage.output_tokens = u.get("output_tokens").and_then(|v| v.as_u64());
-                    }
-                    if expects_structured
-                        && let Some(structured) =
-                            val.get("structured_output").filter(|v| !v.is_null())
-                        && let Ok(serialized) = serde_json::to_string(structured)
-                    {
-                        final_result_text = Some(serialized);
-                    } else if let Some(text) = val
-                        .get("result")
-                        .or_else(|| val.get("response"))
-                        .or_else(|| val.get("text"))
-                        .and_then(|v| v.as_str())
-                        && !text.is_empty()
-                    {
-                        final_result_text = Some(text.to_owned());
-                    }
-                }
-                _ => {}
+            total_stdout_bytes = total_stdout_bytes.saturating_add(n);
+            if total_stdout_bytes > MAX_CLI_OUTPUT_BYTES {
+                let _ = child.kill().await;
+                let _ = tx
+                    .send(AiStreamEvent::Error(AiError::Subprocess {
+                        detail: format!(
+                            "{cli_label} stdout exceeded {MAX_CLI_OUTPUT_BYTES} bytes limit"
+                        ),
+                    }))
+                    .await;
+                return;
             }
+            line_buf.extend_from_slice(&read_chunk[..n]);
+
+            while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let mut raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                raw_line.pop();
+                if raw_line.last() == Some(&b'\r') {
+                    raw_line.pop();
+                }
+                let line = String::from_utf8_lossy(&raw_line);
+                if handle_stream_json_line(
+                    line.trim(),
+                    provider,
+                    expects_structured,
+                    &mut accumulated,
+                    &mut usage,
+                    &mut final_result_text,
+                    &mut saw_stream_delta,
+                    &tx,
+                )
+                .await
+                {
+                    let _ = child.kill().await;
+                    return;
+                }
+            }
+        }
+
+        if !line_buf.is_empty() {
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&line_buf);
+            if handle_stream_json_line(
+                line.trim(),
+                provider,
+                expects_structured,
+                &mut accumulated,
+                &mut usage,
+                &mut final_result_text,
+                &mut saw_stream_delta,
+                &tx,
+            )
+            .await
+            {
+                let _ = child.kill().await;
+                return;
+            }
+        }
+
+        if let Ok(Err(_)) = stdin_task.await {
+            let _ = child.kill().await;
+            let _ = tx
+                .send(AiStreamEvent::Error(AiError::Timeout { provider }))
+                .await;
+            return;
         }
 
         let status = child.wait().await;
-        let mut stderr_buf = String::new();
-        if let Some(mut err_pipe) = stderr.take() {
-            let _ = err_pipe.read_to_string(&mut stderr_buf).await;
-        }
+        let stderr_buf = match stderr_task.await {
+            Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).to_string(),
+            Ok(Err(BoundedReadError::LimitExceeded)) => {
+                let _ = tx
+                    .send(AiStreamEvent::Error(AiError::Subprocess {
+                        detail: format!(
+                            "{cli_label} stderr exceeded {MAX_CLI_OUTPUT_BYTES} bytes limit"
+                        ),
+                    }))
+                    .await;
+                return;
+            }
+            _ => String::new(),
+        };
 
         match status {
             Ok(exit) if exit.success() => {
@@ -363,6 +457,127 @@ pub async fn run_cli_stream(
     });
 
     Ok(AiStream::from_channel(rx, Some(producer)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_stream_json_line(
+    trimmed: &str,
+    provider: AiProviderKind,
+    expects_structured: bool,
+    accumulated: &mut String,
+    usage: &mut TokenUsage,
+    final_result_text: &mut Option<String>,
+    saw_stream_delta: &mut bool,
+    tx: &mpsc::Sender<AiStreamEvent>,
+) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("stream_event") => {
+            if let Some(delta) = val
+                .pointer("/event/delta/text")
+                .or_else(|| val.pointer("/event/delta/partial_json"))
+                .and_then(|v| v.as_str())
+                && !delta.is_empty()
+            {
+                *saw_stream_delta = true;
+                accumulated.push_str(delta);
+                if tx
+                    .send(AiStreamEvent::Delta(delta.to_owned()))
+                    .await
+                    .is_err()
+                {
+                    return true;
+                }
+            }
+        }
+        Some("content_block_delta") | Some("delta") | Some("text_delta") => {
+            if let Some(delta) = val
+                .pointer("/delta/text")
+                .or_else(|| val.pointer("/delta/partial_json"))
+                .or_else(|| {
+                    val.get("delta")
+                        .and_then(|v| v.as_str())
+                        .map(|_| &val["delta"])
+                })
+                .or_else(|| val.get("text"))
+                .and_then(|v| v.as_str())
+                && !delta.is_empty()
+            {
+                *saw_stream_delta = true;
+                accumulated.push_str(delta);
+                if tx
+                    .send(AiStreamEvent::Delta(delta.to_owned()))
+                    .await
+                    .is_err()
+                {
+                    return true;
+                }
+            }
+        }
+        Some("assistant") if !*saw_stream_delta => {
+            if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                for block in blocks {
+                    if let Some(text) = block.get("text").and_then(|v| v.as_str())
+                        && !text.is_empty()
+                    {
+                        accumulated.push_str(text);
+                        if tx
+                            .send(AiStreamEvent::Delta(text.to_owned()))
+                            .await
+                            .is_err()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        Some("result") => {
+            if val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let detail = val
+                    .get("result")
+                    .or_else(|| val.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("CLI returned an error")
+                    .to_owned();
+                let _ = tx
+                    .send(AiStreamEvent::Error(classify_cli_error(provider, detail)))
+                    .await;
+                return true;
+            }
+            if let Some(u) = val.get("usage") {
+                usage.input_tokens = u.get("input_tokens").and_then(|v| v.as_u64());
+                usage.output_tokens = u.get("output_tokens").and_then(|v| v.as_u64());
+            }
+            if expects_structured
+                && let Some(structured) = val.get("structured_output").filter(|v| !v.is_null())
+                && let Ok(serialized) = serde_json::to_string(structured)
+            {
+                *final_result_text = Some(serialized);
+            } else if let Some(text) = val
+                .get("result")
+                .or_else(|| val.get("response"))
+                .or_else(|| val.get("text"))
+                .and_then(|v| v.as_str())
+                && !text.is_empty()
+            {
+                *final_result_text = Some(text.to_owned());
+            }
+        }
+        _ => {}
+    }
+
+    false
 }
 
 pub fn parse_cli_json_response(

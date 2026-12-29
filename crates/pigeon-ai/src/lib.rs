@@ -18,13 +18,16 @@ pub use chat::{
 pub use error::AiError;
 pub use json_extract::parse_structured_json;
 pub use provider::AiProvider;
-pub use provider::agy_cli::{AGY_DENY_ALL_SETTINGS, AgyCliProvider};
+pub use provider::agy_cli::{
+    AGY_APP_DATA_DIR_NAME, AGY_DENY_ALL_SETTINGS, AgyCliProvider, prune_agy_ephemeral_artifacts,
+};
 pub use provider::anthropic::AnthropicProvider;
 pub use provider::chatgpt_oauth::{
     ChatGptOAuthCredentials, ChatGptOAuthProvider, SIWC_DEFAULT_AGENT_NAME, SIWC_DYNAMIC_CLIENT_ID,
     SIWC_RESOURCE, SIWC_SCOPE, SiwcAuthConfig, SiwcAuthFlow,
 };
 pub use provider::claude_cli::ClaudeAgentCliProvider;
+pub use provider::cli_common::MAX_CLI_OUTPUT_BYTES;
 pub use provider::gemini::GeminiProvider;
 pub use provider::openai::OpenAiCompatibleProvider;
 pub use runtime::{

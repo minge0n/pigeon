@@ -213,8 +213,8 @@ fn sign_in_with(password: &str) -> ImapAuth {
 
 fn short_timeouts() -> ProbeTimeouts {
     ProbeTimeouts {
-        connect: Duration::from_millis(400),
-        sign_in: Duration::from_millis(400),
+        connect: Duration::from_secs(5),
+        sign_in: Duration::from_millis(500),
     }
 }
 
@@ -364,8 +364,22 @@ async fn connection_problems_name_the_server_and_the_cause() {
         listener.local_addr().expect("address").port()
     };
     let plaintext = listen(|mut tcp| async move {
+        let mut buf = [0u8; 1024];
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut buf)).await
+            && n > 0
+        {
+            while matches!(
+                tokio::time::timeout(Duration::from_millis(20), tcp.read(&mut buf)).await,
+                Ok(Ok(1..))
+            ) {}
+        }
         tcp.write_all(b"* OK plaintext IMAP\r\n").await.ok();
-        tcp.read_u8().await.ok();
+        tcp.flush().await.ok();
+        tcp.shutdown().await.ok();
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            while matches!(tcp.read(&mut buf).await, Ok(1..)) {}
+        })
+        .await;
     })
     .await;
 

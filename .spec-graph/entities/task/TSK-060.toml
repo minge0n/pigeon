@@ -1,0 +1,83 @@
+schema = 1
+id = "TSK-060"
+type = "task"
+title = "0.3.x Multi-Platform Track 2A: Windows & Linux Core, Vaults, Updater, and Binary Adapters"
+description = "Make pigeon-core, pigeon-store, pigeon-updater, pigeon, env_file, and workspace Cargo.toml OS-clean for macOS, Windows, and Linux without touching UI view files reserved for Track 2B."
+status = "active"
+created_at = 2026-12-29T19:35:00+09:00
+updated_at = 2026-12-29T19:35:00+09:00
+
+[metadata]
+acceptance = [
+  "app_identity.rs and env_file.rs resolve OS-standard data/config/home directories across macOS, Windows, and Linux with zero macOS path regressions and zero unguarded std::os::unix imports.",
+  "pigeon-store provides native OS credential vault backends for macOS, Windows, and Linux and pigeon::main opens the native vault portably.",
+  "pigeon-updater and pigeon-release-signer support macOS, Windows, and Linux targets with shared Ed25519 verification, OS-gated staging/swap/relaunch/version probes, and zero unguarded Unix/macOS calls.",
+  "Cargo.toml gpui_platform features and crates/pigeon OS adapters compile cleanly across desktop targets and pass formatting, clippy, pre-commit checks, and nextest.",
+]
+instructions = [
+  "Implement platform-aware directory resolution and portable symlink copying in crates/pigeon-core/src/app_identity.rs and crates/pigeon-ui/src/env_file.rs.",
+  "Wire Windows and Linux native credential vaults in crates/pigeon-store/src/keychain.rs and crates/pigeon/src/main.rs.",
+  "Extend crates/pigeon-updater and pigeon-release-signer for Windows and Linux targets with OS-gated bundle, install, relaunch, and OS version probes.",
+  "Clean up Cargo.toml gpui_platform features and crates/pigeon OS adapters and add unit tests for cross-platform logic.",
+]
+must_not = [
+  "Never touch workspace.rs, settings.rs, reader.rs, composer.rs, actions.rs, or webview.rs.",
+  "Never run macOS security CLI or touch ~/Library/Application Support/me.mingeon.pigeon/pim.sqlite3.",
+  "Never steal macOS focus during checks or tests.",
+]
+order = 1.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh --pre-commit", evidence = "", expected = "Formatting, clippy, house-rules lint, commit lint, and spec-graph pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-updater -p pigeon --locked", evidence = "", expected = "All core, store, updater, and binary tests pass."},
+]
+references = [
+  "Cargo.toml",
+  "crates/pigeon-core/src/app_identity.rs",
+  "crates/pigeon-ui/src/env_file.rs",
+  "crates/pigeon-store/src/keychain.rs",
+  "crates/pigeon-updater/src/manifest.rs",
+  "crates/pigeon-updater/src/bundle.rs",
+  "crates/pigeon-updater/src/install.rs",
+  "crates/pigeon-updater/src/relaunch.rs",
+  "crates/pigeon-updater/src/updater.rs",
+  "crates/pigeon-updater/src/bin/pigeon-release-signer.rs",
+  "crates/pigeon/src/main.rs",
+  "crates/pigeon/src/quicklook.rs",
+  "crates/pigeon/src/notifications.rs",
+]
+
+[[relations]]
+to = "PHS-015"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-181"
+type = "covers"
+
+[[relations]]
+to = "ACT-181"
+type = "covers"
+
+[[relations]]
+to = "API-181"
+type = "covers"
+
+[[relations]]
+to = "TST-181"
+type = "covers"
+
+[[relations]]
+to = "REQ-181"
+type = "delivers"
+
+[[relations]]
+to = "ACT-181"
+type = "delivers"
+
+[[relations]]
+to = "API-181"
+type = "delivers"
+
+[[relations]]
+to = "TST-181"
+type = "delivers"

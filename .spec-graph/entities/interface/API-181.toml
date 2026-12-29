@@ -1,0 +1,31 @@
+schema = 1
+id = "API-181"
+type = "interface"
+title = "Cross-Platform Core Directories, Native Credential Vaults, Updater, and Binary OS Adapters"
+description = "Platform-aware data/config directory resolution and portable symlink copying in crates/pigeon-core/src/app_identity.rs and crates/pigeon-ui/src/env_file.rs; native macOS/Windows/Linux credential vaults and open_native_credential_vault in crates/pigeon-store/src/keychain.rs; cross-platform UpdateTarget, OS-gated bundle/install/relaunch/version-probe logic in crates/pigeon-updater/src/ and pigeon-release-signer; and target-clean gpui_platform features and binary adapters in Cargo.toml and crates/pigeon/src/."
+status = "active"
+created_at = 2026-12-29T19:35:00+09:00
+updated_at = 2026-12-29T19:35:00+09:00
+
+[metadata]
+paths = [
+  "Cargo.toml",
+  "crates/pigeon-core/src/app_identity.rs",
+  "crates/pigeon-ui/src/env_file.rs",
+  "crates/pigeon-store/Cargo.toml",
+  "crates/pigeon-store/src/keychain.rs",
+  "crates/pigeon-updater/Cargo.toml",
+  "crates/pigeon-updater/src/manifest.rs",
+  "crates/pigeon-updater/src/bundle.rs",
+  "crates/pigeon-updater/src/install.rs",
+  "crates/pigeon-updater/src/relaunch.rs",
+  "crates/pigeon-updater/src/updater.rs",
+  "crates/pigeon-updater/src/bin/pigeon-release-signer.rs",
+  "crates/pigeon/src/main.rs",
+  "crates/pigeon/src/quicklook.rs",
+  "crates/pigeon/src/notifications.rs",
+]
+
+[[relations]]
+to = "REQ-181"
+type = "implements"

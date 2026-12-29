@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-181"
+type = "criterion"
+title = "0.3.x Multi-Platform Track 2A — Acceptance"
+description = "App directory resolution resolves macOS Library/Application Support, Windows LOCALAPPDATA/USERPROFILE, and Linux XDG_DATA_HOME/HOME paths cleanly with zero unguarded Unix std imports; pigeon-store exposes native OS credential vault backends for macOS, Windows, and Linux wired into pigeon::main; pigeon-updater and pigeon-release-signer support macOS, Windows, and Linux targets with OS-gated bundle/staging/swap/relaunch/version-probe paths; and workspace formatting, clippy, pre-commit checks, and nextest pass."
+status = "active"
+created_at = 2026-12-29T19:35:00+09:00
+updated_at = 2026-12-29T19:35:00+09:00
+
+[metadata]
+given = "Pigeon core, store, updater, and binary crates built on macOS, Windows, or Linux"
+when = "Resolving data/config directories, opening the native credential vault, checking/staging/installing signed updates, or invoking binary OS adapters"
+then = "Each target uses its native OS convention cleanly with shared Ed25519 verification, zero unguarded Unix/objc2 imports, and zero macOS regressions"

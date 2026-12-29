@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-181"
+type = "requirement"
+title = "Cross-Platform App Directories, Native Credential Vaults, Updater, and Binary OS Adapters"
+description = "Pigeon must resolve OS-standard data and config directories across macOS, Windows, and Linux without changing existing macOS paths, wire native OS credential vaults on macOS, Windows, and Linux under CredentialVault with graceful headless errors, extend pigeon-updater and pigeon-release-signer to macOS, Windows, and Linux targets with portable staging, swap, OS version probes, and relaunch while keeping Ed25519 verification shared and 0.2.2 macOS feeds compatible, and keep GPUI platform features and binary OS adapters clean across all desktop targets."
+status = "active"
+created_at = 2026-12-29T19:35:00+09:00
+updated_at = 2026-12-29T19:35:00+09:00
+
+[metadata]
+source = "0.3.x Multi-Platform Track 2A roadmap"
+
+[[relations]]
+to = "ACT-181"
+type = "has_criterion"

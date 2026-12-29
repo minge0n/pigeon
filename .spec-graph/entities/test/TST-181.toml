@@ -1,0 +1,26 @@
+schema = 1
+id = "TST-181"
+type = "test"
+title = "Cross-Platform Core, Credential Vault, Updater, and Binary Adapter — Tests"
+description = "Unit and integration tests covering macOS/Windows/Linux app_identity and env_file path resolution, credential vault round-trip and error formatting, cross-platform UpdateTarget manifest/signing/staging/swap/OS-version parsing, and binary OS adapter behavior."
+status = "active"
+created_at = 2026-12-29T19:35:00+09:00
+updated_at = 2026-12-29T19:35:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-core -p pigeon-store -p pigeon-updater -p pigeon --locked"
+paths = [
+  "crates/pigeon-core/src/app_identity.rs",
+  "crates/pigeon-store/tests/blobs_and_keychain.rs",
+  "crates/pigeon-store/tests/identity_migration.rs",
+  "crates/pigeon-updater/tests/update_flow.rs",
+  "crates/pigeon-updater/tests/release_signer.rs",
+]
+
+[[relations]]
+to = "ACT-181"
+type = "verifies"
+
+[[relations]]
+to = "API-181"
+type = "verifies"

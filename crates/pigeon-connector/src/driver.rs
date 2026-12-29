@@ -1653,7 +1653,14 @@ impl MailStorePort for InMemoryConnectorStore {
                                 known_cids: &known_cids,
                                 calendar_banner: None,
                             });
-                            let has_att = !p.attachments.is_empty();
+                            let has_att = p
+                                .attachments
+                                .iter()
+                                .any(|a| !a.is_inline && !a.is_calendar_invite)
+                                || payload
+                                    .deferred_attachments
+                                    .iter()
+                                    .any(|a| !a.is_inline && !a.is_calendar_invite);
                             let has_cal = !p.calendar_parts.is_empty();
                             (
                                 p.rfc_message_id,

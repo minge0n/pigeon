@@ -6,7 +6,11 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::DateTime;
-use pigeon_core::mime::{decode_text_bytes, extract_charset_from_content_type, parse_mime_message};
+use pigeon_core::mime::{
+    PartDisposition, classify_attachment_is_inline, decode_text_bytes,
+    extract_charset_from_content_type, extract_html_referenced_cids, fallback_attachment_filename,
+    normalize_content_id, parse_mime_message,
+};
 use pigeon_core::model::{
     AccountId, AccountIdentity, BackfillOutcome, BackfillRequest, CollectionKind,
     DEFAULT_RECENT_FULL_BODY_COUNT, DeferredAttachmentMeta, FolderPath, HydratedPayload,
@@ -37,6 +41,7 @@ const DEFAULT_INITIAL_SYNC_PAGE_SIZE: u32 = 100;
 const DEFAULT_MAX_CONCURRENT_FETCHES: usize = 10;
 const DELTA_FLUSH_BATCH_SIZE: usize = 20;
 const GMAIL_BATCH_MODIFY_MAX_IDS: usize = 1000;
+const GMAIL_INLINE_PART_ATTACHMENT_ID: &str = "__inline_part__";
 const GMAIL_METADATA_HEADERS: [&str; 9] = [
     "Subject",
     "From",
@@ -981,7 +986,7 @@ impl GmailApiDriver {
             .unwrap_or_default();
         if let Some(root) = &msg.payload {
             let body_charset_hint = find_gmail_body_charset_hint(root);
-            walk_gmail_parts(&msg.id, root, body_charset_hint.as_deref(), &mut extracted);
+            walk_gmail_parts(root, body_charset_hint.as_deref(), &mut extracted);
         }
         let body_only_eml = synthesize_body_only_rfc5322(
             &top_headers,
@@ -989,6 +994,52 @@ impl GmailApiDriver {
             extracted.text_html.as_deref(),
             &extracted.calendar_ics,
         );
+        let referenced_cids = extracted
+            .text_html
+            .as_deref()
+            .map(extract_html_referenced_cids)
+            .unwrap_or_default();
+        let deferred_attachments: Vec<DeferredAttachmentMeta> = extracted
+            .pending_attachments
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, att)| {
+                let has_explicit_filename = att.explicit_filename.is_some();
+                let is_inline = classify_attachment_is_inline(
+                    &att.mime_type,
+                    att.disposition,
+                    has_explicit_filename,
+                    att.content_id.as_deref(),
+                    att.is_calendar,
+                    Some(&referenced_cids),
+                );
+                let filename = att.explicit_filename.unwrap_or_else(|| {
+                    let label = if att.mime_part_id.trim().is_empty() {
+                        (ordinal + 1).to_string()
+                    } else {
+                        att.mime_part_id.clone()
+                    };
+                    fallback_attachment_filename(&label, &att.mime_type, is_inline, att.is_calendar)
+                });
+                DeferredAttachmentMeta {
+                    remote_part_id: format_gmail_attachment_locator(
+                        &msg.id,
+                        &att.att_id,
+                        &att.mime_part_id,
+                        ordinal,
+                        att.byte_size,
+                        &att.mime_type,
+                        att.content_id.as_deref(),
+                    ),
+                    filename,
+                    mime_type: att.mime_type,
+                    byte_size: att.byte_size,
+                    content_id: att.content_id,
+                    is_inline,
+                    is_calendar_invite: att.is_calendar,
+                }
+            })
+            .collect();
 
         Ok(HydratedPayload {
             remote_id: msg.id,
@@ -1001,7 +1052,7 @@ impl GmailApiDriver {
             raw_headers: None,
             snippet: msg.snippet,
             internal_date,
-            deferred_attachments: extracted.deferred_attachments,
+            deferred_attachments,
         })
     }
 
@@ -1789,66 +1840,78 @@ impl AccountSyncDriver for GmailApiDriver {
         attachment: &RemoteAttachmentRef,
     ) -> Result<RemoteAttachmentPayload, ConnectorError> {
         if let Some(locator) = parse_gmail_attachment_locator(&attachment.part_id) {
-            match self
-                .client
-                .get_attachment(locator.msg_id, locator.att_id)
-                .await
-            {
-                Ok(bytes) => {
-                    return Ok(RemoteAttachmentPayload {
-                        remote_message_id: locator.msg_id.to_string(),
-                        remote_attachment_id: attachment.part_id.clone(),
-                        bytes,
-                    });
-                }
-                Err(err) if matches!(err.status(), Some(400 | 404)) => {
-                    let full = self
-                        .client
-                        .get_message_full(locator.msg_id)
-                        .await
-                        .map_err(GoogleApiError::into_connector_error)?;
-                    let mut parts = Vec::new();
-                    if let Some(root) = &full.payload {
-                        collect_gmail_attachment_parts(root, &mut parts);
-                    }
-                    let matched =
-                        match_refreshed_gmail_attachment(&parts, &locator, &attachment.filename)
-                            .ok_or_else(|| err.into_connector_error())?;
-                    if let Some(fresh_att_id) = matched.attachment_id {
-                        let bytes = self
-                            .client
-                            .get_attachment(locator.msg_id, fresh_att_id)
-                            .await
-                            .map_err(GoogleApiError::into_connector_error)?;
-                        return Ok(RemoteAttachmentPayload {
-                            remote_message_id: locator.msg_id.to_string(),
-                            remote_attachment_id: format_gmail_attachment_locator(
-                                locator.msg_id,
-                                fresh_att_id,
-                                matched.mime_part_id,
-                                matched.ordinal,
-                                matched.byte_size,
-                                &matched.mime_type,
-                                matched.content_id.as_deref(),
-                            ),
-                            bytes,
-                        });
-                    }
-                    if let Some(inline_data) = matched.inline_data {
-                        let bytes = decode_gmail_base64url(inline_data)?;
+            let direct_err = if locator.att_id == GMAIL_INLINE_PART_ATTACHMENT_ID {
+                None
+            } else {
+                match self
+                    .client
+                    .get_attachment(locator.msg_id, locator.att_id)
+                    .await
+                {
+                    Ok(bytes) => {
                         return Ok(RemoteAttachmentPayload {
                             remote_message_id: locator.msg_id.to_string(),
                             remote_attachment_id: attachment.part_id.clone(),
                             bytes,
                         });
                     }
-                    return Err(ConnectorError::Refused(format!(
-                        "attachment {} no longer has downloadable payload in message {}",
-                        attachment.filename, locator.msg_id
-                    )));
+                    Err(err) if matches!(err.status(), Some(400 | 404)) => Some(err),
+                    Err(err) => return Err(err.into_connector_error()),
                 }
-                Err(err) => return Err(err.into_connector_error()),
+            };
+
+            let full = self
+                .client
+                .get_message_full(locator.msg_id)
+                .await
+                .map_err(GoogleApiError::into_connector_error)?;
+            let mut parts = Vec::new();
+            if let Some(root) = &full.payload {
+                collect_gmail_attachment_parts(root, &mut parts);
             }
+            let matched = match_refreshed_gmail_attachment(&parts, &locator, &attachment.filename)
+                .ok_or_else(|| {
+                    direct_err
+                        .map(GoogleApiError::into_connector_error)
+                        .unwrap_or_else(|| {
+                            ConnectorError::Refused(format!(
+                                "attachment {} not found in message {}",
+                                attachment.filename, locator.msg_id
+                            ))
+                        })
+                })?;
+            if let Some(fresh_att_id) = matched.attachment_id {
+                let bytes = self
+                    .client
+                    .get_attachment(locator.msg_id, fresh_att_id)
+                    .await
+                    .map_err(GoogleApiError::into_connector_error)?;
+                return Ok(RemoteAttachmentPayload {
+                    remote_message_id: locator.msg_id.to_string(),
+                    remote_attachment_id: format_gmail_attachment_locator(
+                        locator.msg_id,
+                        fresh_att_id,
+                        matched.mime_part_id,
+                        matched.ordinal,
+                        matched.byte_size,
+                        &matched.mime_type,
+                        matched.content_id.as_deref(),
+                    ),
+                    bytes,
+                });
+            }
+            if let Some(inline_data) = matched.inline_data {
+                let bytes = decode_gmail_base64url(inline_data)?;
+                return Ok(RemoteAttachmentPayload {
+                    remote_message_id: locator.msg_id.to_string(),
+                    remote_attachment_id: attachment.part_id.clone(),
+                    bytes,
+                });
+            }
+            return Err(ConnectorError::Refused(format!(
+                "attachment {} no longer has downloadable payload in message {}",
+                attachment.filename, locator.msg_id
+            )));
         }
 
         let raw = self
@@ -2815,7 +2878,18 @@ struct ExtractedGmailParts {
     text_plain: Option<String>,
     text_html: Option<String>,
     calendar_ics: Vec<String>,
-    deferred_attachments: Vec<DeferredAttachmentMeta>,
+    pending_attachments: Vec<PendingGmailAttachment>,
+}
+
+struct PendingGmailAttachment {
+    mime_part_id: String,
+    att_id: String,
+    explicit_filename: Option<String>,
+    mime_type: String,
+    byte_size: u64,
+    content_id: Option<String>,
+    disposition: PartDisposition,
+    is_calendar: bool,
 }
 
 struct GmailAttachmentLocator<'a> {
@@ -2896,9 +2970,7 @@ fn collect_gmail_attachment_parts<'a>(
     }
 
     let mime_lower = part.mime_type.trim().to_ascii_lowercase();
-    let content_id = gmail_part_header(part, "Content-ID")
-        .map(|v| v.trim().trim_matches(|c| c == '<' || c == '>').to_string())
-        .filter(|v| !v.is_empty());
+    let content_id = gmail_part_header(part, "Content-ID").and_then(normalize_content_id);
     let is_calendar = mime_lower == "text/calendar" || mime_lower == "application/ics";
     let attachment_id = part
         .body
@@ -2911,11 +2983,9 @@ fn collect_gmail_attachment_parts<'a>(
         .and_then(|b| b.data.as_deref())
         .filter(|d| !d.is_empty());
 
-    let disposition = gmail_part_header(part, "Content-Disposition")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let disposition = PartDisposition::from_header(gmail_part_header(part, "Content-Disposition"));
     let is_attachment_like = attachment_id.is_some()
-        || disposition.starts_with("attachment")
+        || disposition == PartDisposition::Attachment
         || !part.filename.trim().is_empty()
         || content_id.is_some();
     if !is_attachment_like {
@@ -2927,7 +2997,12 @@ fn collect_gmail_attachment_parts<'a>(
     } else if is_calendar {
         "invite.ics".to_string()
     } else {
-        format!("attachment-{}", part.part_id)
+        fallback_attachment_filename(
+            &part.part_id,
+            &part.mime_type,
+            disposition == PartDisposition::Inline,
+            false,
+        )
     };
     let mime_type = if part.mime_type.trim().is_empty() {
         "application/octet-stream".to_string()
@@ -3053,65 +3128,50 @@ fn gmail_part_header<'a>(part: &'a GmailMessagePart, name: &str) -> Option<&'a s
 }
 
 fn walk_gmail_parts(
-    msg_id: &str,
     part: &GmailMessagePart,
     body_charset_hint: Option<&str>,
     out: &mut ExtractedGmailParts,
 ) {
     if !part.parts.is_empty() {
         for child in &part.parts {
-            walk_gmail_parts(msg_id, child, body_charset_hint, out);
+            walk_gmail_parts(child, body_charset_hint, out);
         }
         return;
     }
 
     let mime_lower = part.mime_type.trim().to_ascii_lowercase();
-    let disposition = gmail_part_header(part, "Content-Disposition")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let content_id = gmail_part_header(part, "Content-ID")
-        .map(|v| v.trim().trim_matches(|c| c == '<' || c == '>').to_string())
-        .filter(|v| !v.is_empty());
-    let is_attachment_disp = disposition.starts_with("attachment");
-    let is_inline = disposition.starts_with("inline") || content_id.is_some();
-    let is_calendar = mime_lower == "text/calendar" || mime_lower == "application/ics";
+    let disposition = PartDisposition::from_header(gmail_part_header(part, "Content-Disposition"));
+    let content_id = gmail_part_header(part, "Content-ID").and_then(normalize_content_id);
+    let is_attachment_disp = disposition == PartDisposition::Attachment;
+    let explicit_filename =
+        (!part.filename.trim().is_empty()).then(|| normalize_filename_nfc(part.filename.trim()));
+    let is_calendar = mime_lower == "text/calendar"
+        || mime_lower == "application/ics"
+        || explicit_filename
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ics"));
     let attachment_id = part
         .body
         .as_ref()
         .and_then(|b| b.attachment_id.as_deref())
         .filter(|id| !id.is_empty());
+    let mime_type = if part.mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        part.mime_type.trim().to_string()
+    };
 
     if let Some(att_id) = attachment_id {
-        let filename = if !part.filename.trim().is_empty() {
-            normalize_filename_nfc(part.filename.trim())
-        } else if is_calendar {
-            "invite.ics".to_string()
-        } else {
-            format!("attachment-{}", part.part_id)
-        };
-        let mime_type = if part.mime_type.trim().is_empty() {
-            "application/octet-stream".to_string()
-        } else {
-            part.mime_type.trim().to_string()
-        };
         let byte_size = part.body.as_ref().map_or(0, |b| b.size);
-        let ordinal = out.deferred_attachments.len();
-        out.deferred_attachments.push(DeferredAttachmentMeta {
-            remote_part_id: format_gmail_attachment_locator(
-                msg_id,
-                att_id,
-                &part.part_id,
-                ordinal,
-                byte_size,
-                &mime_type,
-                content_id.as_deref(),
-            ),
-            filename,
+        out.pending_attachments.push(PendingGmailAttachment {
+            mime_part_id: part.part_id.clone(),
+            att_id: att_id.to_string(),
+            explicit_filename,
             mime_type,
             byte_size,
             content_id,
-            is_inline,
-            is_calendar_invite: is_calendar,
+            disposition,
+            is_calendar,
         });
         return;
     }
@@ -3137,7 +3197,7 @@ fn walk_gmail_parts(
         return;
     }
 
-    if !is_attachment_disp && part.filename.trim().is_empty() {
+    if !is_attachment_disp && explicit_filename.is_none() {
         if mime_lower == "text/plain" && out.text_plain.is_none() {
             if let Some(bytes) = inline_bytes {
                 out.text_plain = Some(decode_text_bytes(
@@ -3149,17 +3209,41 @@ fn walk_gmail_parts(
             }
             return;
         }
-        if mime_lower == "text/html"
-            && out.text_html.is_none()
-            && let Some(bytes) = inline_bytes
-        {
-            out.text_html = Some(decode_text_bytes(
-                &bytes,
-                declared_charset.as_deref(),
-                true,
-                body_charset_hint,
-            ));
+        if mime_lower == "text/html" && out.text_html.is_none() {
+            if let Some(bytes) = inline_bytes {
+                out.text_html = Some(decode_text_bytes(
+                    &bytes,
+                    declared_charset.as_deref(),
+                    true,
+                    body_charset_hint,
+                ));
+            }
+            return;
         }
+    }
+
+    if let Some(bytes) = inline_bytes
+        && (is_attachment_disp
+            || explicit_filename.is_some()
+            || content_id.is_some()
+            || !mime_lower.starts_with("text/"))
+    {
+        let byte_size = part
+            .body
+            .as_ref()
+            .map(|b| b.size)
+            .filter(|&size| size > 0)
+            .unwrap_or(bytes.len() as u64);
+        out.pending_attachments.push(PendingGmailAttachment {
+            mime_part_id: part.part_id.clone(),
+            att_id: GMAIL_INLINE_PART_ATTACHMENT_ID.to_string(),
+            explicit_filename,
+            mime_type,
+            byte_size,
+            content_id,
+            disposition,
+            is_calendar: false,
+        });
     }
 }
 

@@ -1913,3 +1913,274 @@ async fn imap_refused_not_spam_before_move_reisolates_spam_and_moves_inbox_paren
 
     client.quit().await;
 }
+
+#[tokio::test]
+async fn imap_bodystructure_classifies_gmail_cid_attachments_vs_referenced_inline_logos() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use pigeon_connector::coordinator::{AccountCoordinator, CoordinatorConnection};
+    use pigeon_connector::imap_smtp::{ImapAuth, ImapSmtpConfig, ImapSmtpConnector, ImapTlsMode};
+    use pigeon_connector::store_adapter::PimStoreMailAdapter;
+    use pigeon_core::model::{
+        Account, AccountId, AccountSettings, CalendarCapabilities, InboxFilterMode,
+        ProviderCapabilities, ProviderKind, SyncCursor,
+    };
+    use pigeon_store::{MemoryCredentialVault, PimStore, StoreConfig, ThreadListQuery};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use zeroize::Zeroizing;
+
+    let (ca_der, acceptor) = support::imap_server::loopback_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind imap");
+    let addr = listener.local_addr().expect("addr");
+
+    let encoded_xltx = BASE64_STANDARD.encode("팁스 과제 구입품 라벨_A4 6칸.xltx".as_bytes());
+    let header_raw = format!(
+        concat!(
+            "From: Group Sender <sender@example.com>\r\n",
+            "To: Me <me@example.com>\r\n",
+            "Subject: [Archive/Files] =?UTF-8?B?{name}?=\r\n",
+            "Date: Tue, 29 Dec 2026 09:00:00 +0000\r\n",
+            "Message-ID: <imap-gmail-cid@example.com>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix1\"\r\n",
+            "\r\n",
+        ),
+        name = encoded_xltx,
+    )
+    .into_bytes();
+    let html_body = b"<p>Attached template</p><img src=\"cid:logo123\">".to_vec();
+    let bs = format!(
+        concat!(
+            "(",
+            "(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {html_len} 1 NIL NIL NIL NIL)",
+            "(\"APPLICATION\" \"VND.OPENXMLFORMATS-OFFICEDOCUMENT.SPREADSHEETML.TEMPLATE\" (\"NAME\" \"=?UTF-8?B?{name}?=\") \"<f_my6zbqbu0>\" NIL \"BASE64\" 14320 NIL (\"ATTACHMENT\" (\"FILENAME\" \"=?UTF-8?B?{name}?=\")) NIL NIL)",
+            "(\"APPLICATION\" \"PDF\" (\"NAME\" \"contract.pdf\") \"<apple-pdf>\" NIL \"BASE64\" 4096 NIL (\"INLINE\" (\"FILENAME\" \"contract.pdf\")) NIL NIL)",
+            "(\"IMAGE\" \"PNG\" (\"NAME\" \"logo.png\") \"<logo123>\" NIL \"BASE64\" 512 NIL (\"INLINE\" (\"FILENAME\" \"logo.png\")) NIL NIL)",
+            "(\"IMAGE\" \"JPEG\" (\"NAME\" \"photo.jpg\") \"<f_photo1>\" NIL \"BASE64\" 8192 NIL (\"INLINE\" (\"FILENAME\" \"photo.jpg\")) NIL NIL)",
+            " \"MIXED\" (\"BOUNDARY\" \"mix1\") NIL NIL NIL)"
+        ),
+        html_len = html_body.len(),
+        name = encoded_xltx,
+    );
+
+    let server_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let header_raw = header_raw.clone();
+            let html_body = html_body.clone();
+            let bs = bs.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(socket).await else {
+                    return;
+                };
+                let (read_half, mut write_half) = tokio::io::split(tls);
+                let mut reader = BufReader::new(read_half);
+                let _ = write_half
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n")
+                    .await;
+                let _ = write_half.flush().await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if matches!(reader.read_line(&mut line).await, Ok(0) | Err(_)) {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let mut parts = trimmed.splitn(3, ' ');
+                    let tag = parts.next().unwrap_or("A0");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    let rest = parts.next().unwrap_or("");
+                    match cmd.as_str() {
+                        "CAPABILITY" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "LOGIN" => {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK LOGIN\r\n").as_bytes())
+                                .await;
+                        }
+                        "LIST" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "SELECT" => {
+                            let _ = write_half
+                                .write_all(
+                                    format!(
+                                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 11] ok\r\n* OK [UIDNEXT 2] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        }
+                        "UID" => {
+                            let rest_upper = rest.to_ascii_uppercase();
+                            if rest_upper.starts_with("SEARCH") {
+                                let _ = write_half
+                                    .write_all(
+                                        format!("* SEARCH 1\r\n{tag} OK SEARCH\r\n").as_bytes(),
+                                    )
+                                    .await;
+                            } else if rest_upper.contains("BODYSTRUCTURE") {
+                                let prefix = format!(
+                                    "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"29-Dec-2026 09:00:00 +0000\" RFC822.SIZE 32000 BODYSTRUCTURE {bs} BODY[HEADER] {{{}}}\r\n",
+                                    header_raw.len()
+                                );
+                                let _ = write_half.write_all(prefix.as_bytes()).await;
+                                let _ = write_half.write_all(&header_raw).await;
+                                let _ = write_half
+                                    .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else if rest_upper.contains("BODY.PEEK[1]") {
+                                let prefix = format!(
+                                    "* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"29-Dec-2026 09:00:00 +0000\" BODY[1] {{{}}}\r\n",
+                                    html_body.len()
+                                );
+                                let _ = write_half.write_all(prefix.as_bytes()).await;
+                                let _ = write_half.write_all(&html_body).await;
+                                let _ = write_half
+                                    .write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else {
+                                let _ = write_half
+                                    .write_all(
+                                        format!("{tag} NO unexpected FETCH {rest}\r\n").as_bytes(),
+                                    )
+                                    .await;
+                            }
+                        }
+                        "LOGOUT" => {
+                            let _ = write_half
+                                .write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes())
+                                .await;
+                            break;
+                        }
+                        _ => {
+                            let _ = write_half
+                                .write_all(format!("{tag} OK done\r\n").as_bytes())
+                                .await;
+                        }
+                    }
+                    let _ = write_half.flush().await;
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = PimStore::open(
+        StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs")),
+        Arc::new(MemoryCredentialVault::new()),
+    )
+    .expect("open store");
+    let account_id = AccountId::new_v7();
+    store
+        .upsert_account(&Account {
+            id: account_id,
+            provider: ProviderKind::ImapSmtpCalDav,
+            primary_email: "me@example.com".to_string(),
+            display_name: "Me".to_string(),
+            accent_color_hex: 0x3b82f6,
+            mail_sync_cursor: SyncCursor::None,
+            mail_capabilities: ProviderCapabilities::imap_smtp_default(),
+            cal_capabilities: CalendarCapabilities::caldav_default(),
+            settings: AccountSettings::default(),
+            created_at: chrono::Utc::now(),
+        })
+        .expect("account");
+
+    let mut cfg = ImapSmtpConfig::standard("me@example.com", "127.0.0.1", "127.0.0.1");
+    cfg.imap_port = addr.port();
+    cfg.imap_tls = ImapTlsMode::ImplicitTls;
+    cfg.server_name_override = Some("localhost".to_string());
+    cfg.custom_ca_der = Some(ca_der);
+    let driver = ImapSmtpConnector::new(
+        cfg,
+        ImapAuth::Login {
+            username: "me@example.com".to_string(),
+            password: Zeroizing::new("secret".to_string()),
+        },
+    );
+    let (dirty_tx, _dirty_rx) = async_channel::bounded(64);
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account_id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        quiet_config(),
+    );
+
+    handle.sync_now().await.expect("sync now");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let thread = loop {
+        let page = store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(account_id),
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 10,
+                cursor: None,
+            })
+            .expect("list threads");
+        if let Some(first) = page.items.into_iter().next() {
+            break first;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "sync timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert!(thread.has_attachments);
+    let detail = store
+        .get_thread_detail(thread.id)
+        .expect("detail")
+        .expect("exists");
+    let xltx = detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "팁스 과제 구입품 라벨_A4 6칸.xltx")
+        .expect("xltx");
+    assert!(!xltx.is_inline);
+
+    let pdf = detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "contract.pdf")
+        .expect("pdf");
+    assert!(!pdf.is_inline);
+
+    let logo = detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "logo.png")
+        .expect("logo");
+    assert!(logo.is_inline);
+
+    let photo = detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "photo.jpg")
+        .expect("photo");
+    assert!(!photo.is_inline);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+    server_task.abort();
+}

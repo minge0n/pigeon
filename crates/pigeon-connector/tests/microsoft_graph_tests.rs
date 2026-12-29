@@ -6438,3 +6438,185 @@ async fn mail_coordinator_graph_refused_not_spam_before_archive_or_trash_keeps_s
         let _ = join.await;
     }
 }
+
+#[tokio::test]
+async fn graph_mail_sync_classifies_cid_attachments_vs_referenced_inline_images() {
+    let server = MockServer::start().await;
+    let (_dir, store) = open_test_store();
+    let account = microsoft_account("me@contoso.com", "Me", None);
+    store.upsert_account(&account).expect("upsert account");
+
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "fld-inbox",
+                    "displayName": "Inbox",
+                    "wellKnownName": "inbox",
+                    "childFolderCount": 0,
+                    "totalItemCount": 1
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    for well_known in [
+        "sentitems",
+        "drafts",
+        "deleteditems",
+        "junkemail",
+        "archive",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/me/mailFolders/{well_known}")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/me/mailFolders/fld-inbox/messages/delta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {
+                    "id": "msg-xltx",
+                    "conversationId": "conv-xltx",
+                    "internetMessageId": "<graph-xltx@contoso.com>",
+                    "subject": "[Archive/Files] 팁스 과제 구입품 라벨_A4 6칸.xltx",
+                    "from": { "emailAddress": { "name": "Sender", "address": "sender@contoso.com" } },
+                    "toRecipients": [{ "emailAddress": { "name": "Me", "address": "me@contoso.com" } }],
+                    "parentFolderId": "fld-inbox",
+                    "receivedDateTime": "2026-12-29T09:00:00Z",
+                    "sentDateTime": "2026-12-29T09:00:00Z",
+                    "bodyPreview": "Attached template",
+                    "isRead": false,
+                    "isDraft": false,
+                    "hasAttachments": true
+                }
+            ],
+            "@odata.deltaLink": format!("{}/me/mailFolders/fld-inbox/messages/delta?deltatoken=d1", server.uri())
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/me/messages/msg-xltx"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "msg-xltx",
+            "conversationId": "conv-xltx",
+            "internetMessageId": "<graph-xltx@contoso.com>",
+            "subject": "[Archive/Files] 팁스 과제 구입품 라벨_A4 6칸.xltx",
+            "from": { "emailAddress": { "name": "Sender", "address": "sender@contoso.com" } },
+            "toRecipients": [{ "emailAddress": { "name": "Me", "address": "me@contoso.com" } }],
+            "parentFolderId": "fld-inbox",
+            "receivedDateTime": "2026-12-29T09:00:00Z",
+            "sentDateTime": "2026-12-29T09:00:00Z",
+            "bodyPreview": "Attached template",
+            "body": {
+                "contentType": "html",
+                "content": "<p>Attached template</p><img src=\"cid:logo123\">"
+            },
+            "isRead": false,
+            "isDraft": false,
+            "hasAttachments": true,
+            "attachments": [
+                {
+                    "id": "att-xltx",
+                    "name": "팁스 과제 구입품 라벨_A4 6칸.xltx",
+                    "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+                    "size": 14320,
+                    "isInline": true,
+                    "contentId": "f_my6zbqbu0"
+                },
+                {
+                    "id": "att-logo",
+                    "name": "logo.png",
+                    "contentType": "image/png",
+                    "size": 512,
+                    "isInline": true,
+                    "contentId": "logo123"
+                },
+                {
+                    "id": "att-photo",
+                    "name": "photo.jpg",
+                    "contentType": "image/jpeg",
+                    "size": 8192,
+                    "isInline": true,
+                    "contentId": "f_photo1"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let driver = MicrosoftGraphMailDriver::new(
+        MicrosoftGraphMailConfig::new(
+            &account.primary_email,
+            Arc::new(StaticTokenProvider("tok".to_string())),
+        )
+        .with_base_url(server.uri()),
+    )
+    .expect("graph driver");
+    let (dirty_tx, dirty_rx) = async_channel::bounded(64);
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        CoordinatorConfig {
+            focused_poll_interval: Duration::from_secs(60),
+            background_ac_poll_interval: Duration::from_secs(120),
+            battery_poll_interval: Duration::from_secs(300),
+            outbox_batch_delay: Duration::from_millis(5),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    handle.sync_now().await.expect("sync now");
+    wait_for_idle(&dirty_rx).await;
+
+    let threads = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 10,
+            cursor: None,
+        })
+        .expect("list threads");
+    assert_eq!(threads.items.len(), 1);
+    assert!(threads.items[0].has_attachments);
+
+    let detail = store
+        .get_thread_detail(threads.items[0].id)
+        .expect("detail")
+        .expect("exists");
+    let xltx = detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "팁스 과제 구입품 라벨_A4 6칸.xltx")
+        .expect("xltx");
+    assert!(!xltx.is_inline);
+
+    let logo = detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "logo.png")
+        .expect("logo");
+    assert!(logo.is_inline);
+
+    let photo = detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "photo.jpg")
+        .expect("photo");
+    assert!(!photo.is_inline);
+
+    handle.shutdown().await.expect("shutdown");
+    let _ = join.await;
+}

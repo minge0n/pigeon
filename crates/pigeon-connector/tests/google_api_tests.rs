@@ -7024,3 +7024,257 @@ async fn gmail_not_spam_undo_only_mutates_spam_message_and_isolates_threads() {
         }
     }
 }
+
+#[tokio::test]
+async fn gmail_format_full_classifies_cid_attachments_vs_referenced_inline_images_and_nameless_inline_parts()
+ {
+    let server = MockServer::start().await;
+    let (store, _dir) = open_test_store();
+    let account = seed_google_api_account(&store, "me@example.com");
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "emailAddress": "me@example.com",
+            "messagesTotal": 2,
+            "threadsTotal": 2,
+            "historyId": "200"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "SENT", "name": "SENT", "type": "system" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "messages": [
+                { "id": "gm-xltx", "threadId": "gt-xltx" },
+                { "id": "gm-sig-only", "threadId": "gt-sig-only" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let html_mixed = URL_SAFE_NO_PAD.encode(
+        b"<p>Label template attached.</p><img src=\"cid:logo123\"><img src=\"cid:image1\">",
+    );
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/gm-xltx"))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gm-xltx",
+            "threadId": "gt-xltx",
+            "labelIds": ["INBOX", "UNREAD"],
+            "snippet": "Label template attached.",
+            "internalDate": "1766998800000",
+            "payload": {
+                "partId": "",
+                "mimeType": "multipart/mixed",
+                "headers": [
+                    { "name": "From", "value": "Sender <sender@example.com>" },
+                    { "name": "To", "value": "me@example.com" },
+                    { "name": "Subject", "value": "[Archive/Files] 팁스 과제 구입품 라벨_A4 6칸.xltx" },
+                    { "name": "Date", "value": "Tue, 29 Dec 2026 09:00:00 +0000" },
+                    { "name": "Message-ID", "value": "<gm-xltx@example.com>" }
+                ],
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "text/html",
+                        "filename": "",
+                        "headers": [
+                            { "name": "Content-Type", "value": "text/html; charset=UTF-8" }
+                        ],
+                        "body": { "size": 76, "data": html_mixed }
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+                        "filename": "팁스 과제 구입품 라벨_A4 6칸.xltx",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "attachment; filename=\"팁스 과제 구입품 라벨_A4 6칸.xltx\"" },
+                            { "name": "Content-ID", "value": "<f_my6zbqbu0>" },
+                            { "name": "X-Attachment-Id", "value": "f_my6zbqbu0" }
+                        ],
+                        "body": { "attachmentId": "att-xltx", "size": 14320 }
+                    },
+                    {
+                        "partId": "2",
+                        "mimeType": "image/png",
+                        "filename": "logo.png",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "inline; filename=\"logo.png\"" },
+                            { "name": "Content-ID", "value": "<logo123>" }
+                        ],
+                        "body": { "attachmentId": "att-logo", "size": 512 }
+                    },
+                    {
+                        "partId": "3",
+                        "mimeType": "image/png",
+                        "filename": "",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "inline" },
+                            { "name": "Content-ID", "value": "<image1>" }
+                        ],
+                        "body": { "attachmentId": "att-paste", "size": 1024 }
+                    },
+                    {
+                        "partId": "4",
+                        "mimeType": "image/jpeg",
+                        "filename": "photo.jpg",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "attachment; filename=\"photo.jpg\"" },
+                            { "name": "Content-ID", "value": "<f_photo1>" }
+                        ],
+                        "body": { "attachmentId": "att-photo", "size": 8192 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let html_sig_only = URL_SAFE_NO_PAD.encode(b"<p>Thanks!</p><img src=\"cid:sig-logo\">");
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages/gm-sig-only"))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "gm-sig-only",
+            "threadId": "gt-sig-only",
+            "labelIds": ["INBOX"],
+            "snippet": "Thanks!",
+            "internalDate": "1766998700000",
+            "payload": {
+                "partId": "",
+                "mimeType": "multipart/related",
+                "headers": [
+                    { "name": "From", "value": "Colleague <colleague@example.com>" },
+                    { "name": "To", "value": "me@example.com" },
+                    { "name": "Subject", "value": "Signature logo only" },
+                    { "name": "Date", "value": "Tue, 29 Dec 2026 08:58:00 +0000" },
+                    { "name": "Message-ID", "value": "<gm-sig-only@example.com>" }
+                ],
+                "parts": [
+                    {
+                        "partId": "0",
+                        "mimeType": "text/html",
+                        "filename": "",
+                        "headers": [
+                            { "name": "Content-Type", "value": "text/html; charset=UTF-8" }
+                        ],
+                        "body": { "size": 37, "data": html_sig_only }
+                    },
+                    {
+                        "partId": "1",
+                        "mimeType": "image/png",
+                        "filename": "algorix.png",
+                        "headers": [
+                            { "name": "Content-Disposition", "value": "inline; filename=\"algorix.png\"" },
+                            { "name": "Content-ID", "value": "<sig-logo>" }
+                        ],
+                        "body": { "attachmentId": "att-sig", "size": 256 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let (dirty_tx, dirty_rx) = async_channel::bounded(128);
+    let driver = GmailApiDriver::new(
+        Arc::new(StaticToken("tok".to_string())),
+        GmailApiConfig::default()
+            .with_base_url(server.uri())
+            .with_http_config(fast_http_config()),
+    )
+    .expect("gmail driver");
+    let (handle, join) = AccountCoordinator::spawn_connection(
+        account.id,
+        CoordinatorConnection {
+            driver: Some(Box::new(driver)),
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        fast_coordinator_config(),
+    );
+
+    handle.sync_now().await.expect("sync now");
+    wait_for_sync_idle(&dirty_rx, account.id).await;
+
+    let threads = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(account.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 10,
+            cursor: None,
+        })
+        .expect("list threads");
+    assert_eq!(threads.items.len(), 2);
+
+    let xltx_thread = threads
+        .items
+        .iter()
+        .find(|t| t.subject.contains("팁스 과제"))
+        .expect("xltx thread");
+    assert!(xltx_thread.has_attachments);
+
+    let xltx_detail = store
+        .get_thread_detail(xltx_thread.id)
+        .expect("detail")
+        .expect("exists");
+    let xltx = xltx_detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "팁스 과제 구입품 라벨_A4 6칸.xltx")
+        .expect("xltx attachment");
+    assert!(!xltx.is_inline);
+    assert_eq!(xltx.content_id.as_deref(), Some("f_my6zbqbu0"));
+
+    let logo = xltx_detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "logo.png")
+        .expect("logo attachment");
+    assert!(logo.is_inline);
+
+    let nameless_inline = xltx_detail
+        .attachments
+        .iter()
+        .find(|a| a.content_id.as_deref() == Some("image1"))
+        .expect("nameless inline cid image preserved");
+    assert!(nameless_inline.is_inline);
+    assert!(
+        nameless_inline.filename.ends_with(".png"),
+        "{}",
+        nameless_inline.filename
+    );
+
+    let photo = xltx_detail
+        .attachments
+        .iter()
+        .find(|a| a.filename == "photo.jpg")
+        .expect("unreferenced photo attachment");
+    assert!(!photo.is_inline);
+
+    let sig_thread = threads
+        .items
+        .iter()
+        .find(|t| t.subject == "Signature logo only")
+        .expect("sig thread");
+    assert!(!sig_thread.has_attachments);
+
+    handle.shutdown().await.expect("shutdown");
+    join.await.expect("join");
+}

@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
 use imap_codec::imap_types::flag::Flag;
-use pigeon_core::mime::{decode_text_bytes, parse_mime_message, sniff_html_meta_charset};
+use pigeon_core::mime::{
+    classify_attachment_is_inline, decode_text_bytes, extract_html_referenced_cids,
+    fallback_attachment_filename, parse_mime_message, sniff_html_meta_charset,
+};
 use pigeon_core::model::{
     AccountIdentity, AppendedCopy, AutoSaveSentBehavior, BackfillOutcome, BackfillRequest,
     DeferredAttachmentMeta, FolderMove, FolderPath, FolderUids, HydratedPayload, HydrationMode,
@@ -1318,20 +1321,44 @@ async fn fetch_selective_body_payload(
         text_html.as_deref(),
         &calendar_ics,
     );
+    let referenced_cids = text_html
+        .as_deref()
+        .map(extract_html_referenced_cids)
+        .unwrap_or_default();
     let deferred_attachments = plan
         .attachment_sections
         .iter()
-        .map(|att| DeferredAttachmentMeta {
-            remote_part_id: format!(
-                "imap:{folder_remote_id}:{uid}:{}:{}",
-                att.section, att.encoding
-            ),
-            filename: att.filename.clone(),
-            mime_type: att.mime_type.clone(),
-            byte_size: att.byte_size,
-            content_id: att.content_id.clone(),
-            is_inline: att.is_inline,
-            is_calendar_invite: att.is_calendar_invite,
+        .map(|att| {
+            let is_inline = classify_attachment_is_inline(
+                &att.mime_type,
+                att.disposition,
+                att.has_explicit_filename,
+                att.content_id.as_deref(),
+                att.is_calendar_invite,
+                Some(&referenced_cids),
+            );
+            let filename = if att.has_explicit_filename {
+                att.filename.clone()
+            } else {
+                fallback_attachment_filename(
+                    &att.section,
+                    &att.mime_type,
+                    is_inline,
+                    att.is_calendar_invite,
+                )
+            };
+            DeferredAttachmentMeta {
+                remote_part_id: format!(
+                    "imap:{folder_remote_id}:{uid}:{}:{}",
+                    att.section, att.encoding
+                ),
+                filename,
+                mime_type: att.mime_type.clone(),
+                byte_size: att.byte_size,
+                content_id: att.content_id.clone(),
+                is_inline,
+                is_calendar_invite: att.is_calendar_invite,
+            }
         })
         .collect();
 

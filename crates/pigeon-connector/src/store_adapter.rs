@@ -8,7 +8,10 @@ use pigeon_core::itip::{
     AttendeeIdentitySet, ExistingEventState, ItipIngestAction, apply_itip_action_to_event,
     process_inbound_itip,
 };
-use pigeon_core::mime::{ParsedMimeMessage, parse_mime_message};
+use pigeon_core::mime::{
+    ParsedMimeMessage, PartDisposition, classify_attachment_is_inline,
+    extract_html_referenced_cids, parse_mime_message,
+};
 use pigeon_core::model::{
     AccountId, AttachmentId, AttachmentMeta, BodyCacheState, CalendarDeltaItem, CalendarEvent,
     CalendarId, Collection, CollectionId, CollectionKind, EmailAddress, EventAttendee, FolderPath,
@@ -843,7 +846,15 @@ fn read_full_message(
 
     let mut attachments = Vec::new();
     let mut invite_links: Vec<InviteLink> = Vec::new();
+    let mut referenced_html_cids: Option<HashSet<String>> = None;
     if let Ok(parsed) = parse_mime_message(raw) {
+        referenced_html_cids = Some(
+            parsed
+                .text_html
+                .as_deref()
+                .map(extract_html_referenced_cids)
+                .unwrap_or_default(),
+        );
         adopt_headers(&mut message, &parsed, payload);
         let mut first_banner: Option<CalendarInviteBanner> = None;
         for cal_part in &parsed.calendar_parts {
@@ -949,6 +960,19 @@ fn read_full_message(
         {
             continue;
         }
+        let disposition = if deferred.is_inline {
+            PartDisposition::Inline
+        } else {
+            PartDisposition::Attachment
+        };
+        let is_inline = classify_attachment_is_inline(
+            &deferred.mime_type,
+            disposition,
+            !deferred.filename.trim().is_empty(),
+            deferred.content_id.as_deref(),
+            deferred.is_calendar_invite,
+            referenced_html_cids.as_ref(),
+        );
         attachments.push(AttachmentMeta {
             id: AttachmentId::new_v7(),
             message_id,
@@ -958,7 +982,7 @@ fn read_full_message(
             mime_type: deferred.mime_type.clone(),
             byte_size: deferred.byte_size,
             content_id: deferred.content_id.clone(),
-            is_inline: deferred.is_inline,
+            is_inline,
             is_calendar_invite: deferred.is_calendar_invite,
             sha256_hex: None,
             local_cache_relpath: None,

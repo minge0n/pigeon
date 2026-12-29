@@ -4,7 +4,10 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
-use pigeon_core::mime::parse_mime_message;
+use pigeon_core::mime::{
+    PartDisposition, classify_attachment_is_inline, extract_html_referenced_cids,
+    normalize_content_id, parse_mime_message,
+};
 use pigeon_core::model::{
     CollectionKind, DeferredAttachmentMeta, EmailAddress, FolderPath, HydratedPayload,
     RemoteCollection, SystemRole, normalize_filename_nfc, normalize_text_nfc,
@@ -289,6 +292,9 @@ impl GraphMessageItem {
             text_html,
             &[],
         ));
+        let referenced_cids = text_html
+            .map(extract_html_referenced_cids)
+            .unwrap_or_default();
         let deferred_attachments = self
             .attachments
             .iter()
@@ -300,6 +306,11 @@ impl GraphMessageItem {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("application/octet-stream")
                     .to_string();
+                let has_explicit_filename = att
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
                 let filename = att
                     .name
                     .as_deref()
@@ -308,21 +319,27 @@ impl GraphMessageItem {
                 let is_calendar = mime_type.eq_ignore_ascii_case("text/calendar")
                     || mime_type.eq_ignore_ascii_case("application/ics")
                     || filename.to_ascii_lowercase().ends_with(".ics");
+                let content_id = att.content_id.as_deref().and_then(normalize_content_id);
+                let disposition = match att.is_inline {
+                    Some(true) => PartDisposition::Inline,
+                    Some(false) => PartDisposition::Attachment,
+                    None => PartDisposition::Unspecified,
+                };
+                let is_inline = classify_attachment_is_inline(
+                    &mime_type,
+                    disposition,
+                    has_explicit_filename,
+                    content_id.as_deref(),
+                    is_calendar,
+                    Some(&referenced_cids),
+                );
                 DeferredAttachmentMeta {
                     remote_part_id: format!("msgraph:{}:{}", self.id, att.id),
                     filename,
                     mime_type,
                     byte_size: att.size.unwrap_or(0),
-                    content_id: att
-                        .content_id
-                        .as_deref()
-                        .map(|c| {
-                            c.trim()
-                                .trim_matches(|ch| ch == '<' || ch == '>')
-                                .to_string()
-                        })
-                        .filter(|c| !c.is_empty()),
-                    is_inline: att.is_inline.unwrap_or(false),
+                    content_id,
+                    is_inline,
                     is_calendar_invite: is_calendar,
                 }
             })

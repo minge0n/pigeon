@@ -22,7 +22,10 @@ use imap_codec::imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use imap_codec::imap_types::status::{StatusDataItem, StatusDataItemName};
 use imap_next::client::{Client as ImapNextClient, Event as ImapEvent};
 use imap_next::{Interrupt, Io, State};
-use pigeon_core::mime::{decode_header_bytes, decode_text_bytes};
+use pigeon_core::mime::{
+    PartDisposition, classify_attachment_is_inline, decode_header_bytes, decode_text_bytes,
+    fallback_attachment_filename, normalize_content_id,
+};
 use pigeon_core::model::{
     AutoSaveSentBehavior, ImapFolderCursor, ProviderCapabilities, ProviderKind, SystemRole,
     normalize_filename_nfc,
@@ -181,6 +184,8 @@ pub struct ImapAttachmentSectionMeta {
     pub mime_type: String,
     pub byte_size: u64,
     pub content_id: Option<String>,
+    pub disposition: PartDisposition,
+    pub has_explicit_filename: bool,
     pub is_inline: bool,
     pub is_calendar_invite: bool,
 }
@@ -1132,13 +1137,8 @@ fn walk_body_structure(
                 .id
                 .0
                 .as_ref()
-                .map(|id| {
-                    istring_lossy(id)
-                        .trim()
-                        .trim_matches(|c| c == '<' || c == '>')
-                        .to_string()
-                })
-                .filter(|id| !id.is_empty());
+                .map(istring_lossy)
+                .and_then(|id| normalize_content_id(&id));
 
             let (disp_type, disp_filename) = extension_data
                 .as_ref()
@@ -1146,7 +1146,7 @@ fn walk_body_structure(
                 .and_then(|disp| disp.disposition.as_ref())
                 .map(|(kind, params)| {
                     (
-                        Some(istring_lossy(kind).to_ascii_lowercase()),
+                        Some(istring_lossy(kind)),
                         decode_filename_param(params, "filename", charset_hint),
                     )
                 })
@@ -1154,12 +1154,20 @@ fn walk_body_structure(
             let param_name =
                 decode_filename_param(&body.basic.parameter_list, "name", charset_hint);
             let filename = disp_filename.or(param_name);
-            let is_attachment_disp = disp_type.as_deref() == Some("attachment");
-            let is_inline = disp_type.as_deref() == Some("inline") || content_id.is_some();
+            let disposition = PartDisposition::from_header(disp_type.as_deref());
+            let has_explicit_filename = filename.is_some();
             let is_calendar = mime_type == "text/calendar" || mime_type == "application/ics";
+            let is_inline = classify_attachment_is_inline(
+                &mime_type,
+                disposition,
+                has_explicit_filename,
+                content_id.as_deref(),
+                is_calendar,
+                None,
+            );
 
             let is_body_part = ((mime_type == "text/plain" || mime_type == "text/html")
-                && !is_attachment_disp
+                && disposition != PartDisposition::Attachment
                 && filename.is_none())
                 || (is_calendar && body.basic.size <= 256 * 1024);
 
@@ -1171,7 +1179,9 @@ fn walk_body_structure(
                     encoding,
                 });
             } else {
-                let resolved_name = filename.unwrap_or_else(|| format!("attachment-{section}"));
+                let resolved_name = filename.unwrap_or_else(|| {
+                    fallback_attachment_filename(&section, &mime_type, is_inline, is_calendar)
+                });
                 plan.attachment_sections.push(ImapAttachmentSectionMeta {
                     section,
                     encoding,
@@ -1179,6 +1189,8 @@ fn walk_body_structure(
                     mime_type,
                     byte_size: u64::from(body.basic.size),
                     content_id,
+                    disposition,
+                    has_explicit_filename,
                     is_inline,
                     is_calendar_invite: is_calendar,
                 });

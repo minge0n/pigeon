@@ -81,7 +81,7 @@ fn known_models(config: &AiProviderConfig) -> &'static [&'static str] {
             &[DEFAULT_OPENAI_MODEL, "gpt-5.1"]
         }
         AiProviderConfig::OpenAiCompatible { .. } => &[],
-        AiProviderConfig::Gemini { .. } => &[DEFAULT_GEMINI_MODEL, "gemini-2.5-pro"],
+        AiProviderConfig::Gemini { .. } => &[DEFAULT_GEMINI_MODEL, "gemini-3.1-pro-preview"],
     }
 }
 

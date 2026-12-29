@@ -319,7 +319,7 @@ fn every_provider_offers_models_that_it_still_has(cx: &mut TestAppContext) {
         ("OpenAI / Compatible (API Key)", &gpt),
         (
             "Google Gemini (API Key)",
-            &["gemini-3-flash-preview", "gemini-2.5-pro"],
+            &["gemini-3-flash-preview", "gemini-3.1-pro-preview"],
         ),
     ] {
         tab.ai.is_available(true, true);

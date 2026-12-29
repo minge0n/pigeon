@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use pigeon_ai::tasks::{
     CalendarExtractionInput, CompiledMailSearch, ComposeDraft, DraftReplyInput,
     ExtractedCalendarDraft, FreeCalendarSlot, NaturalSearchInput, RewriteSelectionInput,
@@ -330,10 +330,11 @@ impl PimAiService {
         summarize_thread(&self.runtime, &input).await
     }
 
-    pub async fn compile_natural_search(
+    /// `now` is in the time zone of the user, whose "yesterday" this is about.
+    pub async fn compile_natural_search<Z: TimeZone>(
         &self,
         query: &str,
-        now: DateTime<Utc>,
+        now: DateTime<Z>,
     ) -> Result<CompiledMailSearch, AiError> {
         self.ensure_capability(AiCapability::NaturalLanguageSearch)?;
 
@@ -357,7 +358,7 @@ impl PimAiService {
 
         let input = NaturalSearchInput {
             query: query.to_owned(),
-            current_date: now.format("%Y-%m-%d").to_string(),
+            current_date: now.date_naive().format("%Y-%m-%d").to_string(),
             folder_names: folder_set.into_iter().collect(),
         };
         compile_natural_search(&self.runtime, &input).await

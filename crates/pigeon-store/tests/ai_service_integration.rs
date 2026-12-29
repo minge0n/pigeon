@@ -1448,3 +1448,36 @@ async fn chatgpt_siwc_sign_in_persists_credentials_and_host_id_calls_responses_r
     );
     assert!(!service.chatgpt_account_status().expect("status").signed_in);
 }
+
+/// At half past eight on Tuesday in Seoul it is still Monday in UTC.
+#[tokio::test]
+async fn a_search_counts_days_on_the_calendar_of_the_user() {
+    let fixture = seed_fixture();
+    let filters = serde_json::json!({ "keywords": ["invoice"] }).to_string();
+    let server = MockHttpServer::start(vec![MockJsonResponse::ok(serde_json::json!({
+        "model": "local",
+        "choices": [{ "message": { "role": "assistant", "content": filters } }]
+    }))])
+    .await;
+    let service = PimAiService::new(fixture.store.clone()).expect("service");
+    let settings = AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::OpenAiCompatible {
+            base_url: format!("{}/v1", server.base_url),
+            model: "local".to_owned(),
+            credential_key: None,
+            requires_api_key: false,
+        },
+        ..AiSettings::default()
+    };
+    service.update_settings(&settings).expect("turn on");
+
+    let monday_in_utc = Utc.with_ymd_and_hms(2026, 6, 1, 23, 30, 0).unwrap();
+    let now = monday_in_utc.with_timezone(&chrono_tz::Asia::Seoul);
+    service
+        .compile_natural_search("invoices from yesterday", now)
+        .await
+        .expect("compile");
+
+    assert!(server.requests()[0].body.contains("2026-06-02"));
+}

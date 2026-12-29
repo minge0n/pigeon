@@ -9,8 +9,9 @@ use gpui::{
     Entity, EntityInputHandler, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
     px, size,
 };
-use pigeon_ai::{AiError, AiSettings};
+use pigeon_ai::{AiError, AiSettings, PersistedChatSession};
 use pigeon_core::model::{CollectionId, SystemRole, ThreadId};
+use pigeon_store::AiSessionStore;
 use pigeon_ui::ai_chat::AiChat;
 use pigeon_ui::{
     EventEditorWindow, MailUiBackend, PigeonWorkspace, SqliteMailUiBackend, ThreadListDensity,
@@ -68,6 +69,25 @@ impl Chat {
             workspace,
             cx: cx.clone(),
         }
+    }
+
+    /// Closes the main window and opens it again on a backend that has only the files to go by.
+    fn restart(&mut self) {
+        self.cx.update(|window, _| window.remove_window());
+        self.cx.run_until_parked();
+        self.backend = self.ai.backend(&self.mailbox, ai_on(), &mut self.cx);
+        let (workspace, cx) = open_workspace(self.backend.clone(), &mut self.cx);
+        cx.simulate_resize(size(px(1500.0), px(1100.0)));
+        cx.simulate_keystrokes("cmd-j");
+        settle(cx);
+        let cx = cx.clone();
+        self.workspace = workspace;
+        self.cx = cx;
+    }
+
+    fn saved(&self) -> Option<PersistedChatSession> {
+        let sessions = AiSessionStore::for_store(&self.mailbox.store);
+        sessions.load_latest_session().expect("read")
     }
 
     fn view(&self) -> Entity<AiChat> {
@@ -302,6 +322,73 @@ fn the_keyboard_starts_a_new_chat(cx: &mut TestAppContext) {
         assert_eq!(chat.field_text(), "Two", "the keyboard is in the field");
         chat.cx.simulate_keystrokes("cmd-a backspace");
     }
+}
+
+#[gpui::test]
+fn the_last_chat_comes_back_until_it_is_deleted(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask(
+        "Which invoices are open?",
+        [
+            uses("search_mail", json!({ "query": "invoice" })),
+            uses("read_thread", json!({ "thread_id": "gone" })),
+            says("One: **Invoice 7**."),
+        ],
+    );
+    let steps = chat.steps();
+    chat.ai.will([Script::Hangs]);
+    chat.type_question("And who sent it?");
+
+    chat.restart();
+    assert_eq!(chat.answers(), ["One: **Invoice 7**."], "only what is done");
+    assert_eq!(chat.steps(), steps);
+    assert!(chat.shows("ai-chat-answer-0"));
+    chat.ask("Who sent it?", [says("Alice.")]);
+    assert_eq!(
+        chat.ai.questions(),
+        ["Which invoices are open?", "Who sent it?"],
+        "the assistant remembers too"
+    );
+    assert_eq!(
+        chat.saved().expect("a chat").title,
+        "Which invoices are open?"
+    );
+
+    chat.click("ai-chat-new");
+    assert_eq!(chat.saved(), None);
+    chat.restart();
+    assert_eq!(chat.answers(), [""; 0]);
+}
+
+/// A change that was made once must not be offered again.
+#[gpui::test]
+fn only_what_still_waits_for_the_user_comes_back(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let start = in_two_days();
+    let lunch = json!({
+        "title": "Lunch",
+        "start_iso": start.to_rfc3339(),
+        "end_iso": (start + Duration::minutes(30)).to_rfc3339(),
+    });
+    chat.ask(
+        "Plan both",
+        [
+            Script::Uses(vec![
+                ("propose_calendar_event", proposed_event(start)),
+                ("propose_calendar_event", lunch),
+            ]),
+            says("Please check these."),
+        ],
+    );
+    chat.click("ai-card-create-event-0-0");
+    assert_eq!(chat.events().len(), 1);
+
+    chat.restart();
+    assert!(!chat.shows("ai-card-0-1"), "one card is left");
+    chat.click("ai-card-create-event-0-0");
+    let mut titles: Vec<String> = chat.events().into_iter().map(|it| it.summary).collect();
+    titles.sort();
+    assert_eq!(titles, ["Kickoff", "Lunch"]);
 }
 
 #[gpui::test]

@@ -7,6 +7,7 @@ pub mod account_setup;
 pub mod actions;
 pub mod ai;
 pub mod ai_chat;
+mod ai_chat_history;
 mod ai_chat_view;
 mod ai_proposals;
 mod ai_provider_settings;

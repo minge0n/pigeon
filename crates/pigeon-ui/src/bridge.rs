@@ -12,7 +12,8 @@ use pigeon_ai::tasks::{
     ThreadCatchUpBrief,
 };
 use pigeon_ai::{
-    AiChatSession, AiError, AiModelInfo, AiSettings, ProviderAvailability, SecretString,
+    AiChatSession, AiError, AiModelInfo, AiSettings, PersistedChatSession, ProviderAvailability,
+    SecretString,
 };
 use pigeon_connector::coordinator::PowerFocusState;
 use pigeon_connector::google_cal_oauth::{GoogleOAuthClientConfig, GoogleOAuthScopes};
@@ -1697,6 +1698,16 @@ pub trait MailUiBackend: Send + Sync + 'static {
         _context: AiWorkspaceContext,
     ) -> Result<ChatTurnStream, AiError> {
         Err(AiError::Disabled)
+    }
+    /// The chat that was saved last. While AI Chat is off nobody looks for one.
+    fn latest_ai_chat(&self) -> Result<Option<PersistedChatSession>, BackendError> {
+        Ok(None)
+    }
+    fn save_ai_chat(&self, _chat: &PersistedChatSession) -> Result<(), BackendError> {
+        Err(no_ai_here())
+    }
+    fn delete_ai_chat(&self, _id: &str) -> Result<(), BackendError> {
+        Err(no_ai_here())
     }
     fn summarize_thread(&self, _thread_id: ThreadId) -> AiAnswer<ThreadCatchUpBrief> {
         ai_is_off()

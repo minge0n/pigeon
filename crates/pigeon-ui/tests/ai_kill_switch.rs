@@ -5,8 +5,9 @@ mod support;
 use std::sync::Arc;
 
 use gpui::{Entity, OwnedMenuItem, TestAppContext, VisualTestContext, px, size};
-use pigeon_ai::AiSettings;
-use pigeon_ui::{PigeonWorkspace, SqliteMailUiBackend};
+use pigeon_ai::{AiChatSession, AiSettings};
+use pigeon_store::AiSessionStore;
+use pigeon_ui::{MailUiBackend, PigeonWorkspace, SqliteMailUiBackend};
 use support::ai::{FakeAi, Script, ai_on};
 use support::{
     Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer_simplified_text,
@@ -28,7 +29,7 @@ const AI_COMMANDS: [&str; 4] = [
 ];
 
 struct App {
-    _mailbox: Mailbox,
+    mailbox: Mailbox,
     ai: FakeAi,
     backend: Arc<SqliteMailUiBackend>,
 }
@@ -45,7 +46,7 @@ impl App {
         let backend = ai.backend(&mailbox, settings, cx);
         prefer_simplified_text(cx);
         Self {
-            _mailbox: mailbox,
+            mailbox,
             ai,
             backend,
         }
@@ -184,6 +185,23 @@ fn turning_ai_off_stops_the_answer_and_takes_everything_away(cx: &mut TestAppCon
         mode,
         "the keyboard goes on working once its field is gone"
     );
+}
+
+/// What was saved while AI was on stays where it is, unread, until AI is on again.
+#[gpui::test]
+fn saved_chats_are_left_alone_while_ai_is_off(cx: &mut TestAppContext) {
+    let app = App::new(AiSettings::default(), cx);
+    let sessions = AiSessionStore::for_store(&app.mailbox.store);
+    let chat = AiChatSession::new().to_persisted("a-chat", "Hello", 1, 1);
+    assert!(app.backend.save_ai_chat(&chat).is_err());
+    let (_, cx) = app.open(cx);
+    assert!(!sessions.root().exists(), "nothing is written");
+
+    sessions.save_session(&chat).expect("save");
+    assert_eq!(app.backend.latest_ai_chat().expect("read"), None);
+    app.set(ai_on(), cx);
+    let latest = app.backend.latest_ai_chat().expect("read");
+    assert_eq!(latest, Some(chat));
 }
 
 /// The palette was built while AI was on.

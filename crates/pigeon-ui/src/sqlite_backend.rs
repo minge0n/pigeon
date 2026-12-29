@@ -10,8 +10,8 @@ use pigeon_ai::tasks::{
     ThreadCatchUpBrief,
 };
 use pigeon_ai::{
-    AiChatSession, AiError, AiModelInfo, AiSettings, DefaultProviderFactory, ProviderAvailability,
-    ProviderFactory, SecretString,
+    AiCapability, AiChatSession, AiError, AiModelInfo, AiSettings, DefaultProviderFactory,
+    PersistedChatSession, ProviderAvailability, ProviderFactory, SecretString,
 };
 use pigeon_connector::caldav::{CalDavConfig, CalDavConnector};
 use pigeon_connector::coordinator::{
@@ -4778,6 +4778,24 @@ impl MailUiBackend for SqliteMailUiBackend {
         self.ai.run_sidebar_chat_turn(session, question, context)
     }
 
+    fn latest_ai_chat(&self) -> Result<Option<PersistedChatSession>, BackendError> {
+        if !self.offers_ai_chat() {
+            return Ok(None);
+        }
+        self.ai.load_latest_chat_session().map_err(map_store_err)
+    }
+
+    fn save_ai_chat(&self, chat: &PersistedChatSession) -> Result<(), BackendError> {
+        if !self.offers_ai_chat() {
+            return Err(BackendError::Failed("AI Chat is off".to_string()));
+        }
+        self.ai.save_chat_session(chat).map_err(map_store_err)
+    }
+
+    fn delete_ai_chat(&self, id: &str) -> Result<(), BackendError> {
+        self.ai.delete_chat_session(id).map_err(map_store_err)
+    }
+
     fn summarize_thread(&self, thread_id: ThreadId) -> AiAnswer<ThreadCatchUpBrief> {
         let ai = self.ai.clone();
         answer_on(&self.tokio_handle, async move {
@@ -4824,6 +4842,11 @@ impl MailUiBackend for SqliteMailUiBackend {
 }
 
 impl SqliteMailUiBackend {
+    fn offers_ai_chat(&self) -> bool {
+        let settings = self.ai.settings();
+        settings.is_capability_enabled(AiCapability::SidebarChat)
+    }
+
     async fn stop_all_coordinators(&self) {
         let handles: Vec<CoordinatorHandle> = self
             .coordinators

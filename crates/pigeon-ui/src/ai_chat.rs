@@ -8,8 +8,8 @@ use gpui::{
 };
 use noon::{IconName, ToastTone};
 use pigeon_ai::{
-    AiCapability, AiChatSession, AiError, ChatTurnEvent, ChatTurnOutcome, PendingChatAction,
-    PigeonToolId,
+    AiCapability, AiChatSession, AiError, ChatTranscriptMessage, ChatTurnEvent, ChatTurnOutcome,
+    PendingChatAction, PersistedChatSession, PigeonToolCall, PigeonToolId, parse_pigeon_tool_call,
 };
 use pigeon_core::email_ast::EmailBlock;
 use pigeon_core::markdown_mime::markdown_to_blocks;
@@ -17,6 +17,7 @@ use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
 use pigeon_store::AiWorkspaceContext;
 
 use crate::ai::{self, AiProblem};
+use crate::ai_chat_history::StoredChat;
 use crate::ai_proposals::{Proposal, TriageChange};
 use crate::bridge::{ComposerDraftPayload, MailUiBackend};
 use crate::calendar_change::note_applied_change;
@@ -173,6 +174,7 @@ pub(crate) enum CardState {
 
 #[derive(Debug)]
 pub(crate) struct ActionCard {
+    action: PendingChatAction,
     pub(crate) proposal: Proposal,
     pub(crate) state: CardState,
     /// For a list that is longer than the card.
@@ -243,6 +245,9 @@ pub(crate) enum ChatEvent {
 pub struct AiChat {
     pub(crate) backend: Arc<dyn MailUiBackend>,
     session: AiChatSession,
+    /// There is one once an answer was finished.
+    stored: Option<Arc<StoredChat>>,
+    save_count: u64,
     pub(crate) exchanges: Vec<Exchange>,
     pub(crate) input: Entity<MultilineTextInput>,
     /// What the user has open.
@@ -278,9 +283,11 @@ impl AiChat {
             MultilineInputEvent::Changed => cx.notify(),
             MultilineInputEvent::PastedFiles(_) => {}
         });
-        Self {
+        let mut chat = Self {
             backend,
             session: AiChatSession::new(),
+            stored: None,
+            save_count: 0,
             exchanges: Vec::new(),
             input,
             context: None,
@@ -289,7 +296,79 @@ impl AiChat {
             scroll: ScrollHandle::new(),
             open_quotes: HashSet::new(),
             _typing: typing,
+        };
+        match chat.backend.latest_ai_chat() {
+            Ok(Some(saved)) => chat.restore(saved, cx),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(error = %err, "the saved AI chat was not read"),
         }
+        chat
+    }
+
+    /// Goes through the saved chat the way it once came in. A suggestion comes back only while it
+    /// still waits for the user.
+    fn restore(&mut self, saved: PersistedChatSession, cx: &mut Context<Self>) {
+        self.stored = Some(Arc::new(StoredChat::restored(self.backend.clone(), &saved)));
+        self.session = AiChatSession::from_persisted(saved.clone());
+        let mut waiting = saved.pending_actions;
+        for message in saved.messages {
+            match message {
+                ChatTranscriptMessage::User { content } => self.exchanges.push(Exchange {
+                    ending: Ending::Answered,
+                    ..Exchange::new(content)
+                }),
+                ChatTranscriptMessage::Assistant { text, tool_calls } if tool_calls.is_empty() => {
+                    self.follow(ChatTurnEvent::AssistantTextDelta(text), cx)
+                }
+                ChatTranscriptMessage::Assistant { tool_calls, .. } => {
+                    for call in tool_calls {
+                        let place = match parse_pigeon_tool_call(&call) {
+                            Ok(PigeonToolCall::Action(action)) => {
+                                waiting.iter().position(|it| *it == action)
+                            }
+                            Ok(PigeonToolCall::Read(_)) | Err(_) => None,
+                        };
+                        let started = ChatTurnEvent::ToolCallStarted {
+                            call_id: call.call_id,
+                            tool_name: call.name,
+                            arguments: call.arguments,
+                        };
+                        self.follow(started, cx);
+                        if let Some(place) = place {
+                            let action = waiting.remove(place);
+                            self.follow(ChatTurnEvent::ActionProposed(action), cx);
+                        }
+                    }
+                }
+                ChatTranscriptMessage::ToolResult(result) => {
+                    self.finish_step(&result.call_id, result.is_error)
+                }
+            }
+        }
+    }
+
+    /// Saves what the assistant remembers. An answer that was stopped or failed is not a part of
+    /// that.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        if self.session.messages().is_empty() {
+            return;
+        }
+        let stored = self
+            .stored
+            .get_or_insert_with(|| Arc::new(StoredChat::new(self.backend.clone())))
+            .clone();
+        let cards = self.exchanges.iter().flat_map(|exchange| &exchange.cards);
+        let waiting = cards.filter(|card| card.state == CardState::Open);
+        let waiting = waiting.map(|card| card.action.clone()).collect();
+        self.save_count += 1;
+        let revision = stored.revision(self.save_count, &self.session, waiting);
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = stored.save(&revision) {
+                    tracing::warn!(error = %err, "the AI chat was not saved");
+                }
+            })
+            .detach();
     }
 
     pub fn input(&self) -> &Entity<MultilineTextInput> {
@@ -410,14 +489,7 @@ impl AiChat {
             } => {
                 let is_failure =
                     summary.starts_with("error:") || summary.starts_with("invalid arguments:");
-                let mut steps = exchange.steps.iter_mut();
-                if let Some(step) = steps.rfind(|step| step.call_id == call_id) {
-                    step.state = if is_failure {
-                        StepState::Failed
-                    } else {
-                        StepState::Done
-                    };
-                }
+                self.finish_step(&call_id, is_failure);
             }
             ChatTurnEvent::ActionProposed(action) => self.propose(action, cx),
             ChatTurnEvent::Completed(outcome) => {
@@ -430,10 +502,22 @@ impl AiChat {
         cx.notify();
     }
 
+    fn finish_step(&mut self, call_id: &str, is_failure: bool) {
+        let steps = self.exchanges.last_mut().map(|it| it.steps.iter_mut());
+        let mut steps = steps.into_iter().flatten();
+        if let Some(step) = steps.rfind(|step| step.call_id == call_id) {
+            step.state = match is_failure {
+                true => StepState::Failed,
+                false => StepState::Done,
+            };
+        }
+    }
+
     fn propose(&mut self, action: PendingChatAction, cx: &mut Context<Self>) {
-        let proposal = Proposal::of(action, self.backend.as_ref(), cx);
+        let proposal = Proposal::of(action.clone(), self.backend.as_ref(), cx);
         if let Some(exchange) = self.exchanges.last_mut() {
             exchange.cards.push(ActionCard {
+                action,
                 proposal,
                 state: CardState::Open,
                 scroll: ScrollHandle::new(),
@@ -456,7 +540,11 @@ impl AiChat {
             }
             Err(err) => Ending::Failed(ai::problem(&err, cx)),
         };
+        let is_done = !matches!(ending, Ending::Failed(_));
         self.end_with(ending, cx);
+        if is_done {
+            self.save(cx);
+        }
     }
 
     fn end_with(&mut self, ending: Ending, cx: &mut Context<Self>) {
@@ -487,11 +575,22 @@ impl AiChat {
     }
 
     pub(crate) fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget(cx);
+        self.focus_input(window, cx);
+    }
+
+    /// Stops the answer, empties the chat and deletes its stored copy.
+    fn forget(&mut self, cx: &mut Context<Self>) {
         self.running = None;
         self.session = AiChatSession::new();
         self.exchanges.clear();
         self.detached = None;
-        self.focus_input(window, cx);
+        if let Some(stored) = self.stored.take()
+            && let Err(err) = stored.delete()
+        {
+            tracing::warn!(error = %err, "the saved AI chat was not deleted");
+        }
+        cx.notify();
     }
 
     pub(crate) fn copy_answer(&self, exchange: usize, cx: &mut Context<Self>) {
@@ -504,6 +603,7 @@ impl AiChat {
         let exchange = self.exchanges.get_mut(exchange);
         if let Some(card) = exchange.and_then(|exchange| exchange.cards.get_mut(card)) {
             card.state = CardState::Done;
+            self.save(cx);
             cx.notify();
         }
     }

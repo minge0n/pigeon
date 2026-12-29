@@ -90,24 +90,13 @@ impl PigeonWorkspace {
         );
     }
 
-    /// Asks for one folder and saves every attachment of the message into it.
-    pub(crate) fn save_all_attachments(
+    /// Asks for one folder and saves every file into it. One that fails does not stop the others.
+    pub(crate) fn save_attachments(
         &mut self,
-        message_id: MessageId,
+        files: Vec<AttachmentMeta>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(detail) = self.mail.detail.as_ref() else {
-            return;
-        };
-        let attachments: Vec<(AttachmentId, String)> = previewable_attachments(detail)
-            .filter(|attachment| attachment.message_id == message_id)
-            .map(|attachment| {
-                let name = safe_filename(&attachment.filename, "attachment");
-                (attachment.id, name)
-            })
-            .collect();
-        let backend = self.backend.clone();
         let folder = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -121,19 +110,56 @@ impl PigeonWorkspace {
             let Some(folder) = folders.into_iter().next() else {
                 return;
             };
-            let count = attachments.len();
-            let saved = cx
-                .background_executor()
-                .spawn(async move {
-                    attachments.into_iter().try_for_each(|(id, name)| {
-                        copy_attachment(backend.as_ref(), id, &unused_path(&folder, &name))
-                    })
-                })
-                .await
-                .map(|()| format!("Saved {count} attachments"));
-            this.update(cx, |this, cx| this.report_save(saved, cx)).ok();
+            let ids: Vec<AttachmentId> = files.iter().map(|file| file.id).collect();
+            let Ok(backend) = this.update(cx, |this, cx| {
+                this.reader.downloads.start(&ids);
+                cx.notify();
+                this.backend.clone()
+            }) else {
+                return;
+            };
+            let count = files.len();
+            let saving = cx.background_executor().spawn(async move {
+                let save = |file: &AttachmentMeta| {
+                    let name = safe_filename(&file.filename, "attachment");
+                    copy_attachment(backend.as_ref(), file.id, &unused_path(&folder, &name))
+                };
+                let results = files.iter().map(save);
+                results.filter_map(Result::err).collect::<Vec<String>>()
+            });
+            let problems = saving.await;
+            this.update(cx, |this, cx| {
+                this.reader.downloads.finish(&ids);
+                this.refresh_detail(cx);
+                this.report_saved_files(count, problems, cx);
+            })
+            .ok();
         })
         .detach();
+    }
+
+    fn report_saved_files(
+        &mut self,
+        count: usize,
+        mut problems: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = count - problems.len();
+        match problems.pop() {
+            None => self.report_save(Ok(format!("Saved {count} attachments")), cx),
+            Some(problem) if saved == 0 => self.report_save(Err(problem), cx),
+            Some(problem) => {
+                tracing::warn!(error = %problem, saved, count, "some files were not saved");
+                self.push_toast(
+                    format!(
+                        "Saved {saved} of {count} attachments. Try saving the rest one by one."
+                    ),
+                    ToastTone::Error,
+                    false,
+                    cx,
+                );
+            }
+        }
     }
 
     pub(crate) fn export_message(

@@ -165,11 +165,14 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) {
         let (attachment_id, message_id) = (attachment.id, attachment.message_id);
-        let siblings = self.mail.detail.as_ref().map_or(0, |detail| {
-            previewable_attachments(detail)
-                .filter(|other| other.message_id == message_id)
-                .count()
-        });
+        let siblings: Vec<AttachmentMeta> = self
+            .mail
+            .detail
+            .iter()
+            .flat_map(previewable_attachments)
+            .filter(|other| other.message_id == message_id)
+            .cloned()
+            .collect();
         let mut entries = vec![
             MenuSpec::item("Quick Look", IconName::Eye, move |this, window, cx| {
                 this.preview_attachment(attachment_id, window, cx)
@@ -180,11 +183,11 @@ impl PigeonWorkspace {
                 move |this, window, cx| this.save_attachment(&attachment, window, cx),
             ),
         ];
-        if siblings > 1 {
+        if siblings.len() > 1 {
             entries.push(MenuSpec::item(
                 "Save All Attachments…",
                 IconName::Folder,
-                move |this, window, cx| this.save_all_attachments(message_id, window, cx),
+                move |this, window, cx| this.save_attachments(siblings.clone(), window, cx),
             ));
         }
         self.open_menu(MenuPlacement::At(position), None, entries, window, cx);

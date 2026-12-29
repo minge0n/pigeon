@@ -21,16 +21,30 @@ const STATE_ICON_SIZE: f32 = 14.0;
 #[derive(Debug, Default)]
 pub(crate) struct AttachmentDownloads(HashSet<AttachmentId>);
 
+impl AttachmentDownloads {
+    pub(crate) fn start(&mut self, files: &[AttachmentId]) {
+        self.0.extend(files);
+    }
+
+    pub(crate) fn finish(&mut self, files: &[AttachmentId]) {
+        self.0.retain(|id| !files.contains(id));
+    }
+}
+
 /// Where the bytes of an attachment are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Availability {
+pub(crate) enum Availability {
     OnServer,
     Downloading,
     OnThisMac,
 }
 
 impl Availability {
-    fn hint(self) -> &'static str {
+    pub(crate) fn is_downloading(self) -> bool {
+        self == Self::Downloading
+    }
+
+    pub(crate) fn hint(self) -> &'static str {
         match self {
             Self::OnServer => "Download and open",
             Self::Downloading => "Downloading…",
@@ -39,7 +53,7 @@ impl Availability {
     }
 
     /// What screen readers say after the name of the file.
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::OnServer => "not downloaded",
             Self::Downloading => "downloading",
@@ -71,7 +85,7 @@ fn is_offline(message: &str) -> bool {
 }
 
 impl PigeonWorkspace {
-    fn availability(&self, attachment: &AttachmentMeta) -> Availability {
+    pub(crate) fn availability(&self, attachment: &AttachmentMeta) -> Availability {
         if self.reader.downloads.0.contains(&attachment.id) {
             Availability::Downloading
         } else if attachment.is_downloaded() {
@@ -128,7 +142,7 @@ impl PigeonWorkspace {
         self.push_toast(message, ToastTone::Error, false, cx);
     }
 
-    fn render_availability(
+    pub(crate) fn render_availability(
         &self,
         attachment_id: AttachmentId,
         availability: Availability,
@@ -169,7 +183,7 @@ impl PigeonWorkspace {
         let colors = cx.noon().colors;
         let attachment_id = attachment.id;
         let availability = self.availability(attachment);
-        let is_downloading = availability == Availability::Downloading;
+        let is_downloading = availability.is_downloading();
         let (saved, menu_target) = (attachment.clone(), attachment.clone());
         let detail = if is_downloading {
             "Downloading…".to_string()

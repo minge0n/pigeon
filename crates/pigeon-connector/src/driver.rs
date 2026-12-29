@@ -9,10 +9,10 @@ use pigeon_core::mime::parse_mime_message;
 use pigeon_core::model::{
     AccountId, AccountIdentity, BackfillOutcome, BackfillRequest, BodyCacheState,
     CalendarCapabilities, CalendarDeltaItem, CalendarMutationReceipt, CalendarSyncCursor,
-    Collection, CollectionId, EmailAddress, Message, MessageId, MutationId, MutationReceipt,
-    OutboxMutation, OutboxOp, OutboxStatus, OutboxTargetKind, ProviderCapabilities, RemoteCalendar,
-    RemoteCollection, RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress, SystemRole,
-    ThreadId, ThreadSummary, normalize_subject,
+    Collection, CollectionId, EmailAddress, ItipMethod, Message, MessageId, MutationId,
+    MutationReceipt, OutboxMutation, OutboxOp, OutboxStatus, OutboxTargetKind,
+    ProviderCapabilities, RemoteCalendar, RemoteCollection, RemoteMessageRef, SyncCursor,
+    SyncDeltaItem, SyncProgress, SystemRole, ThreadId, ThreadSummary, normalize_subject,
 };
 use pigeon_store::{CopyFlags, FolderCopies, MessageIdentity, MutationTargetMessage};
 use thiserror::Error;
@@ -461,6 +461,65 @@ pub(crate) fn build_rfc5322_header_bytes(headers: &[(String, String)]) -> Vec<u8
     out.into_bytes()
 }
 
+pub(crate) const MAX_CALENDAR_ICS_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyntheticCalendarPart {
+    pub(crate) raw_ics: String,
+    pub(crate) method: Option<ItipMethod>,
+}
+
+pub(crate) fn extract_content_type_method(content_type: &str) -> Option<ItipMethod> {
+    for param in content_type.split(';').skip(1) {
+        let Some((key, value)) = param.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("method") {
+            let unquoted = value
+                .trim()
+                .trim_matches(|ch| ch == '"' || ch == '\'')
+                .trim();
+            if let Ok(method) = unquoted.parse::<ItipMethod>() {
+                return Some(method);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn push_deduped_calendar_part(
+    out: &mut Vec<SyntheticCalendarPart>,
+    seen: &mut HashMap<String, usize>,
+    raw_ics: String,
+    method: Option<ItipMethod>,
+) {
+    let key = raw_ics.replace("\r\n", "\n").trim().to_string();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(&existing_idx) = seen.get(&key) {
+        if out[existing_idx].method.is_none() && method.is_some() {
+            out[existing_idx].method = method;
+        }
+        return;
+    }
+    seen.insert(key, out.len());
+    out.push(SyntheticCalendarPart { raw_ics, method });
+}
+
+fn extract_ics_method(raw_ics: &str) -> Option<ItipMethod> {
+    for line in raw_ics.lines() {
+        let trimmed = line.trim();
+        if let Some((key, value)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("METHOD")
+            && let Ok(method) = value.trim().parse::<ItipMethod>()
+        {
+            return Some(method);
+        }
+    }
+    None
+}
+
 /// Builds a lightweight RFC 5322 message containing only headers, text/HTML body, and inline
 /// calendar parts (zero file attachment bytes) so AST rendering and Original HTML work offline
 /// while multi-MB file attachments stay strictly on-demand.
@@ -468,7 +527,7 @@ pub(crate) fn synthesize_body_only_rfc5322(
     headers: &[(String, String)],
     text_plain: Option<&str>,
     text_html: Option<&str>,
-    calendar_ics: &[String],
+    calendar_ics: &[SyntheticCalendarPart],
 ) -> Vec<u8> {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -572,10 +631,14 @@ pub(crate) fn synthesize_body_only_rfc5322(
         ));
     }
 
-    for ics in calendar_ics {
+    for part in calendar_ics {
+        let method_param = extract_ics_method(&part.raw_ics)
+            .or(part.method)
+            .map(|method| format!("; method={}", method.as_str()))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "--{mixed}\r\nContent-Type: text/calendar; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
-            encode_b64_lines(ics)
+            "--{mixed}\r\nContent-Type: text/calendar; charset=UTF-8{method_param}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            encode_b64_lines(&part.raw_ics)
         ));
     }
     out.push_str(&format!("--{mixed}--\r\n"));
@@ -824,6 +887,14 @@ pub trait MailStorePort: Send + Sync {
         _message_id: MessageId,
     ) -> Result<Option<RemoteMessageRef>, PortError> {
         Ok(None)
+    }
+
+    async fn messages_missing_calendar_invites(
+        &self,
+        _account_id: AccountId,
+        _limit: usize,
+    ) -> Result<Vec<MessageId>, PortError> {
+        Ok(Vec::new())
     }
 
     async fn threads_of_messages(

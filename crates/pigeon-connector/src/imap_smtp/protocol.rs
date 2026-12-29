@@ -27,11 +27,13 @@ use pigeon_core::mime::{
     fallback_attachment_filename, normalize_content_id,
 };
 use pigeon_core::model::{
-    AutoSaveSentBehavior, ImapFolderCursor, ProviderCapabilities, ProviderKind, SystemRole,
-    normalize_filename_nfc,
+    AutoSaveSentBehavior, ImapFolderCursor, ItipMethod, ProviderCapabilities, ProviderKind,
+    SystemRole, normalize_filename_nfc,
 };
 
 use pigeon_store::CopyFlags;
+
+use crate::driver::MAX_CALENDAR_ICS_BYTES;
 
 use crate::driver::{ConnectorError, RemoteSearchQuery};
 use crate::imap_smtp::folders::{ListedMailbox, PersonalNamespace};
@@ -174,6 +176,8 @@ pub struct ImapBodySectionMeta {
     pub mime_type: String,
     pub charset: Option<String>,
     pub encoding: String,
+    pub is_calendar: bool,
+    pub method: Option<ItipMethod>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1156,7 +1160,11 @@ fn walk_body_structure(
             let filename = disp_filename.or(param_name);
             let disposition = PartDisposition::from_header(disp_type.as_deref());
             let has_explicit_filename = filename.is_some();
-            let is_calendar = mime_type == "text/calendar" || mime_type == "application/ics";
+            let is_calendar = mime_type == "text/calendar"
+                || mime_type == "application/ics"
+                || filename
+                    .as_deref()
+                    .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ics"));
             let is_inline = classify_attachment_is_inline(
                 &mime_type,
                 disposition,
@@ -1169,14 +1177,22 @@ fn walk_body_structure(
             let is_body_part = ((mime_type == "text/plain" || mime_type == "text/html")
                 && disposition != PartDisposition::Attachment
                 && filename.is_none())
-                || (is_calendar && body.basic.size <= 256 * 1024);
+                || (is_calendar && u64::from(body.basic.size) <= MAX_CALENDAR_ICS_BYTES);
 
             if is_body_part {
+                let method = is_calendar
+                    .then(|| {
+                        find_param(&body.basic.parameter_list, "method")
+                            .and_then(|m| m.parse::<ItipMethod>().ok())
+                    })
+                    .flatten();
                 plan.body_sections.push(ImapBodySectionMeta {
                     section,
                     mime_type,
                     charset,
                     encoding,
+                    is_calendar,
+                    method,
                 });
             } else {
                 let resolved_name = filename.unwrap_or_else(|| {

@@ -5,11 +5,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use pigeon_core::mime::{
-    PartDisposition, classify_attachment_is_inline, extract_html_referenced_cids,
-    normalize_content_id, parse_mime_message,
+    PartDisposition, classify_attachment_is_inline, decode_text_bytes,
+    extract_charset_from_content_type, extract_html_referenced_cids, normalize_content_id,
+    parse_mime_message,
 };
 use pigeon_core::model::{
-    CollectionKind, DeferredAttachmentMeta, EmailAddress, FolderPath, HydratedPayload,
+    CollectionKind, DeferredAttachmentMeta, EmailAddress, FolderPath, HydratedPayload, ItipMethod,
     RemoteCollection, SystemRole, normalize_filename_nfc, normalize_text_nfc,
 };
 use serde::{Deserialize, Serialize};
@@ -18,13 +19,15 @@ use tokio::task::JoinSet;
 use url::form_urlencoded;
 
 use crate::driver::{
-    ConnectorError, RemoteSearchQuery, build_rfc5322_header_bytes, synthesize_body_only_rfc5322,
+    ConnectorError, MAX_CALENDAR_ICS_BYTES, RemoteSearchQuery, SyntheticCalendarPart,
+    build_rfc5322_header_bytes, extract_content_type_method, push_deduped_calendar_part,
+    synthesize_body_only_rfc5322,
 };
 use crate::microsoft_graph::{GraphHttpClient, GraphWriteStatus, percent_encode_segment};
 
 pub(crate) const IMMUTABLE_ID_HEADERS: [(&str, &str); 1] = [("Prefer", "IdType=\"ImmutableId\"")];
 const MESSAGE_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,bodyPreview,isRead,isDraft,hasAttachments,flag";
-const MESSAGE_FULL_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,body,bodyPreview,isRead,isDraft,hasAttachments,flag";
+const MESSAGE_FULL_SELECT_FIELDS: &str = "id,conversationId,internetMessageId,internetMessageHeaders,subject,from,sender,toRecipients,ccRecipients,replyTo,receivedDateTime,sentDateTime,parentFolderId,body,bodyPreview,isRead,isDraft,hasAttachments,flag,meetingMessageType";
 const ATTACHMENTS_EXPAND_QUERY: &str =
     "attachments($select=id,name,contentType,size,isInline,contentId)";
 
@@ -151,11 +154,42 @@ pub(crate) struct GraphMessageItem {
     pub(crate) body: Option<GraphResponseBody>,
     #[serde(default)]
     pub(crate) attachments: Vec<GraphAttachmentMeta>,
+    #[serde(rename = "meetingMessageType", default)]
+    pub(crate) meeting_message_type: Option<String>,
+    #[serde(rename = "@odata.type", default)]
+    pub(crate) odata_type: Option<String>,
     #[serde(rename = "@removed")]
     pub(crate) removed: Option<GraphRemovedMarker>,
 }
 
 impl GraphMessageItem {
+    pub(crate) fn is_meeting_message(&self) -> bool {
+        if let Some(kind) = self.meeting_message_type.as_deref().map(str::trim)
+            && !kind.is_empty()
+        {
+            return !kind.eq_ignore_ascii_case("none");
+        }
+        self.odata_type.as_deref().is_some_and(|ty| {
+            ty.eq_ignore_ascii_case("#microsoft.graph.eventMessageRequest")
+                || ty.eq_ignore_ascii_case("#microsoft.graph.eventMessageResponse")
+        })
+    }
+
+    pub(crate) fn itip_method(&self) -> Option<ItipMethod> {
+        let kind = self.meeting_message_type.as_deref()?.trim();
+        if kind.eq_ignore_ascii_case("meetingRequest") {
+            Some(ItipMethod::Request)
+        } else if kind.eq_ignore_ascii_case("meetingCancelled") {
+            Some(ItipMethod::Cancel)
+        } else if kind.eq_ignore_ascii_case("meetingAccepted")
+            || kind.eq_ignore_ascii_case("meetingTentativelyAccepted")
+            || kind.eq_ignore_ascii_case("meetingDeclined")
+        {
+            Some(ItipMethod::Reply)
+        } else {
+            None
+        }
+    }
     pub(crate) fn is_unread(&self) -> bool {
         !self.is_read.unwrap_or(true)
     }
@@ -266,7 +300,16 @@ impl GraphMessageItem {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn to_body_only_payload(&self, fallback_folder_id: &str) -> HydratedPayload {
+        self.to_body_only_payload_with_calendar(fallback_folder_id, &[])
+    }
+
+    pub(crate) fn to_body_only_payload_with_calendar(
+        &self,
+        fallback_folder_id: &str,
+        calendar_ics: &[SyntheticCalendarPart],
+    ) -> HydratedPayload {
         let folder_id = self
             .parent_folder_id
             .clone()
@@ -290,7 +333,7 @@ impl GraphMessageItem {
             &headers,
             text_plain,
             text_html,
-            &[],
+            calendar_ics,
         ));
         let referenced_cids = text_html
             .map(extract_html_referenced_cids)
@@ -316,9 +359,7 @@ impl GraphMessageItem {
                     .as_deref()
                     .map(normalize_filename_nfc)
                     .unwrap_or_else(|| "attachment".to_string());
-                let is_calendar = mime_type.eq_ignore_ascii_case("text/calendar")
-                    || mime_type.eq_ignore_ascii_case("application/ics")
-                    || filename.to_ascii_lowercase().ends_with(".ics");
+                let is_calendar = is_calendar_graph_attachment(att);
                 let content_id = att.content_id.as_deref().and_then(normalize_content_id);
                 let disposition = match att.is_inline {
                     Some(true) => PartDisposition::Inline,
@@ -359,6 +400,49 @@ impl GraphMessageItem {
             deferred_attachments,
         }
     }
+
+    pub(crate) fn to_raw_mime_payload(
+        &self,
+        fallback_folder_id: &str,
+        raw_mime: Vec<u8>,
+    ) -> HydratedPayload {
+        let folder_id = self
+            .parent_folder_id
+            .clone()
+            .unwrap_or_else(|| fallback_folder_id.to_string());
+        HydratedPayload {
+            remote_id: self.id.clone(),
+            remote_thread_id: self.conversation_id.clone(),
+            collection_remote_ids: vec![folder_id],
+            is_unread: self.is_unread(),
+            is_starred: self.is_starred(),
+            is_draft: self.is_draft(),
+            raw_rfc5322: Some(raw_mime),
+            raw_headers: None,
+            snippet: self.body_preview.clone(),
+            internal_date: self.received_at(),
+            deferred_attachments: Vec::new(),
+        }
+    }
+}
+
+fn is_calendar_graph_attachment(att: &GraphAttachmentMeta) -> bool {
+    let mime_lower = att.content_type.as_deref().map(|ct| {
+        ct.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    });
+    let filename_is_ics = att
+        .name
+        .as_deref()
+        .map(normalize_filename_nfc)
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".ics"));
+    matches!(
+        mime_lower.as_deref(),
+        Some("text/calendar" | "application/ics")
+    ) || filename_is_ics
 }
 
 fn format_graph_recipient(recipient: &GraphResponseRecipient) -> Option<String> {
@@ -563,36 +647,104 @@ pub(crate) async fn fetch_message_full(
     client.get_json(&path, &IMMUTABLE_ID_HEADERS).await
 }
 
-pub(crate) async fn fetch_messages_full_bounded(
+pub(crate) async fn hydrate_graph_message(
     client: &GraphHttpClient,
-    message_ids: &[String],
+    item: &GraphMessageItem,
+    fallback_folder_id: &str,
+) -> Result<HydratedPayload, ConnectorError> {
+    let mut calendar_ics: Vec<SyntheticCalendarPart> = Vec::new();
+    let mut seen_calendar_ics: HashMap<String, usize> = HashMap::new();
+    let fallback_method = item.itip_method();
+
+    for att in &item.attachments {
+        if !is_calendar_graph_attachment(att) || att.size.unwrap_or(0) > MAX_CALENDAR_ICS_BYTES {
+            continue;
+        }
+        match fetch_attachment_bytes(client, &item.id, &att.id).await {
+            Ok(bytes) => {
+                if (bytes.len() as u64) <= MAX_CALENDAR_ICS_BYTES {
+                    let declared_charset = att
+                        .content_type
+                        .as_deref()
+                        .and_then(extract_charset_from_content_type);
+                    let method = att
+                        .content_type
+                        .as_deref()
+                        .and_then(extract_content_type_method)
+                        .or(fallback_method);
+                    let text = decode_text_bytes(&bytes, declared_charset.as_deref(), false, None);
+                    push_deduped_calendar_part(
+                        &mut calendar_ics,
+                        &mut seen_calendar_ics,
+                        text,
+                        method,
+                    );
+                }
+            }
+            Err(ConnectorError::Refused(reason)) => {
+                tracing::warn!(
+                    message_id = %item.id,
+                    attachment_id = %att.id,
+                    reason = %reason,
+                    "skipping unavailable Microsoft Graph calendar attachment"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    if calendar_ics.is_empty() && item.is_meeting_message() {
+        match fetch_raw_mime(client, &item.id).await {
+            Ok(raw_mime) if !raw_mime.is_empty() => {
+                return Ok(item.to_raw_mime_payload(fallback_folder_id, raw_mime));
+            }
+            Ok(_) => {}
+            Err(ConnectorError::Refused(reason)) => {
+                tracing::warn!(
+                    message_id = %item.id,
+                    reason = %reason,
+                    "Microsoft Graph raw MIME unavailable for meeting message"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(item.to_body_only_payload_with_calendar(fallback_folder_id, &calendar_ics))
+}
+
+pub(crate) async fn fetch_messages_hydrated_bounded(
+    client: &GraphHttpClient,
+    targets: &[(String, String)],
     max_concurrency: usize,
-) -> Result<HashMap<String, GraphMessageItem>, ConnectorError> {
-    if message_ids.is_empty() {
+) -> Result<HashMap<String, HydratedPayload>, ConnectorError> {
+    if targets.is_empty() {
         return Ok(HashMap::new());
     }
     let semaphore = Arc::new(Semaphore::new(max_concurrency.max(1)));
-    let mut join_set: JoinSet<Result<(String, GraphMessageItem), ConnectorError>> = JoinSet::new();
+    let mut join_set: JoinSet<Result<(String, HydratedPayload), ConnectorError>> = JoinSet::new();
 
-    for id in message_ids {
+    for (id, fallback_folder_id) in targets {
         let client = client.clone();
         let semaphore = Arc::clone(&semaphore);
         let id = id.clone();
+        let fallback_folder_id = fallback_folder_id.clone();
         join_set.spawn(async move {
             let _permit = semaphore.acquire_owned().await.map_err(|_| {
                 ConnectorError::Transient("Graph message fetch semaphore closed".to_string())
             })?;
             let item = fetch_message_full(&client, &id).await?;
-            Ok((id, item))
+            let payload = hydrate_graph_message(&client, &item, &fallback_folder_id).await?;
+            Ok((id, payload))
         });
     }
 
-    let mut fetched = HashMap::with_capacity(message_ids.len());
+    let mut fetched = HashMap::with_capacity(targets.len());
     while let Some(joined) = join_set.join_next().await {
-        let (id, item) = joined.map_err(|err| {
+        let (id, payload) = joined.map_err(|err| {
             ConnectorError::Transient(format!("Graph message download task failed: {err}"))
         })??;
-        fetched.insert(id, item);
+        fetched.insert(id, payload);
     }
     Ok(fetched)
 }

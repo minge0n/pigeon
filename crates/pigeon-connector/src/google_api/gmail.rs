@@ -14,7 +14,7 @@ use pigeon_core::mime::{
 use pigeon_core::model::{
     AccountId, AccountIdentity, BackfillOutcome, BackfillRequest, CollectionKind,
     DEFAULT_RECENT_FULL_BODY_COUNT, DeferredAttachmentMeta, FolderPath, HydratedPayload,
-    HydrationMode, MutationId, MutationReceipt, ProviderCapabilities, RemoteCollection,
+    HydrationMode, ItipMethod, MutationId, MutationReceipt, ProviderCapabilities, RemoteCollection,
     RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncProgress, SystemRole, normalize_filename_nfc,
 };
 use pigeon_store::MutationTargetMessage;
@@ -25,9 +25,10 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::{
-    AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
-    RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
-    build_rfc5322_header_bytes, synthesize_body_only_rfc5322,
+    AccountSyncDriver, ConnectorError, MAX_CALENDAR_ICS_BYTES, MailStorePort, PullOutcome,
+    PullScope, RealtimeWakeReason, RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation,
+    RemoteSearchQuery, SyncContext, SyntheticCalendarPart, build_rfc5322_header_bytes,
+    extract_content_type_method, push_deduped_calendar_part, synthesize_body_only_rfc5322,
 };
 use crate::google_api::DEFAULT_GMAIL_API_BASE_URL;
 use crate::google_api::http::{
@@ -807,7 +808,7 @@ impl GmailApiDriver {
             let id = id.clone();
             join_set.spawn(async move {
                 let _permit = permit;
-                let res = client.get_message_full(&id).await;
+                let res = fetch_gmail_message_and_parts(&client, &id).await;
                 (idx, id, res)
             });
         }
@@ -817,8 +818,8 @@ impl GmailApiDriver {
             let (idx, _id, res) = joined
                 .map_err(|err| ConnectorError::Transient(format!("fetch task failed: {err}")))?;
             match res {
-                Ok(full_msg) => {
-                    ordered.insert(idx, self.full_message_to_payload(full_msg)?);
+                Ok((full_msg, extracted)) => {
+                    ordered.insert(idx, self.build_full_message_payload(full_msg, extracted)?);
                 }
                 Err(err) if err.is_not_found() => {}
                 Err(err) => return Err(err.into_connector_error()),
@@ -958,9 +959,10 @@ impl GmailApiDriver {
         Ok(ordered.into_values().collect())
     }
 
-    fn full_message_to_payload(
+    fn build_full_message_payload(
         &self,
         msg: GmailStructuredMessage,
+        extracted: ExtractedGmailParts,
     ) -> Result<HydratedPayload, ConnectorError> {
         let is_unread = msg.label_ids.iter().any(|l| l == "UNREAD");
         let is_starred = msg.label_ids.iter().any(|l| l == "STARRED");
@@ -973,7 +975,6 @@ impl GmailApiDriver {
             .and_then(|ms| ms.parse::<i64>().ok())
             .and_then(DateTime::from_timestamp_millis);
 
-        let mut extracted = ExtractedGmailParts::default();
         let top_headers: Vec<(String, String)> = msg
             .payload
             .as_ref()
@@ -984,10 +985,6 @@ impl GmailApiDriver {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(root) = &msg.payload {
-            let body_charset_hint = find_gmail_body_charset_hint(root);
-            walk_gmail_parts(root, body_charset_hint.as_deref(), &mut extracted);
-        }
         let body_only_eml = synthesize_body_only_rfc5322(
             &top_headers,
             extracted.text_plain.as_deref(),
@@ -1816,12 +1813,11 @@ impl AccountSyncDriver for GmailApiDriver {
     ) -> Result<HydratedPayload, ConnectorError> {
         match mode {
             HydrationMode::FullRawMime => {
-                let full = self
-                    .client
-                    .get_message_full(&target.remote_id)
-                    .await
-                    .map_err(GoogleApiError::into_connector_error)?;
-                self.full_message_to_payload(full)
+                let (full, extracted) =
+                    fetch_gmail_message_and_parts(&self.client, &target.remote_id)
+                        .await
+                        .map_err(GoogleApiError::into_connector_error)?;
+                self.build_full_message_payload(full, extracted)
             }
             HydrationMode::MetadataOnly => {
                 let meta = self
@@ -2877,8 +2873,63 @@ impl GmailApiDriver {
 struct ExtractedGmailParts {
     text_plain: Option<String>,
     text_html: Option<String>,
-    calendar_ics: Vec<String>,
+    calendar_ics: Vec<SyntheticCalendarPart>,
+    seen_calendar_ics: HashMap<String, usize>,
+    pending_calendar_fetches: Vec<PendingGmailCalendarFetch>,
     pending_attachments: Vec<PendingGmailAttachment>,
+}
+
+struct PendingGmailCalendarFetch {
+    att_id: String,
+    declared_charset: Option<String>,
+    method: Option<ItipMethod>,
+}
+
+async fn fetch_gmail_message_and_parts(
+    client: &GmailApiClient,
+    msg_id: &str,
+) -> Result<(GmailStructuredMessage, ExtractedGmailParts), GoogleApiError> {
+    let msg = client.get_message_full(msg_id).await?;
+    let mut extracted = ExtractedGmailParts::default();
+    let body_charset_hint = msg.payload.as_ref().and_then(find_gmail_body_charset_hint);
+    if let Some(root) = &msg.payload {
+        walk_gmail_parts(root, body_charset_hint.as_deref(), &mut extracted);
+    }
+    let pending_fetches = std::mem::take(&mut extracted.pending_calendar_fetches);
+    let mut fetched_att_ids = HashSet::new();
+    for fetch in pending_fetches {
+        if !fetched_att_ids.insert(fetch.att_id.clone()) {
+            continue;
+        }
+        match client.get_attachment(&msg.id, &fetch.att_id).await {
+            Ok(bytes) => {
+                if (bytes.len() as u64) <= MAX_CALENDAR_ICS_BYTES {
+                    let text = decode_text_bytes(
+                        &bytes,
+                        fetch.declared_charset.as_deref(),
+                        false,
+                        body_charset_hint.as_deref(),
+                    );
+                    push_deduped_calendar_part(
+                        &mut extracted.calendar_ics,
+                        &mut extracted.seen_calendar_ics,
+                        text,
+                        fetch.method,
+                    );
+                }
+            }
+            Err(err) if matches!(err.status(), Some(400 | 404)) => {
+                tracing::warn!(
+                    msg_id = %msg.id,
+                    att_id = %fetch.att_id,
+                    error = ?err,
+                    "skipping unavailable Gmail calendar attachment part"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok((msg, extracted))
 }
 
 struct PendingGmailAttachment {
@@ -3027,10 +3078,11 @@ fn classify_gmail_attachment_part<'a>(
         .and_then(|b| b.data.as_deref())
         .filter(|d| !d.is_empty());
 
-    let is_eligible = if attachment_id.is_some() {
+    let is_eligible = if is_calendar {
+        (attachment_id.is_some() || inline_data.is_some())
+            && (is_attachment_disp || explicit_filename.is_some())
+    } else if attachment_id.is_some() {
         true
-    } else if is_calendar {
-        false
     } else {
         inline_data.is_some()
             && (is_attachment_disp || explicit_filename.is_some() || content_id.is_some())
@@ -3221,6 +3273,10 @@ fn walk_gmail_parts(
         return;
     }
 
+    let content_type_header = gmail_part_header(part, "Content-Type");
+    let declared_charset = content_type_header.and_then(extract_charset_from_content_type);
+    let declared_method = content_type_header.and_then(extract_content_type_method);
+
     if let Some(candidate) = classify_gmail_attachment_part(part) {
         let (att_id, byte_size) = match candidate.attachment_id {
             Some(id) => (id.to_string(), part.body.as_ref().map_or(0, |b| b.size)),
@@ -3239,6 +3295,35 @@ fn walk_gmail_parts(
                 (GMAIL_INLINE_PART_ATTACHMENT_ID.to_string(), size)
             }
         };
+        if candidate.is_calendar {
+            if let Some(inline_data) = candidate.inline_data {
+                if let Ok(bytes) = decode_gmail_base64url(inline_data)
+                    && (bytes.len() as u64) <= MAX_CALENDAR_ICS_BYTES
+                {
+                    let text = decode_text_bytes(
+                        &bytes,
+                        declared_charset.as_deref(),
+                        false,
+                        body_charset_hint,
+                    );
+                    push_deduped_calendar_part(
+                        &mut out.calendar_ics,
+                        &mut out.seen_calendar_ics,
+                        text,
+                        declared_method,
+                    );
+                }
+            } else if let Some(remote_att_id) = candidate.attachment_id
+                && byte_size <= MAX_CALENDAR_ICS_BYTES
+            {
+                out.pending_calendar_fetches
+                    .push(PendingGmailCalendarFetch {
+                        att_id: remote_att_id.to_string(),
+                        declared_charset,
+                        method: declared_method,
+                    });
+            }
+        }
         out.pending_attachments.push(PendingGmailAttachment {
             mime_part_id: part.part_id.clone(),
             att_id,
@@ -3257,8 +3342,6 @@ fn walk_gmail_parts(
         return;
     }
 
-    let declared_charset =
-        gmail_part_header(part, "Content-Type").and_then(extract_charset_from_content_type);
     let inline_bytes = part
         .body
         .as_ref()
@@ -3270,12 +3353,30 @@ fn walk_gmail_parts(
         (!part.filename.trim().is_empty()).then(|| normalize_filename_nfc(part.filename.trim()));
     if is_calendar_gmail_part(&mime_lower, explicit_filename.as_deref()) {
         if let Some(bytes) = inline_bytes {
-            out.calendar_ics.push(decode_text_bytes(
-                &bytes,
-                declared_charset.as_deref(),
-                false,
-                body_charset_hint,
-            ));
+            if (bytes.len() as u64) <= MAX_CALENDAR_ICS_BYTES {
+                let text = decode_text_bytes(
+                    &bytes,
+                    declared_charset.as_deref(),
+                    false,
+                    body_charset_hint,
+                );
+                push_deduped_calendar_part(
+                    &mut out.calendar_ics,
+                    &mut out.seen_calendar_ics,
+                    text,
+                    declared_method,
+                );
+            }
+        } else if let Some(body) = &part.body
+            && let Some(att_id) = body.attachment_id.as_deref().filter(|id| !id.is_empty())
+            && body.size <= MAX_CALENDAR_ICS_BYTES
+        {
+            out.pending_calendar_fetches
+                .push(PendingGmailCalendarFetch {
+                    att_id: att_id.to_string(),
+                    declared_charset,
+                    method: declared_method,
+                });
         }
         return;
     }

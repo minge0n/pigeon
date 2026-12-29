@@ -23,9 +23,9 @@ use crate::microsoft_graph::GraphHttpClient;
 use crate::microsoft_graph::mail::{
     self, ConversationMessageInfo, GraphMessageItem, MessageMutationOutcome, discover_folders,
     fetch_attachment_bytes, fetch_message_delta_page, fetch_message_full, fetch_message_metadata,
-    fetch_messages_full_bounded, fetch_raw_mime, initial_folder_delta_url,
-    list_conversation_messages, list_folder_message_ids, move_message, search_messages,
-    send_mime_mail, set_message_flagged, set_message_read, upsert_draft,
+    fetch_messages_hydrated_bounded, fetch_raw_mime, hydrate_graph_message,
+    initial_folder_delta_url, list_conversation_messages, list_folder_message_ids, move_message,
+    search_messages, send_mime_mail, set_message_flagged, set_message_read, upsert_draft,
 };
 use crate::microsoft_graph::oauth::{MICROSOFT_GRAPH_BASE_URL, fetch_microsoft_userinfo_from};
 
@@ -727,26 +727,24 @@ impl MicrosoftGraphMailDriver {
                     full_bodies_remaining = full_bodies_remaining.saturating_sub(take);
                 }
 
-                let download_ids: Vec<String> = to_download
+                let download_targets: Vec<(String, String)> = to_download
                     .iter()
                     .enumerate()
                     .filter(|(idx, _)| full_body_indices.contains(idx))
-                    .map(|(_, item)| item.id.clone())
+                    .map(|(_, item)| (item.id.clone(), folder.remote_id.clone()))
                     .collect();
-                let mut full_messages = fetch_messages_full_bounded(
+                let mut full_messages = fetch_messages_hydrated_bounded(
                     &self.client,
-                    &download_ids,
+                    &download_targets,
                     MIME_FETCH_CONCURRENCY,
                 )
                 .await?;
 
                 for (idx, item) in to_download.into_iter().enumerate() {
                     if full_body_indices.contains(&idx)
-                        && let Some(full_item) = full_messages.remove(&item.id)
+                        && let Some(payload) = full_messages.remove(&item.id)
                     {
-                        delta_items.push(SyncDeltaItem::MessageUpserted(
-                            full_item.to_body_only_payload(&folder.remote_id),
-                        ));
+                        delta_items.push(SyncDeltaItem::MessageUpserted(payload));
                     } else {
                         delta_items.push(SyncDeltaItem::MessageUpserted(
                             item.to_header_only_payload(&folder.remote_id),
@@ -899,7 +897,8 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
         match mode {
             HydrationMode::FullRawMime => {
                 let full = fetch_message_full(&self.client, &target.remote_id).await?;
-                let mut payload = full.to_body_only_payload(fallback_folder);
+                let mut payload =
+                    hydrate_graph_message(&self.client, &full, fallback_folder).await?;
                 if payload.remote_thread_id.is_none() {
                     payload.remote_thread_id = target.remote_thread_id.clone();
                 }
@@ -979,16 +978,25 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
         }
 
         if !missing_items.is_empty() {
-            let ids: Vec<String> = missing_items.iter().map(|item| item.id.clone()).collect();
+            let targets: Vec<(String, String)> = missing_items
+                .iter()
+                .map(|item| {
+                    (
+                        item.id.clone(),
+                        item.parent_folder_id
+                            .clone()
+                            .unwrap_or_else(|| "inbox".to_string()),
+                    )
+                })
+                .collect();
             let mut full_items =
-                fetch_messages_full_bounded(&self.client, &ids, MIME_FETCH_CONCURRENCY).await?;
+                fetch_messages_hydrated_bounded(&self.client, &targets, MIME_FETCH_CONCURRENCY)
+                    .await?;
             let mut delta_items = Vec::with_capacity(missing_items.len());
             for item in missing_items {
                 let fallback = item.parent_folder_id.as_deref().unwrap_or("inbox");
-                if let Some(full) = full_items.remove(&item.id) {
-                    delta_items.push(SyncDeltaItem::MessageUpserted(
-                        full.to_body_only_payload(fallback),
-                    ));
+                if let Some(payload) = full_items.remove(&item.id) {
+                    delta_items.push(SyncDeltaItem::MessageUpserted(payload));
                 } else {
                     delta_items.push(SyncDeltaItem::MessageUpserted(
                         item.to_header_only_payload(fallback),

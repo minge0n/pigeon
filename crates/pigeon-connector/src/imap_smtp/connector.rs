@@ -23,7 +23,8 @@ use tracing::warn;
 use crate::driver::{
     AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
     RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
-    decode_transfer_encoding, synthesize_body_only_rfc5322,
+    SyntheticCalendarPart, decode_transfer_encoding, push_deduped_calendar_part,
+    synthesize_body_only_rfc5322,
 };
 use crate::imap_smtp::client::{FolderChanges, ImapSession};
 use crate::imap_smtp::config::{ImapAuth, ImapSmtpConfig};
@@ -1266,7 +1267,8 @@ async fn fetch_selective_body_payload(
 
     let mut text_plain: Option<String> = None;
     let mut text_html: Option<String> = None;
-    let mut calendar_ics: Vec<String> = Vec::new();
+    let mut calendar_ics: Vec<SyntheticCalendarPart> = Vec::new();
+    let mut seen_calendar_ics: HashMap<String, usize> = HashMap::new();
     let mut body_charset_hint = plan
         .body_sections
         .iter()
@@ -1301,8 +1303,13 @@ async fn fetch_selective_body_payload(
                 is_html,
                 body_charset_hint.as_deref(),
             );
-            if part.mime_type == "text/calendar" || part.mime_type == "application/ics" {
-                calendar_ics.push(text);
+            if part.is_calendar {
+                push_deduped_calendar_part(
+                    &mut calendar_ics,
+                    &mut seen_calendar_ics,
+                    text,
+                    part.method,
+                );
             } else if is_html && text_html.is_none() {
                 text_html = Some(text);
             } else if part.mime_type == "text/plain" && text_plain.is_none() {

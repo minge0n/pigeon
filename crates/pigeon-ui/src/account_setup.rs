@@ -7,7 +7,7 @@ use gpui::{
 use noon::{
     Alert, AlertTone, Badge, BadgeTone, Button, ButtonSize, Field, FontWeight, HelpText, Icon,
     IconName, Label, MotionDuration, MotionExt, NoonAppExt, Radius, SETTLE_RISE_PX, Spinner,
-    TypeScale,
+    Switch, TypeScale,
 };
 use pigeon_connector::{
     ConnectionProbeError, ConnectionProbeReport, DetectedProvider, ProbeService,
@@ -25,7 +25,8 @@ use crate::bridge::{
 use crate::external_urls::open_external_web_url;
 use crate::google_sign_in::{GoogleGoal, GoogleMethod, GoogleService, GoogleSignIn};
 use crate::mail_provider::{
-    AddressDomain, DomainHost, MailProvider, email_domain, needs_oauth, proton_bridge_servers,
+    AddressDomain, DomainHost, MailProvider, email_domain, is_expected_calendar, needs_oauth,
+    proton_bridge_servers,
 };
 use crate::microsoft_sign_in::{MicrosoftGoal, MicrosoftMethod, MicrosoftSignIn};
 use crate::platform_text::host;
@@ -241,6 +242,9 @@ pub struct AccountSetup {
     needs_proton_bridge: bool,
     /// The servers in the form are the ones the domain names in DNS.
     has_found_servers: bool,
+    /// The calendar address that DNS names on another domain. It is in the form, and gets the
+    /// password, only while the user wants that.
+    outside_calendar: Option<String>,
     pub(crate) google: GoogleSignIn,
     /// `None` when this build or this account has no use for Microsoft sign-in.
     pub(crate) microsoft: Option<MicrosoftSignIn>,
@@ -341,6 +345,7 @@ impl AccountSetup {
             search: None,
             needs_proton_bridge: false,
             has_found_servers: false,
+            outside_calendar: None,
             google: GoogleSignIn::for_new_account(),
             microsoft: None,
             username_events,
@@ -513,8 +518,13 @@ impl AccountSetup {
         });
         match found.map(DomainHost::from) {
             Some(DomainHost::Provider(provider)) => self.choose_host(provider, window, cx),
-            Some(DomainHost::Servers(servers)) => {
+            Some(DomainHost::Servers(mut servers)) => {
+                let outside_calendar = match is_expected_calendar(&self.form.email(cx), &servers) {
+                    true => None,
+                    false => servers.caldav_url.take(),
+                };
                 self.open_sign_in(MailProvider::Manual, servers, window, cx);
+                self.outside_calendar = outside_calendar;
                 self.has_found_servers = true;
                 self.shows_servers = false;
                 self.focus_field(AccountField::Password, window, cx);
@@ -580,6 +590,7 @@ impl AccountSetup {
         self.step = SetupStep::SignIn(provider);
         self.shows_servers = provider == MailProvider::Manual;
         self.has_found_servers = false;
+        self.outside_calendar = None;
         self.google = GoogleSignIn::for_new_account();
         self.microsoft = MicrosoftSignIn::for_new_account(self.backend.as_ref());
         self.problem = None;
@@ -1335,21 +1346,69 @@ impl AccountSetup {
                     .child(HelpText::new(method))
             }))
             .when(self.has_found_servers, |el| {
-                let text = |field| self.form.input(field).read(cx).text().to_string();
-                let imap = text(AccountField::ImapHost);
-                let smtp = text(AccountField::SmtpHost);
-                let hosts = if imap == smtp {
-                    imap
-                } else {
-                    format!("{imap} and {smtp}")
-                };
+                let summary = self.describe_found_servers(cx);
+                let selector = summary.clone();
                 el.child(
-                    div()
-                        .debug_selector(|| "found-servers".to_string())
-                        .child(HelpText::new(format!("Connects to {hosts}."))),
+                    div().debug_selector(|| "found-servers".to_string()).child(
+                        div()
+                            .debug_selector(move || selector)
+                            .child(HelpText::new(summary)),
+                    ),
                 )
             })
+            .children(self.render_outside_calendar(cx))
             .into_any_element()
+    }
+
+    /// Every host that gets the password.
+    fn describe_found_servers(&self, cx: &App) -> String {
+        let text = |field| self.form.input(field).read(cx).text().trim().to_string();
+        let calendar = text(AccountField::CalDavUrl);
+        let calendar = url::Url::parse(&calendar)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string));
+        let mut hosts = vec![text(AccountField::ImapHost), text(AccountField::SmtpHost)];
+        hosts.extend(calendar);
+        hosts.dedup();
+        match hosts.as_slice() {
+            [first, second, third] => format!("Connects to {first}, {second}, and {third}."),
+            hosts => format!("Connects to {}.", hosts.join(" and ")),
+        }
+    }
+
+    fn render_outside_calendar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let address = self.outside_calendar.clone()?;
+        let domain = email_domain(&self.form.email(cx))?;
+        let is_on = self.form.caldav_url.read(cx).text() == address;
+        let selector = format!("outside-calendar {address}");
+        let switch = Switch::new("use-outside-calendar")
+            .checked(is_on)
+            .tab_stop(true)
+            .on_click(cx.listener({
+                let address = address.clone();
+                move |this, _: &ClickEvent, window, cx| {
+                    let chosen = if is_on { "" } else { address.as_str() };
+                    this.form
+                        .caldav_url
+                        .update(cx, |input, cx| input.set_text(chosen, window, cx));
+                    cx.notify();
+                }
+            }));
+        let alert = Alert::new(AlertTone::Warn)
+            .title(format!("Calendar server outside {domain}"))
+            .description(format!(
+                "DNS names {address} for your calendars. Turn this on to send your password there."
+            ))
+            .action(
+                div()
+                    .debug_selector(|| "use-outside-calendar".to_string())
+                    .child(switch),
+            );
+        let alert = div()
+            .debug_selector(move || selector)
+            .pt(px(8.0))
+            .child(alert);
+        Some(alert.into_any_element())
     }
 
     fn render_password_note(&self, provider: MailProvider, cx: &App) -> impl IntoElement + use<> {

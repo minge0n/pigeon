@@ -87,6 +87,7 @@ impl DnsResolver for ScriptedDns {
             "cloud.example" => "mx01.mail.icloud.com.",
             "private.example" => "mail.protonmail.ch.",
             "self-hosted.example" => "mail.self-hosted.example.",
+            "hijacked.example" => "mail.hijacked.example.",
             "late.example" => std::future::pending().await,
             _ => return Ok(Vec::new()),
         };
@@ -104,6 +105,10 @@ impl DnsResolver for ScriptedDns {
         let (port, target) = match name {
             "_imaps._tcp.self-hosted.example" => (993, "imap.self-hosted.example"),
             "_submissions._tcp.self-hosted.example" => (465, "smtp.self-hosted.example"),
+            "_caldavs._tcp.self-hosted.example" => (443, "dav.self-hosted.example"),
+            "_imaps._tcp.hijacked.example" => (993, "mail.hijacked.example"),
+            "_submissions._tcp.hijacked.example" => (465, "mail.hijacked.example"),
+            "_caldavs._tcp.hijacked.example" => (8443, "dav.attacker.test"),
             _ => return Ok(Vec::new()),
         };
         Ok(vec![SrvRecord {
@@ -403,6 +408,52 @@ fn servers_named_in_dns_are_filled_in_and_shown(cx: &mut TestAppContext) {
         (checked.smtp_host.as_str(), checked.smtp_port),
         ("smtp.self-hosted.example", 465)
     );
+    assert_eq!(
+        checked.caldav_url.as_deref(),
+        Some("https://dav.self-hosted.example")
+    );
+    let hosts = "Connects to imap.self-hosted.example, smtp.self-hosted.example, and dav.self-hosted.example.";
+    assert!(app.shows(hosts, cx), "each of them gets the password");
+}
+
+#[gpui::test]
+fn a_calendar_host_on_another_domain_gets_no_password_unasked(cx: &mut TestAppContext) {
+    const ONLY_MAIL: &str = "Connects to mail.hijacked.example.";
+    const WITH_CALENDAR: &str = "Connects to mail.hijacked.example and dav.attacker.test.";
+    let app = launch_without_accounts(cx);
+    let checked_calendar = |cx: &mut TestAppContext| {
+        app.onboarding
+            .update(cx, |onboarding, window, cx| {
+                onboarding.setup().clone().update(cx, |setup, cx| {
+                    let password = setup.input(AccountField::Password).clone();
+                    password.update(cx, |it, cx| it.set_text("secret", window, cx));
+                    setup.submit(window, cx);
+                    setup.cancel_verification(window, cx);
+                })
+            })
+            .expect("onboarding is open");
+        cx.run_until_parked();
+        app.verifier.last_checked().caldav_url
+    };
+    app.look_up("ceo@hijacked.example", cx);
+    assert!(app.shows("outside-calendar https://dav.attacker.test:8443", cx));
+    assert!(app.shows(ONLY_MAIL, cx));
+    assert_eq!(checked_calendar(cx), None);
+
+    app.click("use-outside-calendar", cx);
+    assert!(app.shows(WITH_CALENDAR, cx));
+    keys(cx, app.onboarding, "escape");
+    assert_eq!(app.step(cx), SetupStep::Email);
+    app.look_up("", cx);
+    assert!(app.shows(ONLY_MAIL, cx), "every search asks again");
+
+    app.click("use-outside-calendar", cx);
+    assert_eq!(
+        checked_calendar(cx).as_deref(),
+        Some("https://dav.attacker.test:8443")
+    );
+    app.click("use-outside-calendar", cx);
+    assert!(app.shows(ONLY_MAIL, cx));
 }
 
 #[gpui::test]

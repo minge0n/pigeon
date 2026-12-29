@@ -170,6 +170,28 @@ pub(crate) fn is_google_host(host: &str) -> bool {
     })
 }
 
+fn host_of(address: &str) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    url.host_str().map(str::to_lowercase)
+}
+
+/// Whether the calendar address that DNS named is on the domain of `email`, or is the one that
+/// Pigeon knows for the provider of its mail. Anyone who can answer for DNS can name another host,
+/// and that host would get the password.
+pub(crate) fn is_expected_calendar(email: &str, servers: &AccountServers) -> bool {
+    let Some(host) = servers.caldav_url.as_deref().and_then(host_of) else {
+        return false;
+    };
+    let is_on_domain = email_domain(email).is_some_and(|domain| {
+        host.strip_suffix(&domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    });
+    let known = MailProvider::for_imap_host(&servers.imap_host)
+        .servers(email, AddressDomain::CustomerOwned)
+        .caldav_url;
+    is_on_domain || known.as_deref().and_then(host_of) == Some(host)
+}
+
 /// Whether the address is a personal Microsoft account, which no password can sign in to over IMAP.
 /// Work and school accounts on a domain of their own are not.
 pub fn needs_oauth(email: &str) -> bool {
@@ -512,6 +534,34 @@ mod tests {
         ] {
             let found = GoogleHosting::of(email, &servers);
             assert_eq!(found, expected, "{email} on {servers:?}");
+        }
+    }
+
+    #[test]
+    fn a_calendar_host_is_expected_on_the_domain_or_at_the_provider_of_the_mail() {
+        let is_expected = |imap: &str, caldav: &str| {
+            let servers = AccountServers {
+                imap_host: imap.to_string(),
+                caldav_url: Some(caldav.to_string()),
+                ..AccountServers::default()
+            };
+            is_expected_calendar("ceo@Acme.example", &servers)
+        };
+        for (imap, caldav) in [
+            ("imap.acme.example", "https://acme.example"),
+            ("imap.acme.example", "https://Dav.Acme.example:8443"),
+            ("imap.fastmail.com", "https://caldav.fastmail.com"),
+        ] {
+            assert!(is_expected(imap, caldav), "{caldav}");
+        }
+        for (imap, caldav) in [
+            ("imap.acme.example", "https://caldav.fastmail.com"),
+            ("imap.acme.example", "https://notacme.example"),
+            ("imap.acme.example", "https://acme.example.attacker.test"),
+            ("imap.acme.example", "https://acme.example@attacker.test"),
+            ("imap.gmail.com", "https://attacker.test"),
+        ] {
+            assert!(!is_expected(imap, caldav), "{caldav}");
         }
     }
 

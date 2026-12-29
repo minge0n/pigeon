@@ -16,7 +16,7 @@ use pigeon_core::markdown_mime::markdown_to_blocks;
 use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
 use pigeon_store::AiWorkspaceContext;
 
-use crate::ai::{self, AiProblem};
+use crate::ai::{self, AiFeatures, AiProblem};
 use crate::ai_chat_history::StoredChat;
 use crate::ai_proposals::{Proposal, TriageChange};
 use crate::bridge::{ComposerDraftPayload, MailUiBackend};
@@ -259,6 +259,7 @@ pub struct AiChat {
     pub(crate) scroll: ScrollHandle,
     pub(crate) open_quotes: HashSet<QuoteKey>,
     _typing: Subscription,
+    _history: Subscription,
 }
 
 impl EventEmitter<ChatEvent> for AiChat {}
@@ -283,6 +284,12 @@ impl AiChat {
             MultilineInputEvent::Changed => cx.notify(),
             MultilineInputEvent::PastedFiles(_) => {}
         });
+        let clearings = ai::history_clearings(cx);
+        let history = cx.observe_global::<AiFeatures>(move |this, cx| {
+            if ai::history_clearings(cx) != clearings {
+                this.forget(cx);
+            }
+        });
         let mut chat = Self {
             backend,
             session: AiChatSession::new(),
@@ -296,6 +303,7 @@ impl AiChat {
             scroll: ScrollHandle::new(),
             open_quotes: HashSet::new(),
             _typing: typing,
+            _history: history,
         };
         match chat.backend.latest_ai_chat() {
             Ok(Some(saved)) => chat.restore(saved, cx),

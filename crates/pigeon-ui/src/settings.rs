@@ -306,6 +306,7 @@ impl SettingsWindow {
             self.confirming.take().is_some(),
             self.developer.question.take().is_some(),
             std::mem::take(&mut self.trusted_senders.is_clearing),
+            self.ai.stop_clearing_history(),
             self.signatures.stop_deleting(),
         ];
         was_asking.contains(&true)

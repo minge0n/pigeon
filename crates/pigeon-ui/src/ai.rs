@@ -10,19 +10,33 @@ const DETAIL_MAX_CHARS: usize = 160;
 /// What the user lets AI do, for every window. A window that observes this drops what was turned
 /// off, and with it the requests that still run.
 #[derive(Default)]
-pub struct AiFeatures(AiSettings);
+pub struct AiFeatures {
+    settings: AiSettings,
+    /// How often the user cleared the AI history. An open chat that sees this change is gone.
+    history_clearings: usize,
+}
 
 impl Global for AiFeatures {}
 
 pub(crate) fn settings(cx: &App) -> AiSettings {
     cx.try_global::<AiFeatures>()
-        .map(|features| features.0.clone())
+        .map(|features| features.settings.clone())
         .unwrap_or_default()
 }
 
 pub fn offers(capability: AiCapability, cx: &App) -> bool {
     cx.try_global::<AiFeatures>()
-        .is_some_and(|features| features.0.is_capability_enabled(capability))
+        .is_some_and(|features| features.settings.is_capability_enabled(capability))
+}
+
+pub(crate) fn history_clearings(cx: &App) -> usize {
+    cx.try_global::<AiFeatures>()
+        .map_or(0, |features| features.history_clearings)
+}
+
+/// Empties the open chats, stops their answers and deletes their stored copies.
+pub(crate) fn forget_chats(cx: &mut App) {
+    cx.default_global::<AiFeatures>().history_clearings += 1;
 }
 
 /// Reads what the user chose before.
@@ -51,7 +65,7 @@ fn adopt(next: AiSettings, cx: &mut App) {
         [AiCapability::SidebarChat, AiCapability::ComposeAssist].map(|it| offers(it, cx))
     };
     let before = with_keys(cx);
-    cx.set_global(AiFeatures(next));
+    cx.default_global::<AiFeatures>().settings = next;
     if with_keys(cx) != before {
         rebind_keys(cx);
         offer_ai_chat_in_menus(offers(AiCapability::SidebarChat, cx), cx);

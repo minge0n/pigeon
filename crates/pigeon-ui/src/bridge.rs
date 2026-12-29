@@ -1709,6 +1709,10 @@ pub trait MailUiBackend: Send + Sync + 'static {
     fn delete_ai_chat(&self, _id: &str) -> Result<(), BackendError> {
         Err(no_ai_here())
     }
+    /// Deletes every saved chat and what the command-line tools left, but no setting and no key.
+    fn clear_ai_history(&self) -> Result<(), BackendError> {
+        Err(no_ai_here())
+    }
     fn summarize_thread(&self, _thread_id: ThreadId) -> AiAnswer<ThreadCatchUpBrief> {
         ai_is_off()
     }

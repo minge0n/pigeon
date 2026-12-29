@@ -610,7 +610,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn panel_button(
+    pub(crate) fn panel_button(
         &self,
         id: &'static str,
         button: Button,

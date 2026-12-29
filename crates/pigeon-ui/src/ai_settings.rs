@@ -4,10 +4,11 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable, Role, SharedString, Subscription,
     Task, Window, div, prelude::*, px,
 };
-use noon::{HelpText, NoonAppExt, SettingRow, Switch, TypeScale};
+use noon::{Button, HelpText, NoonAppExt, SettingRow, Switch, TypeScale};
 use pigeon_ai::{AiProviderConfig, AiProviderKind, AiSettings, ProviderAvailability};
 use pigeon_store::ChatGptAccountStatus;
 
+use crate::account_card::render_question_text;
 use crate::ai::{self, AiProblem};
 use crate::ai_provider_settings::{PROVIDERS, provider_index};
 use crate::select::{Select, SelectOption};
@@ -30,6 +31,13 @@ pub(crate) enum ConnectionCheck {
     Running { _request: Task<()> },
     Answered(ProviderAvailability),
     Failed(AiProblem),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryClearing {
+    Idle,
+    Asking,
+    Done,
 }
 
 /// The AI tab. Everything that runs here stops when its task is dropped.
@@ -57,6 +65,7 @@ pub(crate) struct AiPanel {
     /// The provider that the fields show.
     pub(crate) shown: Option<AiProviderConfig>,
     pub(crate) problem: Option<SharedString>,
+    history: HistoryClearing,
     _events: Vec<Subscription>,
 }
 
@@ -148,6 +157,7 @@ impl AiPanel {
             left: HashMap::new(),
             shown: None,
             problem: None,
+            history: HistoryClearing::Idle,
             _events: events,
         }
     }
@@ -162,6 +172,16 @@ impl AiPanel {
         self.listed_models.clear();
         self.names_model = false;
         self.shown = None;
+        self.history = HistoryClearing::Idle;
+    }
+
+    /// Takes the question back. Returns whether there was one.
+    pub(crate) fn stop_clearing_history(&mut self) -> bool {
+        let was_asking = self.history == HistoryClearing::Asking;
+        if was_asking {
+            self.history = HistoryClearing::Idle;
+        }
+        was_asking
     }
 }
 
@@ -272,6 +292,80 @@ impl SettingsWindow {
         self.render_card(rows, cx).into_any_element()
     }
 
+    fn ask_to_clear_ai_history(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.ai.history = HistoryClearing::Asking;
+        cx.notify();
+    }
+
+    fn keep_ai_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.root_focus.focus(window, cx);
+        self.ai.stop_clearing_history();
+        cx.notify();
+    }
+
+    fn clear_ai_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.root_focus.focus(window, cx);
+        self.ai.history = HistoryClearing::Idle;
+        self.ai.problem = None;
+        ai::forget_chats(cx);
+        // By then the open chat has stopped its answer, which could still write to these files.
+        cx.defer_in(window, |this, _, cx| {
+            match this.backend.clear_ai_history() {
+                Ok(()) => this.ai.history = HistoryClearing::Done,
+                Err(err) => {
+                    tracing::warn!(error = %err, "the AI history was not cleared");
+                    this.ai.problem =
+                        Some("Couldn't clear all of the AI history. Try again.".into());
+                }
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.ai.history == HistoryClearing::Asking {
+            let consequence = "Your chats can't be brought back. The provider and its key stay.";
+            let question =
+                render_question_text("Clear the AI history?", Some(consequence.to_string()), cx);
+            let keep = Button::outline("ai-history-keep", "Keep");
+            let confirm = Button::danger("ai-history-confirm", "Clear AI History");
+            let row = div()
+                .py(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(question)
+                .child(self.panel_button("ai-history-keep", keep, Self::keep_ai_history, cx))
+                .child(self.panel_button(
+                    "ai-history-confirm",
+                    confirm,
+                    Self::clear_ai_history,
+                    cx,
+                ));
+            return self
+                .render_card(vec![row.into_any_element()], cx)
+                .into_any_element();
+        }
+        let description = match self.ai.history {
+            HistoryClearing::Done => "AI history cleared",
+            HistoryClearing::Idle | HistoryClearing::Asking => {
+                "Chats and the files of command-line tools, kept on this Mac"
+            }
+        };
+        let clear = Button::outline("ai-history-clear", "Clear AI History…");
+        let row = SettingRow::new("Saved AI history")
+            .description(description)
+            .control(self.panel_button(
+                "ai-history-clear",
+                clear,
+                Self::ask_to_clear_ai_history,
+                cx,
+            ));
+        self.render_card(vec![row.into_any_element()], cx)
+            .into_any_element()
+    }
+
     fn render_ai_problem(&self, cx: &App) -> Option<AnyElement> {
         let problem = self.ai.problem.clone()?;
         Some(
@@ -321,6 +415,7 @@ impl SettingsWindow {
                  feature.",
             ));
         let features = self.render_feature_switches(&settings, cx);
+        let history = self.render_history(cx);
         tab.child(
             self.render_section("Provider", provider, cx)
                 .debug_selector(|| "ai-provider-section".to_string()),
@@ -329,6 +424,7 @@ impl SettingsWindow {
             self.render_section("Features", features, cx)
                 .debug_selector(|| "ai-features-section".to_string()),
         )
+        .child(self.render_section("History", history, cx))
         .into_any_element()
     }
 }

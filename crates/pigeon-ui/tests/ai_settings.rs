@@ -15,7 +15,7 @@ use pigeon_store::{AI_SETTINGS_META_KEY, AiSessionStore, ai_credential_key};
 use pigeon_ui::select::Select;
 use pigeon_ui::{MailUiBackend, SettingsTab, SettingsWindow, SqliteMailUiBackend};
 use serde_json::json;
-use support::ai::{FakeAi, ai_on};
+use support::ai::{FakeAi, Script, ai_on, says};
 use support::{Mailbox, click, eventually, open_settings, open_workspace, settle, shows};
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -442,6 +442,51 @@ fn turning_ai_off_gives_up_a_sign_in(cx: &mut TestAppContext) {
     });
     tab.click("ai-enable");
     tab.wait_to_see("ai-sign-in");
+}
+
+#[gpui::test]
+fn clearing_the_history_keeps_the_provider(cx: &mut TestAppContext) {
+    let mut tab = Tab::open(with(AiProviderConfig::anthropic("claude")), cx);
+    tab.wait_to_see("ai-key-save");
+    tab.type_into("ai-key", "sk-ant-secret");
+    tab.click("ai-key-save");
+    let before = tab.saved();
+    let sessions = AiSessionStore::for_store(&tab.mailbox.store);
+    let (workspace, main) = open_workspace(tab.backend.clone(), cx);
+    main.simulate_keystrokes("cmd-j");
+    settle(main);
+    tab.ai.will([says("Hi."), Script::Hangs]);
+    main.simulate_input("Hello");
+    main.simulate_keystrokes("enter");
+    eventually(main, "the chat to be saved", |_| {
+        sessions.load_latest_session().expect("read")
+    });
+    std::fs::create_dir_all(sessions.agy_harness_dir().join("pigeon-agy")).expect("agy files");
+    main.simulate_input("And then?");
+    main.simulate_keystrokes("enter");
+    let ai = tab.ai.clone();
+    eventually(main, "the next request", |_| {
+        (ai.hanging() == 1).then_some(())
+    });
+
+    tab.click("ai-history-clear");
+    assert!(sessions.root().exists(), "it asks first");
+    tab.click("ai-history-keep");
+    assert!(!tab.shows("ai-history-confirm"));
+    tab.click("ai-history-clear");
+    tab.click("ai-history-confirm");
+
+    assert!(!sessions.root().exists());
+    eventually(&mut tab.cx, "the answer to stop", |_| {
+        (ai.given_up() == 1).then_some(())
+    });
+    let answers = workspace.read_with(&tab.cx, |it, cx| {
+        it.ai_chat().expect("a chat").read(cx).answers().len()
+    });
+    assert_eq!(answers, 0, "the open chat is gone too");
+    assert!(!sessions.root().exists(), "and it is not saved again");
+    assert_eq!(tab.saved(), before);
+    assert_eq!(tab.secret("anthropic").as_deref(), Some("sk-ant-secret"));
 }
 
 /// A run that ended badly can leave mail in the files of a tool.

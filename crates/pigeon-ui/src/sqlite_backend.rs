@@ -4796,6 +4796,10 @@ impl MailUiBackend for SqliteMailUiBackend {
         self.ai.delete_chat_session(id).map_err(map_store_err)
     }
 
+    fn clear_ai_history(&self) -> Result<(), BackendError> {
+        self.ai.sessions().wipe_all().map_err(map_store_err)
+    }
+
     fn summarize_thread(&self, thread_id: ThreadId) -> AiAnswer<ThreadCatchUpBrief> {
         let ai = self.ai.clone();
         answer_on(&self.tokio_handle, async move {

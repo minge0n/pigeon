@@ -4,9 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::AiError;
+use crate::prompt_safety::{UNTRUSTED_MAIL_DATA_INSTRUCTION, wrap_untrusted_mail_data};
 use crate::runtime::AiRuntime;
 use crate::settings::AiCapability;
 use crate::types::{AiMessage, AiRequest, JsonSchemaSpec};
+
+pub const MAX_THREAD_BRIEF_MESSAGES: usize = 40;
+pub const MAX_THREAD_BRIEF_MESSAGE_BODY_CHARS: usize = 4_000;
+pub const MAX_THREAD_BRIEF_TOTAL_CHARS: usize = 80_000;
+const THREAD_BRIEF_HEAD_CONTEXT_MESSAGES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadBriefMessage {
@@ -21,6 +27,8 @@ pub struct ThreadBriefMessage {
 pub struct ThreadBriefInput {
     pub thread_subject: String,
     pub messages: Vec<ThreadBriefMessage>,
+    #[serde(default)]
+    pub omitted_message_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,29 +94,65 @@ pub fn build_thread_brief_request(input: &ThreadBriefInput) -> Result<AiRequest,
         ));
     }
 
-    let system_prompt = "Summarize the email thread into a concise catch-up brief separated into decisions, open_questions, and action_items. Every bullet MUST cite only exact message_id and message_index values from the provided messages. Never invent citations. Output valid JSON matching the schema.";
-
-    let mut prompt = format!(
-        "Thread subject: {}\n\nMessages:\n",
-        input.thread_subject.trim()
+    let system_prompt = format!(
+        "Summarize the email thread into a concise catch-up brief separated into decisions, open_questions, and action_items. Every bullet MUST cite only exact message_id and message_index values from the provided messages. Never invent citations. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Output valid JSON matching the schema."
     );
-    for msg in &input.messages {
-        prompt.push_str(&format!(
+
+    let (selected, extra_omitted) = select_bounded_messages(&input.messages);
+    let total_omitted = input.omitted_message_count.saturating_add(extra_omitted);
+
+    let mut untrusted_content = format!("Thread subject: {}\n", input.thread_subject.trim());
+    if total_omitted > 0 {
+        untrusted_content.push_str(&format!(
+            "Note: {total_omitted} middle message(s) omitted to stay within context bounds.\n"
+        ));
+    }
+    untrusted_content.push_str("\nMessages:\n");
+
+    let mut remaining_chars = MAX_THREAD_BRIEF_TOTAL_CHARS;
+    for msg in selected {
+        let allowed_body = remaining_chars.min(MAX_THREAD_BRIEF_MESSAGE_BODY_CHARS);
+        let body = truncate_chars(&msg.body_plain, allowed_body);
+        remaining_chars = remaining_chars.saturating_sub(body.chars().count());
+        untrusted_content.push_str(&format!(
             "---\nmessage_index: {}\nmessage_id: {}\nfrom: {}\nsent_at: {}\n{}\n",
             msg.message_index,
             msg.message_id,
             msg.sender.trim(),
             msg.sent_at.trim(),
-            msg.body_plain
+            body
         ));
     }
+
+    let prompt = wrap_untrusted_mail_data(&untrusted_content);
 
     Ok(
         AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user(prompt)])
             .with_system_prompt(system_prompt)
-            .with_temperature(0.1)
             .with_response_schema(thread_brief_schema()),
     )
+}
+
+fn select_bounded_messages(messages: &[ThreadBriefMessage]) -> (Vec<&ThreadBriefMessage>, usize) {
+    if messages.len() <= MAX_THREAD_BRIEF_MESSAGES {
+        return (messages.iter().collect(), 0);
+    }
+    let head_count = THREAD_BRIEF_HEAD_CONTEXT_MESSAGES.min(MAX_THREAD_BRIEF_MESSAGES);
+    let tail_count = MAX_THREAD_BRIEF_MESSAGES - head_count;
+    let tail_start = messages.len().saturating_sub(tail_count);
+    let omitted = tail_start.saturating_sub(head_count);
+
+    let mut selected = Vec::with_capacity(MAX_THREAD_BRIEF_MESSAGES);
+    selected.extend(messages[..head_count].iter());
+    selected.extend(messages[tail_start..].iter());
+    (selected, omitted)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().take(max_chars).collect()
 }
 
 pub fn sanitize_thread_brief(

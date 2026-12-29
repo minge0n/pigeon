@@ -322,6 +322,7 @@ impl PimAiService {
 
         let input = CalendarExtractionInput {
             reference_now_rfc3339: now.to_rfc3339(),
+            message_sent_at_rfc3339: Some(message.sent_at.to_rfc3339()),
             user_timezone: user_tz.to_owned(),
             subject: message.subject.clone(),
             sender: message.from.first().map(format_address),
@@ -362,6 +363,7 @@ impl PimAiService {
         let input = ThreadBriefInput {
             thread_subject: detail.thread.subject,
             messages,
+            omitted_message_count: 0,
         };
         summarize_thread(&self.runtime, &input).await
     }
@@ -467,6 +469,7 @@ impl PimAiService {
                 MAX_MESSAGE_BODY_CHARS,
             ),
             user_intent: instructions.to_owned(),
+            thread_messages: Vec::new(),
             sent_style_samples,
             free_calendar_slots,
         };

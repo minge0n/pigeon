@@ -3,6 +3,7 @@ use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::AiError;
+use crate::prompt_safety::{UNTRUSTED_MAIL_DATA_INSTRUCTION, wrap_untrusted_mail_data};
 use crate::runtime::AiRuntime;
 use crate::settings::AiCapability;
 use crate::types::{AiMessage, AiRequest, AiStream, JsonSchemaSpec};
@@ -15,11 +16,21 @@ pub struct FreeCalendarSlot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftReplyThreadMessage {
+    pub sender: String,
+    pub sent_at: String,
+    pub from_self: bool,
+    pub body_plain: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftReplyInput {
     pub original_subject: String,
     pub original_sender: String,
     pub original_body: String,
     pub user_intent: String,
+    #[serde(default)]
+    pub thread_messages: Vec<DraftReplyThreadMessage>,
     #[serde(default)]
     pub sent_style_samples: Vec<String>,
     #[serde(default)]
@@ -83,22 +94,47 @@ pub fn build_draft_reply_request(input: &DraftReplyInput) -> Result<AiRequest, A
         ));
     }
 
-    let system_prompt = "Draft a clear, natural email reply following the user's intent. Match the tone and writing style of any provided Sent samples without copying unrelated facts. Only suggest meeting times from the provided free calendar slots when scheduling is relevant. Output valid JSON matching the schema.";
-
-    let mut prompt = format!(
-        "Original subject: {}\nOriginal sender: {}\n\nOriginal message:\n{}\n\nUser intent:\n{}",
-        input.original_subject.trim(),
-        input.original_sender.trim(),
-        input.original_body,
-        input.user_intent.trim()
+    let system_prompt = format!(
+        "Draft a clear, natural email reply following the user's intent, addressed to the correspondent's message rather than the user's own previous reply. Match the tone and writing style of any provided Sent samples without copying unrelated facts. Only suggest meeting times from the provided free calendar slots when scheduling is relevant. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Output valid JSON matching the schema."
     );
 
-    if !input.sent_style_samples.is_empty() {
-        prompt.push_str("\n\nUser writing style samples (from Sent):");
-        for (idx, sample) in input.sent_style_samples.iter().enumerate() {
-            prompt.push_str(&format!("\n[Sample {}]\n{}", idx + 1, sample.trim()));
+    let mut mail_context = format!(
+        "Reply target subject: {}\nReply target sender: {}\n\nReply target message:\n{}",
+        input.original_subject.trim(),
+        input.original_sender.trim(),
+        input.original_body
+    );
+
+    if !input.thread_messages.is_empty() {
+        mail_context.push_str("\n\nThread history:");
+        for msg in &input.thread_messages {
+            let role_tag = if msg.from_self {
+                "[From you]"
+            } else {
+                "[From correspondent]"
+            };
+            mail_context.push_str(&format!(
+                "\n---\n{} {} ({})\n{}",
+                role_tag,
+                msg.sender.trim(),
+                msg.sent_at.trim(),
+                msg.body_plain
+            ));
         }
     }
+
+    if !input.sent_style_samples.is_empty() {
+        mail_context.push_str("\n\nUser writing style samples (from Sent):");
+        for (idx, sample) in input.sent_style_samples.iter().enumerate() {
+            mail_context.push_str(&format!("\n[Sample {}]\n{}", idx + 1, sample.trim()));
+        }
+    }
+
+    let mut prompt = format!(
+        "{}\n\nUser intent:\n{}",
+        wrap_untrusted_mail_data(&mail_context),
+        input.user_intent.trim()
+    );
 
     if !input.free_calendar_slots.is_empty() {
         prompt.push_str("\n\nAvailable calendar slots:");
@@ -124,7 +160,6 @@ pub fn build_draft_reply_request(input: &DraftReplyInput) -> Result<AiRequest, A
     Ok(
         AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user(prompt)])
             .with_system_prompt(system_prompt)
-            .with_temperature(0.4)
             .with_response_schema(compose_draft_schema()),
     )
 }
@@ -153,10 +188,9 @@ pub async fn stream_draft_reply(
 ) -> Result<AiStream, AiError> {
     let mut request = build_draft_reply_request(input)?;
     request.response_schema = None;
-    request.system_prompt = Some(
-        "Draft a clear, natural email reply body following the user's intent. Return only the reply body text with no preamble or quotes."
-            .to_owned(),
-    );
+    request.system_prompt = Some(format!(
+        "Draft a clear, natural email reply body following the user's intent. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Return only the reply body text with no preamble or quotes."
+    ));
     runtime.stream(&request).await
 }
 
@@ -192,23 +226,29 @@ pub fn build_rewrite_selection_request(
         }
     };
 
-    let system_prompt = "Rewrite only the selected text according to the instruction. Return only the rewritten text with no quotes, markdown fences, or commentary.";
+    let system_prompt = format!(
+        "Rewrite only the selected text according to the instruction. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Return only the rewritten text with no quotes, markdown fences, or commentary."
+    );
 
-    let mut prompt = format!("Instruction: {instruction}\n");
+    let mut untrusted_parts = String::new();
     if let Some(ctx) = input
         .surrounding_context
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        prompt.push_str(&format!("\nSurrounding context:\n{ctx}\n"));
+        untrusted_parts.push_str(&format!("Surrounding context:\n{ctx}\n\n"));
     }
-    prompt.push_str(&format!("\nSelected text:\n{}", input.selection));
+    untrusted_parts.push_str(&format!("Selected text:\n{}", input.selection));
+
+    let prompt = format!(
+        "Instruction: {instruction}\n\n{}",
+        wrap_untrusted_mail_data(&untrusted_parts)
+    );
 
     Ok(
         AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user(prompt)])
-            .with_system_prompt(system_prompt)
-            .with_temperature(0.3),
+            .with_system_prompt(system_prompt),
     )
 }
 

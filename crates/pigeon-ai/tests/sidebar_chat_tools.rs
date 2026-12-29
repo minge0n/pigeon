@@ -781,3 +781,116 @@ async fn chatgpt_oauth_runs_multi_turn_tool_loop_with_store_false() {
             .any(|item| item["type"] == "function_call_output" && item["call_id"] == "fc_1")
     );
 }
+
+#[tokio::test]
+async fn chat_loop_caps_tool_calls_and_pending_actions_and_synthesizes_non_empty_step_limit_text() {
+    let many_calls: Vec<serde_json::Value> = (1..=15)
+        .map(|i| {
+            json!({
+                "id": format!("call_{i}"),
+                "type": "function",
+                "function": {
+                    "name": "draft_email",
+                    "arguments": format!("{{\"to\":[\"u{i}@example.com\"],\"subject\":\"S{i}\",\"body_text\":\"B{i}\"}}")
+                }
+            })
+        })
+        .collect();
+
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "model": "gpt-5.2",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": many_calls
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: json!({
+                "model": "gpt-5.2",
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_extra",
+                            "type": "function",
+                            "function": {
+                                "name": "get_workspace_context",
+                                "arguments": "{}"
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::OpenAiCompatible {
+                base_url: format!("{}/v1", server.base_url),
+                model: "gpt-5.2".to_owned(),
+                credential_key: None,
+                requires_api_key: false,
+            },
+            ..Default::default()
+        },
+        Arc::new(NoCredentials),
+    );
+    let executor = Arc::new(RecordingExecutor::new());
+    let mut session = AiChatSession::with_config(ChatTurnConfig {
+        max_tool_rounds: 1,
+        ..Default::default()
+    });
+
+    let outcome = runtime
+        .run_chat_turn(&mut session, "spam actions", executor, None)
+        .await
+        .expect("bounded turn succeeds");
+
+    assert!(outcome.hit_max_tool_rounds);
+    assert!(
+        outcome.pending_actions.len() <= 8,
+        "pending actions must be capped at 8, got {}",
+        outcome.pending_actions.len()
+    );
+    assert!(
+        !outcome.assistant_text.trim().is_empty(),
+        "step-limit fallback must never leave empty assistant text"
+    );
+    let last_msg = session.messages().last().expect("last transcript message");
+    assert!(
+        matches!(
+            last_msg,
+            pigeon_ai::ChatTranscriptMessage::Assistant { text, tool_calls }
+                if !text.trim().is_empty() && tool_calls.is_empty()
+        ),
+        "final transcript message must have non-empty assistant text: {last_msg:?}"
+    );
+    let tool_result_count = session
+        .messages()
+        .iter()
+        .filter(|m| matches!(m, pigeon_ai::ChatTranscriptMessage::ToolResult(_)))
+        .count();
+    assert_eq!(
+        tool_result_count, 12,
+        "tool calls per step must be capped at 12"
+    );
+}

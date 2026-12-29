@@ -155,7 +155,6 @@ pub fn build_natural_search_request(input: &NaturalSearchInput) -> Result<AiRequ
         vec![AiMessage::user(user_prompt)],
     )
     .with_system_prompt(system_prompt)
-    .with_temperature(0.0)
     .with_response_schema(natural_search_schema()))
 }
 

@@ -7,6 +7,7 @@ use serde_json::json;
 use url::Url;
 
 use crate::error::AiError;
+use crate::prompt_safety::{UNTRUSTED_MAIL_DATA_INSTRUCTION, wrap_untrusted_mail_data};
 use crate::runtime::AiRuntime;
 use crate::settings::AiCapability;
 use crate::types::{AiMessage, AiRequest, JsonSchemaSpec};
@@ -14,6 +15,8 @@ use crate::types::{AiMessage, AiRequest, JsonSchemaSpec};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarExtractionInput {
     pub reference_now_rfc3339: String,
+    #[serde(default)]
+    pub message_sent_at_rfc3339: Option<String>,
     pub user_timezone: String,
     pub subject: String,
     pub sender: Option<String>,
@@ -87,6 +90,16 @@ pub fn build_calendar_extraction_request(
 ) -> Result<AiRequest, AiError> {
     DateTime::parse_from_rfc3339(input.reference_now_rfc3339.trim())
         .map_err(|err| AiError::InvalidRequest(format!("invalid reference_now_rfc3339: {err}")))?;
+    let sent_at = input
+        .message_sent_at_rfc3339
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(sent_ts) = sent_at {
+        DateTime::parse_from_rfc3339(sent_ts).map_err(|err| {
+            AiError::InvalidRequest(format!("invalid message_sent_at_rfc3339: {err}"))
+        })?;
+    }
     Tz::from_str(input.user_timezone.trim()).map_err(|err| {
         AiError::InvalidRequest(format!(
             "invalid user_timezone '{}': {err}",
@@ -94,7 +107,9 @@ pub fn build_calendar_extraction_request(
         ))
     })?;
 
-    let system_prompt = "Extract a concrete calendar event from the email if one is proposed or scheduled. Resolve relative dates and times strictly against the provided reference timestamp and user timezone. Use RFC 3339 timestamps with offset for timed events, or YYYY-MM-DD for all-day events. If no concrete event is present, set found=false. Output valid JSON matching the schema.";
+    let system_prompt = format!(
+        "Extract a concrete calendar event from the email if one is proposed or scheduled. Resolve relative dates and times in the email (such as 'tomorrow' or 'next Friday') primarily against the email's sent timestamp in the user's timezone when provided, falling back to the current time only when no sent timestamp is available. Use RFC 3339 timestamps with offset for timed events, or YYYY-MM-DD for all-day events. If no concrete event is present, set found=false. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Output valid JSON matching the schema."
+    );
 
     let sender_line = input
         .sender
@@ -103,21 +118,32 @@ pub fn build_calendar_extraction_request(
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown");
 
-    let user_prompt = format!(
-        "Reference now: {}\nUser timezone: {}\nSubject: {}\nFrom: {}\n\nEmail body:\n{}",
-        input.reference_now_rfc3339.trim(),
-        input.user_timezone.trim(),
+    let mut header_lines = Vec::new();
+    if let Some(sent_ts) = sent_at {
+        header_lines.push(format!(
+            "Message sent at (primary reference for relative dates): {sent_ts}"
+        ));
+    }
+    header_lines.push(format!(
+        "Current time (user timezone): {}",
+        input.reference_now_rfc3339.trim()
+    ));
+    header_lines.push(format!("User timezone: {}", input.user_timezone.trim()));
+
+    let untrusted_email = wrap_untrusted_mail_data(&format!(
+        "Subject: {}\nFrom: {}\n\nEmail body:\n{}",
         input.subject.trim(),
         sender_line,
         input.body_plain
-    );
+    ));
+
+    let user_prompt = format!("{}\n\n{untrusted_email}", header_lines.join("\n"));
 
     Ok(AiRequest::new(
         AiCapability::EventExtraction,
         vec![AiMessage::user(user_prompt)],
     )
     .with_system_prompt(system_prompt)
-    .with_temperature(0.0)
     .with_response_schema(calendar_extraction_schema()))
 }
 

@@ -3,6 +3,7 @@
 mod chat;
 mod error;
 mod json_extract;
+mod prompt_safety;
 mod provider;
 mod runtime;
 mod secret;
@@ -13,10 +14,12 @@ mod types;
 
 pub use chat::{
     AiChatSession, ChatTurnConfig, ChatTurnEvent, ChatTurnOutcome, DEFAULT_MAX_TOOL_ROUNDS,
-    DEFAULT_SIDEBAR_CHAT_SYSTEM_PROMPT,
+    DEFAULT_SIDEBAR_CHAT_SYSTEM_PROMPT, MAX_CHAT_HISTORY_CHARS, MAX_PENDING_ACTIONS_PER_TURN,
+    MAX_TOOL_CALLS_PER_STEP, PersistedChatSession,
 };
 pub use error::AiError;
 pub use json_extract::parse_structured_json;
+pub use prompt_safety::{UNTRUSTED_MAIL_DATA_INSTRUCTION, wrap_untrusted_mail_data};
 pub use provider::AiProvider;
 pub use provider::agy_cli::{
     AGY_APP_DATA_DIR_NAME, AGY_DENY_ALL_SETTINGS, AgyCliProvider, prune_agy_ephemeral_artifacts,

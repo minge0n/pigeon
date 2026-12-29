@@ -14,6 +14,7 @@ const CLI_READ_CHUNK_BYTES: usize = 8 * 1024;
 
 use crate::error::AiError;
 use crate::json_extract::parse_structured_json;
+use crate::prompt_safety::{UNTRUSTED_MAIL_DATA_INSTRUCTION, wrap_untrusted_mail_data};
 use crate::provider::AiProvider;
 use crate::settings::AiProviderKind;
 use crate::types::{
@@ -750,7 +751,7 @@ pub async fn complete_cli_react_tool_turn(
         sys_parts.push(sys.trim().to_owned());
     }
     sys_parts.push(format!(
-        "You have zero shell or filesystem access. To interact with Pigeon, respond strictly with JSON matching the schema: set step_type to \"call_tools\" with tool_calls from the catalog below, or set step_type to \"respond\" with your final assistant_text and an empty tool_calls array.\n\nAvailable Pigeon tools:\n{tools_json}"
+        "You have zero shell or filesystem access. {UNTRUSTED_MAIL_DATA_INSTRUCTION} To interact with Pigeon, respond strictly with JSON matching the schema: set step_type to \"call_tools\" with tool_calls from the catalog below, or set step_type to \"respond\" with your final assistant_text and an empty tool_calls array.\n\nAvailable Pigeon tools:\n{tools_json}"
     ));
 
     let mut messages = Vec::new();
@@ -780,7 +781,8 @@ pub async fn complete_cli_react_tool_turn(
                     "content": res.content,
                 }))
                 .unwrap_or_default();
-                messages.push(AiMessage::user(format!("[Tool Result]\n{payload}")));
+                let wrapped = wrap_untrusted_mail_data(&payload);
+                messages.push(AiMessage::user(format!("[Tool Result]\n{wrapped}")));
             }
         }
     }

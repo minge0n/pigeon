@@ -216,6 +216,7 @@ impl BlobStore {
         let relpath = format!("{account_id}/attachments/{shard}/{hash}/{nfc_name}");
         let dest = self.resolve_path(&relpath)?;
         atomic_write(&dest, bytes)?;
+        mark_downloaded_file_untrusted(&dest);
         Ok(StoredBlob {
             relpath,
             sha256_hex: hash,
@@ -430,4 +431,77 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> StoreResult<()> {
     }
 
     Ok(())
+}
+
+/// Marks a downloaded/staged untrusted file with OS quarantine / Mark-of-the-Web metadata
+/// (macOS `com.apple.quarantine` extended attribute, Windows `Zone.Identifier` ADS) best-effort.
+pub fn mark_downloaded_file_untrusted(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let value = format!("0081;{secs:08x};Pigeon;");
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine", &value])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut ads = path.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let _ = fs::write(ads, b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn write_attachment_marks_file_with_os_quarantine_attribute() {
+        let dir = TempDir::new().expect("tempdir");
+        let blobs = BlobStore::new(dir.path().to_path_buf()).expect("blob store");
+        let account_id = AccountId::new_v7();
+        let stored = blobs
+            .write_attachment(account_id, "invoice.pdf", b"%PDF-1.4\n")
+            .expect("write attachment");
+        let full_path = blobs.resolve_path(&stored.relpath).expect("resolve");
+        assert!(full_path.is_file());
+
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("/usr/bin/xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(&full_path)
+                .output()
+                .expect("read xattr");
+            assert!(
+                output.status.success(),
+                "expected com.apple.quarantine xattr on staged attachment: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let attr = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                attr.starts_with("0081;") && attr.contains(";Pigeon;"),
+                "{attr}"
+            );
+        }
+    }
 }

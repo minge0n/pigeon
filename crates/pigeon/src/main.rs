@@ -12,8 +12,8 @@ pub mod macos_events;
 mod notifications;
 mod quicklook;
 
+use std::cell::RefCell;
 use std::path::Path;
-#[cfg(target_os = "macos")]
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,7 +38,10 @@ use tracing_subscriber::EnvFilter;
 
 #[cfg(target_os = "macos")]
 use crate::desktop::{MacOsDesktop, reopen_requests};
-use crate::launch::{Launch, PreferenceFlags, open_system_vault, use_env};
+use crate::launch::{
+    DataDirLock, DataDirLockOutcome, Launch, PreferenceFlags, enqueue_activate_ipc,
+    enqueue_mailto_ipc, open_system_vault, use_env,
+};
 use crate::macos_events::{show_about_panel, system_prefers_reduced_motion};
 use crate::notifications::MacOsNotificationSink;
 use crate::quicklook::MacOsQuickLookPresenter;
@@ -312,11 +315,58 @@ fn main() {
         env.runs_background_qa() || args.iter().any(|arg| arg == "--qa-background");
     let takes_qa_screenshots = env.takes_qa_screenshots();
     let (launch_options, preference_flags) = parse_flags(&args);
+    let cli_mailto_urls: Vec<String> = args
+        .iter()
+        .skip(1)
+        .filter(|arg| {
+            arg.get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+        })
+        .cloned()
+        .collect();
+
+    let preacquired_lock = if is_demo {
+        None
+    } else {
+        let data_dir = env.data_dir();
+        match DataDirLock::try_acquire(&data_dir) {
+            Ok(DataDirLockOutcome::Acquired(lock)) => Some(lock),
+            Ok(DataDirLockOutcome::AlreadyHeld) => {
+                if !cli_mailto_urls.is_empty() {
+                    if let Err(err) = enqueue_mailto_ipc(&data_dir, &cli_mailto_urls) {
+                        eprintln!(
+                            "pigeon: failed forwarding mailto URL to running instance: {err}"
+                        );
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                let _ = enqueue_activate_ipc(&data_dir);
+                eprintln!(
+                    "Pigeon is already running for {}. Activated the existing instance.",
+                    data_dir.display()
+                );
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    data_dir = %data_dir.display(),
+                    error = %err,
+                    "failed pre-acquiring data directory lock before UI launch"
+                );
+                None
+            }
+        }
+    };
 
     let app = application().with_assets(noon::NoonAssetSource);
     let (opened_urls, external_urls) = async_channel::unbounded();
+    if !cli_mailto_urls.is_empty() {
+        let _ = opened_urls.try_send(cli_mailto_urls);
+    }
+    let callback_urls = opened_urls.clone();
     app.on_open_urls(move |urls| {
-        let _ = opened_urls.try_send(urls);
+        let _ = callback_urls.try_send(urls);
     });
     app.run(move |cx: &mut App| {
         if let Err(err) = register_ui(cx) {
@@ -358,6 +408,8 @@ fn main() {
             options: launch_options,
             preference_flags,
             system_vault: open_system_vault,
+            preacquired_lock: Rc::new(RefCell::new(preacquired_lock)),
+            opened_urls: Some(opened_urls.clone()),
         };
         if is_demo {
             let tokio_handle = cx.global::<TokioRuntime>().handle();

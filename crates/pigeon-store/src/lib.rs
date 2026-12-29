@@ -32,7 +32,7 @@ pub use ai_tools::{
     AiWorkspaceContext, ComputedFreeSlot, MAX_CALENDAR_EVENTS_RETURNED, MAX_CALENDAR_QUERY_DAYS,
     StorePigeonToolExecutor,
 };
-pub use blobs::{BlobStore, RenderedHtmlKind, StoredBlob};
+pub use blobs::{BlobStore, RenderedHtmlKind, StoredBlob, mark_downloaded_file_untrusted};
 pub use cal_queries::{
     CalendarOccurrenceWithEvent, CalendarRangeQuery, ConflictQuery, SHORT_SPAN_BOUND_MS,
 };

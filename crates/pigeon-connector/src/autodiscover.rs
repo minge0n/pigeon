@@ -477,7 +477,13 @@ fn load_windows_nameservers() -> Vec<SocketAddr> {
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(output) = Command::new("ipconfig")
+    let system_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("SYSTEMROOT"))
+        .filter(|val| !val.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let ipconfig = system_root.join("System32").join("ipconfig.exe");
+    let Ok(output) = Command::new(ipconfig)
         .arg("/all")
         .creation_flags(CREATE_NO_WINDOW)
         .output()

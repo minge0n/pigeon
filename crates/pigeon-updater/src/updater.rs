@@ -471,7 +471,13 @@ pub fn running_os_version() -> Result<String, UpdateError> {
     }
     #[cfg(target_os = "windows")]
     {
-        let output = Command::new("cmd.exe")
+        let system_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("SYSTEMROOT"))
+            .filter(|val| !val.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let cmd_exe = system_root.join("System32").join("cmd.exe");
+        let output = Command::new(cmd_exe)
             .args(["/C", "ver"])
             .output()
             .while_doing("could not run cmd /C ver")?;

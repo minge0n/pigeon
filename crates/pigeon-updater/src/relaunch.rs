@@ -80,7 +80,17 @@ pub fn relaunch_installed_app(app: &AppBundle) -> Result<(), UpdateError> {
     }
     #[cfg(windows)]
     {
-        Command::new("powershell.exe")
+        let system_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("SYSTEMROOT"))
+            .filter(|val| !val.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let powershell = system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        Command::new(powershell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",

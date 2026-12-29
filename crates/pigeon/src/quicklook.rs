@@ -199,6 +199,16 @@ fn reap_child_in_background(mut child: std::process::Child, program: &'static st
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_explorer_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("SYSTEMROOT"))
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("explorer.exe")
+}
+
 #[cfg(not(target_os = "macos"))]
 fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
     #[cfg(not(target_os = "windows"))]
@@ -231,7 +241,7 @@ fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
             {
                 use std::os::windows::process::CommandExt;
 
-                let mut cmd = Command::new("explorer.exe");
+                let mut cmd = Command::new(windows_explorer_path());
                 cmd.raw_arg(raw_arg);
                 ("explorer.exe", cmd)
             }

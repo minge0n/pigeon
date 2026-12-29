@@ -175,6 +175,27 @@ fn the_list_and_the_reader_both_keep_the_room_they_need(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn a_drag_that_cannot_move_the_divider_keeps_the_width_for_wide_windows(cx: &mut TestAppContext) {
+    let dir = TempDir::new().expect("tempdir");
+    register(cx, dir.path());
+    let (_, cx) = open_window(1440.0, cx);
+    drag_by(cx, 60.0);
+    let chosen = COMPACT_WIDTH + px(60.0);
+    assert_eq!(list_width(cx), chosen);
+
+    cx.simulate_resize(size(px(860.0), px(900.0)));
+    let narrowest = px(300.0);
+    assert_eq!(list_width(cx), narrowest, "a tight window");
+    for distance in [-80.0, 80.0] {
+        drag_by(cx, distance);
+        assert_eq!(list_width(cx), narrowest, "{distance}");
+    }
+    assert_eq!(relaunch(cx, dir.path()).thread_list_width, Some(440.0));
+    cx.simulate_resize(size(px(1440.0), px(900.0)));
+    assert_eq!(list_width(cx), chosen);
+}
+
+#[gpui::test]
 fn a_double_click_on_the_divider_restores_the_default_width(cx: &mut TestAppContext) {
     let dir = TempDir::new().expect("tempdir");
     register(cx, dir.path());

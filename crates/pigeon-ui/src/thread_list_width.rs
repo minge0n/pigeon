@@ -146,13 +146,13 @@ impl PigeonWorkspace {
     }
 
     fn release_list_divider(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let width = self.list_width(window, cx).round();
+        let width = self.list_width(window, cx);
         let Some(resize) = self.mail.resize.take() else {
             return;
         };
-        if resize.width != resize.pressed_width {
+        if width != resize.pressed_width {
             Preferences::update(cx, |preferences| {
-                preferences.thread_list_width = Some(width);
+                preferences.thread_list_width = Some(width.round());
                 preferences.thread_list_expanded = false;
             });
         }

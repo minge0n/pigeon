@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -25,6 +25,7 @@ use crate::provider::http_common::{
     build_http_client, map_http_error, map_reqwest_error, normalize_base_url, request_timeout,
 };
 use crate::provider::sse::SseParser;
+use crate::runtime::CredentialStore;
 use crate::secret::SecretString;
 use crate::settings::{
     AiProviderKind, DEFAULT_CHATGPT_API_BASE_URL, DEFAULT_CHATGPT_AUTH_BASE_URL,
@@ -51,6 +52,7 @@ pub struct ChatGptOAuthCredentials {
     pub refresh_token: Option<SecretString>,
     pub client_id: String,
     pub expires_at: Option<DateTime<Utc>>,
+    pub account_email: Option<String>,
 }
 
 impl fmt::Debug for ChatGptOAuthCredentials {
@@ -60,6 +62,7 @@ impl fmt::Debug for ChatGptOAuthCredentials {
             .field("refresh_token", &self.refresh_token)
             .field("client_id", &self.client_id)
             .field("expires_at", &self.expires_at)
+            .field("account_email", &self.account_email)
             .finish()
     }
 }
@@ -73,6 +76,8 @@ struct StoredCredentialsWire {
     client_id: String,
     #[serde(default)]
     expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    account_email: Option<String>,
 }
 
 impl ChatGptOAuthCredentials {
@@ -91,6 +96,7 @@ impl ChatGptOAuthCredentials {
                 .map(|tok| tok.expose().to_owned()),
             client_id: self.client_id.clone(),
             expires_at: self.expires_at,
+            account_email: self.account_email.clone(),
         };
         let encoded = serde_json::to_string(&wire).map_err(|err| {
             AiError::InvalidRequest(format!("failed to encode ChatGPT OAuth credentials: {err}"))
@@ -131,6 +137,7 @@ impl ChatGptOAuthCredentials {
                 .map(SecretString::new),
             client_id: wire.client_id,
             expires_at: wire.expires_at,
+            account_email: wire.account_email.filter(|s| !s.trim().is_empty()),
         })
     }
 }
@@ -392,6 +399,7 @@ pub struct ChatGptOAuthProvider {
     resource: String,
     credentials: RwLock<ChatGptOAuthCredentials>,
     refresh_lock: AsyncMutex<()>,
+    credential_persistence: Option<(Arc<dyn CredentialStore>, String)>,
 }
 
 impl fmt::Debug for ChatGptOAuthProvider {
@@ -436,7 +444,17 @@ impl ChatGptOAuthProvider {
             resource: SIWC_RESOURCE.to_owned(),
             credentials: RwLock::new(credentials),
             refresh_lock: AsyncMutex::new(()),
+            credential_persistence: None,
         })
+    }
+
+    pub fn with_credential_persistence(
+        mut self,
+        store: Arc<dyn CredentialStore>,
+        credential_key: impl Into<String>,
+    ) -> Self {
+        self.credential_persistence = Some((store, credential_key.into()));
+        self
     }
 
     pub fn credentials(&self) -> ChatGptOAuthCredentials {
@@ -499,6 +517,11 @@ impl ChatGptOAuthProvider {
             .filter(|s| !s.trim().is_empty())
             .map(SecretString::new)
             .or(current.refresh_token);
+        let next_email = token_resp
+            .id_token
+            .as_deref()
+            .and_then(extract_email_from_id_token)
+            .or(current.account_email);
         let next_creds = ChatGptOAuthCredentials {
             access_token: SecretString::new(token_resp.access_token),
             refresh_token: next_refresh,
@@ -506,6 +529,7 @@ impl ChatGptOAuthProvider {
             expires_at: token_resp
                 .expires_in
                 .map(|secs| Utc::now() + chrono::Duration::seconds(secs as i64)),
+            account_email: next_email,
         };
 
         {
@@ -514,6 +538,11 @@ impl ChatGptOAuthProvider {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *writer = next_creds.clone();
+        }
+
+        if let Some((store, key)) = &self.credential_persistence {
+            let encoded = next_creds.to_secret_json()?;
+            store.store(key, encoded).await?;
         }
 
         Ok(next_creds)
@@ -527,8 +556,16 @@ impl ChatGptOAuthProvider {
         format!("{}/models", self.api_base_url)
     }
 
-    fn access_token(&self) -> SecretString {
-        self.credentials().access_token
+    async fn valid_access_token(&self) -> Result<SecretString, AiError> {
+        let current = self.credentials();
+        let near_expiry = current
+            .expires_at
+            .is_some_and(|exp| exp <= Utc::now() + chrono::Duration::seconds(60));
+        if near_expiry && current.refresh_token.is_some() {
+            let refreshed = self.refresh_tokens().await?;
+            return Ok(refreshed.access_token);
+        }
+        Ok(current.access_token)
     }
 
     fn build_request_payload(&self, request: &AiRequest, stream: bool) -> serde_json::Value {
@@ -669,8 +706,8 @@ impl AiProvider for ChatGptOAuthProvider {
 
     async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
         let payload = self.build_request_payload(request, false);
-        let token = self.access_token();
-        let response = self
+        let token = self.valid_access_token().await?;
+        let mut response = self
             .client
             .post(self.responses_url())
             .bearer_auth(token.expose())
@@ -679,6 +716,19 @@ impl AiProvider for ChatGptOAuthProvider {
             .send()
             .await
             .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if response.status().as_u16() == 401 && self.credentials().refresh_token.is_some() {
+            let rotated = self.refresh_tokens().await?;
+            response = self
+                .client
+                .post(self.responses_url())
+                .bearer_auth(rotated.access_token.expose())
+                .timeout(request_timeout(request.timeout_ms))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+        }
 
         if !response.status().is_success() {
             return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
@@ -703,7 +753,7 @@ impl AiProvider for ChatGptOAuthProvider {
 
     async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
         let payload = self.build_request_payload(request, true);
-        let token = self.access_token();
+        let token = self.valid_access_token().await?;
         let response = self
             .client
             .post(self.responses_url())
@@ -791,7 +841,7 @@ impl AiProvider for ChatGptOAuthProvider {
     }
 
     async fn probe(&self) -> Result<ProviderAvailability, AiError> {
-        let token = self.access_token();
+        let token = self.valid_access_token().await?;
         let response = self
             .client
             .get(self.models_url())
@@ -825,8 +875,8 @@ impl AiProvider for ChatGptOAuthProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<AiModelInfo>, AiError> {
-        let token = self.access_token();
-        let response = self
+        let token = self.valid_access_token().await?;
+        let mut response = self
             .client
             .get(self.models_url())
             .bearer_auth(token.expose())
@@ -834,6 +884,18 @@ impl AiProvider for ChatGptOAuthProvider {
             .send()
             .await
             .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if response.status().as_u16() == 401 && self.credentials().refresh_token.is_some() {
+            let rotated = self.refresh_tokens().await?;
+            response = self
+                .client
+                .get(self.models_url())
+                .bearer_auth(rotated.access_token.expose())
+                .timeout(request_timeout(Some(15_000)))
+                .send()
+                .await
+                .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+        }
 
         if !response.status().is_success() {
             return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
@@ -862,8 +924,8 @@ impl AiProvider for ChatGptOAuthProvider {
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
         let payload = self.build_tool_turn_payload(request);
-        let token = self.access_token();
-        let response = self
+        let token = self.valid_access_token().await?;
+        let mut response = self
             .client
             .post(self.responses_url())
             .bearer_auth(token.expose())
@@ -872,6 +934,19 @@ impl AiProvider for ChatGptOAuthProvider {
             .send()
             .await
             .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+
+        if response.status().as_u16() == 401 && self.credentials().refresh_token.is_some() {
+            let rotated = self.refresh_tokens().await?;
+            response = self
+                .client
+                .post(self.responses_url())
+                .bearer_auth(rotated.access_token.expose())
+                .timeout(request_timeout(request.timeout_ms))
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
+        }
 
         if !response.status().is_success() {
             return Err(map_http_error(AiProviderKind::ChatGptOAuth, response).await);
@@ -954,7 +1029,23 @@ async fn exchange_authorization_code(
         expires_at: token_resp
             .expires_in
             .map(|secs| Utc::now() + chrono::Duration::seconds(secs as i64)),
+        account_email: token_resp
+            .id_token
+            .as_deref()
+            .and_then(extract_email_from_id_token),
     })
+}
+
+fn extract_email_from_id_token(id_token: &str) -> Option<String> {
+    let payload_segment = id_token.split('.').nth(1)?;
+    let decoded = URL_SAFE_NO_PAD.decode(payload_segment).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    claims
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 async fn handle_responses_sse_event(
@@ -1162,6 +1253,8 @@ struct OAuthTokenResponse {
     expires_in: Option<u64>,
     #[serde(default)]
     client_id: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
 }
 
 #[derive(Deserialize)]

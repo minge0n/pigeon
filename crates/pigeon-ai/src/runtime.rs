@@ -25,6 +25,14 @@ use crate::types::{
 #[async_trait]
 pub trait CredentialStore: Send + Sync {
     async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError>;
+
+    async fn store(&self, _key: &str, _secret: SecretString) -> Result<(), AiError> {
+        Ok(())
+    }
+
+    async fn delete(&self, _key: &str) -> Result<(), AiError> {
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -70,6 +78,15 @@ pub trait ProviderFactory: Send + Sync {
         config: &AiProviderConfig,
         api_key: Option<SecretString>,
     ) -> Result<Arc<dyn AiProvider>, AiError>;
+
+    fn build_with_store(
+        &self,
+        config: &AiProviderConfig,
+        api_key: Option<SecretString>,
+        _credentials: &Arc<dyn CredentialStore>,
+    ) -> Result<Arc<dyn AiProvider>, AiError> {
+        self.build(config, api_key)
+    }
 }
 
 #[derive(Default)]
@@ -155,6 +172,31 @@ impl ProviderFactory for DefaultProviderFactory {
                 *timeout_secs,
             ))),
         }
+    }
+
+    fn build_with_store(
+        &self,
+        config: &AiProviderConfig,
+        api_key: Option<SecretString>,
+        credentials: &Arc<dyn CredentialStore>,
+    ) -> Result<Arc<dyn AiProvider>, AiError> {
+        if let AiProviderConfig::ChatGptOAuth {
+            auth_base_url,
+            api_base_url,
+            model,
+            credential_key,
+        } = config
+        {
+            let raw = api_key.ok_or_else(|| AiError::AuthRequired {
+                provider: AiProviderKind::ChatGptOAuth,
+                detail: "missing ChatGPT OAuth credentials".to_owned(),
+            })?;
+            let parsed = ChatGptOAuthCredentials::from_secret_json(&raw)?;
+            let provider = ChatGptOAuthProvider::new(auth_base_url, api_base_url, model, parsed)?
+                .with_credential_persistence(Arc::clone(credentials), credential_key.clone());
+            return Ok(Arc::new(provider));
+        }
+        self.build(config, api_key)
     }
 }
 
@@ -278,6 +320,7 @@ impl AiRuntime {
             Some(key) => self.credentials.resolve(key).await?,
             None => None,
         };
-        self.factory.build(config, api_key)
+        self.factory
+            .build_with_store(config, api_key, &self.credentials)
     }
 }

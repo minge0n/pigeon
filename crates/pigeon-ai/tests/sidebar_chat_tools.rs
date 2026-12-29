@@ -731,6 +731,7 @@ async fn chatgpt_oauth_runs_multi_turn_tool_loop_with_store_false() {
         refresh_token: None,
         client_id: "oaiapp_chat_loop".to_owned(),
         expires_at: None,
+        account_email: None,
     };
     let store = Arc::new(
         StaticCredentialStore::new()

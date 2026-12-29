@@ -279,6 +279,7 @@ async fn chatgpt_oauth_provider_refresh_models_responses_stream_structured_and_t
         refresh_token: Some(SecretString::new("rt-initial-refresh-1")),
         client_id: "oaiapp_pigeon_12345".to_owned(),
         expires_at: None,
+        account_email: None,
     };
 
     let provider = ChatGptOAuthProvider::new(
@@ -440,6 +441,7 @@ async fn runtime_wires_chatgpt_oauth_config_and_respects_kill_switch() {
         refresh_token: None,
         client_id: "oaiapp_runtime_1".to_owned(),
         expires_at: None,
+        account_email: None,
     };
     let secret_json = creds.to_secret_json().expect("serialize creds");
     let store =
@@ -505,6 +507,7 @@ async fn chatgpt_oauth_single_flight_refresh_and_function_call_delta_stream() {
                 refresh_token: Some(SecretString::new("rt-once")),
                 client_id: "oaiapp_single_flight".to_owned(),
                 expires_at: None,
+                account_email: None,
             },
         )
         .expect("construct provider"),
@@ -532,4 +535,124 @@ async fn chatgpt_oauth_single_flight_refresh_and_function_call_delta_stream() {
         }
     }
     assert_eq!(delta_buf, r#"{"q":"tax"}"#);
+}
+
+#[tokio::test]
+async fn chatgpt_oauth_auto_refreshes_expired_token_and_persists_to_credential_store() {
+    use std::sync::Mutex;
+
+    struct RecordingStore {
+        entries: Mutex<std::collections::HashMap<String, SecretString>>,
+    }
+
+    #[async_trait::async_trait]
+    impl pigeon_ai::CredentialStore for RecordingStore {
+        async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError> {
+            Ok(self.entries.lock().expect("lock").get(key).cloned())
+        }
+
+        async fn store(&self, key: &str, secret: SecretString) -> Result<(), AiError> {
+            self.entries
+                .lock()
+                .expect("lock")
+                .insert(key.to_owned(), secret);
+            Ok(())
+        }
+    }
+
+    let id_token_payload =
+        URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","email":"rotated@example.com"}"#.as_bytes());
+    let fake_id_token = format!("eyJhbGciOiJub25lIn0.{id_token_payload}.sig");
+
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "access_token": "eyJ-auto-rotated-access",
+                "refresh_token": "rt-auto-rotated-refresh",
+                "expires_in": 3600,
+                "id_token": fake_id_token
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "model": "gpt-5",
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Refreshed OK"}]
+                }]
+            })
+            .to_string(),
+        },
+    ])
+    .await;
+
+    let expired_creds = ChatGptOAuthCredentials {
+        access_token: SecretString::new("eyJ-expired-access"),
+        refresh_token: Some(SecretString::new("rt-before-refresh")),
+        client_id: "oaiapp_persist_1".to_owned(),
+        expires_at: Some(chrono::Utc::now() - chrono::Duration::seconds(30)),
+        account_email: Some("old@example.com".to_owned()),
+    };
+
+    let mut initial_map = std::collections::HashMap::new();
+    initial_map.insert(
+        "chatgpt_oauth".to_owned(),
+        expired_creds.to_secret_json().expect("encode"),
+    );
+    let store = Arc::new(RecordingStore {
+        entries: Mutex::new(initial_map),
+    });
+
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            thread_summary: true,
+            provider: AiProviderConfig::ChatGptOAuth {
+                auth_base_url: server.base_url.clone(),
+                api_base_url: format!("{}/v1", server.base_url),
+                model: "gpt-5".to_owned(),
+                credential_key: "chatgpt_oauth".to_owned(),
+            },
+            ..Default::default()
+        },
+        store.clone(),
+    );
+
+    let req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")]);
+    let resp = runtime.complete(&req).await.expect("auto refresh works");
+    assert_eq!(resp.text, "Refreshed OK");
+
+    let persisted_raw = store
+        .entries
+        .lock()
+        .expect("lock")
+        .get("chatgpt_oauth")
+        .cloned()
+        .expect("credential persisted");
+    let persisted = ChatGptOAuthCredentials::from_secret_json(&persisted_raw).expect("decode");
+    assert_eq!(persisted.access_token.expose(), "eyJ-auto-rotated-access");
+    assert_eq!(
+        persisted.refresh_token.as_ref().map(SecretString::expose),
+        Some("rt-auto-rotated-refresh")
+    );
+    assert_eq!(
+        persisted.account_email.as_deref(),
+        Some("rotated@example.com")
+    );
+
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].target, "/api/accounts/oauth/token");
+    assert_eq!(recorded[1].target, "/v1/responses");
+    assert_eq!(
+        recorded[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer eyJ-auto-rotated-access")
+    );
 }

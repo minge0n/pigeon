@@ -1,0 +1,570 @@
+//! AI Chat in the right rail: what it is told, what it shows, and what it may do.
+
+mod support;
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use gpui::{Entity, EntityInputHandler, TestAppContext, VisualTestContext, px, size};
+use pigeon_ai::AiError;
+use pigeon_core::model::{CollectionId, SystemRole, ThreadId};
+use pigeon_ui::ai_chat::AiChat;
+use pigeon_ui::{
+    EventEditorWindow, MailUiBackend, PigeonWorkspace, SqliteMailUiBackend, ThreadListDensity,
+};
+use serde_json::{Value, json};
+use support::ai::{FakeAi, Script, ai_on, says, uses};
+use support::{
+    Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer_simplified_text,
+    preferences, settle, shows, windows_of,
+};
+
+struct Chat {
+    mailbox: Mailbox,
+    ai: FakeAi,
+    backend: Arc<SqliteMailUiBackend>,
+    kickoff: ThreadId,
+    invoice: ThreadId,
+    receipts: CollectionId,
+    workspace: Entity<PigeonWorkspace>,
+    cx: VisualTestContext,
+}
+
+impl Chat {
+    /// The main window with the newer of two conversations open, and AI Chat beside it.
+    fn open(cx: &mut TestAppContext) -> Self {
+        let mailbox = Mailbox::open();
+        mailbox.folder(&["Archive"], Some(SystemRole::Archive));
+        let receipts = mailbox.folder(&["Receipts"], None);
+        let hour_ago = Utc::now() - Duration::hours(1);
+        let invoice = mailbox.deliver(Letter {
+            subject: "Invoice 7",
+            sent_at: hour_ago,
+            ..Letter::default()
+        });
+        let kickoff = mailbox.deliver(Letter {
+            subject: "Kickoff",
+            html: "<p>Shall we meet on Tuesday?</p>",
+            ..Letter::default()
+        });
+        mailbox.add_calendar();
+        let ai = FakeAi::default();
+        let backend = ai.backend(&mailbox, ai_on(), cx);
+        prefer_simplified_text(cx);
+        let (workspace, cx) = open_workspace(backend.clone(), cx);
+        cx.simulate_resize(size(px(1500.0), px(1100.0)));
+        cx.simulate_keystrokes("cmd-j");
+        settle(cx);
+        Self {
+            mailbox,
+            ai,
+            backend,
+            kickoff,
+            invoice,
+            receipts,
+            workspace,
+            cx: cx.clone(),
+        }
+    }
+
+    fn view(&self) -> Entity<AiChat> {
+        let chat = self
+            .workspace
+            .read_with(&self.cx, |it, _| it.ai_chat().cloned());
+        chat.expect("a chat")
+    }
+
+    fn shows(&mut self, selector: &str) -> bool {
+        shows(&mut self.cx, selector)
+    }
+
+    fn click(&mut self, selector: &str) {
+        click(&mut self.cx, selector);
+    }
+
+    fn type_question(&mut self, question: &str) {
+        self.cx.simulate_input(question);
+        self.cx.simulate_keystrokes("enter");
+    }
+
+    /// Asks, and waits until the assistant is done.
+    fn ask(&mut self, question: &str, script: impl IntoIterator<Item = Script>) {
+        self.ai.will(script);
+        self.type_question(question);
+        self.wait_for_answer();
+    }
+
+    fn wait_for_answer(&mut self) {
+        let chat = self.view();
+        eventually(&mut self.cx, "the answer", |cx| {
+            (!chat.read_with(cx, |it, _| it.is_answering())).then_some(())
+        });
+    }
+
+    fn answers(&self) -> Vec<String> {
+        self.view().read_with(&self.cx, |it, _| {
+            it.answers().iter().map(ToString::to_string).collect()
+        })
+    }
+
+    fn steps(&self) -> Vec<String> {
+        self.view().read_with(&self.cx, |it, _| it.step_labels())
+    }
+
+    fn field_text(&self) -> String {
+        let input = self.view().read_with(&self.cx, |it, _| it.input().clone());
+        input.read_with(&self.cx, |input, _| input.text().to_string())
+    }
+
+    fn summary(&self, thread: ThreadId) -> pigeon_core::model::ThreadSummary {
+        self.backend.thread_summary(thread).expect("a thread")
+    }
+
+    fn events(&self) -> Vec<pigeon_ui::bridge::CalendarEventCardVm> {
+        let now = Utc::now();
+        self.backend
+            .list_calendar_occurrences(now, now + Duration::days(30), true)
+    }
+
+    fn propose(&mut self, tool: &'static str, arguments: Value) {
+        self.ask("Do it", [uses(tool, arguments), says("Please check this.")]);
+    }
+}
+
+fn in_two_days() -> DateTime<Utc> {
+    let start = Utc::now() + Duration::days(2);
+    DateTime::from_timestamp(start.timestamp() / 3600 * 3600, 0).expect("a time")
+}
+
+fn proposed_event(start: DateTime<Utc>) -> Value {
+    json!({
+        "title": "Kickoff",
+        "start_iso": start.to_rfc3339(),
+        "end_iso": (start + Duration::minutes(45)).to_rfc3339(),
+        "location": "Room 4",
+        "guests": ["Ana <ana@acme.dev>", "nobody"],
+    })
+}
+
+#[gpui::test]
+fn an_answer_comes_with_the_steps_that_led_to_it(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask(
+        "Which invoices are open?",
+        [
+            uses("search_mail", json!({ "query": "invoice" })),
+            uses("read_thread", json!({ "thread_id": "gone" })),
+            says("One: **Invoice 7**."),
+        ],
+    );
+
+    assert_eq!(chat.answers(), ["One: **Invoice 7**."]);
+    assert_eq!(
+        chat.steps(),
+        [
+            "Searched mail for “invoice”",
+            "Couldn't read the conversation"
+        ]
+    );
+    let found = chat
+        .ai
+        .tool_result("search_mail")
+        .expect("the mail was searched");
+    assert!(found.to_string().contains("Invoice 7"));
+    assert!(chat.shows("ai-chat-answer-0"));
+    assert_eq!(chat.field_text(), "");
+}
+
+#[gpui::test]
+fn return_sends_and_shift_return_starts_a_line(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.cx.simulate_keystrokes("enter");
+    assert_eq!(chat.ai.calls(), 0, "there is nothing to send");
+
+    chat.cx.simulate_input("First");
+    chat.cx.simulate_keystrokes("shift-enter");
+    chat.cx.simulate_input("Second");
+    chat.ai.will([says("Fine.")]);
+    chat.cx.simulate_keystrokes("enter");
+    chat.wait_for_answer();
+    assert_eq!(chat.ai.questions(), ["First\nSecond"]);
+}
+
+/// Return ends a syllable that is still being composed, and only the next one sends.
+#[gpui::test]
+fn return_does_not_send_half_a_hangul_syllable(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let input = chat.view().read_with(&chat.cx, |it, _| it.input().clone());
+    chat.cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "안녕", None, window, cx)
+        })
+    });
+    chat.cx.simulate_keystrokes("enter");
+    assert_eq!(chat.ai.calls(), 0);
+    assert_eq!(chat.answers(), [""; 0]);
+}
+
+#[gpui::test]
+fn stopping_ends_the_request_and_the_question_can_be_asked_again(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ai.will([Script::Hangs]);
+    chat.type_question("What is due?");
+    let ai = chat.ai.clone();
+    eventually(&mut chat.cx, "the request", |_| {
+        (ai.hanging() == 1).then_some(())
+    });
+
+    chat.click("ai-chat-stop");
+    eventually(&mut chat.cx, "the end", |_| {
+        (ai.given_up() == 1).then_some(())
+    });
+    assert!(!chat.shows("ai-chat-stop"));
+
+    chat.ai.will([says("Nothing.")]);
+    chat.click("ai-chat-retry");
+    chat.wait_for_answer();
+    assert_eq!(chat.answers(), ["Nothing."]);
+    assert_eq!(chat.ai.questions(), ["What is due?"]);
+}
+
+#[gpui::test]
+fn a_failure_is_explained_and_can_be_tried_again(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let offline = AiError::Transport {
+        provider: pigeon_ai::AiProviderKind::Anthropic,
+        detail: "dns error".to_string(),
+    };
+    chat.ask("Hello", [Script::Fails(offline)]);
+    assert!(chat.shows("ai-chat-problem"));
+    assert!(!chat.shows("ai-chat-settings"), "Settings cannot fix this");
+
+    chat.ai.will([says("Hi.")]);
+    chat.click("ai-chat-retry");
+    chat.wait_for_answer();
+    assert_eq!(chat.answers(), ["Hi."]);
+}
+
+#[gpui::test]
+fn the_assistant_knows_what_is_open_until_it_is_taken_away(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let look = || [uses("get_workspace_context", json!({})), says("I see.")];
+    let seen = |chat: &Chat| {
+        let context = chat.ai.tool_result("get_workspace_context").expect("asked");
+        context["active_thread"]["subject"]
+            .as_str()
+            .map(str::to_string)
+    };
+    chat.ask("What is this?", look());
+    assert_eq!(seen(&chat).as_deref(), Some("Kickoff"));
+
+    chat.click("ai-chat-detach");
+    assert!(!chat.shows("ai-chat-context"));
+    chat.ask("And in general?", look());
+    assert_eq!(seen(&chat), None);
+
+    chat.click("ai-chat-attach");
+    assert!(chat.shows("ai-chat-context"));
+    chat.click("ai-chat-detach");
+    chat.cx.simulate_keystrokes("escape j");
+    assert!(
+        chat.shows("ai-chat-context"),
+        "another conversation is a new context"
+    );
+}
+
+#[gpui::test]
+fn a_new_chat_forgets_the_old_one(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask("One", [says("1")]);
+    chat.ask("Two", [says("2")]);
+    assert_eq!(chat.ai.questions(), ["One", "Two"]);
+
+    chat.click("ai-chat-new");
+    assert_eq!(chat.answers(), [""; 0]);
+    chat.ask("Three", [says("3")]);
+    assert_eq!(chat.ai.questions(), ["Three"]);
+}
+
+#[gpui::test]
+fn a_message_opens_in_the_composer_and_is_not_sent(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.propose(
+        "draft_email",
+        json!({
+            "to": ["Ana <ana@acme.dev>"],
+            "subject": "Lunch",
+            "body_text": "Noon?",
+        }),
+    );
+    assert!(composer(&mut chat.cx).is_none(), "it waits for the user");
+    assert!(chat.shows("To: Ana <ana@acme.dev>"));
+
+    chat.click("ai-card-compose-0-0");
+    let message = composer(&mut chat.cx).expect("a composer");
+    message.read_with(&chat.cx, |message, cx| {
+        let to = message.recipients(cx);
+        assert_eq!(to.len(), 1);
+        assert_eq!(to[0].email, "ana@acme.dev");
+        assert_eq!(message.body_text(cx), "Noon?");
+    });
+    assert_eq!(chat.backend.unsent_message_count(), 0);
+}
+
+#[gpui::test]
+fn a_reply_goes_to_the_writer_of_the_conversation(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let thread_id = chat.invoice.to_string();
+    chat.propose(
+        "draft_reply",
+        json!({ "thread_id": thread_id, "body_text": "Paid today." }),
+    );
+    chat.click("ai-card-compose-0-0");
+    let message = composer(&mut chat.cx).expect("a composer");
+    message.read_with(&chat.cx, |message, cx| {
+        assert_eq!(message.recipients(cx)[0].email, "sender@example.com");
+        assert_eq!(message.body_text(cx), "Paid today.");
+    });
+}
+
+#[gpui::test]
+fn an_event_is_created_on_a_click_and_can_be_undone(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let start = in_two_days();
+    chat.propose("propose_calendar_event", proposed_event(start));
+    assert!(chat.events().is_empty(), "it waits for the user");
+    assert!(chat.shows("Guests: Ana <ana@acme.dev>"));
+
+    chat.click("ai-card-create-event-0-0");
+    let events = chat.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].summary, "Kickoff");
+    assert_eq!(events[0].location.as_deref(), Some("Room 4"));
+    assert_eq!(events[0].start_utc, start);
+    assert_eq!(events[0].end_utc, start + Duration::minutes(45));
+    let guests = pigeon_core::recurrence::guests_of(&events[0].attendees);
+    assert_eq!(
+        guests.len(),
+        1,
+        "an address that is none gets no invitation"
+    );
+    assert!(chat.shows("ai-card-done-0-0"));
+    assert!(!chat.shows("ai-card-create-event-0-0"), "once is enough");
+
+    chat.cx.simulate_keystrokes("escape cmd-z");
+    assert!(chat.events().is_empty());
+}
+
+#[gpui::test]
+fn an_event_can_be_changed_before_it_is_saved(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let start = in_two_days();
+    chat.propose("propose_calendar_event", proposed_event(start));
+    chat.click("ai-card-edit-event-0-0");
+    assert_eq!(windows_of::<EventEditorWindow>(&mut chat.cx).len(), 1);
+    assert!(chat.events().is_empty());
+
+    let mut editor = front(&mut chat.cx);
+    editor.simulate_input("Project ");
+    editor.simulate_keystrokes("cmd-enter");
+    editor.run_until_parked();
+    let events = chat.events();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].summary.contains("Project"));
+    assert_eq!(events[0].start_utc, start);
+    assert_eq!(events[0].location.as_deref(), Some("Room 4"));
+}
+
+/// Each change goes through the commands that Undo knows.
+#[gpui::test]
+fn triage_waits_for_the_user_and_can_be_undone(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let until = in_two_days();
+    let receipts = chat.receipts;
+    type Check = Box<dyn Fn(&Chat) -> bool>;
+    let invoice = chat.invoice;
+    let changes: Vec<(Value, Check)> = vec![
+        (
+            json!({ "type": "archive_done" }),
+            Box::new(move |chat| chat.summary(invoice).is_done_archived),
+        ),
+        (
+            json!({ "type": "star" }),
+            Box::new(move |chat| chat.summary(invoice).is_starred),
+        ),
+        (
+            json!({ "type": "pin" }),
+            Box::new(move |chat| chat.summary(invoice).is_pinned),
+        ),
+        (
+            json!({ "type": "snooze_until", "until_iso": until.to_rfc3339() }),
+            Box::new(move |chat| chat.summary(invoice).snoozed_until == Some(until)),
+        ),
+        (
+            json!({ "type": "move_to_folder", "folder_id": receipts.to_string() }),
+            Box::new(move |chat| chat.backend.home_folder(invoice) == Some(receipts)),
+        ),
+    ];
+    for (index, (action, is_applied)) in changes.into_iter().enumerate() {
+        let name = action.to_string();
+        chat.propose(
+            "triage_threads",
+            json!({ "thread_ids": [invoice.to_string()], "action": action }),
+        );
+        assert!(!is_applied(&chat), "{name} waits for the user");
+        chat.click(&format!("ai-card-apply-{index}-0"));
+        assert!(is_applied(&chat), "{name}");
+        assert!(chat.shows(&format!("ai-card-done-{index}-0")), "{name}");
+        chat.cx.simulate_keystrokes("escape cmd-z");
+        assert!(!is_applied(&chat), "{name} is undone");
+        chat.cx.simulate_keystrokes("cmd-j cmd-j");
+        settle(&mut chat.cx);
+    }
+}
+
+/// "Done" is not a switch here: what is done already must not come back.
+#[gpui::test]
+fn triage_leaves_what_is_already_that_way(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let (kickoff, invoice) = (chat.kickoff, chat.invoice);
+    chat.backend.set_thread_done(invoice, true).expect("done");
+    let both = json!([kickoff.to_string(), invoice.to_string()]);
+    let done = json!({ "thread_ids": both, "action": { "type": "archive_done" } });
+    chat.propose("triage_threads", done.clone());
+    chat.click("ai-card-apply-0-0");
+    assert!(chat.summary(kickoff).is_done_archived);
+    assert!(chat.summary(invoice).is_done_archived);
+
+    chat.propose("triage_threads", done);
+    assert!(chat.shows("ai-card-1-0"));
+    assert!(!chat.shows("ai-card-apply-1-0"), "nothing is left to do");
+}
+
+#[gpui::test]
+fn what_cannot_be_done_has_no_button(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let yesterday = Utc::now() - Duration::days(1);
+    let thread = chat.kickoff.to_string();
+    for (index, (tool, arguments)) in [
+        (
+            "draft_reply",
+            json!({ "thread_id": "gone", "body_text": "Hi" }),
+        ),
+        (
+            "triage_threads",
+            json!({ "thread_ids": ["gone"], "action": { "type": "star" } }),
+        ),
+        (
+            "triage_threads",
+            json!({
+                "thread_ids": [thread],
+                "action": { "type": "snooze_until", "until_iso": yesterday.to_rfc3339() },
+            }),
+        ),
+        (
+            "propose_calendar_event",
+            json!({ "title": "Lunch", "start_iso": "soon", "end_iso": "later" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        chat.propose(tool, arguments);
+        assert!(chat.shows(&format!("ai-card-{index}-0")), "{tool}");
+        for button in ["compose", "apply", "create-event", "edit-event"] {
+            let button = format!("ai-card-{button}-{index}-0");
+            assert!(!chat.shows(&button), "{button}");
+        }
+    }
+}
+
+#[gpui::test]
+fn the_rail_holds_my_day_or_the_chat(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask("One", [says("1")]);
+    let is_open = |chat: &Chat| {
+        chat.workspace.read_with(&chat.cx, |it, _| {
+            (it.is_my_day_open(), it.is_ai_chat_open())
+        })
+    };
+    assert_eq!(is_open(&chat), (false, true));
+
+    chat.cx.simulate_keystrokes("cmd-shift-d");
+    settle(&mut chat.cx);
+    assert_eq!(is_open(&chat), (true, false));
+    assert!(chat.shows("my-day-panel") && !chat.shows("ai-chat-panel"));
+    assert!(preferences(&mut chat.cx).my_day_open);
+
+    let before = chat.cx.debug_bounds("toggle-ai-chat").expect("the button");
+    chat.click("toggle-ai-chat");
+    settle(&mut chat.cx);
+    assert_eq!(is_open(&chat), (false, true));
+    assert_eq!(chat.answers(), ["1"], "the chat went on");
+    let after = chat.cx.debug_bounds("toggle-ai-chat").expect("the button");
+    assert_eq!(before, after, "the button stays under the pointer");
+
+    chat.cx.simulate_keystrokes("cmd-j");
+    assert_eq!(is_open(&chat), (false, false));
+    assert!(!preferences(&mut chat.cx).my_day_open);
+    chat.cx.simulate_keystrokes("cmd-shift-l");
+    let density = chat.workspace.read_with(&chat.cx, |it, _| it.density());
+    assert_eq!(
+        density,
+        ThreadListDensity::UltraDense,
+        "the keyboard is back"
+    );
+}
+
+/// The smallest window has no room for the sidebar, the list, the reader and the chat at once.
+#[gpui::test]
+fn a_small_window_keeps_its_reader(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.cx.simulate_keystrokes("cmd-j");
+    chat.cx.simulate_resize(size(px(1040.0), px(600.0)));
+    settle(&mut chat.cx);
+    let has_sidebar = |chat: &Chat| {
+        chat.workspace
+            .read_with(&chat.cx, |it, _| it.is_sidebar_open())
+    };
+    let reader_width = |chat: &mut Chat| {
+        settle(&mut chat.cx);
+        let list = chat.cx.debug_bounds("thread-list-pane").expect("the list");
+        let rail = chat.cx.debug_bounds("ai-chat-panel").expect("the chat");
+        rail.left() - list.right()
+    };
+    assert!(has_sidebar(&chat));
+
+    chat.cx.simulate_keystrokes("cmd-j");
+    assert!(!has_sidebar(&chat));
+    assert!(reader_width(&mut chat) >= px(359.0));
+    let last = chat.cx.debug_bounds("extract-event").expect("the button");
+    let rail = chat.cx.debug_bounds("ai-chat-panel").expect("the chat");
+    assert!(last.right() <= rail.left(), "no button is cut off");
+    assert!(preferences(&mut chat.cx).sidebar_open, "nobody chose that");
+
+    chat.cx.simulate_keystrokes("cmd-j");
+    assert!(has_sidebar(&chat), "it comes back with the room");
+
+    chat.cx.simulate_keystrokes("cmd-j cmd-\\");
+    assert!(has_sidebar(&chat), "the user gets it anyway");
+    chat.cx.simulate_keystrokes("cmd-\\ cmd-j");
+    assert!(!has_sidebar(&chat), "and decides from then on");
+}
+
+/// Nothing in the mailbox moves while the assistant only talks.
+#[gpui::test]
+fn reading_leaves_the_mailbox_as_it_is(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let before = (chat.summary(chat.kickoff), chat.summary(chat.invoice));
+    let read = json!({ "thread_id": chat.invoice.to_string() });
+    chat.ask("Read it", [uses("read_thread", read), says("Done.")]);
+    assert_eq!(
+        before,
+        (chat.summary(chat.kickoff), chat.summary(chat.invoice))
+    );
+    let outbox = chat
+        .mailbox
+        .store
+        .list_pending_mail_outbox(chat.mailbox.account_id);
+    assert!(outbox.expect("read").is_empty());
+}

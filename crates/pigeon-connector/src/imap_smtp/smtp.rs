@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use lettre::Address;
 use lettre::address::Envelope;
 use pigeon_core::mime::parse_mime_message;
@@ -7,6 +9,16 @@ use crate::imap_smtp::config::{ImapAuth, ImapSmtpConfig};
 use crate::imap_smtp::smtp_transport::{
     SmtpAuthOpenError, is_smtp_sign_in_rejection, open_authenticated_smtp_connection,
 };
+
+const SMTP_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// RFC 5321 §4.5.3.2.6 mandates at least 10 minutes for DATA termination acceptance.
+const SMTP_DATA_TERMINATION_MIN_TIMEOUT: Duration = Duration::from_secs(600);
+const SMTP_MIN_UPLOAD_BYTES_PER_SEC: u64 = 32 * 1024;
+
+pub(crate) fn smtp_send_timeout(raw_len: usize) -> Duration {
+    let upload_secs = (raw_len as u64) / SMTP_MIN_UPLOAD_BYTES_PER_SEC;
+    SMTP_DATA_TERMINATION_MIN_TIMEOUT.saturating_add(Duration::from_secs(upload_secs))
+}
 
 /// Drops the Bcc header from what goes over the wire. The envelope already carries those
 /// recipients, and leaving the header in would show them to everyone else.
@@ -75,14 +87,14 @@ pub async fn send_raw_smtp(
 
     let stripped = without_bcc_header(raw_rfc5322);
     let mut conn = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        SMTP_OPEN_TIMEOUT,
         open_authenticated_smtp_connection(config, auth),
     )
     .await
     .map_err(|_| ConnectorError::Transient("SMTP connection timed out".to_string()))?
     .map_err(map_smtp_open_error)?;
     let send_res = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        smtp_send_timeout(stripped.len()),
         conn.send(&envelope, &stripped),
     )
     .await
@@ -129,5 +141,20 @@ mod tests {
         );
         let plain = b"Subject: hi\r\n\r\nbody";
         assert_eq!(without_bcc_header(plain), plain);
+    }
+
+    #[test]
+    fn smtp_send_timeout_honors_rfc5321_minimum_and_scales_with_message_size() {
+        assert_eq!(smtp_send_timeout(0), Duration::from_secs(600));
+        assert_eq!(smtp_send_timeout(10 * 1024), Duration::from_secs(600));
+
+        // 35.9 MB message (25 MiB base64 attachment) gets > 28 minutes for slow uplinks + post-DATA checks.
+        let large_msg_bytes = 35_900_000;
+        let scaled = smtp_send_timeout(large_msg_bytes);
+        assert_eq!(
+            scaled,
+            Duration::from_secs(600 + (large_msg_bytes as u64) / (32 * 1024))
+        );
+        assert!(scaled >= Duration::from_secs(1_695));
     }
 }

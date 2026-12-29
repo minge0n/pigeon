@@ -13,6 +13,7 @@ use noon::{
     SETTLE_RISE_PX, Switch, TypeScale, shift_year_month, tabular_nums,
 };
 use pigeon_core::ical::{Tz, extract_conference_url, local_date_time_to_utc};
+use pigeon_core::itip::normalize_calendar_address;
 use pigeon_core::model::{
     Account, Calendar, CalendarId, ContactFrecency, EmailAddress, RecurrenceScope, RsvpStatus,
 };
@@ -427,18 +428,24 @@ impl EventEditor {
     }
 
     /// The organizer, when it is someone else. Their event stays theirs: the guest list is
-    /// fixed and edits only change this copy.
+    /// fixed and edits only change this copy. Google names a shared calendar itself as the
+    /// organizer of its events, and whoever can write to that calendar can invite guests.
     fn foreign_organizer(&self) -> Option<&EmailAddress> {
         let card = self.existing.as_ref()?;
         let organizer = card.organizer.as_ref()?;
+        let address = normalize_calendar_address(&organizer.email);
+        let is_organizer = |owner: &str| normalize_calendar_address(owner) == address;
         let is_mine = card
             .attendees
             .iter()
             .any(|attendee| attendee.is_self && attendee.is_organizer)
-            || self.account().is_some_and(|account| {
-                account
-                    .primary_email
-                    .eq_ignore_ascii_case(&organizer.normalized_email())
+            || self.context.accounts.iter().any(|account| {
+                account.id == card.account_id && is_organizer(&account.primary_email)
+            })
+            || self.context.calendars.iter().any(|calendar| {
+                calendar.id == card.calendar_id
+                    && calendar.is_writable
+                    && is_organizer(&calendar.remote_id_or_href)
             });
         (!is_mine).then_some(organizer)
     }
@@ -1386,7 +1393,11 @@ impl EventEditor {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(self.render_boxed(is_focused, field, cx).py(px(2.0)))
+            .child(
+                self.render_boxed(is_focused, field, cx)
+                    .debug_selector(|| "event-guests-field".to_string())
+                    .py(px(2.0)),
+            )
             .when(!guests.is_empty(), |el| {
                 el.child(
                     div()
@@ -1561,6 +1572,7 @@ impl EventEditor {
         self.foreign_organizer()?;
         Some(
             div()
+                .debug_selector(|| "event-only-own-copy".to_string())
                 .min_w_0()
                 .flex()
                 .items_center()

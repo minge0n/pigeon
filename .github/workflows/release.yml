@@ -1,10 +1,13 @@
 name: Release
 
-# Publishes Pigeon-<version>-macos-aarch64.dmg (human installer),
-# Pigeon-<version>-macos-aarch64.zip, and latest.json (the feed that the built-in updater reads):
+# Publishes multi-OS installers/archives and one unified Ed25519-signed latest.json:
+#   macOS   Pigeon-<version>-macos-aarch64.dmg (notarized installer) + .zip (auto-updater)
+#   Linux   Pigeon-<version>-linux-x86_64.tar.gz (binary + Pigeon.desktop + pigeon.svg)
+#   Windows Pigeon-<version>-windows-x86_64.zip (pigeon.exe bundle)
+#   Feed    latest.json (Ed25519-signed artifacts + max_schema_signature for all three platforms)
 #   Stable  A v* tag. https://github.com/minge0n/pigeon/releases/latest/download/latest.json
-#   Alpha   Every push to main that passes the zero-secret verify job.
-#           Immutable per-version prerelease `alpha-<version>` holds .dmg and .zip permanently;
+#   Alpha   Every push to main that passes the zero-secret verify jobs.
+#           Immutable per-version prerelease `alpha-<version>` holds all platform assets permanently;
 #           rolling `alpha` prerelease hosts https://github.com/minge0n/pigeon/releases/download/alpha/latest.json.
 #
 # All release secrets live in the GitHub protected environment `release` (deployment branch/tag
@@ -60,6 +63,17 @@ jobs:
           rustup toolchain install
           rustc --version
 
+      - name: Check that the tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(./scripts/release-version.sh stable)"
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::The tag is $TAG, but Cargo.toml has version $version."
+            exit 1
+          fi
+
       - name: Install cargo-nextest
         uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
@@ -76,15 +90,324 @@ jobs:
       - name: Check
         run: ./scripts/check.sh
 
-  release:
-    needs: verify
+  verify-linux:
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      PIGEON_QA_BACKGROUND: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libxcb1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            libdbus-1-dev \
+            libvulkan-dev \
+            fonts-noto-core \
+            fonts-noto-cjk
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "check-linux"
+          cache-all-crates: false
+          cache-workspace-crates: false
+          cache-on-failure: true
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests
+        run: cargo nextest run --workspace --locked
+
+      - name: Text rendering
+        run: cargo test --workspace --test platform_text_rendering --locked
+
+  verify-windows:
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      PIGEON_QA_BACKGROUND: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: nextest
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "check-windows"
+          cache-all-crates: false
+          cache-workspace-crates: false
+          cache-on-failure: true
+
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests
+        shell: bash
+        run: cargo nextest run --workspace --locked
+
+  # Compile all three platforms in isolated read-only jobs before any signing, notarization,
+  # updater private key, or release-write token enters runner memory.
+  build-macos:
+    needs: [verify, verify-linux, verify-windows]
     if: >-
       github.repository == 'minge0n/pigeon' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     environment: release
     runs-on: macos-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      PIGEON_RELEASE_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'alpha' }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-prod-macos"
+          cache-all-crates: false
+          cache-workspace-crates: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Compile macOS release binaries
+        env:
+          PIGEON_BUNDLE_ID: ${{ vars.PIGEON_BUNDLE_ID }}
+          PIGEON_GOOGLE_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CLIENT_ID }}
+          PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_ID }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET }}
+          PIGEON_MICROSOFT_CLIENT_ID: ${{ secrets.PIGEON_MICROSOFT_CLIENT_ID }}
+        run: |
+          set +x
+          set -euo pipefail
+          ROOT_DIR="$PWD"
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          DEFAULT_BUNDLE_ID="$(sed -nE 's/^pub const DEFAULT_BUNDLE_ID: &str = "([^"]+)";$/\1/p' crates/pigeon-core/src/app_identity.rs)"
+          export PIGEON_BUNDLE_ID="${PIGEON_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
+          PIGEON_BUILD_VERSION="$(./scripts/release-version.sh "$PIGEON_RELEASE_CHANNEL")"
+          export PIGEON_BUILD_VERSION
+          REMAP_RUSTFLAGS="--remap-path-prefix=${HOME}=/build/home --remap-path-prefix=${CARGO_HOME_DIR}=/build/cargo --remap-path-prefix=${ROOT_DIR}=/build/pigeon"
+          export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_RUSTFLAGS}"
+          REMAP_CFLAGS="-ffile-prefix-map=${HOME}=/build/home -ffile-prefix-map=${CARGO_HOME_DIR}=/build/cargo -ffile-prefix-map=${ROOT_DIR}=/build/pigeon"
+          export CFLAGS="${CFLAGS:+${CFLAGS} }${REMAP_CFLAGS}"
+          cargo build --release --locked --bin pigeon
+          cargo build --release --locked -p pigeon-updater --bin pigeon-release-signer
+
+      - name: Upload macOS prebuilt binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pigeon-macos-aarch64
+          path: |
+            target/release/pigeon
+            target/release/pigeon-release-signer
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    needs: [verify, verify-linux, verify-windows]
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      PIGEON_RELEASE_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'alpha' }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            cmake \
+            libxcb1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            libdbus-1-dev \
+            libvulkan-dev
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-prod-linux"
+          cache-all-crates: false
+          cache-workspace-crates: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and package Linux release
+        env:
+          PIGEON_TARGET: linux-x86_64
+          PIGEON_BUNDLE_ID: ${{ vars.PIGEON_BUNDLE_ID }}
+          PIGEON_GOOGLE_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CLIENT_ID }}
+          PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_ID }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET }}
+          PIGEON_MICROSOFT_CLIENT_ID: ${{ secrets.PIGEON_MICROSOFT_CLIENT_ID }}
+        run: |
+          set +x
+          set -euo pipefail
+          ./scripts/package-linux-release.sh
+
+      - name: Upload Linux release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pigeon-linux-x86_64
+          path: target/release/update/Pigeon-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows:
+    needs: [verify, verify-linux, verify-windows]
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    environment: release
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      PIGEON_RELEASE_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'alpha' }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-prod-windows"
+          cache-all-crates: false
+          cache-workspace-crates: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build and package Windows release
+        shell: bash
+        env:
+          PIGEON_TARGET: windows-x86_64
+          PIGEON_BUNDLE_ID: ${{ vars.PIGEON_BUNDLE_ID }}
+          PIGEON_GOOGLE_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CLIENT_ID }}
+          PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_ID }}
+          PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET }}
+          PIGEON_MICROSOFT_CLIENT_ID: ${{ secrets.PIGEON_MICROSOFT_CLIENT_ID }}
+        run: |
+          set +x
+          set -euo pipefail
+          ./scripts/package-windows-release.sh
+
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pigeon-windows-x86_64
+          path: target/release/update/Pigeon-*-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [verify, verify-linux, verify-windows, build-macos, build-linux, build-windows]
+    if: >-
+      github.repository == 'minge0n/pigeon' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    environment: release
+    runs-on: macos-latest
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
@@ -176,51 +499,30 @@ jobs:
           rustup toolchain install
           rustc --version
 
-      - name: Cache Cargo dependencies
+      - name: Download macOS prebuilt binaries
         if: steps.secrets_check.outputs.proceed == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          shared-key: "release-prod-macos"
-          cache-all-crates: false
-          cache-workspace-crates: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          name: pigeon-macos-aarch64
+          path: target/release
 
-      - name: Check that the tag matches the version in Cargo.toml
-        if: steps.secrets_check.outputs.proceed == 'true' && env.PIGEON_RELEASE_CHANNEL != 'alpha'
-        run: |
-          version="$(./scripts/release-version.sh stable)"
-          if [[ "$TAG" != "v$version" ]]; then
-            echo "::error::The tag is $TAG, but Cargo.toml has version $version."
-            exit 1
-          fi
-
-      # Compile before importing any signing, notarization, or updater private keys so build.rs
-      # and proc-macros never execute with signing secrets in runner memory or keychain.
-      - name: Compile release binaries
+      - name: Download Linux release archive
         if: steps.secrets_check.outputs.proceed == 'true'
-        env:
-          PIGEON_BUNDLE_ID: ${{ vars.PIGEON_BUNDLE_ID }}
-          PIGEON_GOOGLE_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CLIENT_ID }}
-          PIGEON_GOOGLE_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CLIENT_SECRET }}
-          PIGEON_GOOGLE_CALENDAR_CLIENT_ID: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_ID }}
-          PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET: ${{ secrets.PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET }}
-          PIGEON_MICROSOFT_CLIENT_ID: ${{ secrets.PIGEON_MICROSOFT_CLIENT_ID }}
-        run: |
-          set +x
-          set -euo pipefail
-          ROOT_DIR="$PWD"
-          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-          DEFAULT_BUNDLE_ID="$(sed -nE 's/^pub const DEFAULT_BUNDLE_ID: &str = "([^"]+)";$/\1/p' crates/pigeon-core/src/app_identity.rs)"
-          export PIGEON_BUNDLE_ID="${PIGEON_BUNDLE_ID:-$DEFAULT_BUNDLE_ID}"
-          PIGEON_BUILD_VERSION="$(./scripts/release-version.sh "$PIGEON_RELEASE_CHANNEL")"
-          export PIGEON_BUILD_VERSION
-          REMAP_RUSTFLAGS="--remap-path-prefix=${HOME}=/build/home --remap-path-prefix=${CARGO_HOME_DIR}=/build/cargo --remap-path-prefix=${ROOT_DIR}=/build/pigeon"
-          export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_RUSTFLAGS}"
-          REMAP_CFLAGS="-ffile-prefix-map=${HOME}=/build/home -ffile-prefix-map=${CARGO_HOME_DIR}=/build/cargo -ffile-prefix-map=${ROOT_DIR}=/build/pigeon"
-          export CFLAGS="${CFLAGS:+${CFLAGS} }${REMAP_CFLAGS}"
-          cargo build --release --locked --bin pigeon
-          cargo build --release --locked -p pigeon-updater --bin pigeon-release-signer
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: pigeon-linux-x86_64
+          path: ${{ runner.temp }}/platform-artifacts
+
+      - name: Download Windows release archive
+        if: steps.secrets_check.outputs.proceed == 'true'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: pigeon-windows-x86_64
+          path: ${{ runner.temp }}/platform-artifacts
+
+      - name: Restore executable permissions on prebuilt binaries
+        if: steps.secrets_check.outputs.proceed == 'true'
+        run: chmod +x target/release/pigeon target/release/pigeon-release-signer
 
       - name: Import the Apple certificate
         if: steps.secrets_check.outputs.proceed == 'true'
@@ -341,13 +643,18 @@ jobs:
               [[ -n "$line" ]] && echo "::add-mask::$line"
             done <<< "$APPLE_NOTARY_KEY_P8"
           fi
+          version="$(./scripts/release-version.sh "$PIGEON_RELEASE_CHANNEL")"
           release_tag="$TAG"
           if [[ "$PIGEON_RELEASE_CHANNEL" == alpha ]]; then
-            release_tag="alpha-$(./scripts/release-version.sh alpha)"
+            release_tag="alpha-${version}"
           fi
           if [[ ! -s "$RUNNER_TEMP/updater-notes.txt" ]]; then
             sed '/^<!-- pigeon-release-/d' "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/updater-notes.txt"
           fi
+          linux_archive="$RUNNER_TEMP/platform-artifacts/Pigeon-${version}-linux-x86_64.tar.gz"
+          windows_archive="$RUNNER_TEMP/platform-artifacts/Pigeon-${version}-windows-x86_64.zip"
+          PIGEON_EXTRA_ARTIFACTS="$(printf 'linux-x86_64=%s\nwindows-x86_64=%s\n' "$linux_archive" "$windows_archive")"
+          export PIGEON_EXTRA_ARTIFACTS
           export PIGEON_PREBUILT_BIN="$PWD/target/release/pigeon"
           export PIGEON_RELEASE_SIGNER="$PWD/target/release/pigeon-release-signer"
           export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/updater-notes.txt"
@@ -390,6 +697,8 @@ jobs:
           gh release upload "$TAG" \
             "target/release/update/Pigeon-${TAG#v}-macos-aarch64.dmg" \
             "target/release/update/Pigeon-${TAG#v}-macos-aarch64.zip" \
+            "target/release/update/Pigeon-${TAG#v}-linux-x86_64.tar.gz" \
+            "target/release/update/Pigeon-${TAG#v}-windows-x86_64.zip" \
             --clobber
           gh release upload "$TAG" target/release/update/latest.json --clobber
           if [[ "$IS_OFFICIAL" == true ]]; then
@@ -405,6 +714,7 @@ jobs:
           PIGEON_RELEASE_COMMIT: ${{ github.sha }}
         run: |
           export PIGEON_RELEASE_NOTES_FILE="$RUNNER_TEMP/notes.md"
+          export PIGEON_RELEASE_SIGNER="$PWD/target/release/pigeon-release-signer"
           ./scripts/publish-alpha-release.sh
 
       - name: Shred and delete ephemeral signing artifacts

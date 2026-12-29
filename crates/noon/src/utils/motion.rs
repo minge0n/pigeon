@@ -130,6 +130,16 @@ pub fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
 }
 
+/// How opaque a pane is while its size goes from `from_px` to `to_px`. It fades as it folds away or
+/// unfolds, and a pane that only gets another size stays opaque.
+fn folding_opacity(from_px: f32, to_px: f32, size_px: f32) -> f32 {
+    if from_px.min(to_px) > 0.0 {
+        1.0
+    } else {
+        size_px / from_px.max(to_px).max(1.0)
+    }
+}
+
 /// One-shot GPUI entrance and size transitions eased with [`CubicBezier::EASE_OUT`].
 ///
 /// Each transition replays whenever its element id changes, so callers key the id on the
@@ -180,7 +190,6 @@ pub trait MotionExt: Styled + IntoElement + Sized + 'static {
         to_px: f32,
         duration: Duration,
     ) -> AnimationElement<Self> {
-        let widest = from_px.max(to_px).max(1.0);
         self.with_animation(
             id,
             CubicBezier::EASE_OUT.animation(duration),
@@ -189,7 +198,7 @@ pub trait MotionExt: Styled + IntoElement + Sized + 'static {
                 el.w(px(width))
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .opacity(width / widest)
+                    .opacity(folding_opacity(from_px, to_px, width))
             },
         )
     }
@@ -201,7 +210,6 @@ pub trait MotionExt: Styled + IntoElement + Sized + 'static {
         to_px: f32,
         duration: Duration,
     ) -> AnimationElement<Self> {
-        let tallest = from_px.max(to_px).max(1.0);
         self.with_animation(
             id,
             CubicBezier::EASE_OUT.animation(duration),
@@ -210,7 +218,7 @@ pub trait MotionExt: Styled + IntoElement + Sized + 'static {
                 el.h(px(height))
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .opacity(height / tallest)
+                    .opacity(folding_opacity(from_px, to_px, height))
             },
         )
     }
@@ -328,5 +336,17 @@ where
                 let hover = hover.0.clamp(0.0, 1.0);
                 style(el, Emphasis { hover, selected })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folding_opacity;
+
+    #[test]
+    fn a_pane_fades_as_it_folds_and_stays_opaque_at_every_other_size() {
+        assert_eq!(folding_opacity(240.0, 0.0, 60.0), 0.25);
+        assert_eq!(folding_opacity(0.0, 240.0, 240.0), 1.0);
+        assert_eq!(folding_opacity(560.0, 380.0, 380.0), 1.0);
     }
 }

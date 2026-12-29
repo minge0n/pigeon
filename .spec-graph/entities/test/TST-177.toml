@@ -1,0 +1,24 @@
+schema = 1
+id = "TST-177"
+type = "test"
+title = "AI Settings and Engine Tests"
+description = "GPUI tests of the AI tab with a scripted provider and a loopback sign-in server, plus the hermetic pigeon-ai and PimAiService suites."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+command = "cargo test -p pigeon-ui --test ai_settings --locked"
+paths = [
+  "crates/pigeon-ui/tests/ai_settings.rs",
+  "crates/pigeon-ai/tests",
+  "crates/pigeon-store/tests/ai_service_integration.rs",
+]
+
+[[relations]]
+to = "ACT-177"
+type = "verifies"
+
+[[relations]]
+to = "API-177"
+type = "verifies"

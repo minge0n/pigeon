@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-179"
+type = "criterion"
+title = "In-Context AI Actions in Reader, Search and Composer — Acceptance"
+description = "Given aI on, with a conversation open, a phrase in the search field, or a message being written, when the user picks Summarize, Extract Event, AI Search or a Write command, then the result appears in place, never overwrites text that changed meanwhile, can be undone or dismissed, and a failure says what to do next."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+given = "AI on, with a conversation open, a phrase in the search field, or a message being written"
+when = "the user picks Summarize, Extract Event, AI Search or a Write command"
+then = "the result appears in place, never overwrites text that changed meanwhile, can be undone or dismissed, and a failure says what to do next"

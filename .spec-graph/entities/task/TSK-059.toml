@@ -1,0 +1,170 @@
+schema = 1
+id = "TSK-059"
+type = "task"
+title = "Build the Optional AI Frontend and Wire It to the AI Engine"
+description = "Wire PimAiService into SqliteMailUiBackend and build the AI master switch, the AI settings tab, the AI Chat panel with confirmed action cards, and the in-context AI actions of the reader, search and composer."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+acceptance = [
+  "ACT-176: AI Master Kill Switch Leaves Zero AI Chrome.",
+  "ACT-177: AI Provider Settings for Six Provider Modes.",
+  "ACT-178: Agentic AI Chat Panel With Confirmed Actions.",
+  "ACT-179: In-Context AI Actions in Reader, Search and Composer.",
+]
+instructions = [
+  "Drive every UI test through SqliteMailUiBackend and PimAiService with a scripted ProviderFactory, so the real tool loop and store run (DEC-010).",
+  "Keep AI state in one GPUI global that every window observes, and let dropping a view cancel its provider work.",
+  "Keep TSK-059 active with empty qa[].evidence until an independent Claude Opus 5.6 audit returns CLEAN_PASS.",
+]
+must_not = [
+  "Never render, register, probe or fetch anything about AI while it is off.",
+  "Never send mail, invite guests or change a mailbox without a click by the user.",
+  "Never open a browser, touch the login Keychain or steal macOS focus in tests.",
+]
+order = 22.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ui --test ai_kill_switch --test ai_settings --test ai_chat --test ai_in_context --locked", evidence = "", expected = "All AI UI suites pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "The full gate passes."},
+]
+references = [
+  "crates/pigeon-ai",
+  "crates/pigeon-store/src/ai_service.rs",
+  "crates/pigeon-ui/src/ai.rs",
+  "crates/pigeon-ui/src/ai_chat.rs",
+  "crates/pigeon-ui/src/ai_settings.rs",
+]
+
+[[relations]]
+to = "PHS-014"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-176"
+type = "covers"
+
+[[relations]]
+to = "ACT-176"
+type = "covers"
+
+[[relations]]
+to = "API-176"
+type = "covers"
+
+[[relations]]
+to = "TST-176"
+type = "covers"
+
+[[relations]]
+to = "REQ-176"
+type = "delivers"
+
+[[relations]]
+to = "ACT-176"
+type = "delivers"
+
+[[relations]]
+to = "API-176"
+type = "delivers"
+
+[[relations]]
+to = "TST-176"
+type = "delivers"
+
+[[relations]]
+to = "REQ-177"
+type = "covers"
+
+[[relations]]
+to = "ACT-177"
+type = "covers"
+
+[[relations]]
+to = "API-177"
+type = "covers"
+
+[[relations]]
+to = "TST-177"
+type = "covers"
+
+[[relations]]
+to = "REQ-177"
+type = "delivers"
+
+[[relations]]
+to = "ACT-177"
+type = "delivers"
+
+[[relations]]
+to = "API-177"
+type = "delivers"
+
+[[relations]]
+to = "TST-177"
+type = "delivers"
+
+[[relations]]
+to = "REQ-178"
+type = "covers"
+
+[[relations]]
+to = "ACT-178"
+type = "covers"
+
+[[relations]]
+to = "API-178"
+type = "covers"
+
+[[relations]]
+to = "TST-178"
+type = "covers"
+
+[[relations]]
+to = "REQ-178"
+type = "delivers"
+
+[[relations]]
+to = "ACT-178"
+type = "delivers"
+
+[[relations]]
+to = "API-178"
+type = "delivers"
+
+[[relations]]
+to = "TST-178"
+type = "delivers"
+
+[[relations]]
+to = "REQ-179"
+type = "covers"
+
+[[relations]]
+to = "ACT-179"
+type = "covers"
+
+[[relations]]
+to = "API-179"
+type = "covers"
+
+[[relations]]
+to = "TST-179"
+type = "covers"
+
+[[relations]]
+to = "REQ-179"
+type = "delivers"
+
+[[relations]]
+to = "ACT-179"
+type = "delivers"
+
+[[relations]]
+to = "API-179"
+type = "delivers"
+
+[[relations]]
+to = "TST-179"
+type = "delivers"

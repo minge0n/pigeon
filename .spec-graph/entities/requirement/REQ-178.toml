@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-178"
+type = "requirement"
+title = "Agentic AI Chat Panel With Confirmed Actions"
+description = "A panel in the right rail holds a chat that can read mail, calendars, contacts and folders with tools. It shows what the assistant looks up in plain words, can be stopped, and knows what the user has open unless they detach it. Everything that changes something arrives as a card the user confirms: drafts open in the composer and are never sent, events open in the event editor or are created with Undo, and triage runs through the undoable workspace commands."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+source = "User request: an AI chat window like a right sidebar, with tools"
+
+[[relations]]
+to = "ACT-178"
+type = "has_criterion"

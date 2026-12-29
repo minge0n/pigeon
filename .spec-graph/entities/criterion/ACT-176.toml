@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-176"
+type = "criterion"
+title = "AI Master Kill Switch Leaves Zero AI Chrome — Acceptance"
+description = "Given pigeon with default settings, and Pigeon with AI on, the AI Chat panel open and an answer on its way, when the user launches the app, turns AI on, or turns it off in Settings, then nothing about AI exists while it is off; everything appears when it is on; turning it off cancels the running turn, closes the panel and unregisters the shortcut, menu item and commands."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+given = "Pigeon with default settings, and Pigeon with AI on, the AI Chat panel open and an answer on its way"
+when = "the user launches the app, turns AI on, or turns it off in Settings"
+then = "nothing about AI exists while it is off; everything appears when it is on; turning it off cancels the running turn, closes the panel and unregisters the shortcut, menu item and commands"

@@ -1,0 +1,23 @@
+schema = 1
+id = "API-179"
+type = "interface"
+title = "In-Context AI Actions"
+description = "conversation_summary.rs draws the summary card and runs event extraction, ai_search.rs compiles the search phrase, and composer_assist.rs edits the message text."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-ui/src/conversation_summary.rs",
+  "crates/pigeon-ui/src/ai_search.rs",
+  "crates/pigeon-ui/src/composer_assist.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/composer.rs",
+  "crates/pigeon-ui/src/calendar_editor.rs",
+]
+
+[[relations]]
+to = "REQ-179"
+type = "implements"

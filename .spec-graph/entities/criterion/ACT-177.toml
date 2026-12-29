@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-177"
+type = "criterion"
+title = "AI Provider Settings for Six Provider Modes — Acceptance"
+description = "Given the AI tab of Settings, when the user turns AI on, picks a provider, saves or clears a key, signs in with ChatGPT or cancels it, checks the connection, or flips a feature switch, then the choice is stored and used by the next request, secrets reach only the Keychain and never the settings row, and the status or the reason of a failure is shown in plain words."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+given = "The AI tab of Settings"
+when = "the user turns AI on, picks a provider, saves or clears a key, signs in with ChatGPT or cancels it, checks the connection, or flips a feature switch"
+then = "the choice is stored and used by the next request, secrets reach only the Keychain and never the settings row, and the status or the reason of a failure is shown in plain words"

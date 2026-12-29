@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-179"
+type = "requirement"
+title = "In-Context AI Actions in Reader, Search and Composer"
+description = "The reader summarizes a conversation into decisions, open questions and action items whose sources jump to the message, and turns a message into a prefilled event. Search turns a phrase into a visible Pigeon filter. The composer drafts a reply and shortens, corrects, restyles or translates text as one undoable edit. Each is offered only while its own switch is on."
+status = "active"
+created_at = 2026-12-29T18:45:00+09:00
+updated_at = 2026-12-29T18:45:00+09:00
+
+[metadata]
+source = "0.3.x product brief, in-context surfaces"
+
+[[relations]]
+to = "ACT-179"
+type = "has_criterion"

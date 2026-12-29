@@ -9,7 +9,10 @@ use unicode_normalization::UnicodeNormalization;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 
 const FILENAME_LABEL_MAX_CHARS: usize = 40;
+/// Leaves room for the number that a second copy gets.
 const MAX_FILENAME_BYTES: usize = 200;
+/// What comes after the last dot of a longer name is text and not an extension.
+const MAX_EXTENSION_BYTES: usize = 48;
 
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -52,20 +55,48 @@ pub fn safe_filename(name: &str, fallback: &str) -> String {
             ch => ch,
         })
         .collect();
-    let mut cleaned = cleaned.trim().trim_start_matches('.').trim().to_string();
-    while cleaned.len() > MAX_FILENAME_BYTES {
-        cleaned.pop();
-    }
+    let cleaned = cleaned.trim().trim_start_matches('.').trim();
     if cleaned.is_empty() {
-        fallback.to_string()
+        return fallback.to_string();
+    }
+    let name = normalize_filename_nfc(cleaned);
+    if name.len() <= MAX_FILENAME_BYTES {
+        name
     } else {
-        cleaned
+        // What is left can be a name that Windows reserves.
+        normalize_filename_nfc(&shortened(&name))
     }
 }
 
-/// Whether the system runs a file of this name when it is opened: programs, installers, scripts, and
-/// shortcuts to them.
+/// Cuts a name in front of its extension. The end that this leaves is never an extension of a
+/// program that the whole name did not have.
+fn shortened(name: &str) -> String {
+    let cut = |text: &str, max_bytes: usize| {
+        text[..text.floor_char_boundary(max_bytes)]
+            .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
+            .to_string()
+    };
+    if let Some((stem, extension)) = name.rsplit_once('.')
+        && extension.len() <= MAX_EXTENSION_BYTES
+    {
+        let stem = cut(stem, MAX_FILENAME_BYTES - extension.len() - 1);
+        return format!("{stem}.{extension}");
+    }
+    let start = cut(name, MAX_FILENAME_BYTES);
+    match start.rsplit_once('.') {
+        Some((stem, extension)) if runs_as_program(&start) => format!("{stem}_{extension}"),
+        _ => start,
+    }
+}
+
+/// Whether the system runs a file of this name when it is opened, under the name its sender gave it
+/// or the one it is saved with: programs, installers, scripts, and shortcuts to them.
 pub fn is_program(filename: &str) -> bool {
+    runs_as_program(&normalize_filename_nfc(filename))
+        || runs_as_program(&safe_filename(filename, "attachment"))
+}
+
+fn runs_as_program(filename: &str) -> bool {
     const EXTENSIONS: [&str; 71] = [
         "action",
         "apk",
@@ -139,8 +170,7 @@ pub fn is_program(filename: &str) -> bool {
         "wsh",
         "zsh",
     ];
-    let filename = normalize_filename_nfc(filename);
-    let extension = Path::new(&filename).extension();
+    let extension = Path::new(filename).extension();
     extension
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
@@ -368,6 +398,38 @@ mod tests {
     }
 
     #[test]
+    fn a_long_name_is_cut_in_front_of_its_extension() {
+        let a = |count| "a".repeat(count);
+        for (name, saved) in [
+            (a(196) + ".exe.pdf", a(196) + ".pdf"),
+            (a(195) + ".exe.pdf", a(195) + ".pdf"),
+            (a(190) + ".exe.pdf", a(190) + ".exe.pdf"),
+            (
+                "보고서".repeat(70) + ".exe.pdf",
+                "보고서".repeat(21) + "보고.pdf",
+            ),
+            (a(300), a(200)),
+            (a(196) + ".exe." + &a(60), a(196) + "_exe"),
+            (
+                "CON".to_string() + &" ".repeat(200) + "a.txt",
+                "_CON.txt".to_string(),
+            ),
+        ] {
+            assert_eq!(safe_filename(&name, "file"), saved, "{name}");
+            assert!(!is_program(&saved), "{saved}");
+        }
+    }
+
+    #[test]
+    fn a_name_does_not_end_in_what_windows_drops() {
+        assert_eq!(safe_filename("report.exe...   ", "file"), "report.exe");
+        assert!(is_program("report.exe...   "));
+        assert_eq!(safe_filename("report. . ", "file"), "report");
+        assert_eq!(safe_filename("aux.txt", "file"), "_aux.txt");
+        assert_eq!(safe_filename("a\u{202E}fdp.exe", "file"), "afdp.exe");
+    }
+
+    #[test]
     fn programs_are_known_by_the_last_part_of_their_name() {
         for name in [
             "invoice.exe",
@@ -402,5 +464,11 @@ mod tests {
             unused_path(dir.path(), "report.pdf"),
             dir.path().join("report 2.pdf")
         );
+
+        let long = safe_filename(&("a".repeat(196) + ".exe.pdf"), "file");
+        std::fs::write(unused_path(dir.path(), &long), b"1").expect("write");
+        let second = unused_path(dir.path(), &long);
+        assert_eq!(second, dir.path().join("a".repeat(196) + " 2.pdf"));
+        std::fs::write(second, b"2").expect("a name that the disk takes");
     }
 }

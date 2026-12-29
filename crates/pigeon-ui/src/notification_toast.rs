@@ -24,13 +24,30 @@ const SCREEN_INSET: f32 = 16.0;
 const TOAST_GAP: f32 = 8.0;
 const MAX_TOASTS: usize = 3;
 const LIFETIME: Duration = Duration::from_secs(6);
-/// What a toast still gets after the pointer left it.
+/// What a toast still gets after the pointer left the stack.
 const MIN_REMAINING: Duration = Duration::from_secs(2);
+/// How long the pointer may take from one toast to the next.
+const LEAVE_GRACE: Duration = Duration::from_millis(300);
 
 /// The toasts on the screen from the bottom up, which is also from the oldest to the newest.
 #[derive(Default)]
 struct ToastStack {
     toasts: Vec<WeakEntity<NotificationToast>>,
+    pointer: Pointer,
+    /// The newest notifications that found a full stack while it stood still.
+    waiting: Vec<DesktopNotification>,
+}
+
+/// The stack stands still unless the pointer is away. No toast expires, moves or makes room then,
+/// so a click opens what the user reads.
+#[derive(Default)]
+enum Pointer {
+    #[default]
+    Away,
+    On(EntityId),
+    Leaving {
+        _resume: Task<()>,
+    },
 }
 
 impl Global for ToastStack {}
@@ -43,16 +60,36 @@ impl ToastStack {
     fn remove(&mut self, toast: EntityId) {
         self.toasts.retain(|it| it.entity_id() != toast);
     }
+
+    fn stands_still(&self) -> bool {
+        !matches!(self.pointer, Pointer::Away)
+    }
+
+    fn is_under_pointer(&self, toast: EntityId) -> bool {
+        matches!(self.pointer, Pointer::On(it) if it == toast)
+    }
+
+    fn open_toasts(&self) -> Vec<Entity<NotificationToast>> {
+        self.toasts.iter().filter_map(WeakEntity::upgrade).collect()
+    }
+
+    fn keep_for_later(&mut self, notification: DesktopNotification) {
+        self.waiting.retain(|it| it.tag() != notification.tag());
+        if self.waiting.len() == MAX_TOASTS {
+            self.waiting.remove(0);
+        }
+        self.waiting.push(notification);
+    }
 }
 
 /// A notification in the bottom right corner of the screen, on top of every app. It never takes
 /// the keyboard, so nobody is interrupted while they type.
 pub struct NotificationToast {
-    /// How many toasts it stands on.
+    /// How many toasts fit below it.
     place: usize,
     notification: DesktopNotification,
     remaining: Duration,
-    /// `None` while the pointer rests on the toast.
+    /// `None` while the stack stands still.
     countdown: Option<(Instant, Task<()>)>,
     _release: Subscription,
 }
@@ -89,7 +126,8 @@ fn toast_options(place: usize, cx: &App) -> WindowOptions {
 }
 
 /// Shows a notification in the corner of the screen for a few seconds. One that is there already,
-/// such as a second reminder of the same meeting, is renewed.
+/// such as a second reminder of the same meeting, is renewed. A new one waits while the stack is
+/// full and stands still.
 pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mut App) {
     cx.defer(move |cx| {
         if let Some(toast) = toast_tagged(notification.tag(), cx) {
@@ -97,11 +135,18 @@ pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mu
             return;
         }
 
-        let toast = cx.new(|cx| NotificationToast::new(notification, cx));
+        let mut place = free_place(cx);
         let stack = cx.default_global::<ToastStack>();
-        if stack.toasts.len() == MAX_TOASTS {
+        if place == MAX_TOASTS {
+            if stack.stands_still() {
+                stack.keep_for_later(notification);
+                return;
+            }
             stack.toasts.remove(0);
+            place -= 1;
         }
+        let toast = cx.new(|cx| NotificationToast::new(place, notification, cx));
+        let stack = cx.default_global::<ToastStack>();
         stack.toasts.push(toast.downgrade());
         settle_toasts(cx);
 
@@ -119,9 +164,55 @@ pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mu
 }
 
 fn toast_tagged(tag: &str, cx: &App) -> Option<Entity<NotificationToast>> {
-    let stack = cx.try_global::<ToastStack>()?;
-    let mut toasts = stack.toasts.iter().filter_map(WeakEntity::upgrade);
+    let toasts = cx.try_global::<ToastStack>()?.open_toasts();
+    let mut toasts = toasts.into_iter();
     toasts.find(|toast| toast.read(cx).notification.tag() == tag)
+}
+
+/// The place on top of the stack. A stack that stands still may have a gap below.
+fn free_place(cx: &mut App) -> usize {
+    let stack = cx.default_global::<ToastStack>();
+    if !stack.stands_still() {
+        return stack.toasts.len();
+    }
+    let top = stack.open_toasts().pop();
+    top.map_or(0, |toast| toast.read(cx).place + 1)
+}
+
+fn hold_toasts(under_pointer: EntityId, cx: &mut App) {
+    let stack = cx.default_global::<ToastStack>();
+    if stack.place_of(under_pointer).is_none() {
+        return;
+    }
+    stack.pointer = Pointer::On(under_pointer);
+    for toast in stack.open_toasts() {
+        toast.update(cx, |toast, cx| toast.pause(cx));
+    }
+}
+
+/// The pointer may be on its way to another toast, so the stack waits a moment.
+fn leave_toast(toast: EntityId, cx: &mut App) {
+    if !cx.default_global::<ToastStack>().is_under_pointer(toast) {
+        return;
+    }
+    let resume = cx.spawn(async move |cx| {
+        cx.background_executor().timer(LEAVE_GRACE).await;
+        cx.update(resume_toasts);
+    });
+    cx.default_global::<ToastStack>().pointer = Pointer::Leaving { _resume: resume };
+}
+
+fn resume_toasts(cx: &mut App) {
+    let stack = cx.default_global::<ToastStack>();
+    stack.pointer = Pointer::Away;
+    let waiting = std::mem::take(&mut stack.waiting);
+    for toast in stack.open_toasts() {
+        toast.update(cx, |toast, cx| toast.count_down(cx));
+    }
+    settle_toasts(cx);
+    for notification in waiting {
+        show_notification_toast(notification, cx);
+    }
 }
 
 /// Does nothing when newer toasts already took the place of this one.
@@ -129,9 +220,13 @@ fn open_toast(
     toast: Entity<NotificationToast>,
     cx: &mut App,
 ) -> Option<Task<gpui::Result<WindowHandle<NotificationToast>>>> {
-    let place = cx
-        .default_global::<ToastStack>()
-        .place_of(toast.entity_id())?;
+    let stack = cx.default_global::<ToastStack>();
+    let settled = stack.place_of(toast.entity_id())?;
+    let place = if stack.stands_still() {
+        toast.read(cx).place
+    } else {
+        settled
+    };
     toast.update(cx, |toast, _| toast.place = place);
     let options = toast_options(place, cx);
     Some(cx.open_window(options, move |window, cx| {
@@ -143,7 +238,8 @@ fn open_toast(
     }))
 }
 
-/// Closes the toasts that left the stack, and moves the others down onto the one below them.
+/// Closes the toasts that left the stack, and moves the others down onto the one below them, unless
+/// the stack stands still.
 fn settle_toasts(cx: &mut App) {
     let windows: Vec<_> = cx
         .windows()
@@ -154,11 +250,12 @@ fn settle_toasts(cx: &mut App) {
         window
             .update(cx, |toast, window, cx| {
                 let id = cx.entity_id();
-                let Some(place) = cx.default_global::<ToastStack>().place_of(id) else {
+                let stack = cx.default_global::<ToastStack>();
+                let Some(place) = stack.place_of(id) else {
                     window.remove_window();
                     return;
                 };
-                if place != toast.place {
+                if place != toast.place && !stack.stands_still() {
                     toast.place = place;
                     slide_to(toast_bounds(place, cx), window, cx);
                 }
@@ -226,20 +323,27 @@ fn slide_to(bounds: Bounds<Pixels>, window: &Window, cx: &App) {
 fn slide_to(_: Bounds<Pixels>, _: &Window, _: &App) {}
 
 impl NotificationToast {
-    fn new(notification: DesktopNotification, cx: &mut Context<Self>) -> Self {
+    fn new(place: usize, notification: DesktopNotification, cx: &mut Context<Self>) -> Self {
         let id = cx.entity_id();
         let release = cx.on_release(move |_, cx| {
-            cx.default_global::<ToastStack>().remove(id);
-            cx.defer(settle_toasts);
+            let stack = cx.default_global::<ToastStack>();
+            stack.remove(id);
+            if stack.is_under_pointer(id) {
+                cx.defer(resume_toasts);
+            } else {
+                cx.defer(settle_toasts);
+            }
         });
         let mut toast = Self {
-            place: 0,
+            place,
             notification,
             remaining: LIFETIME,
             countdown: None,
             _release: release,
         };
-        toast.count_down(cx);
+        if !cx.default_global::<ToastStack>().stands_still() {
+            toast.count_down(cx);
+        }
         toast
     }
 
@@ -269,13 +373,22 @@ impl NotificationToast {
         self.countdown = Some((cx.background_executor().now(), close));
     }
 
-    fn on_hover(&mut self, is_hovered: bool, cx: &mut Context<Self>) {
-        if !is_hovered {
-            self.count_down(cx);
-        } else if let Some((started_at, _)) = self.countdown.take() {
+    fn pause(&mut self, cx: &mut Context<Self>) {
+        if let Some((started_at, _)) = self.countdown.take() {
             let shown = cx.background_executor().now() - started_at;
             self.remaining = self.remaining.saturating_sub(shown).max(MIN_REMAINING);
         }
+    }
+
+    fn on_hover(&mut self, is_hovered: bool, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        cx.defer(move |cx| {
+            if is_hovered {
+                hold_toasts(id, cx);
+            } else {
+                leave_toast(id, cx);
+            }
+        });
     }
 
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -376,7 +489,7 @@ impl Render for NotificationToast {
 mod tests {
     use std::cmp::Reverse;
 
-    use gpui::TestAppContext;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use pigeon_core::model::{MessageId, ThreadId};
 
     use super::*;
@@ -447,6 +560,98 @@ mod tests {
                     .expect("open");
             }
         });
+    }
+
+    fn with_toast(subject: &str, cx: &mut TestAppContext) -> VisualTestContext {
+        let window = cx.update(|cx| {
+            let mut toasts = windows(cx).into_iter();
+            toasts.find(|window| {
+                let toast = window.read(cx).expect("open");
+                toast.notification.subtitle() == subject
+            })
+        });
+        VisualTestContext::from_window(window.expect(subject).into(), cx)
+    }
+
+    fn enter(subject: &str, cx: &mut TestAppContext) {
+        let mut toast = with_toast(subject, cx);
+        let card = toast.debug_bounds("notification-toast").expect("a card");
+        toast.simulate_mouse_move(card.center(), None, Modifiers::none());
+        toast.run_until_parked();
+    }
+
+    fn leave(subject: &str, cx: &mut TestAppContext) {
+        let mut toast = with_toast(subject, cx);
+        let card = toast.debug_bounds("notification-toast").expect("a card");
+        let outside = card.bottom_right() + point(px(20.0), px(20.0));
+        toast.simulate_mouse_move(outside, None, Modifiers::none());
+        toast.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_whole_stack_stands_still_while_the_pointer_is_on_one_of_them(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["First"], cx);
+        cx.executor().advance_clock(LIFETIME / 2);
+        notify(&["Second", "Third"], cx);
+        enter("Second", cx);
+        cx.executor().advance_clock(LIFETIME * 5);
+        assert_eq!(stacked(cx), ["First", "Second", "Third"], "nobody expires");
+        notify(&["4", "5", "6", "7", "6"], cx);
+        assert_eq!(
+            stacked(cx),
+            ["First", "Second", "Third"],
+            "nobody is evicted"
+        );
+
+        leave("Second", cx);
+        assert_eq!(stacked(cx), ["First", "Second", "Third"], "on the way out");
+        enter("Third", cx);
+        cx.executor().advance_clock(LIFETIME * 5);
+        assert_eq!(stacked(cx), ["First", "Second", "Third"], "to the next one");
+
+        leave("Third", cx);
+        cx.executor().advance_clock(LEAVE_GRACE);
+        assert_eq!(stacked(cx), ["5", "7", "6"], "the newest that waited");
+        cx.executor().advance_clock(LIFETIME);
+        assert!(stacked(cx).is_empty(), "time runs again");
+    }
+
+    #[gpui::test]
+    fn a_held_stack_still_grows_and_keeps_every_place(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["First", "Second"], cx);
+        enter("Second", cx);
+        close("First", cx);
+        cx.run_until_parked();
+        let place = |subject: &str, cx: &mut TestAppContext| {
+            let mut toast = with_toast(subject, cx);
+            toast
+                .update(|window, _| {
+                    let toast = window.root::<NotificationToast>().flatten();
+                    toast.expect("a toast")
+                })
+                .read_with(cx, |toast, _| toast.place)
+        };
+        assert_eq!(place("Second", cx), 1, "it does not slide away");
+        notify(&["Third"], cx);
+        assert_eq!(place("Third", cx), 2);
+
+        leave("Second", cx);
+        cx.executor().advance_clock(LEAVE_GRACE);
+        assert_eq!(stacked(cx), ["Second", "Third"]);
+    }
+
+    #[gpui::test]
+    fn closing_the_toast_under_the_pointer_lets_the_others_go_on(cx: &mut TestAppContext) {
+        start(cx);
+        notify(&["First", "Second", "Third"], cx);
+        enter("First", cx);
+        notify(&["Fourth"], cx);
+        close("First", cx);
+        assert_eq!(stacked(cx), ["Second", "Third", "Fourth"]);
+        cx.executor().advance_clock(LIFETIME);
+        assert!(stacked(cx).is_empty());
     }
 
     #[gpui::test]

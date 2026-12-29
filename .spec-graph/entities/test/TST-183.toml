@@ -13,14 +13,16 @@ paths = [
   "crates/pigeon-ui/src/account_identity.rs",
   "crates/pigeon-ui/src/attachment_files.rs",
   "crates/pigeon-ui/src/external_urls.rs",
+  "crates/pigeon-ui/src/mail_provider.rs",
   "crates/pigeon-ui/src/reader_body.rs",
   "crates/pigeon-ui/src/reader_image_decode.rs",
   "crates/pigeon-ui/tests/ai_chat.rs",
   "crates/pigeon-ui/tests/app_windows.rs",
   "crates/pigeon-ui/tests/attachment_downloads.rs",
-  "crates/pigeon-ui/tests/conversation_attachments.rs",
+  "crates/pigeon-ui/tests/mail_triage.rs",
   "crates/pigeon-ui/tests/notification_toasts.rs",
   "crates/pigeon-ui/tests/remote_images.rs",
+  "crates/pigeon-ui/tests/support/origin.rs",
   "crates/pigeon/src/quicklook.rs",
 ]
 

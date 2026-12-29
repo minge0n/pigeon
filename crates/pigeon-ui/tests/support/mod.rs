@@ -35,6 +35,7 @@ use tempfile::TempDir;
 pub mod ai;
 pub mod keys;
 pub mod names;
+pub mod origin;
 mod windows;
 #[allow(unused_imports, reason = "not every test target opens a second window")]
 pub use windows::*;

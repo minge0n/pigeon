@@ -20,6 +20,7 @@ use pigeon_ui::{
     InMemoryDemoBackend, LaunchOptions, MailFolder, MailUiBackend, MailboxScope, PigeonWorkspace,
     THREAD_ROW_HEIGHT_COMPACT_PX, ThreadListQuery,
 };
+use support::origin::assert_marked_as_downloaded;
 use support::{Letter, Mailbox, add_account, add_folder, front, open_workspace, windows_of};
 
 const TOOLBAR_HEIGHT: f32 = 44.0;
@@ -394,6 +395,7 @@ async fn attachments_and_messages_save_to_the_chosen_path(cx: &mut TestAppContex
     let chosen = saved.clone();
     app.cx.simulate_new_path_selection(|_| Some(chosen));
     app.cx.run_until_parked();
+    assert_marked_as_downloaded(&saved);
     let bytes = std::fs::read(&saved).expect("saved attachment");
     assert!(String::from_utf8_lossy(&bytes).contains("회의록-2026-12.pdf"));
     assert!(app.toasts().contains(&"Saved \"saved.pdf\"".into()));
@@ -405,6 +407,7 @@ async fn attachments_and_messages_save_to_the_chosen_path(cx: &mut TestAppContex
     let chosen = exported.clone();
     app.cx.simulate_new_path_selection(|_| Some(chosen));
     app.cx.run_until_parked();
+    assert_marked_as_downloaded(&exported);
     let raw = std::fs::read(&exported).expect("exported message");
     let parsed = parse_mime_message(&raw).expect("a valid RFC 5322 message");
     assert_eq!(parsed.from[0].email, "jisu@acme.dev");

@@ -8,7 +8,7 @@ use gpui::{TestAppContext, VisualTestContext};
 use pigeon_ui::{InMemoryDemoBackend, QuickLookHost, QuickLookPresenter, StagedAttachmentPreview};
 use pigeon_ui::{ThreadViewerWindow, WorkspaceMode};
 use support::names::ATTACHMENT_IS_HERE;
-use support::{Letter, Mailbox, click, only_window, open_demo, open_workspace, shows};
+use support::{Letter, Mailbox, StoredFile, click, only_window, open_demo, open_workspace, shows};
 
 /// Stands in for Quick Look.
 #[derive(Default)]
@@ -42,6 +42,23 @@ fn a_downloaded_attachment_stays_on_this_mac(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("secondary-o");
     let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
     assert!(shows(&mut viewer, ATTACHMENT_IS_HERE));
+}
+
+#[gpui::test]
+fn a_program_is_not_opened_and_the_user_learns_why(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let thread_id = mailbox.deliver(Letter::default());
+    let program = StoredFile::downloaded("invoice.pdf.exe", b"MZ");
+    mailbox.attach_to(thread_id, 0, vec![program]);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    let quick_look = watch_quick_look(cx);
+    click(cx, "attachment-chip");
+    assert_eq!(
+        workspace.read_with(cx, |it, _| it.toast_messages()),
+        ["Pigeon doesn't open programs or scripts. Save the file only if you trust its sender."]
+    );
+    assert!(quick_look.0.lock().expect("shown").is_empty());
 }
 
 #[gpui::test]

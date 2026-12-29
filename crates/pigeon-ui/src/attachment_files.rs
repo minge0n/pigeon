@@ -63,6 +63,93 @@ pub fn safe_filename(name: &str, fallback: &str) -> String {
     }
 }
 
+/// Whether the system runs a file of this name when it is opened: programs, installers, scripts, and
+/// shortcuts to them.
+pub fn is_program(filename: &str) -> bool {
+    const EXTENSIONS: [&str; 71] = [
+        "action",
+        "apk",
+        "app",
+        "appimage",
+        "application",
+        "applescript",
+        "appref-ms",
+        "appx",
+        "bash",
+        "bat",
+        "chm",
+        "cmd",
+        "com",
+        "command",
+        "cpl",
+        "csh",
+        "deb",
+        "desktop",
+        "dll",
+        "exe",
+        "fileloc",
+        "fish",
+        "gadget",
+        "hta",
+        "inetloc",
+        "inf",
+        "jar",
+        "js",
+        "jse",
+        "ksh",
+        "library-ms",
+        "lnk",
+        "mpkg",
+        "msc",
+        "msi",
+        "msix",
+        "msp",
+        "mst",
+        "pif",
+        "pkg",
+        "pl",
+        "prefpane",
+        "ps1",
+        "psm1",
+        "py",
+        "pyw",
+        "rb",
+        "reg",
+        "rpm",
+        "run",
+        "scf",
+        "scpt",
+        "scptd",
+        "scr",
+        "search-ms",
+        "settingcontent-ms",
+        "sh",
+        "sys",
+        "terminal",
+        "tool",
+        "url",
+        "vb",
+        "vbe",
+        "vbs",
+        "webloc",
+        "workflow",
+        "ws",
+        "wsc",
+        "wsf",
+        "wsh",
+        "zsh",
+    ];
+    let filename = normalize_filename_nfc(filename);
+    let extension = Path::new(&filename).extension();
+    extension
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|program| extension.eq_ignore_ascii_case(program))
+        })
+}
+
 /// `name` inside `directory`, numbered like Finder does when that file already exists.
 pub fn unused_path(directory: &Path, name: &str) -> PathBuf {
     let path = Path::new(name);
@@ -278,6 +365,32 @@ mod tests {
             filename_label(&from_finder),
             "2026년_하반기_정산보고서_최종본_1.pdf"
         );
+    }
+
+    #[test]
+    fn programs_are_known_by_the_last_part_of_their_name() {
+        for name in [
+            "invoice.exe",
+            "invoice.pdf.EXE",
+            "invoice.exe. ",
+            "invoice\u{202E}fdp.exe",
+            "run.bat",
+            "shortcut.lnk",
+            "install.sh",
+            "Pigeon.app",
+            "open me.command",
+        ] {
+            assert!(is_program(name), "{name}");
+        }
+        for name in [
+            "exe",
+            "invoice.exe.pdf",
+            "photo.png",
+            "계약서.docx",
+            "notes",
+        ] {
+            assert!(!is_program(name), "{name}");
+        }
     }
 
     #[test]

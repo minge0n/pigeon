@@ -543,6 +543,7 @@ pub struct StagedAttachmentPreview {
 }
 
 pub trait QuickLookPresenter: Send + Sync + 'static {
+    /// The error tells the user why the files did not open.
     fn present_files(
         &self,
         items: &[StagedAttachmentPreview],

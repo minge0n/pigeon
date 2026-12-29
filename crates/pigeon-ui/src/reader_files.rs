@@ -4,12 +4,18 @@ use std::path::{Path, PathBuf};
 use gpui::{Context, PathPromptOptions, SharedString, Window};
 use noon::ToastTone;
 use pigeon_core::model::{AttachmentId, AttachmentMeta, MessageId};
+use pigeon_store::mark_downloaded_file_untrusted;
 
-use crate::attachment_files::{downloads_directory, filename_label, safe_filename, unused_path};
+use crate::attachment_files::{
+    downloads_directory, filename_label, is_program, safe_filename, unused_path,
+};
 use crate::bridge::{BackendError, MailUiBackend, QuickLookHost};
 use crate::reader::{newest_message_id, previewable_attachments};
 use crate::reader_attachments::{SERVER_OUT_OF_REACH, download_failure, is_out_of_reach};
 use crate::workspace::PigeonWorkspace;
+
+const PROGRAM_NOT_PREVIEWED: &str =
+    "Pigeon doesn't open programs or scripts. Save the file only if you trust its sender.";
 
 /// Why a file was not saved.
 #[derive(Debug)]
@@ -57,8 +63,9 @@ fn copy_attachment(
         .stage_attachment_for_preview(attachment_id)
         .map_err(SaveError::Attachment)?;
     std::fs::copy(&staged.local_path, destination)
-        .map(|_| ())
-        .map_err(|err| SaveError::File(err.to_string()))
+        .map_err(|err| SaveError::File(err.to_string()))?;
+    mark_downloaded_file_untrusted(destination);
+    Ok(())
 }
 
 fn saved_name(path: &Path) -> String {
@@ -75,15 +82,18 @@ impl PigeonWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_blocked = self.mail.detail.as_ref().is_some_and(|detail| {
+            let mut attachments = detail.attachments.iter();
+            attachments.any(|it| it.id == attachment_id && is_program(&it.filename))
+        });
+        if is_blocked {
+            self.push_toast(PROGRAM_NOT_PREVIEWED, ToastTone::Error, false, cx);
+            return;
+        }
         self.fetch_attachment(attachment_id, window, cx, |this, staged, _, cx| {
             if let Err(reason) = QuickLookHost::present_files(&[staged], 0, cx) {
                 tracing::warn!(%reason, "Quick Look could not open an attachment");
-                this.push_toast(
-                    "Couldn't open the attachment. Try again.",
-                    ToastTone::Error,
-                    false,
-                    cx,
-                );
+                this.push_toast(reason, ToastTone::Error, false, cx);
             }
         });
     }
@@ -221,7 +231,9 @@ impl PigeonWorkspace {
                 let raw = backend
                     .load_raw_message(message_id)
                     .map_err(SaveError::Message)?;
-                std::fs::write(destination, raw).map_err(|err| SaveError::File(err.to_string()))
+                std::fs::write(destination, raw).map_err(|err| SaveError::File(err.to_string()))?;
+                mark_downloaded_file_untrusted(destination);
+                Ok(())
             },
             window,
             cx,

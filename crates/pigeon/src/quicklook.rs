@@ -15,8 +15,6 @@ pub enum QuickLookOutcome {
     PresentedNative,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     OpenedExternal,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    RevealedParentDir,
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     HeadlessSkipped,
 }
@@ -52,7 +50,7 @@ enum ViewerLaunch {
 // explorer.exe splits unquoted arguments on commas as well as whitespace, whereas Command::arg
 // only quotes whitespace. Reject quote/control characters before wrapping in raw_arg quotes.
 #[cfg(any(not(target_os = "macos"), test))]
-fn windows_explorer_raw_arg(path: &Path, select: bool) -> Option<String> {
+fn windows_explorer_raw_arg(path: &Path) -> Option<String> {
     let path_str = path.to_str()?;
     if path_str.is_empty()
         || path_str.ends_with('\\')
@@ -60,53 +58,23 @@ fn windows_explorer_raw_arg(path: &Path, select: bool) -> Option<String> {
     {
         return None;
     }
-    if select {
-        Some(format!("/select,\"{path_str}\""))
-    } else {
-        Some(format!("\"{path_str}\""))
-    }
+    Some(format!("\"{path_str}\""))
 }
 
+/// `None` for a file that could run. Its folder stays closed too, because a file manager can follow
+/// the shortcuts in it, and one more click would run the file.
 #[cfg(any(not(target_os = "macos"), test))]
-fn external_viewer_spec(os: &str, path: &Path) -> Option<(ViewerLaunch, QuickLookOutcome)> {
-    if is_safe_external_preview_path(path) {
-        return match os {
-            "windows" => windows_explorer_raw_arg(path, false).map(|raw_arg| {
-                (
-                    ViewerLaunch::WindowsExplorerRawArg { raw_arg },
-                    QuickLookOutcome::OpenedExternal,
-                )
-            }),
-            "linux" | "freebsd" => Some((
-                ViewerLaunch::Args {
-                    program: "xdg-open",
-                    args: vec![path.as_os_str().to_os_string()],
-                },
-                QuickLookOutcome::OpenedExternal,
-            )),
-            _ => None,
-        };
+fn external_viewer_spec(os: &str, path: &Path) -> Option<ViewerLaunch> {
+    if !is_safe_external_preview_path(path) {
+        return None;
     }
-
     match os {
-        "windows" => windows_explorer_raw_arg(path, true).map(|raw_arg| {
-            (
-                ViewerLaunch::WindowsExplorerRawArg { raw_arg },
-                QuickLookOutcome::RevealedParentDir,
-            )
+        "windows" => windows_explorer_raw_arg(path)
+            .map(|raw_arg| ViewerLaunch::WindowsExplorerRawArg { raw_arg }),
+        "linux" | "freebsd" => Some(ViewerLaunch::Args {
+            program: "xdg-open",
+            args: vec![path.as_os_str().to_os_string()],
         }),
-        "linux" | "freebsd" => path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(|parent| {
-                (
-                    ViewerLaunch::Args {
-                        program: "xdg-open",
-                        args: vec![parent.as_os_str().to_os_string()],
-                    },
-                    QuickLookOutcome::RevealedParentDir,
-                )
-            }),
         _ => None,
     }
 }
@@ -220,18 +188,12 @@ fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
         return Ok(QuickLookOutcome::HeadlessSkipped);
     }
 
-    let Some((launch, outcome)) = external_viewer_spec(std::env::consts::OS, path) else {
+    let Some(launch) = external_viewer_spec(std::env::consts::OS, path) else {
         return Err(QUICKLOOK_UNSAFE_PREVIEW_ERROR.to_string());
     };
 
     let (program, mut command) = match launch {
         ViewerLaunch::Args { program, args } => {
-            #[cfg(not(target_os = "windows"))]
-            if outcome == QuickLookOutcome::RevealedParentDir
-                && !args.first().is_some_and(|dir| Path::new(dir).is_dir())
-            {
-                return Err(QUICKLOOK_UNSAFE_PREVIEW_ERROR.to_string());
-            }
             let mut cmd = Command::new(program);
             cmd.args(args);
             (program, cmd)
@@ -263,7 +225,7 @@ fn open_in_external_viewer(path: &Path) -> Result<QuickLookOutcome, String> {
             QUICKLOOK_USER_ERROR.to_string()
         })?;
     reap_child_in_background(child, program);
-    Ok(outcome)
+    Ok(QuickLookOutcome::OpenedExternal)
 }
 
 impl QuickLookPresenter for MacOsQuickLookPresenter {
@@ -465,26 +427,20 @@ mod tests {
     }
 
     #[test]
-    fn external_viewer_spec_allows_safe_previews_and_reveals_unsafe_files_instead_of_executing() {
+    fn external_viewer_opens_safe_files_and_nothing_that_could_run() {
         let safe_pdf = std::path::Path::new("/tmp/stage/report.PDF");
         assert_eq!(
             external_viewer_spec("windows", safe_pdf),
-            Some((
-                ViewerLaunch::WindowsExplorerRawArg {
-                    raw_arg: "\"/tmp/stage/report.PDF\"".to_string(),
-                },
-                QuickLookOutcome::OpenedExternal,
-            ))
+            Some(ViewerLaunch::WindowsExplorerRawArg {
+                raw_arg: "\"/tmp/stage/report.PDF\"".to_string(),
+            })
         );
         assert_eq!(
             external_viewer_spec("linux", safe_pdf),
-            Some((
-                ViewerLaunch::Args {
-                    program: "xdg-open",
-                    args: vec![safe_pdf.as_os_str().to_os_string()],
-                },
-                QuickLookOutcome::OpenedExternal,
-            ))
+            Some(ViewerLaunch::Args {
+                program: "xdg-open",
+                args: vec![safe_pdf.as_os_str().to_os_string()],
+            })
         );
         assert_eq!(external_viewer_spec("macos", safe_pdf), None);
 
@@ -509,66 +465,29 @@ mod tests {
             "extensionless",
         ] {
             let unsafe_path = std::path::Path::new("/tmp/stage").join(name);
-            assert_eq!(
-                external_viewer_spec("windows", &unsafe_path),
-                Some((
-                    ViewerLaunch::WindowsExplorerRawArg {
-                        raw_arg: format!("/select,\"{}\"", unsafe_path.display()),
-                    },
-                    QuickLookOutcome::RevealedParentDir,
-                )),
-                "windows must never execute {name}"
-            );
-            assert_eq!(
-                external_viewer_spec("linux", &unsafe_path),
-                Some((
-                    ViewerLaunch::Args {
-                        program: "xdg-open",
-                        args: vec![std::ffi::OsString::from("/tmp/stage")],
-                    },
-                    QuickLookOutcome::RevealedParentDir,
-                )),
-                "linux must only reveal parent directory for {name}"
-            );
+            for os in ["windows", "linux"] {
+                assert_eq!(
+                    external_viewer_spec(os, &unsafe_path),
+                    None,
+                    "{name} on {os}"
+                );
+            }
         }
-
-        // Unsafe file without a parent directory refuses instead of executing on Linux.
-        assert_eq!(
-            external_viewer_spec("linux", std::path::Path::new("payload.sh")),
-            None
-        );
     }
 
     #[test]
     fn windows_explorer_raw_arg_quotes_commas_and_spaces_and_rejects_unsafe_chars() {
         let comma_pdf = std::path::Path::new(r"C:\Users\alice\blobs\Q4,final.pdf");
         assert_eq!(
-            windows_explorer_raw_arg(comma_pdf, false).as_deref(),
+            windows_explorer_raw_arg(comma_pdf).as_deref(),
             Some(r#""C:\Users\alice\blobs\Q4,final.pdf""#)
         );
-        assert_eq!(
-            external_viewer_spec("windows", comma_pdf),
-            Some((
-                ViewerLaunch::WindowsExplorerRawArg {
-                    raw_arg: r#""C:\Users\alice\blobs\Q4,final.pdf""#.to_string(),
-                },
-                QuickLookOutcome::OpenedExternal,
-            ))
-        );
-
-        let spaces_and_commas = std::path::Path::new(r"C:\Users\alice\My Docs\Q4, final.exe");
-        assert_eq!(
-            windows_explorer_raw_arg(spaces_and_commas, true).as_deref(),
-            Some(r#"/select,"C:\Users\alice\My Docs\Q4, final.exe""#)
-        );
+        let spaces_and_commas = std::path::Path::new(r"C:\Users\alice\My Docs\Q4, final.pdf");
         assert_eq!(
             external_viewer_spec("windows", spaces_and_commas),
-            Some((
-                ViewerLaunch::WindowsExplorerRawArg {
-                    raw_arg: r#"/select,"C:\Users\alice\My Docs\Q4, final.exe""#.to_string(),
-                },
-                QuickLookOutcome::RevealedParentDir,
-            ))
+            Some(ViewerLaunch::WindowsExplorerRawArg {
+                raw_arg: r#""C:\Users\alice\My Docs\Q4, final.pdf""#.to_string(),
+            })
         );
 
         for invalid in [
@@ -581,12 +500,7 @@ mod tests {
         ] {
             let path = std::path::Path::new(invalid);
             assert_eq!(
-                windows_explorer_raw_arg(path, false),
-                None,
-                "must reject {invalid:?}"
-            );
-            assert_eq!(
-                windows_explorer_raw_arg(path, true),
+                windows_explorer_raw_arg(path),
                 None,
                 "must reject {invalid:?}"
             );

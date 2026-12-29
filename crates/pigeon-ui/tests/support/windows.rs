@@ -56,6 +56,14 @@ pub fn shows(cx: &mut VisualTestContext, selector: &str) -> bool {
     cx.debug_bounds(selector).is_some()
 }
 
+/// Lets panels that slide come to rest, so that a click lands where the control stays.
+pub fn settle(cx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
 pub fn click(cx: &mut VisualTestContext, selector: &str) {
     let selector: &'static str = Box::leak(selector.to_string().into_boxed_str());
     cx.update(|window, _| window.refresh());

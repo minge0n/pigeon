@@ -436,14 +436,22 @@ fn tasks_omit_temperature_and_wrap_untrusted_mail_data_with_tag_neutralization()
             .system_prompt
             .as_deref()
             .unwrap_or("")
-            .contains("<untrusted_mail_data>")
+            .contains("<untrusted_mail_data_")
     );
     let body = &cal_req.messages[0].content;
-    assert!(body.contains("<untrusted_mail_data>"));
-    assert_eq!(
-        body.matches("</untrusted_mail_data>").count(),
-        1,
+    let open_tag = body
+        .lines()
+        .find(|line| line.starts_with("<untrusted_mail_data_") && line.ends_with('>'))
+        .expect("nonce-tagged opening delimiter");
+    let close_tag = format!("</{}", &open_tag[1..]);
+    assert!(body.contains(&close_tag));
+    assert!(
+        body.contains("&lt;/untrusted_mail_data&gt;"),
         "injected closing tag must be neutralized"
+    );
+    assert!(
+        !body.contains("</untrusted_mail_data>"),
+        "raw injected closing tag must not survive"
     );
 
     let search_req = build_natural_search_request(&NaturalSearchInput {

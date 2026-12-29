@@ -34,6 +34,10 @@ pub trait CredentialStore: Send + Sync {
     async fn delete(&self, _key: &str) -> Result<(), AiError> {
         Ok(())
     }
+
+    fn scoped_for_request(&self) -> Option<Arc<dyn CredentialStore>> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -347,11 +351,15 @@ impl AiRuntime {
         &self,
         config: &AiProviderConfig,
     ) -> Result<Arc<dyn AiProvider>, AiError> {
+        let scoped_credentials = self
+            .credentials
+            .scoped_for_request()
+            .unwrap_or_else(|| Arc::clone(&self.credentials));
         let api_key = match config.credential_key() {
-            Some(key) => self.credentials.resolve(key).await?,
+            Some(key) => scoped_credentials.resolve(key).await?,
             None => None,
         };
         self.factory
-            .build_with_store(config, api_key, &self.credentials)
+            .build_with_store(config, api_key, &scoped_credentials)
     }
 }

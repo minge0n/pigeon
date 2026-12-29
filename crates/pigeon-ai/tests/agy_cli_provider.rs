@@ -45,9 +45,23 @@ async fn agy_cli_enforces_plan_sandbox_deny_all_stdin_and_json_schema() {
             r#"
 pwd > "{cwd}"
 : > "{args}"
+prev=""
 for a in "$@"; do
     printf '%s\n' "$a" >> "{args}"
+    if [ "$prev" = "-p" ] || [ "$prev" = "--print" ]; then
+        case "$a" in
+            -*|"")
+                printf 'Error: %s took "%s" as its prompt\n' "$prev" "$a" >&2
+                exit 2
+                ;;
+        esac
+    fi
+    prev="$a"
 done
+if [ "$prev" = "-p" ] || [ "$prev" = "--print" ]; then
+    printf 'Error: flag needs an argument: %s\n' "$prev" >&2
+    exit 2
+fi
 cat > "{stdin}"
 if printf '%s\n' "$@" | grep -q -- '--json-schema'; then
     printf '%s\n' '{{"type":"result","is_error":false,"structured_output":{{"title":"Sprint Review"}},"usage":{{"input_tokens":19,"output_tokens":7}}}}'
@@ -82,26 +96,26 @@ fi
 
     let recorded_args = std::fs::read_to_string(&args_log).expect("read args");
     let arg_lines: Vec<&str> = recorded_args.lines().collect();
-    let p_pos = arg_lines
+    assert!(
+        !arg_lines.contains(&"-p") && !arg_lines.contains(&"--print"),
+        "stdin print mode must not pass -p/--print before flags (agy 1.6.0 treats next arg as prompt): {arg_lines:?}"
+    );
+    let input_fmt_pos = arg_lines
         .iter()
-        .position(|a| *a == "-p")
-        .expect("-p must be present");
+        .position(|a| *a == "--input-format")
+        .expect("--input-format must be present");
+    assert_eq!(arg_lines.get(input_fmt_pos + 1), Some(&"text"));
     let gemini_dir_pos = arg_lines
         .iter()
         .position(|a| *a == "--gemini_dir")
-        .expect("--gemini_dir must precede -p");
-    assert!(gemini_dir_pos < p_pos, "--gemini_dir must come before -p");
+        .expect("--gemini_dir must be present");
+    assert!(gemini_dir_pos < input_fmt_pos);
     let app_data_pos = arg_lines
         .iter()
         .position(|a| *a == "--app_data_dir")
-        .expect("--app_data_dir must precede -p");
-    assert!(app_data_pos < p_pos, "--app_data_dir must come before -p");
+        .expect("--app_data_dir must be present");
     assert_eq!(arg_lines.get(app_data_pos + 1), Some(&"pigeon-agy"));
-    let no_server_pos = arg_lines
-        .iter()
-        .position(|a| *a == "--no-server")
-        .expect("--no-server must precede -p");
-    assert!(no_server_pos < p_pos, "--no-server must come before -p");
+    assert!(arg_lines.contains(&"--no-server"));
 
     assert!(arg_lines.contains(&"--sandbox"));
     assert!(arg_lines.contains(&"--disable-slash-commands"));
@@ -415,4 +429,68 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"Isolated OK"}}'
             "unconfigured provider must never target ~/.gemini"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_subprocess_sanitizes_env_and_kills_grandchild_process_tree_on_drop() {
+    let dir = TempDir::new().expect("tempdir");
+    let env_log = dir.path().join("env.log");
+    let grandchild_pid_file = dir.path().join("grandchild.pid");
+
+    let script = write_mock_agy(
+        dir.path(),
+        "mock-agy-tree",
+        &format!(
+            r#"
+env > "{env_log}"
+cat >/dev/null
+sleep 60 &
+GRANDCHILD=$!
+printf '%s\n' "$GRANDCHILD" > "{grandchild_pid}"
+printf '%s\n' '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"ready"}}}}}}'
+wait "$GRANDCHILD"
+"#,
+            env_log = env_log.display(),
+            grandchild_pid = grandchild_pid_file.display(),
+        ),
+    );
+
+    let provider = AgyCliProvider::new(Some(script), None, None, 20);
+    let req = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user("hi")]);
+    let mut stream = provider.stream(&req).await.expect("stream starts");
+    let first = stream.recv().await.expect("first delta");
+    assert!(matches!(first, AiStreamEvent::Delta(ref d) if d == "ready"));
+
+    let child_env = std::fs::read_to_string(&env_log).expect("read child env");
+    assert!(
+        !child_env.contains("PIGEON_QA_BACKGROUND="),
+        "PIGEON_* process env vars must not leak into CLI subprocesses:\n{child_env}"
+    );
+
+    let grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
+        .expect("grandchild pid")
+        .trim()
+        .parse()
+        .expect("valid pid");
+    drop(stream);
+
+    let mut exited = false;
+    for _ in 0..40 {
+        let status = std::process::Command::new("/bin/kill")
+            .args(["-0", &grandchild_pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("check grandchild pid");
+        if !status.success() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "grandchild process {grandchild_pid} must be terminated when CLI stream is dropped"
+    );
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -23,7 +23,7 @@ use pigeon_ai::{
 };
 use pigeon_core::model::{EmailAddress, Message, MessageId, ThreadId};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::ai_credentials::{
     AI_CHATGPT_OAUTH_SLOT, AI_CREDENTIAL_SLOTS, AI_CUSTOM_SERVER_ORIGIN_META_KEY,
@@ -58,6 +58,7 @@ pub struct PendingChatGptSignIn {
     store: PimStore,
     credentials: Arc<VaultAiCredentialStore>,
     credential_slot: String,
+    started_epoch: u64,
 }
 
 impl PendingChatGptSignIn {
@@ -75,6 +76,10 @@ impl PendingChatGptSignIn {
 
     pub async fn complete_async(self, timeout: Duration) -> Result<ChatGptAccountStatus, AiError> {
         let creds = self.flow.wait_for_callback(timeout).await?;
+        if !self.credentials.is_enabled() || self.credentials.current_epoch() != self.started_epoch
+        {
+            return Err(AiError::Cancelled);
+        }
         self.credentials
             .save_chatgpt_credentials(&self.credential_slot, &creds)?;
         let _ = self.store.set_siwc_client_id(&creds.client_id);
@@ -124,6 +129,7 @@ pub struct PimAiService {
     credentials: Arc<VaultAiCredentialStore>,
     runtime: Arc<AiRuntime>,
     sessions: AiSessionStore,
+    active_tasks: Arc<Mutex<Vec<AbortHandle>>>,
 }
 
 impl PimAiService {
@@ -158,12 +164,33 @@ impl PimAiService {
     ) -> Self {
         let sessions = AiSessionStore::for_store(&store);
         let credentials = Arc::new(VaultAiCredentialStore::new(vault));
+        credentials.set_enabled(settings.enabled);
         let runtime = AiRuntime::with_factory(settings, credentials.clone(), providers);
         Self {
             store,
             credentials,
             runtime: Arc::new(runtime),
             sessions,
+            active_tasks: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn track_active_task(&self, handle: AbortHandle) {
+        let mut guard = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|existing| !existing.is_finished());
+        guard.push(handle);
+    }
+
+    fn abort_active_tasks(&self) {
+        let mut guard = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in guard.drain(..) {
+            handle.abort();
         }
     }
 
@@ -203,6 +230,9 @@ impl PimAiService {
     pub fn update_settings(&self, next: &AiSettings) -> StoreResult<()> {
         let previous_settings = self.settings();
         if !next.enabled {
+            self.credentials.set_enabled(false);
+            self.credentials.bump_epoch();
+            self.abort_active_tasks();
             self.runtime.update_settings(next.clone());
         }
 
@@ -215,6 +245,7 @@ impl PimAiService {
         cleanup?;
         let saved = self.store.set_ai_settings(next);
         if saved.is_ok() {
+            self.credentials.set_enabled(true);
             self.runtime.update_settings(next.clone());
         }
         saved
@@ -253,6 +284,9 @@ impl PimAiService {
     /// Forgets every AI secret and choice, for a factory reset.
     pub fn reset(&self) -> StoreResult<()> {
         let settings = self.settings();
+        self.credentials.set_enabled(false);
+        self.credentials.bump_epoch();
+        self.abort_active_tasks();
         let mut first_err = self.update_settings(&AiSettings::default()).err();
         let slots = AI_CREDENTIAL_SLOTS.into_iter();
         for slot in slots.chain(settings.provider.credential_key()) {
@@ -342,12 +376,14 @@ impl PimAiService {
         config.api_base_url = api_base_url;
         config.existing_client_id = existing_client_id;
 
+        let started_epoch = self.credentials.current_epoch();
         let flow = SiwcAuthFlow::start(config).await?;
         Ok(PendingChatGptSignIn {
             flow,
             store: self.store.clone(),
             credentials: Arc::clone(&self.credentials),
             credential_slot,
+            started_epoch,
         })
     }
 
@@ -370,6 +406,8 @@ impl PimAiService {
     }
 
     pub fn sign_out_chatgpt(&self) -> Result<(), AiError> {
+        self.credentials.bump_epoch();
+        self.abort_active_tasks();
         let slot = self.active_chatgpt_slot();
         self.credentials
             .delete_secret(&slot)
@@ -420,6 +458,7 @@ impl PimAiService {
                 .await?;
             Ok((session, outcome))
         });
+        self.track_active_task(join.abort_handle());
 
         Ok(ChatTurnStream {
             rx,

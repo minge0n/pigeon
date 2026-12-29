@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use pigeon_ai::{
@@ -159,11 +160,33 @@ impl PimStore {
 #[derive(Clone, Debug)]
 pub struct VaultAiCredentialStore {
     vault: Arc<dyn CredentialVault>,
+    epoch: Arc<AtomicU64>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl VaultAiCredentialStore {
     pub fn new(vault: Arc<dyn CredentialVault>) -> Self {
-        Self { vault }
+        Self {
+            vault,
+            epoch: Arc::new(AtomicU64::new(1)),
+            enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     pub fn save_secret(&self, slot: &str, secret: &SecretString) -> StoreResult<()> {
@@ -230,6 +253,9 @@ impl CredentialStore for VaultAiCredentialStore {
     }
 
     async fn store(&self, key: &str, secret: SecretString) -> Result<(), AiError> {
+        if !self.is_enabled() {
+            return Err(AiError::Disabled);
+        }
         self.save_secret(key, &secret)
             .map_err(|err| AiError::InvalidRequest(format!("credential store failed: {err}")))
     }
@@ -237,6 +263,43 @@ impl CredentialStore for VaultAiCredentialStore {
     async fn delete(&self, key: &str) -> Result<(), AiError> {
         self.delete_secret(key)
             .map_err(|err| AiError::InvalidRequest(format!("credential delete failed: {err}")))
+    }
+
+    fn scoped_for_request(&self) -> Option<Arc<dyn CredentialStore>> {
+        let captured_epoch = self.current_epoch();
+        Some(Arc::new(EpochGuardedCredentialStore {
+            inner: self.clone(),
+            captured_epoch,
+        }))
+    }
+}
+
+struct EpochGuardedCredentialStore {
+    inner: VaultAiCredentialStore,
+    captured_epoch: u64,
+}
+
+#[async_trait]
+impl CredentialStore for EpochGuardedCredentialStore {
+    async fn resolve(&self, key: &str) -> Result<Option<SecretString>, AiError> {
+        if !self.inner.is_enabled() || self.inner.current_epoch() != self.captured_epoch {
+            return Err(AiError::Cancelled);
+        }
+        self.inner.resolve(key).await
+    }
+
+    async fn store(&self, key: &str, secret: SecretString) -> Result<(), AiError> {
+        if !self.inner.is_enabled() || self.inner.current_epoch() != self.captured_epoch {
+            return Err(AiError::Cancelled);
+        }
+        self.inner.store(key, secret).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), AiError> {
+        if !self.inner.is_enabled() || self.inner.current_epoch() != self.captured_epoch {
+            return Err(AiError::Cancelled);
+        }
+        self.inner.delete(key).await
     }
 }
 
@@ -268,5 +331,53 @@ mod tests {
             custom_server_credential_slot("https://host-a.example/v1"),
             custom_server_credential_slot("https://host-b.example/v1")
         );
+    }
+
+    #[tokio::test]
+    async fn epoch_guarded_store_rejects_stale_refresh_writeback_after_reset_or_sign_out() {
+        use std::sync::Arc;
+
+        use pigeon_ai::{AiError, CredentialStore, SecretString};
+
+        use super::{AI_CHATGPT_OAUTH_SLOT, VaultAiCredentialStore};
+        use crate::MemoryCredentialVault;
+
+        let vault = Arc::new(MemoryCredentialVault::new());
+        let creds = Arc::new(VaultAiCredentialStore::new(vault));
+        creds
+            .save_secret(AI_CHATGPT_OAUTH_SLOT, &SecretString::new("initial-token"))
+            .expect("seed token");
+
+        // Capture scoped store as an in-flight request starting before sign-out / reset.
+        let in_flight = creds.scoped_for_request().expect("scoped store");
+
+        // Simulate sign_out_chatgpt(): bump epoch and wipe secret.
+        creds.bump_epoch();
+        creds.delete_secret(AI_CHATGPT_OAUTH_SLOT).expect("wipe");
+
+        // Stale refresh writeback from the in-flight request must be rejected.
+        let err = in_flight
+            .store(
+                AI_CHATGPT_OAUTH_SLOT,
+                SecretString::new("refreshed-stale-token"),
+            )
+            .await
+            .expect_err("stale writeback after epoch bump must fail");
+        assert!(matches!(err, AiError::Cancelled), "got {err:?}");
+        assert!(
+            creds
+                .load_secret(AI_CHATGPT_OAUTH_SLOT)
+                .expect("load")
+                .is_none(),
+            "vault must remain wiped after stale refresh writeback attempt"
+        );
+
+        // Disabling AI also blocks direct store writebacks.
+        creds.set_enabled(false);
+        let disabled_err = creds
+            .store(AI_CHATGPT_OAUTH_SLOT, SecretString::new("after-disable"))
+            .await
+            .expect_err("writeback while disabled must fail");
+        assert!(matches!(disabled_err, AiError::Disabled));
     }
 }

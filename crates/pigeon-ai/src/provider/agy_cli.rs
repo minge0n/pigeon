@@ -10,8 +10,9 @@ use tokio::process::Command;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::cli_common::{
-    CliRunSpec, complete_cli_react_tool_turn, format_stdin_prompt, non_empty_detail,
-    prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_stream, user_home_dir,
+    CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn, format_stdin_prompt,
+    non_empty_detail, prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_stream,
+    user_home_dir,
 };
 use crate::settings::{AgyEffort, AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
 use crate::types::{
@@ -123,13 +124,14 @@ impl AgyCliProvider {
             .arg("--app_data_dir")
             .arg(AGY_APP_DATA_DIR_NAME)
             .arg("--no-server")
-            .arg("-p")
             .arg("--mode")
             .arg("plan")
             .arg("--sandbox")
             .arg("--disable-slash-commands")
             .arg("--settings")
-            .arg(AGY_DENY_ALL_SETTINGS);
+            .arg(AGY_DENY_ALL_SETTINGS)
+            .arg("--input-format")
+            .arg("text");
 
         if stream {
             cmd.arg("--output-format").arg("stream-json");
@@ -219,6 +221,7 @@ impl AiProvider for AgyCliProvider {
         let (state_dir, _state_guard) = self.prepare_isolated_state_dir()?;
 
         let mut cmd = Command::new(&binary);
+        apply_sanitized_cli_env(&mut cmd);
         cmd.arg("--gemini_dir")
             .arg(&state_dir)
             .arg("--app_data_dir")
@@ -273,6 +276,7 @@ impl AiProvider for AgyCliProvider {
         let (state_dir, _state_guard) = self.prepare_isolated_state_dir()?;
 
         let mut cmd = Command::new(&binary);
+        apply_sanitized_cli_env(&mut cmd);
         cmd.arg("--gemini_dir")
             .arg(&state_dir)
             .arg("--app_data_dir")

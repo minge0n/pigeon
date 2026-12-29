@@ -107,14 +107,163 @@ pub fn format_stdin_prompt(request: &AiRequest) -> String {
     parts.join("\n\n")
 }
 
+#[cfg(unix)]
+const SAFE_CLI_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "TZ",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "ANTHROPIC_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "GEMINI_CLI_HOME",
+];
+
+#[cfg(windows)]
+const SAFE_CLI_ENV_VARS: &[&str] = &[
+    "PATH",
+    "Path",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "ComSpec",
+    "USERPROFILE",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "OS",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+];
+
+pub fn apply_sanitized_cli_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for key in SAFE_CLI_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
 pub fn prepare_sandboxed_command(binary: &Path, sandbox_dir: &Path) -> Command {
     let mut cmd = Command::new(binary);
+    apply_sanitized_cli_env(&mut cmd);
     cmd.current_dir(sandbox_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd
+}
+
+fn kill_process_tree_sync(pid: u32) {
+    #[cfg(unix)]
+    {
+        let pgid_target = format!("-{pid}");
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-TERM", "--", &pgid_target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &pgid_target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let system_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("SYSTEMROOT"))
+            .filter(|val| !val.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let taskkill = system_root.join("System32").join("taskkill.exe");
+        let _ = std::process::Command::new(taskkill)
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+struct ChildTreeGuard {
+    pid: Option<u32>,
+}
+
+impl ChildTreeGuard {
+    fn new(child: &tokio::process::Child) -> Self {
+        Self { pid: child.id() }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+
+    async fn terminate_and_reap(&mut self, child: &mut tokio::process::Child) {
+        if let Some(pid) = self.pid.take() {
+            kill_process_tree_sync(pid);
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_process_tree_sync(pid);
+        }
+    }
 }
 
 pub struct CliRunSpec {
@@ -179,6 +328,7 @@ pub async fn run_cli_complete(
     let mut child = cmd.spawn().map_err(|err| AiError::Subprocess {
         detail: format!("failed to spawn {}: {err}", spec.cli_label),
     })?;
+    let mut tree_guard = ChildTreeGuard::new(&child);
 
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or_else(|| AiError::Subprocess {
@@ -239,15 +389,16 @@ pub async fn run_cli_complete(
 
     let (status, stdout_bytes, stderr_bytes) =
         match tokio::time::timeout(timeout, io_and_wait).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => {
+                tree_guard.disarm();
+                result
+            }
             Ok(Err(err)) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 return Err(err);
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 return Err(AiError::Timeout {
                     provider: spec.provider,
                 });
@@ -288,6 +439,7 @@ pub async fn run_cli_stream(
     let mut child = cmd.spawn().map_err(|err| AiError::Subprocess {
         detail: format!("failed to spawn {cli_label}: {err}"),
     })?;
+    let mut tree_guard = ChildTreeGuard::new(&child);
 
     let stdin = child.stdin.take().ok_or_else(|| AiError::Subprocess {
         detail: format!("{cli_label} stdin unavailable"),
@@ -329,8 +481,7 @@ pub async fn run_cli_stream(
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => n,
                 Ok(Err(err)) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    tree_guard.terminate_and_reap(&mut child).await;
                     let _ = tx
                         .send(AiStreamEvent::Error(AiError::Subprocess {
                             detail: format!("failed reading {cli_label} stdout: {err}"),
@@ -339,8 +490,7 @@ pub async fn run_cli_stream(
                     return;
                 }
                 Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    tree_guard.terminate_and_reap(&mut child).await;
                     let _ = tx
                         .send(AiStreamEvent::Error(AiError::Timeout { provider }))
                         .await;
@@ -349,8 +499,7 @@ pub async fn run_cli_stream(
             };
             total_stdout_bytes = total_stdout_bytes.saturating_add(n);
             if total_stdout_bytes > MAX_CLI_OUTPUT_BYTES {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 let _ = tx
                     .send(AiStreamEvent::Error(AiError::Subprocess {
                         detail: format!(
@@ -381,8 +530,7 @@ pub async fn run_cli_stream(
                 )
                 .await
                 {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    tree_guard.terminate_and_reap(&mut child).await;
                     return;
                 }
             }
@@ -405,8 +553,7 @@ pub async fn run_cli_stream(
             )
             .await
             {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 return;
             }
         }
@@ -414,14 +561,12 @@ pub async fn run_cli_stream(
         match tokio::time::timeout_at(deadline, stdin_task).await {
             Ok(Ok(Ok(Ok(())))) => {}
             Ok(Ok(Ok(Err(err)))) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 let _ = tx.send(AiStreamEvent::Error(err)).await;
                 return;
             }
             Ok(Ok(Err(_))) | Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 let _ = tx
                     .send(AiStreamEvent::Error(AiError::Timeout { provider }))
                     .await;
@@ -431,10 +576,12 @@ pub async fn run_cli_stream(
         }
 
         let status = match tokio::time::timeout_at(deadline, child.wait()).await {
-            Ok(res) => res,
+            Ok(res) => {
+                tree_guard.disarm();
+                res
+            }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 let _ = tx
                     .send(AiStreamEvent::Error(AiError::Timeout { provider }))
                     .await;
@@ -454,8 +601,7 @@ pub async fn run_cli_stream(
                 return;
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                tree_guard.terminate_and_reap(&mut child).await;
                 let _ = tx
                     .send(AiStreamEvent::Error(AiError::Timeout { provider }))
                     .await;

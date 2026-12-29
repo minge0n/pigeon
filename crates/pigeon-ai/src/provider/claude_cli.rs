@@ -9,9 +9,9 @@ use tokio::process::Command;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::cli_common::{
-    CliRunSpec, complete_cli_react_tool_turn, format_stdin_prompt, looks_like_auth_failure,
-    non_empty_detail, prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_stream,
-    user_home_dir,
+    CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn, format_stdin_prompt,
+    looks_like_auth_failure, non_empty_detail, prepare_sandboxed_command, resolve_binary,
+    run_cli_complete, run_cli_stream, user_home_dir,
 };
 use crate::settings::{AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
 use crate::types::{
@@ -163,6 +163,7 @@ impl AiProvider for ClaudeAgentCliProvider {
         })?;
 
         let mut cmd = Command::new(&binary);
+        apply_sanitized_cli_env(&mut cmd);
         cmd.args(["auth", "status"])
             .current_dir(sandbox_dir.path())
             .stdin(Stdio::null())

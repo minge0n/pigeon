@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
     pub method: String,
@@ -14,6 +15,7 @@ pub struct RecordedRequest {
     pub body: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub enum MockResponse {
     Json {

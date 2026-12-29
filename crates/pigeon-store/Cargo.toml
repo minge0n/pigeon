@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 pigeon-core.workspace = true
+pigeon-ai.workspace = true
+async-trait.workspace = true
 rusqlite.workspace = true
 zstd.workspace = true
 keyring-core.workspace = true
@@ -23,7 +25,9 @@ tracing.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store.workspace = true
@@ -36,4 +40,7 @@ futures.workspace = true
 oo7.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+reqwest.workspace = true
 tempfile.workspace = true
+url.workspace = true

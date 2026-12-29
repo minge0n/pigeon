@@ -1,15 +1,17 @@
+use std::collections::{HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use pigeon_core::model::{
-    AccountId, AttachmentMeta, CollectionId, ContactFrecency, InboxFilterMode, InviteLink, Message,
-    SenderPreference, SystemRole, ThreadId, ThreadSummary,
+    AccountId, AttachmentMeta, CollectionId, ContactFrecency, EmailAddress, InboxFilterMode,
+    InviteLink, Message, MessageId, SenderPreference, SystemRole, ThreadId, ThreadSummary,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, ToSql, params};
 
 use crate::codec::{
-    THREAD_SELECT_COLUMNS, dt_to_ms, row_to_attachment, row_to_contact_frecency,
-    row_to_invite_link, row_to_message, row_to_sender_preference, row_to_snooze_entry,
-    row_to_thread_summary,
+    THREAD_SELECT_COLUMNS, dt_to_ms, ms_to_dt, parse_json, row_to_attachment,
+    row_to_contact_frecency, row_to_invite_link, row_to_message, row_to_sender_preference,
+    row_to_snooze_entry, row_to_thread_summary,
 };
 use crate::error::StoreResult;
 use crate::writer::PimStore;
@@ -498,6 +500,59 @@ impl PimStore {
         })
     }
 
+    pub fn get_message(&self, message_id: MessageId) -> StoreResult<Option<Message>> {
+        let mid = message_id.to_string();
+        self.read_pool().with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, thread_id, account_id, remote_id, rfc_message_id, header_fingerprint,
+                        orphaned_at_ms, in_reply_to, references_json, from_addr_json, to_addrs_json,
+                        cc_addrs_json, bcc_addrs_json, reply_to_json, subject, novel_snippet,
+                        plain_search_text, sent_at_ms, received_at_ms, is_unread, is_starred,
+                        is_draft, is_optimistic_send, body_cache_state, sanitized_html_relpath,
+                        quoted_html_relpath, raw_eml_relpath
+                 FROM messages
+                 WHERE id = ?1 AND orphaned_at_ms IS NULL",
+                [&mid],
+                |r| Ok(row_to_message(r)),
+            )
+            .optional()?
+            .transpose()
+        })
+    }
+
+    pub fn list_recent_sent_messages(
+        &self,
+        account_id: AccountId,
+        limit: usize,
+    ) -> StoreResult<Vec<Message>> {
+        let acc = account_id.to_string();
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.read_pool().with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT m.id, m.thread_id, m.account_id, m.remote_id, m.rfc_message_id,
+                        m.header_fingerprint, m.orphaned_at_ms, m.in_reply_to, m.references_json,
+                        m.from_addr_json, m.to_addrs_json, m.cc_addrs_json, m.bcc_addrs_json,
+                        m.reply_to_json, m.subject, m.novel_snippet, m.plain_search_text,
+                        m.sent_at_ms, m.received_at_ms, m.is_unread, m.is_starred, m.is_draft,
+                        m.is_optimistic_send, m.body_cache_state, m.sanitized_html_relpath,
+                        m.quoted_html_relpath, m.raw_eml_relpath
+                 FROM messages m
+                 JOIN message_collections mc ON mc.message_id = m.id
+                 JOIN collections c ON c.id = mc.collection_id
+                 WHERE m.account_id = ?1
+                   AND m.orphaned_at_ms IS NULL
+                   AND m.is_draft = 0
+                   AND c.system_role = 'sent'
+                 ORDER BY m.sent_at_ms DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![acc, limit_i64], |r| Ok(row_to_message(r)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter().collect()
+        })
+    }
+
     pub fn get_sender_preference(
         &self,
         sender_email_or_domain: &str,
@@ -677,5 +732,127 @@ impl PimStore {
                 rows.into_iter().collect()
             }
         })
+    }
+
+    pub fn search_known_contacts(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<ContactFrecency>> {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut by_email: HashMap<String, ContactFrecency> = HashMap::new();
+        let mut frecency_emails: HashSet<String> = HashSet::new();
+
+        for contact in self.search_contacts_frecency(&needle, limit.saturating_mul(2))? {
+            let key = contact.email.to_ascii_lowercase();
+            frecency_emails.insert(key.clone());
+            by_email.insert(key, contact);
+        }
+
+        self.read_pool().with_conn(|conn| {
+            let mut acc_stmt =
+                conn.prepare("SELECT primary_email, display_name, created_at_ms FROM accounts")?;
+            let acc_rows = acc_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (email, name, created_ms) in acc_rows {
+                let norm = email.trim().to_ascii_lowercase();
+                if norm.is_empty() {
+                    continue;
+                }
+                if !needle.is_empty()
+                    && !norm.contains(&needle)
+                    && !name.to_ascii_lowercase().contains(&needle)
+                {
+                    continue;
+                }
+                by_email.entry(norm.clone()).or_insert(ContactFrecency {
+                    email: norm,
+                    display_name: name,
+                    sent_count: 0,
+                    received_count: 1,
+                    last_interaction_at: ms_to_dt(created_ms)?,
+                });
+            }
+
+            let mut msg_stmt = conn.prepare(
+                "SELECT from_addr_json, to_addrs_json, cc_addrs_json, sent_at_ms
+                 FROM messages
+                 WHERE orphaned_at_ms IS NULL
+                 ORDER BY sent_at_ms DESC
+                 LIMIT 500",
+            )?;
+            let msg_rows = msg_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            for (from_json, to_json, cc_json, sent_ms) in msg_rows {
+                let sent_at = ms_to_dt(sent_ms)?;
+                for raw_json in [from_json, to_json, cc_json] {
+                    let Ok(addrs) = parse_json::<Vec<EmailAddress>>(&raw_json) else {
+                        continue;
+                    };
+                    for addr in addrs {
+                        let norm = addr.normalized_email();
+                        if norm.is_empty() {
+                            continue;
+                        }
+                        let name = addr.name.unwrap_or_default();
+                        if !needle.is_empty()
+                            && !norm.contains(&needle)
+                            && !name.to_ascii_lowercase().contains(&needle)
+                        {
+                            continue;
+                        }
+                        by_email
+                            .entry(norm.clone())
+                            .and_modify(|entry| {
+                                if !frecency_emails.contains(&norm) {
+                                    entry.received_count = entry.received_count.saturating_add(1);
+                                }
+                                if entry.display_name.trim().is_empty() && !name.trim().is_empty() {
+                                    entry.display_name = name.clone();
+                                }
+                                if sent_at > entry.last_interaction_at {
+                                    entry.last_interaction_at = sent_at;
+                                }
+                            })
+                            .or_insert(ContactFrecency {
+                                email: norm,
+                                display_name: name,
+                                sent_count: 0,
+                                received_count: 1,
+                                last_interaction_at: sent_at,
+                            });
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        let mut results: Vec<ContactFrecency> = by_email.into_values().collect();
+        results.sort_by(|a, b| {
+            let a_total = a.sent_count.saturating_add(a.received_count);
+            let b_total = b.sent_count.saturating_add(b.received_count);
+            b_total
+                .cmp(&a_total)
+                .then_with(|| b.last_interaction_at.cmp(&a.last_interaction_at))
+                .then_with(|| a.email.cmp(&b.email))
+        });
+        results.truncate(limit);
+        Ok(results)
     }
 }

@@ -5103,7 +5103,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon-ai"
-version = "0.2.1"
+version = "0.2.3"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -5198,19 +5198,26 @@ version = "0.2.3"
 dependencies = [
  "apple-native-keyring-store",
  "async-channel",
+ "async-trait",
+ "base64 0.22.1",
  "chrono",
+ "chrono-tz",
  "futures",
  "keyring-core",
  "oo7",
+ "pigeon-ai",
  "pigeon-core",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "unicode-normalization",
+ "url",
  "uuid",
  "windows-native-keyring-store",
  "zeroize",

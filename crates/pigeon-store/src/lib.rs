@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod ai_credentials;
+pub mod ai_service;
+pub mod ai_tools;
 pub mod blobs;
 pub mod cal_queries;
 pub mod calendar_series;
@@ -16,6 +19,12 @@ pub mod schema;
 pub mod search;
 pub mod writer;
 
+pub use ai_credentials::{
+    AI_CHATGPT_OAUTH_SLOT, AI_SETTINGS_META_KEY, AI_SIWC_CLIENT_ID_META_KEY,
+    AI_SIWC_HOST_ID_META_KEY, VaultAiCredentialStore, ai_credential_key,
+};
+pub use ai_service::{ChatGptAccountStatus, ChatTurnStream, PendingChatGptSignIn, PimAiService};
+pub use ai_tools::{AiWorkspaceContext, ComputedFreeSlot, StorePigeonToolExecutor};
 pub use blobs::{BlobStore, RenderedHtmlKind, StoredBlob};
 pub use cal_queries::{
     CalendarOccurrenceWithEvent, CalendarRangeQuery, ConflictQuery, SHORT_SPAN_BOUND_MS,

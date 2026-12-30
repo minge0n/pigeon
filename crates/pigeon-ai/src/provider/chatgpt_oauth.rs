@@ -1046,16 +1046,24 @@ impl AiProvider for ChatGptOAuthProvider {
             .await
             .map_err(|err| map_reqwest_error(AiProviderKind::ChatGptOAuth, err))?;
 
-        let models = parsed
-            .data
-            .into_iter()
-            .filter(|entry| is_model_visible(entry.visibility.as_deref()))
-            .map(|entry| AiModelInfo {
-                id: entry.id,
+        let mut models = Vec::new();
+        for entry in parsed.data {
+            let id = entry.id.trim();
+            if id.is_empty()
+                || !is_model_visible(entry.visibility.as_deref())
+                || !is_responses_capable_model(id)
+                || models
+                    .iter()
+                    .any(|existing: &AiModelInfo| existing.id == id)
+            {
+                continue;
+            }
+            models.push(AiModelInfo {
+                id: id.to_owned(),
                 display_name: entry.display_name,
                 owned_by: entry.owned_by,
-            })
-            .collect();
+            });
+        }
         Ok(models)
     }
 
@@ -1587,6 +1595,32 @@ fn is_model_visible(visibility: Option<&str>) -> bool {
             "hide" | "hidden" | "none" | "private"
         ),
     }
+}
+
+fn is_responses_capable_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    let non_chat_prefixes = [
+        "text-embedding-",
+        "embedding-",
+        "whisper-",
+        "tts-",
+        "dall-e-",
+        "gpt-image-",
+        "chatgpt-image-",
+        "omni-moderation-",
+        "text-moderation-",
+        "sora-",
+        "babbage-",
+        "davinci-",
+    ];
+    if non_chat_prefixes
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return false;
+    }
+    let non_chat_markers = ["-transcribe", "-tts", "-realtime", "-audio", "-diarize"];
+    !non_chat_markers.iter().any(|marker| lower.contains(marker))
 }
 
 fn generate_random_urlsafe(byte_len: usize) -> Result<String, AiError> {

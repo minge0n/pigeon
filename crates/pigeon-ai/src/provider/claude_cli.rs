@@ -8,15 +8,18 @@ use tokio::process::Command;
 use crate::error::AiError;
 use crate::provider::AiProvider;
 use crate::provider::cli_common::{
-    CliOutputResult, CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn,
-    format_stdin_prompt, looks_like_auth_failure, non_empty_detail, prepare_sandboxed_command,
-    resolve_binary, run_cli_complete, run_cli_output, run_cli_stream, user_home_dir,
+    CliOutputResult, CliRunSpec, apply_sanitized_cli_env, classify_cli_error,
+    complete_cli_react_tool_turn, format_stdin_prompt, looks_like_auth_failure, non_empty_detail,
+    prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_output,
+    run_cli_output_with_stdin, run_cli_stream, user_home_dir,
 };
 use crate::settings::{AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
 use crate::types::{
-    AiRequest, AiResponse, AiStream, ProviderAvailability, ProviderToolTurnRequest,
+    AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, ProviderToolTurnRequest,
     ProviderToolTurnResponse,
 };
+
+const CLAUDE_INITIALIZE_CONTROL_REQUEST: &str = "{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"initialize\"}}\n";
 
 #[derive(Clone, Debug)]
 pub struct ClaudeAgentCliProvider {
@@ -228,12 +231,171 @@ impl AiProvider for ClaudeAgentCliProvider {
         })
     }
 
+    async fn list_models(&self) -> Result<Vec<AiModelInfo>, AiError> {
+        let binary = self.resolve_binary()?;
+        let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create sandbox temp dir: {err}"),
+        })?;
+
+        let mut cmd = prepare_sandboxed_command(&binary, sandbox_dir.path());
+        cmd.arg("-p")
+            .arg("--no-session-persistence")
+            .arg("--tools")
+            .arg("")
+            .arg("--strict-mcp-config")
+            .arg("--setting-sources")
+            .arg("")
+            .arg("--disable-slash-commands")
+            .arg("--no-chrome")
+            .arg("--input-format")
+            .arg("stream-json")
+            .arg("--output-format")
+            .arg("stream-json")
+            .arg("--verbose");
+
+        let output = match run_cli_output_with_stdin(
+            cmd,
+            CLAUDE_INITIALIZE_CONTROL_REQUEST.as_bytes(),
+            Duration::from_secs(15),
+        )
+        .await
+        {
+            CliOutputResult::Completed(out) => out,
+            CliOutputResult::TimedOut => {
+                return Err(AiError::Timeout {
+                    provider: AiProviderKind::ClaudeAgentCli,
+                });
+            }
+            CliOutputResult::SpawnOrIo(err) => {
+                return Err(AiError::Subprocess {
+                    detail: format!("failed running claude initialize for model list: {err}"),
+                });
+            }
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            let detail = non_empty_detail(&stderr, &stdout, output.status.code(), "claude CLI");
+            return Err(classify_cli_error(AiProviderKind::ClaudeAgentCli, detail));
+        }
+
+        parse_claude_initialize_models(&stdout)
+    }
+
     async fn complete_tool_turn(
         &self,
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
         complete_cli_react_tool_turn(self, request).await
     }
+}
+
+fn parse_claude_initialize_models(stdout: &str) -> Result<Vec<AiModelInfo>, AiError> {
+    let mut result_error: Option<String> = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) == Some("result")
+            && val.get("is_error").and_then(|v| v.as_bool()) == Some(true)
+        {
+            result_error = val
+                .get("result")
+                .or_else(|| val.get("error"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            continue;
+        }
+        if val.get("type").and_then(|v| v.as_str()) != Some("control_response") {
+            continue;
+        }
+        let Some(resp) = val.get("response") else {
+            continue;
+        };
+        if resp.get("subtype").and_then(|v| v.as_str()) == Some("error") {
+            let detail = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("claude CLI initialize failed")
+                .to_owned();
+            return Err(classify_cli_error(AiProviderKind::ClaudeAgentCli, detail));
+        }
+        let Some(items) = resp
+            .get("response")
+            .and_then(|inner| inner.get("models"))
+            .and_then(|m| m.as_array())
+        else {
+            return Ok(Vec::new());
+        };
+
+        let mut models: Vec<AiModelInfo> = Vec::new();
+        let mut default_candidate: Option<AiModelInfo> = None;
+
+        for item in items {
+            let raw_value = item
+                .get("value")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let resolved = item
+                .get("resolvedModel")
+                .or_else(|| item.get("resolved_model"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let display_name = item
+                .get("displayName")
+                .or_else(|| item.get("display_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let is_default_alias = raw_value.is_some_and(|v| v.eq_ignore_ascii_case("default"));
+            if is_default_alias {
+                if let Some(id) = resolved {
+                    default_candidate = Some(AiModelInfo {
+                        id: id.to_owned(),
+                        display_name: None,
+                        owned_by: Some("anthropic".to_owned()),
+                    });
+                }
+                continue;
+            }
+
+            let Some(id) = resolved.or(raw_value) else {
+                continue;
+            };
+            if !models.iter().any(|existing| existing.id == id) {
+                models.push(AiModelInfo {
+                    id: id.to_owned(),
+                    display_name,
+                    owned_by: Some("anthropic".to_owned()),
+                });
+            }
+        }
+
+        if let Some(candidate) = default_candidate
+            && !models.iter().any(|existing| existing.id == candidate.id)
+        {
+            models.insert(0, candidate);
+        }
+
+        return Ok(models);
+    }
+
+    if let Some(detail) = result_error {
+        return Err(classify_cli_error(AiProviderKind::ClaudeAgentCli, detail));
+    }
+
+    Ok(Vec::new())
 }
 
 fn binary_candidates() -> &'static [&'static str] {

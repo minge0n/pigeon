@@ -1377,3 +1377,62 @@ async fn in_flight_oauth_refresh_does_not_persist_after_runtime_disable_or_sign_
         "credential store must stay wiped"
     );
 }
+
+#[tokio::test]
+async fn chatgpt_oauth_list_models_filters_non_chat_models_and_deduplicates_without_static_fallback()
+ {
+    let server = MockHttpServer::start(vec![
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({
+                "data": [
+                    {"id": "gpt-5.2", "visibility": "list", "owned_by": "openai"},
+                    {"id": "gpt-5.2", "visibility": "list", "owned_by": "openai"},
+                    {"id": "gpt-5-hidden", "visibility": "hide", "owned_by": "openai"},
+                    {"id": "text-embedding-3-large", "owned_by": "openai"},
+                    {"id": "whisper-1", "owned_by": "openai"},
+                    {"id": "tts-1-hd", "owned_by": "openai"},
+                    {"id": "dall-e-3", "owned_by": "openai"},
+                    {"id": "gpt-image-1", "owned_by": "openai"},
+                    {"id": "omni-moderation-latest", "owned_by": "openai"},
+                    {"id": "sora-2", "owned_by": "openai"},
+                    {"id": "gpt-4o-realtime-preview", "owned_by": "openai"},
+                    {"id": "o4-mini", "owned_by": "openai"}
+                ]
+            })
+            .to_string(),
+        },
+        MockResponse::Json {
+            status: 200,
+            headers: vec![],
+            body: serde_json::json!({"data": []}).to_string(),
+        },
+    ])
+    .await;
+
+    let creds = ChatGptOAuthCredentials {
+        access_token: SecretString::new("eyJ-access"),
+        refresh_token: None,
+        client_id: "oaiapp_pigeon_models".to_owned(),
+        expires_at: None,
+        account_email: None,
+    };
+    let provider = ChatGptOAuthProvider::new(
+        server.base_url.clone(),
+        format!("{}/v1", server.base_url),
+        "gpt-5.2",
+        creds,
+    )
+    .expect("construct provider");
+
+    let models = provider.list_models().await.expect("list models");
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-5.2", "o4-mini"]);
+
+    let empty = provider
+        .list_models()
+        .await
+        .expect("empty response stays empty without static fallback");
+    assert!(empty.is_empty());
+}

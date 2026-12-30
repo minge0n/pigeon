@@ -321,11 +321,31 @@ pub enum CliOutputResult {
     TimedOut,
 }
 
-pub async fn run_cli_output(mut cmd: Command, timeout: Duration) -> CliOutputResult {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+pub async fn run_cli_output(cmd: Command, timeout: Duration) -> CliOutputResult {
+    run_cli_output_inner(cmd, None, timeout).await
+}
+
+pub async fn run_cli_output_with_stdin(
+    cmd: Command,
+    stdin_payload: &[u8],
+    timeout: Duration,
+) -> CliOutputResult {
+    run_cli_output_inner(cmd, Some(stdin_payload), timeout).await
+}
+
+async fn run_cli_output_inner(
+    mut cmd: Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+) -> CliOutputResult {
+    cmd.stdin(if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -342,6 +362,7 @@ pub async fn run_cli_output(mut cmd: Command, timeout: Duration) -> CliOutputRes
     };
     let mut tree_guard = ChildTreeGuard::new(&child);
 
+    let stdin = child.stdin.take();
     let Some(stdout) = child.stdout.take() else {
         tree_guard.terminate_and_reap(&mut child).await;
         return CliOutputResult::SpawnOrIo(std::io::Error::other("child stdout unavailable"));
@@ -352,6 +373,17 @@ pub async fn run_cli_output(mut cmd: Command, timeout: Duration) -> CliOutputRes
     };
 
     let collect = async {
+        let stdin_fut = async {
+            if let (Some(mut pipe), Some(payload)) = (stdin, stdin_payload) {
+                if let Err(err) = pipe.write_all(payload).await
+                    && err.kind() != ErrorKind::BrokenPipe
+                {
+                    return Err(err);
+                }
+                let _ = pipe.shutdown().await;
+            }
+            Ok::<(), std::io::Error>(())
+        };
         let stdout_fut = async {
             read_bounded(stdout, MAX_CLI_OUTPUT_BYTES)
                 .await
@@ -372,7 +404,7 @@ pub async fn run_cli_output(mut cmd: Command, timeout: Duration) -> CliOutputRes
                     }
                 })
         };
-        let (stdout_bytes, stderr_bytes) = tokio::try_join!(stdout_fut, stderr_fut)?;
+        let ((), stdout_bytes, stderr_bytes) = tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
         let status = child.wait().await?;
         Ok::<std::process::Output, std::io::Error>(std::process::Output {
             status,

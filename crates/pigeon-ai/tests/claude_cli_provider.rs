@@ -503,3 +503,89 @@ wait "$GRANDCHILD"
         "timed-out claude probe child tree {grandchild_pid} must be killed and reaped"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_lists_models_via_sandboxed_stream_json_initialize_without_static_fallback() {
+    let dir = TempDir::new().expect("tempdir");
+    let args_log = dir.path().join("list_args.log");
+    let stdin_log = dir.path().join("list_stdin.log");
+
+    let script = write_mock_cli(
+        dir.path(),
+        "mock-claude-models",
+        &format!(
+            r#"
+for a in "$@"; do
+    printf '%s\n' "$a" >> "{args}"
+done
+cat > "{stdin}"
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"1","response":{{"models":[{{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)"}},{{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus"}},{{"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable"}},{{"value":"sonnet","resolvedModel":"claude-sonnet-5-6","displayName":"Sonnet"}},{{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku"}}]}}}}}}'
+"#,
+            args = args_log.display(),
+            stdin = stdin_log.display(),
+        ),
+    );
+
+    let provider = ClaudeAgentCliProvider::new(Some(script), None, 15);
+    let models = provider.list_models().await.expect("list models succeeds");
+    let got: Vec<(&str, Option<&str>)> = models
+        .iter()
+        .map(|m| (m.id.as_str(), m.display_name.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("claude-opus-5-6", Some("Opus")),
+            ("claude-fable-5-2", Some("Fable")),
+            ("claude-sonnet-5-6", Some("Sonnet")),
+            ("claude-haiku-5-5", Some("Haiku")),
+        ]
+    );
+
+    let args = std::fs::read_to_string(&args_log).expect("read list args");
+    let arg_lines: Vec<&str> = args.lines().collect();
+    assert!(arg_lines.contains(&"-p"));
+    assert!(arg_lines.contains(&"--no-session-persistence"));
+    assert!(arg_lines.contains(&"--strict-mcp-config"));
+    assert!(arg_lines.contains(&"--disable-slash-commands"));
+    assert!(arg_lines.contains(&"--no-chrome"));
+    let in_pos = arg_lines
+        .iter()
+        .position(|a| *a == "--input-format")
+        .expect("--input-format");
+    assert_eq!(arg_lines.get(in_pos + 1), Some(&"stream-json"));
+    let out_pos = arg_lines
+        .iter()
+        .position(|a| *a == "--output-format")
+        .expect("--output-format");
+    assert_eq!(arg_lines.get(out_pos + 1), Some(&"stream-json"));
+
+    let stdin_payload = std::fs::read_to_string(&stdin_log).expect("read list stdin");
+    assert!(
+        stdin_payload.contains("\"subtype\":\"initialize\""),
+        "expected initialize control_request on stdin, got: {stdin_payload}"
+    );
+
+    let unauth_script = write_mock_cli(
+        dir.path(),
+        "mock-claude-unauth-models",
+        r#"
+cat >/dev/null
+printf '%s\n' 'Not logged in. Please run claude auth login.' >&2
+exit 1
+"#,
+    );
+    let unauth_provider = ClaudeAgentCliProvider::new(Some(unauth_script), None, 15);
+    let err = unauth_provider
+        .list_models()
+        .await
+        .expect_err("unauthenticated list_models must error rather than return static defaults");
+    assert!(matches!(
+        err,
+        AiError::AuthRequired {
+            provider: AiProviderKind::ClaudeAgentCli,
+            ..
+        }
+    ));
+}

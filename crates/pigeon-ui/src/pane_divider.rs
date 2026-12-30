@@ -8,6 +8,8 @@ use crate::workspace::PigeonWorkspace;
 
 const HIT_WIDTH_PX: f32 = 8.0;
 const LINE_WIDTH_PX: f32 = 2.0;
+/// A hand that only clicks can move the pointer less than this.
+const DRAG_START_PX: f32 = 2.0;
 
 /// The edge of the pane that the divider lies on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,8 +23,8 @@ pub(crate) enum PaneEdge {
 pub(crate) struct PaneResize {
     pressed_at: Pixels,
     pressed_width: f32,
-    /// What the pointer asks for, which can be more than fits.
-    pub(crate) width: f32,
+    /// What the pointer asks for, which can be more than fits. `None` until it moves.
+    pub(crate) width: Option<f32>,
 }
 
 /// Lets the pointer change the width of a pane. A double click goes back to the default.
@@ -56,7 +58,7 @@ impl PaneDivider {
         *(self.resize)(workspace) = Some(PaneResize {
             pressed_at: press.position.x,
             pressed_width: width,
-            width,
+            width: None,
         });
     }
 
@@ -73,10 +75,13 @@ impl PaneDivider {
         }
         if let Some(resize) = (self.resize)(workspace) {
             let distance = (event.position.x - resize.pressed_at) / px(1.0);
-            resize.width = match self.edge {
+            if resize.width.is_none() && distance.abs() < DRAG_START_PX {
+                return;
+            }
+            resize.width = Some(match self.edge {
                 PaneEdge::Left => resize.pressed_width - distance,
                 PaneEdge::Right => resize.pressed_width + distance,
-            };
+            });
             cx.notify();
         }
     }
@@ -91,7 +96,7 @@ impl PaneDivider {
         let Some(resize) = (self.resize)(workspace).take() else {
             return;
         };
-        if width != resize.pressed_width {
+        if resize.width.is_some() && width != resize.pressed_width {
             (self.save)(workspace, Some(width.round()), window, cx);
         }
         cx.notify();

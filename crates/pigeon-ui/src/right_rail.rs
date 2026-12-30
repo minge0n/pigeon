@@ -90,7 +90,7 @@ impl PigeonWorkspace {
             0.0
         };
         let room = window.viewport_size().width / px(1.0) - sidebar;
-        let held = self.rail.resize.as_ref().map(|resize| resize.width);
+        let held = self.rail.resize.as_ref().and_then(|resize| resize.width);
         if let Some(chosen) = held.or(Preferences::global(cx).right_rail_width) {
             return chosen
                 .min(RAIL_MAX_WIDTH)

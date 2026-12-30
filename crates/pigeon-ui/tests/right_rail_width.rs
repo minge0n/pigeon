@@ -230,3 +230,19 @@ fn a_wide_panel_does_not_push_the_sidebar_out(cx: &mut TestAppContext) {
     assert!(app.bounds("sidebar-panel").size.width > px(200.0));
     app.assert_side_by_side(panel);
 }
+
+/// My Day is narrower by default than the narrowest width that a drag leaves.
+#[gpui::test]
+fn a_click_on_the_divider_changes_nothing(cx: &mut TestAppContext) {
+    let (key, panel) = AI_CHAT;
+    let mut app = App::open(1040.0, cx);
+    app.press_keys(key);
+    let width = app.width(panel);
+    for distance in [0.0, 1.0] {
+        app.drag_by(panel, distance);
+        assert_eq!(app.saved_width(), None, "{distance}");
+        assert_eq!(app.width(panel), width, "{distance}");
+    }
+    app.drag_by(panel, -20.0);
+    assert!(app.saved_width().is_some());
+}

@@ -46,13 +46,10 @@ fn fitted(width: f32, content_width: f32) -> f32 {
 
 impl PigeonWorkspace {
     pub(crate) fn list_width(&self, window: &Window, cx: &App) -> f32 {
-        let width = match &self.mail.resize {
-            Some(resize) => resize.width,
-            None => {
-                let chosen = Preferences::global(cx).thread_list_width;
-                chosen.unwrap_or_else(|| self.density.list_width())
-            }
-        };
+        let held = self.mail.resize.as_ref().and_then(|resize| resize.width);
+        let width = held
+            .or(Preferences::global(cx).thread_list_width)
+            .unwrap_or_else(|| self.density.list_width());
         fitted(width, self.content_width(window, cx))
     }
 

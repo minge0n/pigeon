@@ -984,3 +984,237 @@ fn pdf_avoids_objstm_aliasing_and_quadratic_paths_and_flags_object_cap() {
             .is_some_and(|t| t.starts_with("Shared XObj"))
     );
 }
+
+#[test]
+fn pdf_contents_array_with_large_whitespace_and_tokens_scans_linearly() {
+    use std::time::{Duration, Instant};
+
+    let content = zlib_compress(b"BT (Contents Whitespace OK) Tj ET");
+    let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Page /Contents [".to_vec();
+    pdf.resize(pdf.len() + 256 * 1024, b' ');
+    pdf.extend_from_slice(b"% comment 99 0 R\n(98 0 R) /Noise 2 0 R");
+    pdf.resize(pdf.len() + 256 * 1024, b'\t');
+    pdf.extend_from_slice(b"] >>\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("contents_ws.pdf", "application/pdf", &pdf)
+        .expect("512 KiB whitespace in /Contents array extracts linearly");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "512 KiB /Contents whitespace took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref(), Some("Contents Whitespace OK"));
+}
+
+#[test]
+fn pdf_caches_indirect_subdicts_and_inherited_parent_resources_across_many_pages() {
+    use std::time::{Duration, Instant};
+
+    let content = zlib_compress(b"BT /F0 12 Tf (OK) Tj ET");
+    let font_entries: String = (0..50).map(|i| format!("/F{i} 4 0 R ")).collect();
+    let xobj_entries: String = (0..50).map(|i| format!("/Im{i} 8 0 R ")).collect();
+
+    let mut inline_subdict_pdf = b"%PDF-1.4\n".to_vec();
+    inline_subdict_pdf.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    inline_subdict_pdf
+        .extend_from_slice(format!("6 0 obj\n<< {font_entries}>>\nendobj\n").as_bytes());
+    inline_subdict_pdf
+        .extend_from_slice(format!("7 0 obj\n<< {xobj_entries}>>\nendobj\n").as_bytes());
+    inline_subdict_pdf.extend_from_slice(
+        b"8 0 obj\n<< /Type /XObject /Subtype /Image /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    inline_subdict_pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    inline_subdict_pdf.extend_from_slice(&content);
+    inline_subdict_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for obj_num in 100..8_100u32 {
+        inline_subdict_pdf.extend_from_slice(
+            format!(
+                "{obj_num} 0 obj\n<< /Type /Page /Contents 5 0 R /Resources << /Font 6 0 R /XObject 7 0 R >> >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    inline_subdict_pdf.extend_from_slice(b"%%EOF\n");
+
+    let t0 = Instant::now();
+    let inline_res =
+        extract_attachment_text("inline_subdict.pdf", "application/pdf", &inline_subdict_pdf)
+            .expect(
+                "8k pages with inline /Resources << /Font 6 0 R /XObject 7 0 R >> extract linearly",
+            );
+    let elapsed_inline = t0.elapsed();
+    assert!(
+        elapsed_inline < Duration::from_secs(2),
+        "8k inline subdict pages took {elapsed_inline:?}"
+    );
+    assert!(
+        inline_res
+            .text
+            .as_deref()
+            .is_some_and(|t| t.starts_with("OK"))
+    );
+
+    let kids: String = (100..8_100u32).map(|n| format!("{n} 0 R ")).collect();
+    let mut inherited_pdf = b"%PDF-1.4\n".to_vec();
+    inherited_pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Type /Pages /Kids [ {kids}] /Count 8000 /Resources << /Font << {font_entries}>> /XObject << {xobj_entries}>> >> >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    inherited_pdf.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    inherited_pdf.extend_from_slice(
+        b"8 0 obj\n<< /Type /XObject /Subtype /Image /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    inherited_pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    inherited_pdf.extend_from_slice(&content);
+    inherited_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for obj_num in 100..8_100u32 {
+        inherited_pdf.extend_from_slice(
+            format!("{obj_num} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>\nendobj\n")
+                .as_bytes(),
+        );
+    }
+    inherited_pdf.extend_from_slice(b"%%EOF\n");
+
+    let t1 = Instant::now();
+    let inherited_res =
+        extract_attachment_text("inherited_parent.pdf", "application/pdf", &inherited_pdf)
+            .expect("8k pages inheriting /Resources from /Pages extract linearly");
+    let elapsed_inherited = t1.elapsed();
+    assert!(
+        elapsed_inherited < Duration::from_secs(2),
+        "8k inherited parent /Resources pages took {elapsed_inherited:?}"
+    );
+    assert!(
+        inherited_res
+            .text
+            .as_deref()
+            .is_some_and(|t| t.starts_with("OK"))
+    );
+}
+
+#[test]
+fn pdf_cmap_repeated_bfrange_respects_cumulative_entry_budget() {
+    use std::time::{Duration, Instant};
+
+    let mut cmap_src = String::from("2000 beginbfrange\n");
+    for _ in 0..2_000 {
+        cmap_src.push_str("<0000> <1000> <0041>\n");
+    }
+    cmap_src.push_str("endbfrange\n");
+    let cmap = zlib_compress(cmap_src.as_bytes());
+    let content = zlib_compress(b"BT /F1 12 Tf <0000> Tj ET");
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Page /Contents 3 0 R /Resources << /Font << /F1 2 0 R >> >> >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 4 0 R >>\nendobj\n",
+    );
+    for (num, data) in [(3, &content), (4, &cmap)] {
+        pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("repeated_bfrange.pdf", "application/pdf", &pdf)
+        .expect("repeated bfrange CMap caps total attempts");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "repeated bfrange CMap took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref(), Some("A"));
+}
+
+#[test]
+fn pdf_decompression_budget_exhaustion_sets_truncated_and_note() {
+    let mut page_plain = b"BT (Budget Page OK) Tj ET\n".to_vec();
+    page_plain.resize(8 * 1024 * 1024, b' ');
+    let big_stream = zlib_compress(&page_plain);
+    let late_stream = zlib_compress(b"BT (Omitted Late Page) Tj ET");
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    for page_idx in 0..4u32 {
+        let page_obj = 10 + page_idx * 2;
+        let stream_obj = page_obj + 1;
+        pdf.extend_from_slice(
+            format!("{page_obj} 0 obj\n<< /Type /Page /Contents {stream_obj} 0 R >>\nendobj\n")
+                .as_bytes(),
+        );
+        pdf.extend_from_slice(
+            format!(
+                "{stream_obj} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                big_stream.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&big_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    pdf.extend_from_slice(b"30 0 obj\n<< /Type /Page /Contents 31 0 R >>\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "31 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            late_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&late_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let res = extract_attachment_text("budget_exhausted.pdf", "application/pdf", &pdf)
+        .expect("budget-exhausted PDF returns partial text with truncation flag");
+    assert!(
+        res.text
+            .as_deref()
+            .is_some_and(|t| t.contains("Budget Page OK") && !t.contains("Omitted Late Page")),
+        "expected early page text and omitted late page, got {:?}",
+        res.text
+    );
+    assert!(
+        res.truncated,
+        "exhausting 32 MiB decompression budget must set truncated = true"
+    );
+    assert!(
+        res.note.as_deref().is_some_and(|n| n.contains("32 MiB")),
+        "expected 32 MiB budget note, got {:?}",
+        res.note
+    );
+}

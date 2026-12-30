@@ -32,6 +32,8 @@ const MAX_PDF_PARENT_DEPTH: usize = 8;
 const TRUNCATED_OUTPUT_NOTE: &str = "Extracted text was truncated at the 256 KiB safety limit.";
 const OBJSTM_CAP_NOTE: &str =
     "PDF exceeded the 65,536 object safety cap; later pages may be omitted.";
+const PDF_BUDGET_EXHAUSTED_NOTE: &str =
+    "PDF exceeded the 32 MiB decompression safety limit; later pages or streams were omitted.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentExtractionKind {
@@ -1466,15 +1468,25 @@ struct PdfFontInfo {
     encoding: PdfFontEncoding,
 }
 
+#[derive(Clone, Default)]
+struct ResolvedPageResources {
+    fonts: Arc<HashMap<Vec<u8>, PdfFontInfo>>,
+    xobjects: Arc<HashMap<Vec<u8>, u32>>,
+}
+
 struct PdfExtractionState {
     remaining_budget: usize,
     saw_oversized_stream: bool,
+    exhausted_decompression_budget: bool,
     had_unmapped_cid: bool,
     hit_objstm_object_cap: bool,
     cmap_cache: HashMap<u32, Arc<PdfCMap>>,
     font_info_cache: HashMap<u32, PdfFontInfo>,
+    font_dict_cache: HashMap<u32, Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
+    xobject_dict_cache: HashMap<u32, Arc<HashMap<Vec<u8>, u32>>>,
     resource_font_cache: HashMap<u32, Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
     resource_xobject_cache: HashMap<u32, Arc<HashMap<Vec<u8>, u32>>>,
+    parent_resources_cache: HashMap<u32, ResolvedPageResources>,
 }
 
 enum PdfDecompressOutcome {
@@ -1488,12 +1500,16 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
     let mut state = PdfExtractionState {
         remaining_budget: MAX_DECOMPRESSED_ARCHIVE_BYTES,
         saw_oversized_stream: false,
+        exhausted_decompression_budget: false,
         had_unmapped_cid: false,
         hit_objstm_object_cap: false,
         cmap_cache: HashMap::new(),
         font_info_cache: HashMap::new(),
+        font_dict_cache: HashMap::new(),
+        xobject_dict_cache: HashMap::new(),
         resource_font_cache: HashMap::new(),
         resource_xobject_cache: HashMap::new(),
+        parent_resources_cache: HashMap::new(),
     };
 
     let unpacked_objstms = unpack_pdf_object_streams(&raw_objects, &mut state);
@@ -1535,22 +1551,7 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
                 break;
             }
             let page_dict = objects[page_idx].header_bytes;
-            let (res_obj_num, resources) =
-                resolve_page_resources_with_ref(page_dict, &objects, &by_num);
-            let font_map = build_resource_font_map_cached(
-                res_obj_num,
-                resources,
-                &objects,
-                &by_num,
-                &mut state,
-            );
-            let xobjects = build_resource_xobject_map_cached(
-                res_obj_num,
-                resources,
-                &objects,
-                &by_num,
-                &mut state,
-            );
+            let resources = resolve_page_resources_cached(page_dict, &objects, &by_num, &mut state);
             let content_refs = parse_pdf_contents_refs(page_dict);
 
             let mut visited_xobjs = HashSet::new();
@@ -1573,9 +1574,9 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
                 }
                 extract_text_from_pdf_content_stream(
                     &decoded,
-                    font_map.as_ref(),
+                    resources.fonts.as_ref(),
                     None,
-                    xobjects.as_ref(),
+                    resources.xobjects.as_ref(),
                     &objects,
                     &by_num,
                     &mut state,
@@ -1590,7 +1591,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
     }
 
     let (raw_text, out_truncated) = out.finish();
-    let truncated = out_truncated || state.hit_objstm_object_cap;
+    let truncated =
+        out_truncated || state.hit_objstm_object_cap || state.exhausted_decompression_budget;
     let cleaned = raw_text.trim().to_owned();
     let readable = !cleaned.is_empty() && is_readable_extracted_text(&cleaned);
 
@@ -1598,20 +1600,22 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
         if state.saw_oversized_stream {
             return Err("PDF FlateDecode stream exceeded safety limit".to_owned());
         }
-        let note = if state.hit_objstm_object_cap {
-            format!(
-                "{OBJSTM_CAP_NOTE} PDF contains no extractable text (it may be scanned/image-only, encrypted, or use embedded fonts without a Unicode map)."
-            )
-        } else {
-            "PDF contains no extractable text (it may be scanned/image-only, encrypted, or use embedded fonts without a Unicode map)."
-                .to_owned()
-        };
+        let mut notes: Vec<&str> = Vec::new();
+        if state.hit_objstm_object_cap {
+            notes.push(OBJSTM_CAP_NOTE);
+        }
+        if state.exhausted_decompression_budget {
+            notes.push(PDF_BUDGET_EXHAUSTED_NOTE);
+        }
+        notes.push(
+            "PDF contains no extractable text (it may be scanned/image-only, encrypted, or use embedded fonts without a Unicode map).",
+        );
         return Ok(ExtractedAttachmentText {
             kind: AttachmentExtractionKind::Pdf,
             text: None,
             image_dimensions: None,
-            note: Some(note),
-            truncated: state.hit_objstm_object_cap,
+            note: Some(notes.join(" ")),
+            truncated: state.hit_objstm_object_cap || state.exhausted_decompression_budget,
         });
     }
 
@@ -1621,6 +1625,9 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
     }
     if state.hit_objstm_object_cap {
         notes.push(OBJSTM_CAP_NOTE);
+    }
+    if state.exhausted_decompression_budget {
+        notes.push(PDF_BUDGET_EXHAUSTED_NOTE);
     }
     if state.had_unmapped_cid {
         notes.push(
@@ -1648,9 +1655,6 @@ fn extract_pdf_fallback_streams(
 
     let mut cursor = 0usize;
     while let Some(rel_stream) = find_subsequence(&bytes[cursor..], b"stream") {
-        if state.remaining_budget == 0 {
-            break;
-        }
         let stream_kw = cursor + rel_stream;
         if stream_kw >= 3 && &bytes[stream_kw - 3..stream_kw] == b"end" {
             cursor = stream_kw + 6;
@@ -1668,6 +1672,14 @@ fn extract_pdf_fallback_streams(
 
         let dict_start = stream_kw.saturating_sub(2_048);
         let dict_window = trim_to_last_pdf_dict(&bytes[dict_start..stream_kw]);
+        if state.remaining_budget == 0 {
+            if !is_non_text_pdf_stream_dict(dict_window) {
+                state.exhausted_decompression_budget = true;
+                break;
+            }
+            cursor = stream_kw + 6;
+            continue;
+        }
         let is_flate = has_pdf_name_token(dict_window, b"FlateDecode");
 
         let endstream_pos = locate_endstream(bytes, data_start, dict_window);
@@ -1762,6 +1774,7 @@ fn unpack_pdf_object_streams(
             break;
         }
         if state.remaining_budget == 0 {
+            state.exhausted_decompression_budget = true;
             break;
         }
         let Some(stream) = &obj.stream else {
@@ -2169,15 +2182,20 @@ fn decode_pdf_stream_if_text(
         return None;
     }
     if state.remaining_budget == 0 {
+        state.exhausted_decompression_budget = true;
         return None;
     }
     if stream.is_flate {
         let trimmed = trim_trailing_pdf_eol(stream.raw);
         let cap = state.remaining_budget.min(MAX_SINGLE_PDF_STREAM_BYTES);
+        let budget_limited = state.remaining_budget < MAX_SINGLE_PDF_STREAM_BYTES;
         match decompress_pdf_flate(trimmed, cap, &mut state.remaining_budget) {
             PdfDecompressOutcome::Ok(buf) => Some(buf),
             PdfDecompressOutcome::Oversized => {
                 state.saw_oversized_stream = true;
+                if budget_limited || state.remaining_budget == 0 {
+                    state.exhausted_decompression_budget = true;
+                }
                 None
             }
             PdfDecompressOutcome::Corrupt => None,
@@ -2186,6 +2204,9 @@ fn decode_pdf_stream_if_text(
         let trimmed = trim_trailing_pdf_eol(stream.raw);
         if trimmed.len() > MAX_SINGLE_PDF_STREAM_BYTES || trimmed.len() > state.remaining_budget {
             state.saw_oversized_stream = true;
+            if trimmed.len() > state.remaining_budget {
+                state.exhausted_decompression_budget = true;
+            }
             return None;
         }
         state.remaining_budget = state.remaining_budget.saturating_sub(trimmed.len());
@@ -2197,35 +2218,75 @@ fn is_pdf_page_dict(dict: &[u8]) -> bool {
     pdf_dict_name_value(dict, b"Type") == Some(b"Page")
 }
 
-fn resolve_page_resources_with_ref<'a>(
-    page_dict: &'a [u8],
-    objects: &'a [PdfIndirectObject<'a>],
+fn resolve_page_resources_cached(
+    page_dict: &[u8],
+    objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
-) -> (Option<u32>, &'a [u8]) {
-    let mut current = page_dict;
-    for _ in 0..MAX_PDF_PARENT_DEPTH {
-        if let Some(res_val) = pdf_dict_value_slice(current, b"Resources") {
-            let trimmed = skip_pdf_ws(res_val);
-            if !trimmed.starts_with(b"<<")
-                && let Some(obj_num) = parse_leading_indirect_ref(trimmed)
-                && let Some(&idx) = by_num.get(&obj_num)
-            {
-                return (Some(obj_num), objects[idx].header_bytes);
-            }
-            return (None, resolve_dict_or_ref(res_val, objects, by_num));
-        }
-        let Some(parent_val) = pdf_dict_value_slice(current, b"Parent") else {
-            break;
-        };
-        let Some(parent_num) = parse_leading_indirect_ref(parent_val) else {
-            break;
-        };
-        let Some(&parent_idx) = by_num.get(&parent_num) else {
-            break;
-        };
-        current = objects[parent_idx].header_bytes;
+    state: &mut PdfExtractionState,
+) -> ResolvedPageResources {
+    if let Some(res_val) = pdf_dict_value_slice(page_dict, b"Resources") {
+        return resolve_resources_value(res_val, objects, by_num, state);
     }
-    (None, b"")
+    if let Some(parent_val) = pdf_dict_value_slice(page_dict, b"Parent")
+        && let Some(parent_num) = parse_leading_indirect_ref(parent_val)
+    {
+        return resolve_parent_resources_cached(parent_num, objects, by_num, state, 0);
+    }
+    ResolvedPageResources::default()
+}
+
+fn resolve_parent_resources_cached(
+    parent_num: u32,
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+    state: &mut PdfExtractionState,
+    depth: usize,
+) -> ResolvedPageResources {
+    if let Some(cached) = state.parent_resources_cache.get(&parent_num) {
+        return cached.clone();
+    }
+    if depth >= MAX_PDF_PARENT_DEPTH {
+        return ResolvedPageResources::default();
+    }
+    let Some(&parent_idx) = by_num.get(&parent_num) else {
+        return ResolvedPageResources::default();
+    };
+    let parent_dict = objects[parent_idx].header_bytes;
+    let resolved = if let Some(res_val) = pdf_dict_value_slice(parent_dict, b"Resources") {
+        resolve_resources_value(res_val, objects, by_num, state)
+    } else if let Some(grandparent_val) = pdf_dict_value_slice(parent_dict, b"Parent")
+        && let Some(grandparent_num) = parse_leading_indirect_ref(grandparent_val)
+        && grandparent_num != parent_num
+    {
+        resolve_parent_resources_cached(grandparent_num, objects, by_num, state, depth + 1)
+    } else {
+        ResolvedPageResources::default()
+    };
+    state
+        .parent_resources_cache
+        .insert(parent_num, resolved.clone());
+    resolved
+}
+
+fn resolve_resources_value(
+    res_val: &[u8],
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+    state: &mut PdfExtractionState,
+) -> ResolvedPageResources {
+    let trimmed = skip_pdf_ws(res_val);
+    let (res_obj_num, resources_dict) = if !trimmed.starts_with(b"<<")
+        && let Some(obj_num) = parse_leading_indirect_ref(trimmed)
+        && let Some(&idx) = by_num.get(&obj_num)
+    {
+        (Some(obj_num), objects[idx].header_bytes)
+    } else {
+        (None, resolve_dict_or_ref(res_val, objects, by_num))
+    };
+    let fonts = build_resource_font_map_cached(res_obj_num, resources_dict, objects, by_num, state);
+    let xobjects =
+        build_resource_xobject_map_cached(res_obj_num, resources_dict, objects, by_num, state);
+    ResolvedPageResources { fonts, xobjects }
 }
 
 fn resolve_dict_or_ref<'a>(
@@ -2257,12 +2318,32 @@ fn build_resource_font_map_cached(
     {
         return Arc::clone(cached);
     }
-    let fonts = Arc::new(build_resource_font_map(
-        resources_dict,
-        objects,
-        by_num,
-        state,
-    ));
+    let fonts = match pdf_dict_value_slice(resources_dict, b"Font") {
+        None => Arc::new(HashMap::new()),
+        Some(font_val) => {
+            let trimmed = skip_pdf_ws(font_val);
+            if !trimmed.starts_with(b"<<")
+                && let Some(font_dict_obj_num) = parse_leading_indirect_ref(trimmed)
+            {
+                if let Some(cached) = state.font_dict_cache.get(&font_dict_obj_num) {
+                    Arc::clone(cached)
+                } else {
+                    let font_dict = by_num
+                        .get(&font_dict_obj_num)
+                        .map_or(&b""[..], |&idx| objects[idx].header_bytes);
+                    let parsed =
+                        Arc::new(parse_font_dict_entries(font_dict, objects, by_num, state));
+                    state
+                        .font_dict_cache
+                        .insert(font_dict_obj_num, Arc::clone(&parsed));
+                    parsed
+                }
+            } else {
+                let font_dict = resolve_dict_or_ref(font_val, objects, by_num);
+                Arc::new(parse_font_dict_entries(font_dict, objects, by_num, state))
+            }
+        }
+    };
     if let Some(obj_num) = res_obj_num {
         state
             .resource_font_cache
@@ -2271,17 +2352,13 @@ fn build_resource_font_map_cached(
     fonts
 }
 
-fn build_resource_font_map(
-    resources_dict: &[u8],
+fn parse_font_dict_entries(
+    font_dict: &[u8],
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
 ) -> HashMap<Vec<u8>, PdfFontInfo> {
     let mut fonts = HashMap::new();
-    let Some(font_val) = pdf_dict_value_slice(resources_dict, b"Font") else {
-        return fonts;
-    };
-    let font_dict = resolve_dict_or_ref(font_val, objects, by_num);
     for (name, val) in parse_pdf_dict_entries(font_dict) {
         let trimmed = skip_pdf_ws(val);
         if !trimmed.starts_with(b"<<")
@@ -2325,7 +2402,31 @@ fn build_resource_xobject_map_cached(
     {
         return Arc::clone(cached);
     }
-    let xobjects = Arc::new(build_resource_xobject_map(resources_dict, objects, by_num));
+    let xobjects = match pdf_dict_value_slice(resources_dict, b"XObject") {
+        None => Arc::new(HashMap::new()),
+        Some(xobj_val) => {
+            let trimmed = skip_pdf_ws(xobj_val);
+            if !trimmed.starts_with(b"<<")
+                && let Some(xobj_dict_obj_num) = parse_leading_indirect_ref(trimmed)
+            {
+                if let Some(cached) = state.xobject_dict_cache.get(&xobj_dict_obj_num) {
+                    Arc::clone(cached)
+                } else {
+                    let xobj_dict = by_num
+                        .get(&xobj_dict_obj_num)
+                        .map_or(&b""[..], |&idx| objects[idx].header_bytes);
+                    let parsed = Arc::new(parse_xobject_dict_entries(xobj_dict));
+                    state
+                        .xobject_dict_cache
+                        .insert(xobj_dict_obj_num, Arc::clone(&parsed));
+                    parsed
+                }
+            } else {
+                let xobj_dict = resolve_dict_or_ref(xobj_val, objects, by_num);
+                Arc::new(parse_xobject_dict_entries(xobj_dict))
+            }
+        }
+    };
     if let Some(obj_num) = res_obj_num {
         state
             .resource_xobject_cache
@@ -2334,16 +2435,8 @@ fn build_resource_xobject_map_cached(
     xobjects
 }
 
-fn build_resource_xobject_map(
-    resources_dict: &[u8],
-    objects: &[PdfIndirectObject<'_>],
-    by_num: &HashMap<u32, usize>,
-) -> HashMap<Vec<u8>, u32> {
+fn parse_xobject_dict_entries(xobj_dict: &[u8]) -> HashMap<Vec<u8>, u32> {
     let mut xobjects = HashMap::new();
-    let Some(xobj_val) = pdf_dict_value_slice(resources_dict, b"XObject") else {
-        return xobjects;
-    };
-    let xobj_dict = resolve_dict_or_ref(xobj_val, objects, by_num);
     for (name, val) in parse_pdf_dict_entries(xobj_dict) {
         if let Some(obj_num) = parse_leading_indirect_ref(val) {
             xobjects.insert(name, obj_num);
@@ -2414,17 +2507,71 @@ fn parse_pdf_contents_refs(page_dict: &[u8]) -> Vec<u32> {
     if trimmed.starts_with(b"[") {
         let mut refs = Vec::new();
         let mut i = 1usize;
-        while i < trimmed.len() && trimmed[i] != b']' {
-            if let Some((num, consumed)) = parse_indirect_ref_with_len(&trimmed[i..]) {
+        while i < trimmed.len() {
+            i = skip_pdf_ws_and_comments(trimmed, i);
+            if i >= trimmed.len() || trimmed[i] == b']' {
+                break;
+            }
+            if trimmed[i].is_ascii_digit()
+                && let Some((num, consumed)) = parse_indirect_ref_with_len(&trimmed[i..])
+            {
                 refs.push(num);
                 i += consumed;
-            } else {
-                i += 1;
+                continue;
             }
+            i = skip_pdf_token(trimmed, i);
         }
         return refs;
     }
     Vec::new()
+}
+
+fn skip_pdf_token(bytes: &[u8], start: usize) -> usize {
+    match bytes.get(start) {
+        None => start,
+        Some(&b'(') => parse_pdf_literal_string(bytes, start).1,
+        Some(&b'<') if bytes.get(start + 1) == Some(&b'<') => {
+            find_balanced_pdf_dict_end(bytes, start).unwrap_or(bytes.len())
+        }
+        Some(&b'<') => parse_pdf_hex_string(bytes, start).1,
+        Some(&b'[') => {
+            let mut i = start + 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'(' {
+                    i = parse_pdf_literal_string(bytes, i).1;
+                } else if bytes[i] == b'%' {
+                    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                        i += 1;
+                    }
+                } else if bytes[i] == b'[' {
+                    depth += 1;
+                    i += 1;
+                } else if bytes[i] == b']' {
+                    depth -= 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            i
+        }
+        Some(&b'/') => {
+            let mut i = start + 1;
+            while i < bytes.len() && !is_pdf_delimiter_or_space(bytes[i]) {
+                i += 1;
+            }
+            i
+        }
+        Some(&b) if !is_pdf_delimiter_or_space(b) => {
+            let mut i = start + 1;
+            while i < bytes.len() && !is_pdf_delimiter_or_space(bytes[i]) {
+                i += 1;
+            }
+            i
+        }
+        Some(_) => start + 1,
+    }
 }
 
 fn skip_pdf_ws(mut s: &[u8]) -> &[u8] {
@@ -2761,9 +2908,18 @@ fn tokenize_cmap(text: &str) -> Vec<CMapToken> {
     tokens
 }
 
-fn insert_cmap_entry(cmap: &mut PdfCMap, key: Vec<u8>, mut value: String) {
-    if cmap.map.len() >= MAX_CMAP_ENTRIES || key.is_empty() || value.is_empty() {
-        return;
+fn insert_cmap_entry(
+    cmap: &mut PdfCMap,
+    key: Vec<u8>,
+    mut value: String,
+    processed_entries: &mut usize,
+) -> bool {
+    if *processed_entries >= MAX_CMAP_ENTRIES {
+        return false;
+    }
+    *processed_entries += 1;
+    if key.is_empty() || value.is_empty() {
+        return true;
     }
     if value.len() > MAX_CMAP_ENTRY_BYTES {
         let cut = floor_char_boundary(&value, MAX_CMAP_ENTRY_BYTES);
@@ -2775,6 +2931,7 @@ fn insert_cmap_entry(cmap: &mut PdfCMap, key: Vec<u8>, mut value: String) {
         cmap.has_one_byte_keys = true;
     }
     cmap.map.insert(key, value);
+    true
 }
 
 fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
@@ -2782,8 +2939,9 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
     let tokens = tokenize_cmap(&text);
     let mut i = 0usize;
     let mut mode = 0u8;
+    let mut processed_entries = 0usize;
 
-    while i < tokens.len() && cmap.map.len() < MAX_CMAP_ENTRIES {
+    while i < tokens.len() && processed_entries < MAX_CMAP_ENTRIES {
         match &tokens[i] {
             CMapToken::Word(w) if w == "beginbfchar" => {
                 mode = 1;
@@ -2804,7 +2962,9 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
             CMapToken::Hex(src) if mode == 1 => {
                 if let Some(CMapToken::Hex(dst)) = tokens.get(i + 1) {
                     if let Some(decoded) = decode_utf16be_hex(dst) {
-                        insert_cmap_entry(cmap, src.clone(), decoded);
+                        insert_cmap_entry(cmap, src.clone(), decoded, &mut processed_entries);
+                    } else {
+                        processed_entries += 1;
                     }
                     i += 2;
                 } else {
@@ -2830,7 +2990,7 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
                     Some(CMapToken::ArrayStart) => {
                         let mut j = i + 3;
                         let mut offset = 0u32;
-                        while j < tokens.len() {
+                        while j < tokens.len() && processed_entries < MAX_CMAP_ENTRIES {
                             match &tokens[j] {
                                 CMapToken::ArrayEnd => {
                                     j += 1;
@@ -2840,13 +3000,17 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
                                     if let Some(code) = start.checked_add(offset)
                                         && code <= end
                                         && offset <= 4_096
-                                        && let Some(decoded) = decode_utf16be_hex(dst)
                                     {
-                                        insert_cmap_entry(
-                                            cmap,
-                                            encode_cmap_key(code, key_len),
-                                            decoded,
-                                        );
+                                        if let Some(decoded) = decode_utf16be_hex(dst) {
+                                            insert_cmap_entry(
+                                                cmap,
+                                                encode_cmap_key(code, key_len),
+                                                decoded,
+                                                &mut processed_entries,
+                                            );
+                                        } else {
+                                            processed_entries += 1;
+                                        }
                                     }
                                     offset = offset.saturating_add(1);
                                     j += 1;
@@ -2867,6 +3031,9 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
                                     && (0xDC00..=0xDFFF).contains(&lo)
                                 {
                                     for offset in 0..=(end - start) {
+                                        if processed_entries >= MAX_CMAP_ENTRIES {
+                                            break;
+                                        }
                                         let Some(code) = start.checked_add(offset) else {
                                             break;
                                         };
@@ -2883,13 +3050,19 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
                                                 cmap,
                                                 encode_cmap_key(code, key_len),
                                                 ch.to_string(),
+                                                &mut processed_entries,
                                             );
+                                        } else {
+                                            processed_entries += 1;
                                         }
                                     }
                                 }
                             } else if dst_bytes.len() <= 2 {
                                 let dst_start = bytes_to_u32(dst_bytes);
                                 for offset in 0..=(end - start) {
+                                    if processed_entries >= MAX_CMAP_ENTRIES {
+                                        break;
+                                    }
                                     let Some(code) = start.checked_add(offset) else {
                                         break;
                                     };
@@ -2901,7 +3074,10 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
                                             cmap,
                                             encode_cmap_key(code, key_len),
                                             ch.to_string(),
+                                            &mut processed_entries,
                                         );
+                                    } else {
+                                        processed_entries += 1;
                                     }
                                 }
                             }
@@ -3063,39 +3239,41 @@ fn extract_text_from_pdf_content_stream(
                     && let Some(decoded) = decode_pdf_stream_if_text(xobj_stream, state)
                 {
                     let form_res = pdf_dict_value_slice(xobj_stream.dict, b"Resources")
-                        .map(|val| resolve_dict_or_ref(val, objects, by_num))
-                        .unwrap_or(b"");
-                    if form_res.is_empty() {
-                        extract_text_from_pdf_content_stream(
-                            &decoded,
-                            font_map,
-                            single_fallback_cmap,
-                            xobjects,
-                            objects,
-                            by_num,
-                            state,
-                            out,
-                            visited_xobjs,
-                            depth + 1,
-                        );
-                    } else {
-                        let mut merged_fonts = font_map.clone();
-                        merged_fonts
-                            .extend(build_resource_font_map(form_res, objects, by_num, state));
-                        let mut merged_xobjs = xobjects.clone();
-                        merged_xobjs.extend(build_resource_xobject_map(form_res, objects, by_num));
-                        extract_text_from_pdf_content_stream(
-                            &decoded,
-                            &merged_fonts,
-                            single_fallback_cmap,
-                            &merged_xobjs,
-                            objects,
-                            by_num,
-                            state,
-                            out,
-                            visited_xobjs,
-                            depth + 1,
-                        );
+                        .map(|val| resolve_resources_value(val, objects, by_num, state));
+                    match form_res {
+                        Some(res) if !res.fonts.is_empty() || !res.xobjects.is_empty() => {
+                            let mut merged_fonts = font_map.clone();
+                            merged_fonts
+                                .extend(res.fonts.iter().map(|(k, v)| (k.clone(), v.clone())));
+                            let mut merged_xobjs = xobjects.clone();
+                            merged_xobjs.extend(res.xobjects.iter().map(|(k, &v)| (k.clone(), v)));
+                            extract_text_from_pdf_content_stream(
+                                &decoded,
+                                &merged_fonts,
+                                single_fallback_cmap,
+                                &merged_xobjs,
+                                objects,
+                                by_num,
+                                state,
+                                out,
+                                visited_xobjs,
+                                depth + 1,
+                            );
+                        }
+                        _ => {
+                            extract_text_from_pdf_content_stream(
+                                &decoded,
+                                font_map,
+                                single_fallback_cmap,
+                                xobjects,
+                                objects,
+                                by_num,
+                                state,
+                                out,
+                                visited_xobjs,
+                                depth + 1,
+                            );
+                        }
                     }
                 }
             }

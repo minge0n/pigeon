@@ -5,9 +5,10 @@ mod support;
 use std::sync::Arc;
 
 use gpui::{Entity, OwnedMenuItem, TestAppContext, VisualTestContext, px, size};
-use pigeon_ai::{AiChatSession, AiSettings};
-use pigeon_store::AiSessionStore;
-use pigeon_ui::{MailUiBackend, PigeonWorkspace, SqliteMailUiBackend};
+use pigeon_ai::{AiChatSession, AiError, AiSettings};
+use pigeon_store::{AiSessionStore, AiWorkspaceContext};
+use pigeon_ui::bridge::ChatQuestion;
+use pigeon_ui::{MailUiBackend, PendingChatImage, PigeonWorkspace, SqliteMailUiBackend};
 use support::ai::{FakeAi, Script, ai_on};
 use support::{
     Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer_simplified_text,
@@ -202,6 +203,46 @@ fn saved_chats_are_left_alone_while_ai_is_off(cx: &mut TestAppContext) {
     app.set(ai_on(), cx);
     let latest = app.backend.latest_ai_chat().expect("read");
     assert_eq!(latest, Some(chat));
+}
+
+fn png(bytes: &[u8]) -> PendingChatImage {
+    PendingChatImage {
+        filename: Some("cat.png".to_string()),
+        media_type: "image/png".to_string(),
+        bytes: bytes.into(),
+    }
+}
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+#[gpui::test]
+fn images_go_nowhere_while_ai_is_off_or_when_they_are_bad(cx: &mut TestAppContext) {
+    let app = App::new(AiSettings::default(), cx);
+    let ask = |images: Vec<PendingChatImage>| {
+        let question = ChatQuestion {
+            text: "What is this?".to_string(),
+            images,
+        };
+        let context = AiWorkspaceContext::default();
+        let turn = app.backend.ask_ai(AiChatSession::new(), question, context);
+        turn.err().expect("refused")
+    };
+    let chat_is_off = AiSettings {
+        sidebar_chat: false,
+        ..ai_on()
+    };
+    for settings in [AiSettings::default(), chat_is_off] {
+        app.backend.save_ai_settings(&settings).expect("save");
+        for image in [png(PNG_SIGNATURE), png(b"no image")] {
+            assert!(matches!(ask(vec![image]), AiError::Disabled));
+        }
+    }
+
+    app.backend.save_ai_settings(&ai_on()).expect("save");
+    for images in [vec![png(b"no image")], vec![png(PNG_SIGNATURE); 5]] {
+        assert!(matches!(ask(images), AiError::InvalidRequest(_)));
+    }
+    assert_eq!(app.ai.calls(), 0);
 }
 
 /// The palette was built while AI was on.

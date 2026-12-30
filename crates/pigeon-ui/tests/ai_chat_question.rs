@@ -4,6 +4,8 @@ mod support;
 
 use std::path::PathBuf;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use gpui::{ClipboardItem, Image, ImageFormat, TestAppContext};
 use pigeon_core::model::ThreadId;
 use serde_json::json;
@@ -271,7 +273,8 @@ fn what_is_no_image_is_refused_with_a_reason(cx: &mut TestAppContext) {
 fn sent_images_stay_with_their_question(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx);
     let files = Files::new();
-    let cat = files.save("cat.png", &encoded(image::ImageFormat::Png));
+    let bytes = encoded(image::ImageFormat::Png);
+    let cat = files.save("cat.png", &bytes);
     attach(&mut chat, vec![cat]);
     chat.ai.will([says("A cat.")]);
     chat.type_question("What is this?");
@@ -281,4 +284,15 @@ fn sent_images_stay_with_their_question(cx: &mut TestAppContext) {
         !chat.shows("ai-chat-image-0 cat.png"),
         "the next one starts empty"
     );
+    assert_eq!(chat.answers(), ["A cat."]);
+
+    chat.ask("And its color?", [says("Black.")]);
+    assert_eq!(chat.ai.questions(), ["What is this?", "And its color?"]);
+    let [(question, image)] = &chat.ai.images()[..] else {
+        panic!("one image, not {:?}", chat.ai.images());
+    };
+    assert_eq!(question, "What is this?");
+    assert_eq!(image.filename.as_deref(), Some("cat.png"));
+    assert_eq!(image.media_type, "image/png");
+    assert_eq!(STANDARD.decode(&image.data_base64).expect("base64"), bytes);
 }

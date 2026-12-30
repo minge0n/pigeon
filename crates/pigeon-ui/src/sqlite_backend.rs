@@ -10,8 +10,9 @@ use pigeon_ai::tasks::{
     ThreadCatchUpBrief,
 };
 use pigeon_ai::{
-    AiCapability, AiChatSession, AiError, AiModelInfo, AiSettings, DefaultProviderFactory,
-    PersistedChatSession, ProviderAvailability, ProviderFactory, SecretString,
+    AiCapability, AiChatSession, AiError, AiModelInfo, AiSettings, ChatImageAttachment,
+    DefaultProviderFactory, PersistedChatSession, ProviderAvailability, ProviderFactory,
+    SecretString,
 };
 use pigeon_connector::caldav::{CalDavConfig, CalDavConnector};
 use pigeon_connector::coordinator::{
@@ -4837,15 +4838,16 @@ impl MailUiBackend for SqliteMailUiBackend {
         question: ChatQuestion,
         context: AiWorkspaceContext,
     ) -> Result<ChatTurnStream, AiError> {
-        // An answer that silently ignored the images would be a wrong one.
-        if !question.images.is_empty() {
-            return Err(AiError::InvalidRequest(
-                "the AI engine takes no images yet".to_string(),
-            ));
+        if !self.offers_ai_chat() {
+            return Err(AiError::Disabled);
         }
+        let images = question.images.into_iter().map(|image| {
+            ChatImageAttachment::from_bytes(image.filename, &image.media_type, &image.bytes)
+        });
+        let images = images.collect::<Result<Vec<_>, _>>()?;
         let _runtime = self.tokio_handle.enter();
         self.ai
-            .run_sidebar_chat_turn(session, question.text, context)
+            .run_sidebar_chat_turn_with_images(session, question.text, images, context)
     }
 
     fn latest_ai_chat(&self) -> Result<Option<PersistedChatSession>, BackendError> {

@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use gpui::TestAppContext;
 use pigeon_ai::{
     AiError, AiModelInfo, AiProvider, AiProviderConfig, AiProviderKind, AiRequest, AiResponse,
-    AiSettings, AiStream, ChatTranscriptMessage, ProviderAvailability, ProviderFactory,
-    ProviderToolTurnRequest, ProviderToolTurnResponse, SecretString, TokenUsage, ToolCallRequest,
+    AiSettings, AiStream, ChatImageAttachment, ChatTranscriptMessage, ProviderAvailability,
+    ProviderFactory, ProviderToolTurnRequest, ProviderToolTurnResponse, SecretString, TokenUsage,
+    ToolCallRequest,
 };
 use pigeon_ui::{MailUiBackend, SqliteMailUiBackend, TokioRuntime};
 use serde_json::Value;
@@ -66,6 +67,8 @@ struct Recorded {
     system_prompts: Vec<String>,
     /// The questions of the user in the latest request of a chat.
     questions: Vec<String>,
+    /// The images in that request, each with its question.
+    images: Vec<(String, ChatImageAttachment)>,
     tool_results: Vec<(String, Value)>,
     hanging: usize,
     given_up: usize,
@@ -142,6 +145,10 @@ impl FakeAi {
 
     pub fn questions(&self) -> Vec<String> {
         self.0.lock().expect("fake AI").questions.clone()
+    }
+
+    pub fn images(&self) -> Vec<(String, ChatImageAttachment)> {
+        self.0.lock().expect("fake AI").images.clone()
     }
 
     /// What a tool told the model, the newest first.
@@ -294,10 +301,14 @@ impl AiProvider for FakeAi {
             state.calls += 1;
             state.tool_results.clear();
             state.questions.clear();
-            for message in &request.messages {
+            state.images.clear();
+            for (index, message) in request.messages.iter().enumerate() {
                 match message {
                     ChatTranscriptMessage::User { content } => {
-                        state.questions.push(content.clone())
+                        state.questions.push(content.clone());
+                        let images = request.images_for_message(index).iter().cloned();
+                        let images = images.map(|image| (content.clone(), image));
+                        state.images.extend(images);
                     }
                     ChatTranscriptMessage::ToolResult(result) => state
                         .tool_results

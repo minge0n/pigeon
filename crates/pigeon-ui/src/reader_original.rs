@@ -6,7 +6,7 @@ use chrono::Utc;
 use futures::future::{Either, join_all, select};
 use gpui::{
     AnyElement, App, BoxShadow, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString,
-    Task, Window, div, prelude::*, px, relative,
+    Task, Window, div, point, prelude::*, px, relative,
 };
 use noon::{
     AvatarSize, FontWeight, Icon, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner,
@@ -25,6 +25,7 @@ use crate::reader::{
     HeaderState, READER_INSET_PX, READING_COLUMN_MAX_WIDTH_PX, format_message_time, has_html,
     has_html_message, sender_name,
 };
+use crate::reader_selection::{SelectionArea, TextSource, render_selection_layer};
 use crate::remote_sources::has_remote_images;
 use crate::theme::ThemeMode;
 use crate::webview::{
@@ -377,14 +378,11 @@ impl PigeonWorkspace {
             HEADER_MAX_SHARE
         };
         let header = div()
-            .id(SharedString::from(format!(
-                "reader-page-header-{}",
-                first.message.id
-            )))
+            .id("reader-page-header")
             .debug_selector(|| "reader-page-header".to_string())
-            .flex_shrink_0()
-            .max_h(relative(max_share))
+            .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.reader.page_header)
             .flex()
             .flex_col()
             .border_b_1()
@@ -398,6 +396,18 @@ impl PigeonWorkspace {
             .children(message_list)
             .children(message_header)
             .children(extras);
+        let area = SelectionArea {
+            scroll: self.reader.page_header.clone(),
+            holds: |source| source == TextSource::Summary,
+        };
+        let header = div()
+            .relative()
+            .flex_shrink_0()
+            .max_h(relative(max_share))
+            .flex()
+            .flex_col()
+            .child(render_selection_layer(area, cx))
+            .child(header);
 
         div()
             .flex_1()
@@ -630,6 +640,9 @@ impl PigeonWorkspace {
         if self.reader.listed_message == open {
             return;
         }
+        if self.reader.listed_message.is_some() {
+            self.reader.page_header.set_offset(point(px(0.0), px(0.0)));
+        }
         let messages = self.shown_messages(detail, cx);
         let index = messages.iter().position(|it| Some(it.message.id) == open);
         self.reader.listed_message = open;
@@ -640,11 +653,15 @@ impl PigeonWorkspace {
 
     /// A message without HTML in a conversation that has some.
     fn render_page_text(&self, message: &MessageDetail, cx: &mut Context<Self>) -> AnyElement {
+        let area = SelectionArea {
+            scroll: self.reader.text.scroll.clone(),
+            holds: |source| matches!(source, TextSource::Message(_)),
+        };
         div()
             .relative()
             .flex_1()
             .min_h_0()
-            .child(self.render_selection_layer(cx))
+            .child(render_selection_layer(area, cx))
             .child(
                 div()
                     .id(SharedString::from(format!(

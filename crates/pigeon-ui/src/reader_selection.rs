@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, Focusable,
     HighlightStyle, HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Task, TextLayout, Window, canvas,
-    point, prelude::*, px,
+    MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, StyledText, Task, TextLayout,
+    WeakEntity, Window, canvas, point, prelude::*, px,
 };
 use noon::IconName;
 use pigeon_core::model::MessageId;
@@ -72,16 +72,51 @@ impl TextPiece {
     }
 }
 
-/// A place between two letters of a message, as a piece and a byte offset in it.
+/// Text that is selected and copied as a whole, however many pieces it has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum TextSource {
+    Message(MessageId),
+    /// What AI says about the open conversation.
+    Summary,
+}
+
+/// A part of the window that scrolls on its own. Text that is scrolled out of one can lie behind
+/// another, so each area only knows its own text.
+#[derive(Clone)]
+pub(crate) struct SelectionArea {
+    pub(crate) scroll: ScrollHandle,
+    pub(crate) holds: fn(TextSource) -> bool,
+}
+
+/// A view with text that the pointer selects.
+pub(crate) trait SelectsText: Sized + 'static {
+    fn text(&self) -> &ReaderText;
+
+    fn text_mut(&mut self) -> &mut ReaderText;
+
+    /// Runs after a press that selects from here on.
+    fn on_text_pressed(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn show_text_menu(
+        &mut self,
+        _: &MouseDownEvent,
+        _: &SelectionArea,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+}
+
+/// A place between two letters of a text, as a piece and a byte offset in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TextPoint {
     pub(crate) piece: usize,
     pub(crate) offset: usize,
 }
 
-/// The text of the messages on screen, in reading order. Every frame writes it anew.
+/// The text on screen, in reading order. Every frame writes it anew.
 #[derive(Clone, Default)]
-pub(crate) struct ReaderTexts(Rc<RefCell<HashMap<MessageId, Vec<TextPiece>>>>);
+pub(crate) struct ReaderTexts(Rc<RefCell<HashMap<TextSource, Vec<TextPiece>>>>);
 
 impl std::fmt::Debug for ReaderTexts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,14 +134,14 @@ impl ReaderTexts {
     /// Returns the index of the added piece.
     pub(crate) fn add(
         &self,
-        message_id: MessageId,
+        source: TextSource,
         text: SharedString,
         addresses: Vec<ShortenedAddress>,
         layout: TextLayout,
         lead: Lead,
     ) -> usize {
-        let mut messages = self.0.borrow_mut();
-        let pieces = messages.entry(message_id).or_default();
+        let mut sources = self.0.borrow_mut();
+        let pieces = sources.entry(source).or_default();
         pieces.push(TextPiece {
             text,
             addresses,
@@ -116,9 +151,9 @@ impl ReaderTexts {
         pieces.len() - 1
     }
 
-    fn whole(&self, message_id: MessageId) -> Option<Range<TextPoint>> {
-        let messages = self.0.borrow();
-        let pieces = messages.get(&message_id)?;
+    fn whole(&self, source: TextSource) -> Option<Range<TextPoint>> {
+        let sources = self.0.borrow();
+        let pieces = sources.get(&source)?;
         let last = pieces.last()?;
         let start = TextPoint {
             piece: 0,
@@ -131,20 +166,24 @@ impl ReaderTexts {
         Some(start..end)
     }
 
-    /// The message whose text is under `position`, and the place in it.
+    /// The text of `area` that is under `position`, and the place in it.
     fn hit(
         &self,
+        area: &SelectionArea,
         position: Point<Pixels>,
         granularity: Granularity,
-    ) -> Option<(MessageId, TextPoint)> {
-        let messages = self.0.borrow();
-        messages.iter().find_map(|(message_id, pieces)| {
+    ) -> Option<(TextSource, TextPoint)> {
+        let sources = self.0.borrow();
+        sources.iter().find_map(|(source, pieces)| {
+            if !(area.holds)(*source) {
+                return None;
+            }
             let index = pieces
                 .iter()
                 .position(|piece| piece.layout.bounds().contains(&position))?;
             let offset = offset_at(&pieces[index], position, granularity);
             Some((
-                *message_id,
+                *source,
                 TextPoint {
                     piece: index,
                     offset,
@@ -153,15 +192,15 @@ impl ReaderTexts {
         })
     }
 
-    /// The place in a message that is closest to `position`, which can be outside of it.
+    /// The place in a text that is closest to `position`, which can be outside of it.
     fn closest(
         &self,
-        message_id: MessageId,
+        source: TextSource,
         position: Point<Pixels>,
         granularity: Granularity,
     ) -> Option<TextPoint> {
-        let messages = self.0.borrow();
-        let pieces = messages.get(&message_id)?;
+        let sources = self.0.borrow();
+        let pieces = sources.get(&source)?;
         let (index, piece) = pieces.iter().enumerate().min_by(|(_, a), (_, b)| {
             let distance = |piece: &TextPiece| distance_to(piece.layout.bounds(), position);
             let (a, b) = (distance(a), distance(b));
@@ -184,13 +223,13 @@ impl ReaderTexts {
     /// The word or paragraph around a place.
     fn unit_at(
         &self,
-        message_id: MessageId,
+        source: TextSource,
         at: TextPoint,
         granularity: Granularity,
     ) -> Range<TextPoint> {
-        let messages = self.0.borrow();
-        let text = messages
-            .get(&message_id)
+        let sources = self.0.borrow();
+        let text = sources
+            .get(&source)
             .and_then(|pieces| pieces.get(at.piece))
             .map(|piece| piece.text.clone())
             .unwrap_or_default();
@@ -207,9 +246,9 @@ impl ReaderTexts {
     }
 
     /// What `range` covers, with the breaks and list markers between its paragraphs.
-    fn copy(&self, message_id: MessageId, range: &Range<TextPoint>) -> String {
-        let messages = self.0.borrow();
-        let Some(pieces) = messages.get(&message_id) else {
+    fn copy(&self, source: TextSource, range: &Range<TextPoint>) -> String {
+        let sources = self.0.borrow();
+        let Some(pieces) = sources.get(&source) else {
             return String::new();
         };
         let mut copied = String::new();
@@ -259,6 +298,24 @@ fn offset_at(piece: &TextPiece, position: Point<Pixels>, granularity: Granularit
     } else {
         letter.start
     }
+}
+
+/// Lays out `text` as the next piece of `source`, with the part of it that is selected. Returns
+/// the index of the piece too.
+pub(crate) fn selectable_text(
+    texts: &ReaderTexts,
+    source: TextSource,
+    selected: Option<&Range<TextPoint>>,
+    text: SharedString,
+    lead: Lead,
+    color: Hsla,
+) -> (usize, StyledText) {
+    let styled = StyledText::new(text.clone());
+    let length = text.len();
+    let index = texts.add(source, text, Vec::new(), styled.layout().clone(), lead);
+    let part = selected.and_then(|selected| part_of(selected, index, length));
+    let highlights = highlight_selection(Vec::new(), part.unwrap_or_default(), color);
+    (index, styled.with_highlights(highlights))
 }
 
 /// The bytes of piece `index`, which is `len` long, that `range` covers.
@@ -353,7 +410,7 @@ impl Granularity {
 /// double or triple click.
 #[derive(Debug, Clone)]
 struct TextSelection {
-    message_id: MessageId,
+    source: TextSource,
     granularity: Granularity,
     anchor: Range<TextPoint>,
     head: Range<TextPoint>,
@@ -365,30 +422,32 @@ impl TextSelection {
     }
 }
 
-/// The text selection of the reader.
+/// The text of a view, and what of it is selected.
 #[derive(Debug, Default)]
 pub(crate) struct ReaderText {
     pub(crate) texts: ReaderTexts,
     pub(crate) scroll: ScrollHandle,
+    /// What scrolls while a drag rests near its edge.
+    dragged_in: ScrollHandle,
     selection: Option<TextSelection>,
-    /// The message whose text was clicked last. Select All stays in it.
-    focused: Option<MessageId>,
+    /// The text that was clicked last. Select All stays in it.
+    focused: Option<TextSource>,
     is_dragging: bool,
     pointer: Point<Pixels>,
     autoscroll: Option<Task<()>>,
 }
 
 impl ReaderText {
-    pub(crate) fn selected_in(&self, message_id: MessageId) -> Option<Range<TextPoint>> {
+    pub(crate) fn selected_in(&self, source: TextSource) -> Option<Range<TextPoint>> {
         let selection = self.selection.as_ref()?;
         let range = selection.range();
-        (selection.message_id == message_id && !range.is_empty()).then_some(range)
+        (selection.source == source && !range.is_empty()).then_some(range)
     }
 
-    fn selected_text(&self) -> Option<String> {
+    pub(crate) fn selected_text(&self) -> Option<String> {
         let selection = self.selection.as_ref()?;
-        let range = self.selected_in(selection.message_id)?;
-        Some(self.texts.copy(selection.message_id, &range))
+        let range = self.selected_in(selection.source)?;
+        Some(self.texts.copy(selection.source, &range))
     }
 
     /// Whether the press that is now being released marked text.
@@ -406,37 +465,53 @@ impl ReaderText {
         had_text
     }
 
+    /// Drops the selection when it is in a text that goes away.
+    pub(crate) fn clear_source(&mut self, source: TextSource) {
+        if self.focused == Some(source) {
+            self.clear();
+        }
+    }
+
+    /// The text that was clicked last, while it is on screen.
+    pub(crate) fn focused(&self) -> Option<TextSource> {
+        self.focused
+            .filter(|source| self.texts.whole(*source).is_some())
+    }
+
     pub(crate) fn start_over(&mut self) {
         self.clear();
         self.texts.clear();
         self.scroll = ScrollHandle::new();
     }
 
-    fn press(&mut self, event: &MouseDownEvent) {
+    /// Returns whether there was text to press on.
+    fn press(&mut self, event: &MouseDownEvent, area: &SelectionArea) -> bool {
         let granularity = Granularity::of_click(event.click_count);
-        let Some((message_id, at)) = self.texts.hit(event.position, granularity) else {
+        let Some((source, at)) = self.texts.hit(area, event.position, granularity) else {
             self.clear();
-            return;
+            return false;
         };
-        self.focused = Some(message_id);
+        self.focused = Some(source);
         self.is_dragging = true;
+        self.dragged_in = area.scroll.clone();
         self.pointer = event.position;
         let same_message = self
             .selection
             .as_mut()
-            .filter(|selection| event.modifiers.shift && selection.message_id == message_id);
+            .filter(|selection| event.modifiers.shift && selection.source == source);
         if let Some(selection) = same_message {
             let granularity = selection.granularity;
-            selection.head = self.texts.unit_at(message_id, at, granularity);
-            return;
+            selection.head = self.texts.unit_at(source, at, granularity);
+            return true;
         }
-        let unit = self.texts.unit_at(message_id, at, granularity);
+        let unit = self.texts.unit_at(source, at, granularity);
         self.selection = Some(TextSelection {
-            message_id,
+            source,
             granularity,
             anchor: unit.clone(),
             head: unit,
         });
+        true
     }
 
     fn drag_to(&mut self, position: Point<Pixels>) {
@@ -446,19 +521,19 @@ impl ReaderText {
         };
         if let Some(at) = self
             .texts
-            .closest(selection.message_id, position, selection.granularity)
+            .closest(selection.source, position, selection.granularity)
         {
             selection.head = self
                 .texts
-                .unit_at(selection.message_id, at, selection.granularity);
+                .unit_at(selection.source, at, selection.granularity);
         }
     }
 
-    fn select_all(&mut self, message_id: MessageId) {
-        if let Some(all) = self.texts.whole(message_id) {
-            self.focused = Some(message_id);
+    pub(crate) fn select_all(&mut self, source: TextSource) {
+        if let Some(all) = self.texts.whole(source) {
+            self.focused = Some(source);
             self.selection = Some(TextSelection {
-                message_id,
+                source,
                 granularity: Granularity::Letter,
                 anchor: all.start..all.start,
                 head: all.end..all.end,
@@ -470,7 +545,7 @@ impl ReaderText {
         if !self.is_dragging {
             return px(0.0);
         }
-        let viewport = self.scroll.bounds();
+        let viewport = self.dragged_in.bounds();
         let above = (viewport.top() + AUTOSCROLL_EDGE - self.pointer.y).max(px(0.0));
         let below = (self.pointer.y - (viewport.bottom() - AUTOSCROLL_EDGE)).max(px(0.0));
         let speed = |depth: Pixels| (depth / AUTOSCROLL_EDGE).min(1.0) * AUTOSCROLL_MAX_STEP;
@@ -478,150 +553,191 @@ impl ReaderText {
     }
 }
 
-impl PigeonWorkspace {
-    pub fn selected_text(&self) -> Option<String> {
-        self.reader.text.selected_text()
-    }
-
-    /// Listens for presses on message text. It lies below the text, so links and buttons in a
-    /// message get their clicks first.
-    pub(crate) fn render_selection_layer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let host = cx.weak_entity();
-        canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |_, hitbox, window, _| {
-                let pressed = host.clone();
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                        pressed
-                            .update(cx, |this, cx| this.press_text(event, window, cx))
-                            .ok();
-                    }
-                });
-                let is_dragging = |host: &gpui::WeakEntity<Self>, cx: &gpui::App| {
-                    host.upgrade()
-                        .is_some_and(|host| host.read(cx).reader.text.is_dragging)
-                };
-                let dragged = host.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && is_dragging(&dragged, cx) {
-                        dragged
-                            .update(cx, |this, cx| this.drag_text(event, window, cx))
-                            .ok();
-                    }
-                });
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                    let ends_drag = event.button == MouseButton::Left && is_dragging(&host, cx);
-                    if phase == DispatchPhase::Bubble && ends_drag {
-                        host.update(cx, |this, cx| {
-                            this.reader.text.is_dragging = false;
-                            this.reader.text.autoscroll = None;
-                            cx.notify();
-                        })
+/// Listens for presses on the text of `area`. It lies below the text, so links and buttons get
+/// their clicks first.
+pub(crate) fn render_selection_layer<V: SelectsText>(
+    area: SelectionArea,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let host = cx.weak_entity();
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let pressed = host.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    pressed
+                        .update(cx, |this, cx| press_text(this, event, &area, window, cx))
                         .ok();
-                    }
-                });
-            },
-        )
-        .absolute()
-        .inset_0()
-        .into_any_element()
-    }
-
-    fn press_text(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event.button {
-            MouseButton::Left => self.reader.text.press(event),
-            MouseButton::Right => self.open_text_menu(event, window, cx),
-            _ => return,
-        }
-        cx.notify();
-    }
-
-    fn drag_text(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.reader.text.is_dragging = false;
-            return;
-        }
-        self.reader.text.drag_to(event.position);
-        self.autoscroll_reader(window, cx);
-        cx.notify();
-    }
-
-    /// Scrolls the message while a drag rests near the top or bottom of the reader.
-    fn autoscroll_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = &self.reader.text;
-        if text.autoscroll.is_some() || text.autoscroll_step() == px(0.0) {
-            return;
-        }
-        self.reader.text.autoscroll = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AUTOSCROLL_FRAME).await;
-                let scrolled = this.update_in(cx, |this, _, cx| {
-                    let text = &mut this.reader.text;
-                    let step = text.autoscroll_step();
-                    if step == px(0.0) {
-                        text.autoscroll = None;
-                        return false;
-                    }
-                    let lowest = -text.scroll.max_offset().y;
-                    let next = (text.scroll.offset().y + step).clamp(lowest, px(0.0));
-                    text.scroll.set_offset(point(px(0.0), next));
-                    text.drag_to(text.pointer);
-                    cx.notify();
-                    true
-                });
-                if !matches!(scrolled, Ok(true)) {
-                    break;
                 }
+            });
+            let is_dragging = |host: &WeakEntity<V>, cx: &App| {
+                host.upgrade()
+                    .is_some_and(|host| host.read(cx).text().is_dragging)
+            };
+            let dragged = host.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && is_dragging(&dragged, cx) {
+                    dragged
+                        .update(cx, |this, cx| drag_text(this, event, window, cx))
+                        .ok();
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                let ends_drag = event.button == MouseButton::Left && is_dragging(&host, cx);
+                if phase == DispatchPhase::Bubble && ends_drag {
+                    host.update(cx, |this, cx| {
+                        let text = this.text_mut();
+                        text.is_dragging = false;
+                        text.autoscroll = None;
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+fn press_text<V: SelectsText>(
+    view: &mut V,
+    event: &MouseDownEvent,
+    area: &SelectionArea,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    match event.button {
+        MouseButton::Left => {
+            if view.text_mut().press(event, area) {
+                view.on_text_pressed(window, cx);
             }
-        }));
+        }
+        MouseButton::Right => view.show_text_menu(event, area, window, cx),
+        _ => return,
+    }
+    cx.notify();
+}
+
+fn drag_text<V: SelectsText>(
+    view: &mut V,
+    event: &MouseMoveEvent,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let text = view.text_mut();
+    if event.pressed_button != Some(MouseButton::Left) {
+        text.is_dragging = false;
+        return;
+    }
+    text.drag_to(event.position);
+    autoscroll(view, window, cx);
+    cx.notify();
+}
+
+/// Scrolls the text while a drag rests near the top or bottom of its area.
+fn autoscroll<V: SelectsText>(view: &mut V, window: &mut Window, cx: &mut Context<V>) {
+    let text = view.text_mut();
+    if text.autoscroll.is_some() || text.autoscroll_step() == px(0.0) {
+        return;
+    }
+    let scrolling = cx.spawn_in(window, async move |this, cx| {
+        loop {
+            cx.background_executor().timer(AUTOSCROLL_FRAME).await;
+            let scrolled = this.update_in(cx, |this, _, cx| {
+                let text = this.text_mut();
+                let step = text.autoscroll_step();
+                if step == px(0.0) {
+                    text.autoscroll = None;
+                    return false;
+                }
+                let scroll = text.dragged_in.clone();
+                let lowest = -scroll.max_offset().y;
+                let next = (scroll.offset().y + step).clamp(lowest, px(0.0));
+                scroll.set_offset(point(px(0.0), next));
+                text.drag_to(text.pointer);
+                cx.notify();
+                true
+            });
+            if !matches!(scrolled, Ok(true)) {
+                break;
+            }
+        }
+    });
+    view.text_mut().autoscroll = Some(scrolling);
+}
+
+impl SelectsText for PigeonWorkspace {
+    fn text(&self) -> &ReaderText {
+        &self.reader.text
+    }
+
+    fn text_mut(&mut self) -> &mut ReaderText {
+        &mut self.reader.text
     }
 
     /// Like any Mac app, a right-click outside the selection first selects the word under it.
-    fn open_text_menu(
+    fn show_text_menu(
         &mut self,
         event: &MouseDownEvent,
+        area: &SelectionArea,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let text = &mut self.reader.text;
-        let Some((message_id, at)) = text.texts.hit(event.position, Granularity::Word) else {
+        let Some((source, at)) = text.texts.hit(area, event.position, Granularity::Word) else {
             return;
         };
         let is_on_selection = text
-            .selected_in(message_id)
+            .selected_in(source)
             .is_some_and(|range| range.start <= at && at <= range.end);
         if !is_on_selection {
-            let word = text.texts.unit_at(message_id, at, Granularity::Word);
-            text.focused = Some(message_id);
+            let word = text.texts.unit_at(source, at, Granularity::Word);
+            text.focused = Some(source);
             text.selection = Some(TextSelection {
-                message_id,
+                source,
                 granularity: Granularity::Letter,
                 anchor: word.start..word.start,
                 head: word.end..word.end,
             });
         }
-        let whole_message = self
-            .message(message_id)
-            .map_or_else(String::new, |message| {
-                blocks_to_plain_text(&message.ast.blocks)
-            });
+        let (whole, label, copied) = match source {
+            TextSource::Message(message_id) => {
+                let message = self.message(message_id);
+                let text = message.map(|message| blocks_to_plain_text(&message.ast.blocks));
+                (text, "Copy Message Text", "Copied message text")
+            }
+            TextSource::Summary => {
+                let texts = &self.reader.text.texts;
+                let text = texts.whole(source).map(|all| texts.copy(source, &all));
+                (text, "Copy Summary", "Copied summary")
+            }
+        };
+        let whole = whole.unwrap_or_default();
         let entries = vec![
             MenuSpec::item("Copy", IconName::Copy, |this, window, cx| {
                 this.copy_selected_text(window, cx)
             })
             .keys("⌘C"),
             MenuSpec::item("Select All", IconName::FileText, move |this, _, cx| {
-                this.reader.text.select_all(message_id);
+                this.reader.text.select_all(source);
                 cx.notify();
             })
             .keys("⌘A"),
             MenuSpec::Separator,
-            MenuSpec::item("Copy Message Text", IconName::Copy, move |this, _, cx| {
-                this.copy_text(whole_message.clone(), "Copied message text", cx)
+            MenuSpec::item(label, IconName::Copy, move |this, _, cx| {
+                this.copy_text(whole.clone(), copied, cx)
             }),
         ];
         self.open_menu(MenuPlacement::At(event.position), None, entries, window, cx);
+    }
+}
+
+impl PigeonWorkspace {
+    pub fn selected_text(&self) -> Option<String> {
+        self.reader.text.selected_text()
     }
 
     /// The web view that shows the open mail in its own design. It keeps a selection of its own.
@@ -631,10 +747,16 @@ impl PigeonWorkspace {
     }
 
     pub(crate) fn copy_selected_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.reader.text.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-        } else if let Some(page) = self.open_page(window, cx) {
-            page.update(cx, |page, cx| page.copy_selection(cx));
+        let page = self.open_page(window, cx);
+        let has_page_keyboard =
+            |page: &Entity<WebViewSlot>| page.focus_handle(cx).is_focused(window);
+        let selected = self.reader.text.selected_text();
+        match (page, selected) {
+            (Some(page), selected) if selected.is_none() || has_page_keyboard(&page) => {
+                page.update(cx, |page, cx| page.copy_selection(cx));
+            }
+            (_, Some(text)) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            (_, None) => {}
         }
     }
 
@@ -642,8 +764,9 @@ impl PigeonWorkspace {
     /// with one conversation has only its text to select.
     pub(crate) fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let is_viewer = self.viewed_thread.is_some();
+        let focused = self.reader.text.focused();
         if let Some(page) = self.open_page(window, cx)
-            && (is_viewer || page.focus_handle(cx).is_focused(window))
+            && (is_viewer && focused.is_none() || page.focus_handle(cx).is_focused(window))
         {
             page.read(cx).select_all();
             return;
@@ -651,10 +774,10 @@ impl PigeonWorkspace {
         let only_message = self.mail.detail.as_ref().filter(|_| is_viewer);
         let only_message = only_message
             .and_then(|detail| self.page_message(detail, cx))
-            .map(|message| message.message.id);
-        match self.reader.text.focused.or(only_message) {
-            Some(message_id) => {
-                self.reader.text.select_all(message_id);
+            .map(|message| TextSource::Message(message.message.id));
+        match focused.or(only_message) {
+            Some(source) => {
+                self.reader.text.select_all(source);
                 cx.notify();
             }
             None => self.select_all_threads(window, cx),

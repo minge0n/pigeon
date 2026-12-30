@@ -15,7 +15,7 @@ use pigeon_core::email_ast::{EmailBlock, ImageSource, InlineSpan, InlineStyle};
 use pigeon_core::model::MessageId;
 
 use crate::reader_selection::{
-    Lead, ReaderTexts, ShortenedAddress, TextPoint, highlight_selection, part_of,
+    Lead, ReaderTexts, ShortenedAddress, TextPoint, TextSource, highlight_selection, part_of,
 };
 use crate::reader_table::{TableColumn, TableLayout, lay_out_table, link_addresses};
 
@@ -282,6 +282,7 @@ fn emphasis(style: InlineStyle, colors: NoonColors) -> HighlightStyle {
 
 /// Where the text of a message is noted down, so that the pointer can select it.
 struct SelectableBody {
+    source: TextSource,
     texts: ReaderTexts,
     selected: Option<Range<TextPoint>>,
 }
@@ -324,10 +325,15 @@ impl<'a> BodyRenderer<'a> {
 
     pub(crate) fn selectable(
         mut self,
+        source: TextSource,
         texts: ReaderTexts,
         selected: Option<Range<TextPoint>>,
     ) -> Self {
-        self.selectable = Some(SelectableBody { texts, selected });
+        self.selectable = Some(SelectableBody {
+            source,
+            texts,
+            selected,
+        });
         self
     }
 
@@ -355,9 +361,7 @@ impl<'a> BodyRenderer<'a> {
         };
         let length = text.len();
         let layout = styled.layout().clone();
-        let index = body
-            .texts
-            .add(self.message_id, text, addresses, layout, lead);
+        let index = body.texts.add(body.source, text, addresses, layout, lead);
         let selected = body
             .selected
             .as_ref()

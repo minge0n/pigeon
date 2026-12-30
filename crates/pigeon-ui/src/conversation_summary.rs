@@ -21,6 +21,7 @@ use crate::calendar_layout::instant_at;
 use crate::event_editor_window::{next_slot, open_event_editor};
 use crate::event_prefill::{EventPrefill, EventTime};
 use crate::reader::{format_message_time, newest_message_id, sender_name};
+use crate::reader_selection::{Lead, TextSource, selectable_text};
 use crate::settings::SettingsTab;
 use crate::windows::show_settings;
 use crate::workspace::PigeonWorkspace;
@@ -115,12 +116,14 @@ impl PigeonWorkspace {
             })
             .ok();
         });
+        self.forget_summary();
         self.reader.summary = Some(ConversationSummary {
             state: SummaryState::Reading,
             language: ai::settings(cx).output_language,
             _request: request,
         });
         self.reader.text.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.reader.page_header.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
     }
 
@@ -132,8 +135,32 @@ impl PigeonWorkspace {
         if !ai::offers(AiCapability::ThreadSummary, cx)
             || !self.reader.summary.as_ref().is_some_and(is_current)
         {
-            self.reader.summary = None;
+            self.forget_summary();
         }
+    }
+
+    fn forget_summary(&mut self) {
+        self.reader.summary = None;
+        self.reader.text.clear_source(TextSource::Summary);
+    }
+
+    /// The next piece of the summary, which can be selected together with the ones before it.
+    fn summary_text(&self, text: &str, lead: Lead, cx: &App) -> Div {
+        let reader = &self.reader.text;
+        let selected = reader.selected_in(TextSource::Summary);
+        let (index, text) = selectable_text(
+            &reader.texts,
+            TextSource::Summary,
+            selected.as_ref(),
+            text.to_string().into(),
+            lead,
+            cx.noon().colors.selection,
+        );
+        div()
+            .debug_selector(move || format!("summary-text-{index}"))
+            .min_w_0()
+            .cursor_text()
+            .child(text)
     }
 
     fn is_reading_for_summary(&self) -> bool {
@@ -147,7 +174,7 @@ impl PigeonWorkspace {
     }
 
     fn dismiss_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reader.summary = None;
+        self.forget_summary();
         self.ensure_valid_focus(window, cx);
         cx.notify();
     }
@@ -374,6 +401,17 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tz = self.backend.display_timezone();
+        let overview = match brief.summary.trim() {
+            "" if [&brief.decisions, &brief.open_questions, &brief.action_items]
+                .iter()
+                .all(|bullets| bullets.is_empty()) =>
+            {
+                "There is nothing to sum up here."
+            }
+            overview => overview,
+        };
+        let overview =
+            (!overview.is_empty()).then(|| self.summary_text(overview, Lead::paragraph(), cx));
         let mut source_count = 0;
         let sections = [
             ("Decisions", &brief.decisions),
@@ -384,6 +422,7 @@ impl PigeonWorkspace {
             .into_iter()
             .filter(|(_, bullets)| !bullets.is_empty())
             .map(|(title, bullets)| {
+                let title = self.summary_text(title, Lead::paragraph(), cx);
                 let bullets: Vec<AnyElement> = bullets
                     .iter()
                     .map(|bullet| self.render_bullet(bullet, detail, &mut source_count, tz, cx))
@@ -403,17 +442,12 @@ impl PigeonWorkspace {
                     .into_any_element()
             })
             .collect();
-        let overview = brief.summary.trim();
-        let is_empty = overview.is_empty() && sections.is_empty();
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .min_w_0()
-            .when(!overview.is_empty(), |el| {
-                el.child(div().child(overview.to_string()))
-            })
-            .when(is_empty, |el| el.child("There is nothing to sum up here."))
+            .children(overview)
             .children(sections)
             .into_any_element()
     }
@@ -427,6 +461,11 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = cx.noon().colors;
+        let lead = Lead {
+            separator: "\n",
+            marker: "• ".to_string(),
+        };
+        let text = self.summary_text(&bullet.text, lead, cx);
         let sources: Vec<AnyElement> = sources(bullet, detail)
             .map(|message| {
                 let index = *source_count;
@@ -456,7 +495,7 @@ impl PigeonWorkspace {
                     .items_center()
                     .gap_x(px(6.0))
                     .gap_y(px(2.0))
-                    .child(div().min_w_0().child(bullet.text.clone()))
+                    .child(text)
                     .children(sources),
             )
             .into_any_element()

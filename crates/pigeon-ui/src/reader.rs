@@ -31,7 +31,7 @@ use crate::reader_attachments::AttachmentDownloads;
 use crate::reader_body::{BodyRenderer, QuoteKey};
 use crate::reader_images::{ReaderImages, sender_of};
 use crate::reader_original::{OriginalView, view_control_slots};
-use crate::reader_selection::ReaderText;
+use crate::reader_selection::{ReaderText, SelectionArea, TextSource, render_selection_layer};
 use crate::secondary_windows::is_being_written;
 use crate::webview::{WebViewClearElement, WindowWebViewRegistry};
 use crate::workspace::PigeonWorkspace;
@@ -70,6 +70,8 @@ pub struct ReaderState {
     /// Whether the list above the page has room for all messages and not only for a few.
     pub(crate) lists_all_messages: bool,
     pub(crate) message_list: ScrollHandle,
+    /// What lies above the page of a message, such as the summary.
+    pub(crate) page_header: ScrollHandle,
     /// The rows of the list, which Tab goes through. They keep the keyboard when one is opened.
     pub(crate) message_rows: Vec<(MessageId, FocusHandle)>,
     /// The message that the list was scrolled to last.
@@ -622,6 +624,7 @@ impl PigeonWorkspace {
     }
 
     fn render_reader_column(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
+        self.reader.text.texts.clear();
         let thread_id = detail.summary.id;
         let mut column = div()
             .max_w(px(READING_COLUMN_MAX_WIDTH_PX))
@@ -657,6 +660,10 @@ impl PigeonWorkspace {
                         MotionDuration::SETTLE,
                     )),
             );
+        let area = SelectionArea {
+            scroll: self.reader.text.scroll.clone(),
+            holds: |_| true,
+        };
         let header = div()
             .flex_shrink_0()
             .pb(px(12.0))
@@ -674,7 +681,7 @@ impl PigeonWorkspace {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_selection_layer(cx))
+                    .child(render_selection_layer(area, cx))
                     .child(message_area),
             )
             .into_any_element()
@@ -820,7 +827,6 @@ impl PigeonWorkspace {
             .max_by_key(|message| message.message.sent_at)
             .map(|message| message.message.id);
         let toggleable = shown.len() > 1;
-        self.reader.text.texts.clear();
         let mut list = div().flex().flex_col().min_w_0();
         for (index, message) in shown.into_iter().enumerate() {
             let expanded = !toggleable || self.reader.is_expanded(message.message.id, newest);
@@ -923,11 +929,13 @@ impl PigeonWorkspace {
     ) -> AnyElement {
         let colors = cx.noon().colors;
         let message_id = message.message.id;
+        let source = TextSource::Message(message_id);
         let image_for = |source: &ImageSource| self.reader.images.resolve(message_id, source);
         let mut body_renderer =
             BodyRenderer::new(message_id, colors, &self.reader.open_quotes, &image_for).selectable(
+                source,
                 self.reader.text.texts.clone(),
-                self.reader.text.selected_in(message_id),
+                self.reader.text.selected_in(source),
             );
         div()
             .flex()

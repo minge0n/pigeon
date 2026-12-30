@@ -3,13 +3,20 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
-use gpui::{Entity, Focusable, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    ClipboardItem, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    Point, TestAppContext, VisualTestContext, point, px, size,
+};
+use noon::TypeScale;
 use pigeon_ai::{AiOutputLanguage, AiProviderConfig, AiSettings};
 use pigeon_core::model::{MessageId, ThreadId};
 use pigeon_store::ai_credential_key;
 use pigeon_ui::composer::Composer;
+#[cfg(target_os = "macos")]
+use pigeon_ui::webview::WindowWebViewRegistry;
 use pigeon_ui::{
     EventEditorWindow, MailUiBackend, MessageView, PigeonWorkspace, SqliteMailUiBackend,
 };
@@ -21,6 +28,9 @@ use support::{
     Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer,
     prefer_simplified_text, press, shows, windows_of,
 };
+
+/// The test text system draws every letter of the summary this wide.
+const SUMMARY_LETTER: f32 = TypeScale::SM * 0.6;
 
 struct App {
     mailbox: Mailbox,
@@ -185,6 +195,184 @@ fn the_original_view_has_the_summary_too(cx: &mut TestAppContext) {
     app.ai.will([answers(app.brief())]);
     app.click("summarize-conversation");
     app.wait_to_see("summary-source-0");
+}
+
+/// Everything the brief of [`App`] says, as it is copied.
+const WHOLE_BRIEF: &str = "Ana and Ben agree on a kickoff.\n\nDecisions\n• Meet on Tuesday at 3";
+
+impl App {
+    fn open_summary(cx: &mut TestAppContext, view: MessageView) -> Self {
+        let mut app = App::open(cx);
+        prefer(&mut app.cx, |it| it.message_view = view);
+        app.ai.will([answers(app.brief())]);
+        app.click("summarize-conversation");
+        app.wait_to_see("summary-source-0");
+        app.cx.executor().advance_clock(StdDuration::from_secs(1));
+        app.cx.run_until_parked();
+        app
+    }
+
+    /// The left edge of a letter of the summary.
+    fn letter(&mut self, selector: &'static str, letter: usize) -> Point<Pixels> {
+        let text = self.cx.debug_bounds(selector).expect(selector);
+        text.origin + point(px(SUMMARY_LETTER * letter as f32 + 1.0), px(6.0))
+    }
+
+    fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+        let none = Modifiers::none();
+        self.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        self.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        self.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    }
+
+    fn copied(&mut self) -> String {
+        self.cx
+            .write_to_clipboard(ClipboardItem::new_string("nothing".to_string()));
+        self.cx.simulate_keystrokes("secondary-c");
+        let copied = self.cx.read_from_clipboard().and_then(|item| item.text());
+        copied.unwrap_or_default()
+    }
+}
+
+#[gpui::test]
+fn the_summary_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    for view in [MessageView::Clean, MessageView::OriginalHtml] {
+        let mut app = App::open_summary(cx, view);
+        let from = app.letter("summary-text-0", 4);
+        let to = app.letter("summary-text-0", 11);
+        app.drag(from, to);
+        assert_eq!(app.copied(), "and Ben", "{view:?}");
+
+        let end = app.letter("summary-text-2", 4);
+        app.drag(from, end);
+        let across = "and Ben agree on a kickoff.\n\nDecisions\n• Meet";
+        assert_eq!(app.copied(), across, "{view:?}");
+        app.drag(end, from);
+        assert_eq!(app.copied(), across, "{view:?}, upwards");
+        app.cx.simulate_keystrokes("secondary-a");
+        assert_eq!(app.copied(), WHOLE_BRIEF, "{view:?}");
+        let picks = |app: &App| {
+            app.workspace
+                .read_with(&app.cx, |it, _| it.is_multi_selecting())
+        };
+        assert!(!picks(&app), "the list keeps out of it");
+
+        app.cx.simulate_keystrokes("escape");
+        assert_eq!(app.copied(), "nothing", "{view:?}");
+        app.click("summary-source-0");
+        assert!(
+            app.shows("conversation-summary"),
+            "the source got its click"
+        );
+        app.drag(from, to);
+        app.click("dismiss-summary");
+        assert!(!app.shows("conversation-summary"), "{view:?}");
+        assert_eq!(app.copied(), "nothing", "{view:?}");
+        app.cx.update(|window, _| window.remove_window());
+    }
+}
+
+/// The page has a selection of its own, and Copy belongs to what has the keyboard.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn the_page_copies_its_own_text(cx: &mut TestAppContext) {
+    let mut app = App::open_summary(cx, MessageView::OriginalHtml);
+    let from = app.letter("summary-text-0", 4);
+    let to = app.letter("summary-text-0", 11);
+    app.drag(from, to);
+    app.cx.update(|window, cx| {
+        let page = WindowWebViewRegistry::slot_for_window(window.window_handle(), cx);
+        let page = page.expect("the page").focus_handle(cx);
+        page.focus(window, cx);
+    });
+    assert_eq!(app.copied(), "nothing");
+    app.drag(from, to);
+    assert_eq!(app.copied(), "and Ben", "the keyboard is back");
+}
+
+#[gpui::test]
+fn a_double_click_takes_a_word_of_the_summary(cx: &mut TestAppContext) {
+    let mut app = App::open_summary(cx, MessageView::OriginalHtml);
+    let position = app.letter("summary-text-2", 10);
+    for click_count in 1..=2 {
+        app.cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        app.cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    assert_eq!(app.copied(), "Tuesday");
+}
+
+/// A long summary scrolls above a message without a design, and what is scrolled away lies behind
+/// the text of the message.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn hidden_lines_of_the_summary_take_no_clicks(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let now = Utc::now();
+    mailbox.deliver_conversation(vec![
+        Letter {
+            html: "<p>Shall we meet?</p>",
+            sent_at: now - Duration::hours(1),
+            ..Letter::default()
+        },
+        Letter {
+            plain_text: Some("Works for me."),
+            sent_at: now,
+            ..Letter::default()
+        },
+    ]);
+    let ai = FakeAi::default();
+    let backend = ai.backend(&mailbox, ai_on(), cx);
+    let (_, cx) = open_workspace(backend, cx);
+    cx.simulate_resize(size(px(1500.0), px(1000.0)));
+    let points: Vec<Value> = (0..60)
+        .map(|index| json!({ "text": format!("Point {index}"), "message_ids": [], "message_indices": [] }))
+        .collect();
+    ai.will([answers(json!({
+        "summary": "Long",
+        "decisions": points,
+        "open_questions": [],
+        "action_items": [],
+    }))]);
+    click(cx, "summarize-conversation");
+    let mut window = cx.clone();
+    eventually(cx, "the summary", |_| {
+        shows(&mut window, "summary-text-0").then_some(())
+    });
+    let text = cx.debug_bounds("body-text-0").expect("the message");
+    let hidden = cx.debug_bounds("summary-text-40").expect("a line far down");
+    assert!(
+        hidden.top() > text.top(),
+        "the summary is longer than its place"
+    );
+    let x = hidden.center().x;
+    assert!(text.left() < x && x < text.right());
+    for y in [2.0, 7.0, 12.0, 17.0] {
+        for click_count in 1..=3 {
+            let position = point(x, text.top() + px(y));
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        }
+        cx.simulate_keystrokes("secondary-c");
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("Works for me."), "{y}");
+    }
 }
 
 #[gpui::test]

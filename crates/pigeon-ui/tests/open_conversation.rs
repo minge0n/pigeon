@@ -150,3 +150,56 @@ fn a_filed_conversation_also_leaves_after_the_list_grew(cx: &mut TestAppContext)
     assert_ne!(open, Some(filed));
     assert!(!listed(&workspace, cx).contains(&filed));
 }
+
+/// The user empties the reader, and the list stays as it is.
+#[gpui::test]
+fn the_open_conversation_can_be_closed(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let [first, second, third] = unread_mail(&mailbox);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    let open = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        workspace.read_with(cx, |it, _| it.selected_thread_id())
+    };
+    let is_page_hidden = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let window = window.window_handle();
+            let slot = pigeon_ui::webview::WindowWebViewRegistry::slot_for_window(window, cx);
+            slot.is_none_or(|slot| slot.read(cx).loaded_messages().is_empty())
+        })
+    };
+    type Close = fn(&mut VisualTestContext);
+    let ways: [Close; 2] = [
+        |cx| click(cx, "reader-close"),
+        |cx| {
+            cx.simulate_keystrokes("secondary-k");
+            cx.simulate_input("close conversation");
+            cx.simulate_keystrokes("enter");
+        },
+    ];
+    for close in ways {
+        click(cx, &format!("thread-row-{second}"));
+        assert_eq!(open(cx), Some(second));
+        close(cx);
+        assert_eq!(open(cx), None);
+        assert!(workspace.read_with(cx, |it, _| it.selected_detail().is_none()));
+        assert!(shows(cx, "reader-empty"));
+        assert!(!shows(cx, "reader-close") && !shows(cx, "reader-subject"));
+        assert!(is_page_hidden(cx));
+        assert_eq!(listed(&workspace, cx), [first, second, third]);
+    }
+    cx.simulate_keystrokes("j");
+    assert_eq!(open(cx), Some(third), "the keyboard goes on from there");
+    click(cx, "reader-close");
+    cx.simulate_keystrokes("k");
+    assert_eq!(open(cx), Some(third));
+
+    click(cx, "reader-close");
+    mailbox.deliver(letter("New", 0));
+    eventually(cx, "new mail", |cx| {
+        let listed = workspace.read_with(cx, |it, _| it.threads().len());
+        (listed == 4).then_some(())
+    });
+    assert_eq!(open(cx), None, "new mail opens nothing");
+}

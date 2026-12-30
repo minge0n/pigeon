@@ -3,8 +3,8 @@ use noon::{IconName, ToastTone};
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{InboxFilterMode, SystemRole, ThreadId, ThreadSummary};
 
-use crate::bridge::{BackendError, UndoReceipt};
-use crate::composer::UnsavedEdits;
+use crate::bridge::{BackendError, ComposerDraftPayload, UndoReceipt};
+use crate::composer::{UnsavedEdits, draft_from_saved_message};
 use crate::composer_window::HeldDrafts;
 use crate::preferences::{AfterFiling, Preferences};
 use crate::thread_list::MailFolder;
@@ -284,6 +284,88 @@ impl PigeonWorkspace {
         entries
     }
 
+    /// Deletes what the user wrote, and leaves the mail that it answers in place.
+    pub(crate) fn delete_draft(
+        &mut self,
+        thread: &ThreadSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let threads = std::slice::from_ref(thread);
+        let held = HeldDrafts::of(threads, UnsavedEdits::Save, cx);
+        let deleted = held.ensure_saved(thread.id).and_then(|()| {
+            let missing = || BackendError::NotFound(thread.id.to_string());
+            let detail = self.backend.load_thread_detail(thread.id);
+            let draft =
+                draft_from_saved_message(&detail.ok_or_else(missing)?, self.backend.as_ref())?;
+            let draft = draft.ok_or_else(missing)?;
+            let saved = draft.draft_message_id.ok_or_else(missing)?;
+            self.backend.delete_draft(draft.account_id, saved)?;
+            Ok(draft)
+        });
+        let draft = match deleted {
+            Ok(draft) => draft,
+            Err(err) => {
+                tracing::warn!(error = %err, "a draft was not deleted");
+                held.close_those_of(&[], cx);
+                let message = "Couldn't delete the draft. Try again.";
+                self.push_toast(message, ToastTone::Error, false, cx);
+                return;
+            }
+        };
+        held.close_those_of(threads, cx);
+        let before = self.list_before_command();
+        if self.is_showing(SystemRole::Drafts) {
+            self.advance_past(threads, window, cx);
+        }
+        self.undo_stack
+            .push(UndoEntry::DiscardedDraft(Box::new(ComposerDraftPayload {
+                draft_message_id: None,
+                ..draft
+            })));
+        self.push_toast("Draft deleted", ToastTone::Default, true, cx);
+        self.reload_snapshot(cx);
+        self.begin_row_exit(before, threads.to_vec(), ExitSide::Left, cx);
+        if self.backend.thread_summary(thread.id).is_none() {
+            self.leave_viewer(window, cx);
+        }
+        self.ensure_valid_focus(window, cx);
+        cx.notify();
+    }
+
+    fn draft_entries(targets: Vec<ThreadSummary>) -> Vec<MenuSpec> {
+        let [draft] = targets.as_slice() else {
+            let trash =
+                MenuSpec::item("Move to Trash", IconName::Trash, move |this, window, cx| {
+                    this.triage(Triage::Trash, targets.clone(), window, cx)
+                });
+            return vec![trash.keys("#").danger()];
+        };
+        let (thread_id, draft) = (draft.id, draft.clone());
+        let edit = MenuSpec::item(
+            "Edit Draft",
+            IconName::SquarePen,
+            move |this, window, cx| {
+                this.select_thread(thread_id, window, cx);
+                this.resume_draft(cx);
+            },
+        );
+        let open = MenuSpec::item(
+            "Open in New Window",
+            IconName::External,
+            move |this, _, cx| this.view_thread(thread_id, cx),
+        );
+        let delete = MenuSpec::item("Delete Draft", IconName::Trash, move |this, window, cx| {
+            this.delete_draft(&draft, window, cx)
+        });
+        vec![
+            edit.keys("↵"),
+            open.keys("⌘O"),
+            MenuSpec::Separator,
+            delete.danger(),
+        ]
+    }
+
     /// A right-click inside the multi-selection acts on all of it. Outside, it acts on that row
     /// alone and leaves the open conversation in place.
     pub(crate) fn open_thread_menu(
@@ -302,6 +384,12 @@ impl PigeonWorkspace {
                 .collect()
         };
         if targets.is_empty() {
+            return;
+        }
+        if self.is_showing(SystemRole::Drafts) {
+            let entries = Self::draft_entries(targets);
+            let place = MenuPlacement::At(event.position);
+            self.open_menu(place, Some(thread_id), entries, window, cx);
             return;
         }
         let is_single = targets.len() == 1;
@@ -333,26 +421,12 @@ impl PigeonWorkspace {
             )
             .keys("E"),
         ];
-        if is_single && self.mail.folder == MailFolder::Drafts {
-            entries.push(
-                MenuSpec::item(
-                    "Edit Draft",
-                    IconName::SquarePen,
-                    move |this, window, cx| {
-                        this.select_thread(thread_id, window, cx);
-                        this.resume_draft(cx);
-                    },
-                )
-                .keys("↵"),
-            );
-        } else if is_single {
+        if is_single {
             entries.extend([
                 respond("Reply", IconName::Reply, ComposeMode::Reply).keys("R"),
                 respond("Reply All", IconName::ReplyAll, ComposeMode::ReplyAll).keys("A"),
                 respond("Forward", IconName::Forward, ComposeMode::Forward).keys("F"),
             ]);
-        }
-        if is_single {
             entries.push(
                 MenuSpec::item(
                     "Open in New Window",

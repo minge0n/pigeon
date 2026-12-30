@@ -17,7 +17,7 @@ use noon::{
 use pigeon_core::email_ast::ImageSource;
 use pigeon_core::ical::Tz;
 use pigeon_core::markdown_mime::ComposeMode;
-use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
+use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId, SystemRole};
 
 use crate::account_identity::visible_text;
 use crate::bridge::{MessageDetail, ThreadDetail};
@@ -129,6 +129,7 @@ pub(crate) enum HeaderState {
 
 type WorkspaceCommand = fn(&mut PigeonWorkspace, &mut Window, &mut Context<PigeonWorkspace>);
 
+#[derive(Clone)]
 struct BarAction {
     id: &'static str,
     icon: IconName,
@@ -370,6 +371,7 @@ impl PigeonWorkspace {
     fn render_reader_empty(&self, colors: NoonColors) -> AnyElement {
         let is_viewer = self.viewed_thread.is_some();
         div()
+            .debug_selector(|| "reader-empty".to_string())
             .flex_1()
             .min_h_0()
             .flex()
@@ -415,8 +417,34 @@ impl PigeonWorkspace {
     ) -> AnyElement {
         let colors = cx.noon().colors;
         let summary = &detail.summary;
+        let is_draft = self.offers_draft_actions(detail);
         let done = summary.is_done_archived;
-        let primary = [
+        let for_drafts = vec![
+            BarAction {
+                id: "reader-edit",
+                icon: IconName::SquarePen,
+                label: "Edit Draft",
+                keys: "↵",
+                active: false,
+                disabled: false,
+                run: |this, _, cx| this.resume_draft(cx),
+            },
+            BarAction {
+                id: "reader-delete-draft",
+                icon: IconName::Trash,
+                label: "Delete Draft",
+                keys: "",
+                active: false,
+                disabled: false,
+                run: |this, window, cx| {
+                    let draft = this.mail.detail.as_ref().map(|it| it.summary.clone());
+                    if let Some(draft) = draft {
+                        this.delete_draft(&draft, window, cx);
+                    }
+                },
+            },
+        ];
+        let primary = vec![
             BarAction {
                 id: "reader-done",
                 icon: if done {
@@ -449,7 +477,7 @@ impl PigeonWorkspace {
                 run: |this, _, cx| this.open_reply(ComposeMode::Reply, cx),
             },
         ];
-        let secondary = [
+        let secondary = vec![
             BarAction {
                 id: "reader-reply-all",
                 icon: IconName::ReplyAll,
@@ -469,7 +497,7 @@ impl PigeonWorkspace {
                 run: |this, _, cx| this.open_reply(ComposeMode::Forward, cx),
             },
         ];
-        let toggles = [
+        let toggles = vec![
             BarAction {
                 id: "reader-pin",
                 icon: IconName::Pin,
@@ -508,6 +536,11 @@ impl PigeonWorkspace {
             },
         ];
 
+        let (primary, others) = match is_draft {
+            true => (for_drafts, Vec::new()),
+            false => (primary, [secondary, toggles].concat()),
+        };
+
         let overflow_entries = self.menu_entries(MenuPlacement::ReaderOverflow, cx);
         let is_overflow_open = overflow_entries.is_some();
         // The controls of the view keep their room, and the rest shares what is left.
@@ -517,10 +550,11 @@ impl PigeonWorkspace {
         let icon_slots = if shows_labels {
             usize::MAX
         } else {
-            // Open in new window, the palette, and the buttons of the rail while it is closed.
+            // Open in new window, close, the palette, and the buttons of the rail while it is
+            // closed.
             let trailing_buttons = match self.viewed_thread {
                 Some(_) => 0.0,
-                None => 2.0 + self.rail_toggle_count(cx) as f32,
+                None => 3.0 + self.rail_toggle_count(cx) as f32,
             };
             let room = width - TOOLBAR_INSET_PX * 2.0 - trailing_buttons * (slot + 4.0);
             (room / slot).max(0.0) as usize
@@ -528,11 +562,12 @@ impl PigeonWorkspace {
         let labeled = |action: BarAction, cx: &mut Context<Self>| {
             let run = action.run;
             let label: SharedString = action.label.into();
-            let keys: SharedString = action.keys.into();
+            let keys = (!action.keys.is_empty()).then(|| SharedString::from(action.keys));
             div()
                 .id(SharedString::from(format!("{}-tip", action.id)))
+                .debug_selector(move || action.id.to_string())
                 .flex_shrink_0()
-                .tooltip(move |_, cx| noon::tooltip_view(label.clone(), Some(keys.clone()), cx))
+                .tooltip(move |_, cx| noon::tooltip_view(label.clone(), keys.clone(), cx))
                 .child(
                     Button::ghost(action.id, action.label)
                         .size(ButtonSize::Xs)
@@ -545,7 +580,7 @@ impl PigeonWorkspace {
         };
         let icon_only = |action: BarAction, cx: &mut Context<Self>| {
             let run = action.run;
-            toolbar_button(action.id, action.icon)
+            let button = toolbar_button(action.id, action.icon)
                 .icon_size(15.0)
                 .active(action.active)
                 .disabled(action.disabled)
@@ -555,7 +590,10 @@ impl PigeonWorkspace {
                 })
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx)),
-                )
+                );
+            div()
+                .debug_selector(move || action.id.to_string())
+                .child(button)
                 .into_any_element()
         };
         let overflow = toolbar_button("reader-more", IconName::More)
@@ -575,16 +613,18 @@ impl PigeonWorkspace {
                 icon_only(action, cx)
             });
         }
-        for action in secondary.into_iter().chain(toggles) {
+        for action in others {
             actions.push(icon_only(action, cx));
         }
-        actions.truncate(icon_slots.saturating_sub(1));
-        actions.push(
-            div()
-                .debug_selector(|| "reader-more".to_string())
-                .child(overflow)
-                .into_any_element(),
-        );
+        if !is_draft {
+            actions.truncate(icon_slots.saturating_sub(1));
+            actions.push(
+                div()
+                    .debug_selector(|| "reader-more".to_string())
+                    .child(overflow)
+                    .into_any_element(),
+            );
+        }
 
         toolbar("reader-toolbar", colors)
             .justify_between()
@@ -599,6 +639,7 @@ impl PigeonWorkspace {
                     .children(self.render_view_controls(detail, cx))
                     .when(self.viewed_thread.is_none(), |el| {
                         el.child(self.render_open_window_button(cx))
+                            .child(self.render_close_button(cx))
                             .child(self.render_trailing_toolbar(width, cx))
                     }),
             )
@@ -621,6 +662,26 @@ impl PigeonWorkspace {
                         })),
                 ),
         )
+    }
+
+    fn render_close_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        toolbar_group().child(
+            div().debug_selector(|| "reader-close".to_string()).child(
+                toolbar_button("reader-close", IconName::X)
+                    .icon_size(15.0)
+                    .tooltip("Close conversation")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_conversation(window, cx)
+                    })),
+            ),
+        )
+    }
+
+    /// Whether the user wrote what is open and has not sent it, so there is nothing to file or to
+    /// answer.
+    pub(crate) fn offers_draft_actions(&self, detail: &ThreadDetail) -> bool {
+        let mut messages = detail.messages.iter();
+        self.is_showing(SystemRole::Drafts) || messages.all(|message| message.message.is_draft)
     }
 
     fn render_reader_column(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {

@@ -96,6 +96,13 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             OpenInNewWindow,
         ),
         C::new(
+            "Close conversation",
+            "clear empty reader deselect 닫기 비우기",
+            IconName::X,
+            None,
+            CloseConversation,
+        ),
+        C::new(
             "Search mail",
             "find 검색 찾기",
             IconName::Search,

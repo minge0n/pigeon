@@ -80,6 +80,7 @@ actions!(
         ToggleMyDayDrawer,
         ToggleAiChat,
         SummarizeConversation,
+        CloseConversation,
         ExtractEvent,
         SearchWithAi,
         ToggleThreadListDensity,

@@ -120,7 +120,7 @@ impl PigeonWorkspace {
         let Some(message) = self.message(message_id) else {
             return;
         };
-        let mut entries = vec![
+        let respond = vec![
             MenuSpec::item("Reply", IconName::Reply, move |this, _, cx| {
                 this.open_reply_to(Some(message_id), ComposeMode::Reply, cx)
             }),
@@ -132,6 +132,17 @@ impl PigeonWorkspace {
             }),
             MenuSpec::Separator,
         ];
+        let edit = vec![
+            MenuSpec::item("Edit Draft", IconName::SquarePen, |this, _, cx| {
+                this.resume_draft(cx)
+            }),
+            MenuSpec::Separator,
+        ];
+        let mut entries = if message.message.is_draft {
+            edit
+        } else {
+            respond
+        };
         if ai::offers(AiCapability::EventExtraction, cx) {
             entries.extend([
                 MenuSpec::item(

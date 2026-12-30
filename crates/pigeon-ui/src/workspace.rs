@@ -1221,6 +1221,7 @@ impl PigeonWorkspace {
         } else {
             root
         };
+        let root = message_action!(root, CloseConversation, Self::close_conversation);
         let root = message_action!(root, ReplyThread, |this, _, cx| {
             this.open_reply(ComposeMode::Reply, cx)
         });

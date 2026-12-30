@@ -290,7 +290,7 @@ pub struct MailState {
     pub(crate) pages: ThreadPages,
     /// The open conversation, while the list would no longer have it.
     pub(crate) kept_row: Option<ThreadId>,
-    /// Where the list goes on when no conversation is open, after the open one was filed.
+    /// Where the list goes on when no conversation is open, after the open one was filed or closed.
     pub(crate) resting_at: Option<usize>,
     /// Marks the open conversation read once the user has looked at it for a while.
     pub(crate) reading: Option<Task<()>>,
@@ -459,6 +459,24 @@ impl PigeonWorkspace {
         self.note_reading(cx);
         self.scroll_to_selected(cx);
         self.ensure_valid_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Empties the reader. The list stays where it is, and the keyboard goes on from there.
+    pub(crate) fn close_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewed_thread.is_some() {
+            return;
+        }
+        let Some(index) = self.mail.selected_index() else {
+            return;
+        };
+        self.clear_multi_selection(cx);
+        self.mail.selected = None;
+        self.mail.reading = None;
+        self.mail.resting_at = Some(index + 1);
+        self.drop_kept_row();
+        self.reload_detail(cx);
+        self.focus_primary(window, cx);
         cx.notify();
     }
 

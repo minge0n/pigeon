@@ -36,7 +36,7 @@ use crate::thread_list_exit::{RowExits, RowOffsets};
 use crate::thread_list_messages::{ListRow, ListRows};
 use crate::thread_list_selection::MultiSelection;
 use crate::thread_list_width::ListWidthChange;
-use crate::thread_pages::{Listing, ThreadPages};
+use crate::thread_pages::{Listing, RowPlace, ThreadPages};
 use crate::webview::WebViewClearElement;
 use crate::windows::show_add_account;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
@@ -293,7 +293,7 @@ pub struct MailState {
     /// The open conversation, while the list would no longer have it.
     pub(crate) kept_row: Option<ThreadId>,
     /// Where the list goes on when no conversation is open, after the open one was filed or closed.
-    pub(crate) resting_at: Option<usize>,
+    pub(crate) resting_at: Option<RowPlace>,
     /// Marks the open conversation read once the user has looked at it for a while.
     pub(crate) reading: Option<Task<()>>,
     /// Turns the typed phrase into a filter. Dropping it stops the request.
@@ -469,13 +469,13 @@ impl PigeonWorkspace {
         if self.viewed_thread.is_some() {
             return;
         }
-        let Some(index) = self.mail.selected_index() else {
+        let Some(thread_id) = self.mail.selected.take() else {
             return;
         };
         self.clear_multi_selection(cx);
-        self.mail.selected = None;
         self.mail.reading = None;
-        self.mail.resting_at = Some(index + 1);
+        self.mail.resting_at = Some(RowPlace::of(thread_id, &self.selectable_ids()));
+        self.stop_revealing();
         self.drop_kept_row();
         self.reload_detail(cx);
         self.focus_primary(window, cx);
@@ -539,14 +539,9 @@ impl PigeonWorkspace {
             return;
         }
         let rows = self.list_rows(cx);
-        let resting_row = self
-            .mail
-            .resting_at
-            .map(|index| rows.row_of_thread(index.min(self.mail.threads.len())));
-        let next = match (self.current_row(&rows), resting_row) {
+        let next = match (self.current_row(&rows), &self.mail.resting_at) {
             (Some(row), _) => row.saturating_add_signed(delta),
-            (None, Some(row)) if delta < 0 => row.saturating_sub(1),
-            (None, Some(row)) => row,
+            (None, Some(place)) => rows.row_of_thread(place.step(delta, &self.mail.threads)),
             (None, None) => 0,
         };
         if let Some(row) = rows.at(next.min(rows.len() - 1)) {

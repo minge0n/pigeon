@@ -14,6 +14,7 @@ use crate::composer_window::HeldDrafts;
 use crate::preferences::{AfterFiling, Preferences};
 use crate::thread_list::MailFolder;
 use crate::thread_list_exit::ExitSide;
+use crate::thread_pages::RowPlace;
 use crate::workspace::{PigeonWorkspace, UndoEntry, WorkspaceMode};
 use crate::workspace_menu::{MenuPlacement, MenuSpec};
 
@@ -225,7 +226,6 @@ impl PigeonWorkspace {
         }
         self.mail.expanded.retain(|id, _| !leaves(*id));
         let ids = self.selectable_ids();
-        let first_leaving = ids.iter().position(|id| leaves(*id)).unwrap_or(0);
         let last_leaving = ids.iter().rposition(|id| leaves(*id)).unwrap_or(0);
         let stays = |id: &ThreadId| !leaves(*id);
         let below = ids[last_leaving..].iter().copied().find(stays);
@@ -241,8 +241,11 @@ impl PigeonWorkspace {
             None => {
                 self.mail.selected = None;
                 self.mail.reading = None;
-                self.mail.resting_at =
-                    (after_filing == AfterFiling::ReturnToList).then_some(first_leaving);
+                let mut leaving = ids.iter().copied().filter(|id| leaves(*id));
+                self.mail.resting_at = leaving
+                    .next()
+                    .filter(|_| after_filing == AfterFiling::ReturnToList)
+                    .map(|first| RowPlace::of(first, &ids));
             }
         }
     }

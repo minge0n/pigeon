@@ -89,10 +89,50 @@ pub(crate) struct ThreadPages {
     asked_for_older_at: Option<usize>,
 }
 
-/// The conversation the user is reading, and the rows above it from the closest one up.
-struct OpenRow {
+/// Where a conversation is in the list. Its neighbors tell the place once it has left.
+#[derive(Debug, Clone)]
+pub(crate) struct RowPlace {
     id: ThreadId,
+    /// From the closest one up.
     above: Vec<ThreadId>,
+    below: Option<ThreadId>,
+}
+
+impl RowPlace {
+    pub(crate) fn of(id: ThreadId, listed: &[ThreadId]) -> Self {
+        let index = listed.iter().position(|it| *it == id);
+        let (above, below) = match index {
+            Some(index) => (&listed[..index], listed.get(index + 1)),
+            None => (&[][..], None),
+        };
+        Self {
+            id,
+            above: above.iter().rev().copied().collect(),
+            below: below.copied(),
+        }
+    }
+
+    /// Where the conversation would be if it were still listed.
+    fn index_among(&self, threads: &[ThreadSummary]) -> usize {
+        let place_of = |id: &ThreadId| threads.iter().position(|thread| thread.id == *id);
+        let above = self.above.iter().find_map(place_of);
+        above
+            .map(|index| index + 1)
+            .or_else(|| self.below.as_ref().and_then(place_of))
+            .unwrap_or(0)
+    }
+
+    /// The conversation that the keyboard goes to from here. Only a step down leaves one that is
+    /// still listed, because it is no longer open.
+    pub(crate) fn step(&self, delta: isize, threads: &[ThreadSummary]) -> usize {
+        let listed = threads.iter().position(|thread| thread.id == self.id);
+        match (listed, delta) {
+            (Some(index), 1..) => index + 1,
+            (Some(index), _) => index,
+            (None, ..0) => self.index_among(threads).saturating_sub(1),
+            (None, _) => self.index_among(threads),
+        }
+    }
 }
 
 struct ReadPages {
@@ -199,19 +239,15 @@ impl PigeonWorkspace {
         }
     }
 
-    fn open_row(&self) -> Option<OpenRow> {
-        let index = self.mail.selected_index()?;
-        let above = self.mail.threads[..index].iter().rev();
-        Some(OpenRow {
-            id: self.mail.threads[index].id,
-            above: above.map(|thread| thread.id).collect(),
-        })
+    fn open_row(&self) -> Option<RowPlace> {
+        let open = self.mail.selected_summary()?;
+        Some(RowPlace::of(open.id, &self.selectable_ids()))
     }
 
     /// Reading a conversation can take it out of the list, as in a search for unread mail, and so
     /// can another device. Its row stays where it is until the user opens something else.
-    fn keep_open_row(&mut self, open_row: OpenRow) {
-        let OpenRow { id, above } = open_row;
+    fn keep_open_row(&mut self, open_row: RowPlace) {
+        let id = open_row.id;
         if self.mail.selected != Some(id) || self.mail.threads.iter().any(|it| it.id == id) {
             return;
         }
@@ -219,10 +255,14 @@ impl PigeonWorkspace {
         let Some(summary) = summary.filter(|it| self.has_mail_account(it.account_id)) else {
             return;
         };
-        let place_of = |id: &ThreadId| self.mail.threads.iter().position(|it| it.id == *id);
-        let index = above.iter().find_map(place_of).map_or(0, |index| index + 1);
+        let index = open_row.index_among(&self.mail.threads);
         self.mail.threads.insert(index, summary);
         self.mail.kept_row = Some(id);
+    }
+
+    /// Lets the list be, also when it was still being read down to a thread.
+    pub(crate) fn stop_revealing(&mut self) {
+        self.mail.pages.revealing = None;
     }
 
     /// Lets go of a row that only stayed because it was open.
@@ -240,7 +280,7 @@ impl PigeonWorkspace {
 
     /// Lists `threads`. An account whose mail was disconnected leaves its messages on this Mac, and
     /// they are not listed.
-    fn show_threads(&mut self, mut threads: Vec<ThreadSummary>, open_row: Option<OpenRow>) {
+    fn show_threads(&mut self, mut threads: Vec<ThreadSummary>, open_row: Option<RowPlace>) {
         threads.retain(|thread| self.has_mail_account(thread.account_id));
         self.mail.threads = threads;
         self.mail.kept_row = None;

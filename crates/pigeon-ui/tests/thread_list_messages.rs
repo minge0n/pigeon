@@ -545,3 +545,29 @@ fn older_mail_still_loads_below_open_conversations(cx: &mut TestAppContext) {
     let last = older.last().expect("the oldest");
     assert!(shows(cx, &format!("thread-row-{last}")));
 }
+
+/// Opening it closes the long one above, which would push it out of view.
+#[gpui::test]
+fn a_conversation_that_opens_below_another_stays_under_the_pointer(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let newer = (0..10).map(|index| letter("Dana", index));
+    mailbox.deliver_all(mailbox.inbox, newer.collect());
+    let (long, _) = conversation(&mailbox, 40, 50);
+    let (second, messages) = conversation_about("Second", &mailbox, 3, 100);
+    let older = (0..60).map(|index| letter("Carol", 200 + index));
+    mailbox.deliver_all(mailbox.inbox, older.collect());
+    let (_, cx) = open(&mailbox, cx);
+    click(cx, &count_of(long));
+    let list = place(cx, "thread-list-pane".to_string()).expect("the list");
+    cx.simulate_event(ScrollEvent {
+        position: list.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-74.0 * 47.0))),
+        ..ScrollEvent::default()
+    });
+    cx.run_until_parked();
+    let row = format!("thread-row-{second}");
+    let before = place(cx, row.clone()).expect("in view");
+    click(cx, &count_of(second));
+    assert_eq!(place(cx, row), Some(before));
+    assert_eq!(listed(cx, &messages), 3);
+}

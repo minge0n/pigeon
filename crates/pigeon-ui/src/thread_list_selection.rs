@@ -205,8 +205,12 @@ impl PigeonWorkspace {
             .mail
             .selected
             .and_then(|selected| ids.iter().position(|id| *id == selected));
-        let next = current.map_or(0, |index| index.saturating_add_signed(delta).min(last));
-        self.mark_range_to(ids[next], window, cx);
+        let next = match (current, &self.mail.resting_at) {
+            (Some(index), _) => index.saturating_add_signed(delta),
+            (None, Some(place)) => place.step(delta, &self.mail.threads),
+            (None, None) => 0,
+        };
+        self.mark_range_to(ids[next.min(last)], window, cx);
     }
 
     pub(crate) fn select_all_threads(&mut self, window: &mut Window, cx: &mut Context<Self>) {

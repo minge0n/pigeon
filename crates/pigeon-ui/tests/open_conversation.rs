@@ -203,3 +203,68 @@ fn the_open_conversation_can_be_closed(cx: &mut TestAppContext) {
     });
     assert_eq!(open(cx), None, "new mail opens nothing");
 }
+
+fn read_mail(mailbox: &Mailbox, count: i64) -> Vec<ThreadId> {
+    let letters = (1..=count).map(|minutes_ago| Letter {
+        is_unread: false,
+        ..letter("Mail", minutes_ago * 10)
+    });
+    letters.map(|letter| mailbox.deliver(letter)).collect()
+}
+
+#[gpui::test]
+fn the_keyboard_goes_on_from_a_closed_conversation_that_moved(cx: &mut TestAppContext) {
+    for (keys, expected) in [("j", 3), ("k", 2), ("shift-down", 3), ("enter", 2)] {
+        let mailbox = Mailbox::open();
+        let ids = read_mail(&mailbox, 5);
+        let backend = mailbox.backend(cx);
+        let (workspace, cx) = open_workspace(backend, cx);
+        click(cx, &format!("thread-row-{}", ids[2]));
+        click(cx, "reader-close");
+        for minutes_ago in 0..2 {
+            mailbox.deliver(letter("New", minutes_ago));
+        }
+        eventually(cx, "new mail", |cx| {
+            let count = workspace.read_with(cx, |it, _| it.threads().len());
+            (count == 7).then_some(())
+        });
+        cx.simulate_keystrokes(keys);
+        let open = workspace.read_with(cx, |it, _| it.selected_thread_id());
+        assert_eq!(open, Some(ids[expected]), "{keys}");
+        cx.update(|window, _| window.remove_window());
+    }
+}
+
+/// The closed one was read, so a search for unread mail no longer lists it.
+#[gpui::test]
+fn the_keyboard_goes_on_from_a_closed_conversation_that_left(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let [first, second, third] = unread_mail(&mailbox);
+    let read = read_mail(&mailbox, 1);
+    let backend = mailbox.backend(cx);
+    let (workspace, cx) = open_workspace(backend, cx);
+    assert_eq!(listed(&workspace, cx).len(), 3 + read.len());
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("is:unread");
+    eventually(cx, "the search", |cx| {
+        let count = workspace.read_with(cx, |it, _| it.threads().len());
+        (count == 3).then_some(())
+    });
+    click(cx, &format!("thread-row-{second}"));
+    for _ in 0..3 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    click(cx, "reader-close");
+    assert_eq!(listed(&workspace, cx), [first, third]);
+    for _ in 0..2 {
+        mailbox.deliver(letter("New", 0));
+    }
+    eventually(cx, "new mail", |cx| {
+        let count = workspace.read_with(cx, |it, _| it.threads().len());
+        (count == 4).then_some(())
+    });
+    cx.simulate_keystrokes("j");
+    let open = workspace.read_with(cx, |it, _| it.selected_thread_id());
+    assert_eq!(open, Some(third));
+}

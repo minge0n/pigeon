@@ -164,28 +164,35 @@ impl PigeonWorkspace {
     /// Opens or closes a conversation in the list. At most one is open.
     fn toggle_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         let was_open = self.mail.expanded.contains_key(&thread_id);
-        self.mail.expanded.clear();
-        if !was_open {
+        self.close_all_but(Some(thread_id), cx);
+        if was_open {
+            self.mail.expanded.clear();
+        } else {
             let messages = self.backend.thread_messages(thread_id);
             self.mail.expanded.insert(thread_id, messages);
         }
         cx.notify();
     }
 
-    /// Closes the conversation that the user left for the selected one, whose row stays where it
-    /// is on the screen when the list has enough above it.
+    /// Closes the conversation that the user left for the selected one.
     pub(crate) fn close_left_thread(&mut self, cx: &App) {
-        let selected = self.mail.selected;
-        if self.mail.expanded.keys().all(|id| Some(*id) == selected) {
+        self.close_all_but(self.mail.selected, cx);
+    }
+
+    /// Closes the other conversations in the list. The row of this one stays where it is on the
+    /// screen when the list has enough above it.
+    fn close_all_but(&mut self, thread_id: Option<ThreadId>, cx: &App) {
+        if self.mail.expanded.keys().all(|id| Some(*id) == thread_id) {
             return;
         }
-        let selected_row = |this: &Self| {
-            let index = this.mail.selected_index()?;
+        let row = |this: &Self| {
+            let mut threads = this.mail.threads.iter();
+            let index = threads.position(|thread| Some(thread.id) == thread_id)?;
             Some(this.list_rows(cx).row_of_thread(index))
         };
-        let before = selected_row(self);
-        self.mail.expanded.retain(|id, _| Some(*id) == selected);
-        let after = selected_row(self);
+        let before = row(self);
+        self.mail.expanded.retain(|id, _| Some(*id) == thread_id);
+        let after = row(self);
         if let (Some(before), Some(after)) = (before, after) {
             let closed = px((before - after) as f32 * self.density.row_height());
             let scroll = self.mail.scroll.0.borrow().base_handle.clone();

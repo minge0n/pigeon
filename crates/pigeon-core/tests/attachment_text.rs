@@ -1978,3 +1978,207 @@ fn pdf_shared_indirect_encoding_dict_is_cached_across_fonts() {
     );
     assert_eq!(res.text.as_deref(), Some("Shared\u{2019}Encoding OK"));
 }
+
+#[test]
+fn pdf_form_xobject_do_and_page_local_overrides_avoid_hashmap_cloning() {
+    use std::time::{Duration, Instant};
+
+    let mut font_entries = String::new();
+    for i in 1..=9_840u32 {
+        font_entries.push_str(&format!("/F{i} 4 0 R "));
+    }
+    let mut xobj_entries = String::new();
+    for i in 1..=160u32 {
+        xobj_entries.push_str(&format!("/Fm{i} {} 0 R ", 100 + i));
+    }
+
+    let mut page_stream_src = String::new();
+    for i in 1..=160u32 {
+        page_stream_src.push_str(&format!("/Fm{i} Do\n"));
+    }
+    let page_stream = zlib_compress(page_stream_src.as_bytes());
+
+    let mut pdf_do = b"%PDF-1.4\n".to_vec();
+    pdf_do.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    pdf_do.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /MacRomanEncoding >>\nendobj\n",
+    );
+    pdf_do.extend_from_slice(
+        format!("3 0 obj\n<< /Font << {font_entries}>> /XObject << {xobj_entries}>> >>\nendobj\n")
+            .as_bytes(),
+    );
+    pdf_do.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            page_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf_do.extend_from_slice(&page_stream);
+    pdf_do.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let form_body = b"BT /FLocal 12 Tf (\\222) Tj /F1 12 Tf (\\222) Tj ET";
+    for i in 1..=160u32 {
+        let obj_num = 100 + i;
+        pdf_do.extend_from_slice(
+            format!(
+                "{obj_num} 0 obj\n<< /Type /XObject /Subtype /Form /Resources << /Font << /FLocal 5 0 R >> >> /Length {} >>\nstream\n",
+                form_body.len()
+            )
+            .as_bytes(),
+        );
+        pdf_do.extend_from_slice(form_body);
+        pdf_do.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    for page in 0..32u32 {
+        let page_obj = 500 + page;
+        pdf_do.extend_from_slice(
+            format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Resources 3 0 R /Contents 6 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    pdf_do.extend_from_slice(b"%%EOF\n");
+
+    let t0 = Instant::now();
+    let res_do = extract_attachment_text("form_do_scope_chain.pdf", "application/pdf", &pdf_do)
+        .expect("32 pages x 160 Form XObject Do draws over 10k shared resources extract cleanly");
+    let elapsed_do = t0.elapsed();
+    assert!(
+        elapsed_do < Duration::from_millis(150),
+        "32 pages with 10k shared resources and 5,120 Form XObject Do draws took {elapsed_do:?}"
+    );
+    let do_text = res_do.text.as_deref().expect("expected Form XObject text");
+    assert_eq!(do_text.lines().count(), 5_120);
+    assert!(
+        do_text.lines().all(|line| line == "\u{00ED}\u{2019}"),
+        "Form XObjects should resolve local MacRoman override and inherited WinAnsi font"
+    );
+
+    let mut inherited_fonts = String::new();
+    for i in 1..=10_000u32 {
+        inherited_fonts.push_str(&format!("/F{i} 4 0 R "));
+    }
+    let override_stream = zlib_compress(b"BT /FLocal 12 Tf (\\222) Tj /F9999 12 Tf (\\222) Tj ET");
+    let mut pdf_pages = b"%PDF-1.4\n".to_vec();
+    pdf_pages.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    pdf_pages.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /MacRomanEncoding >>\nendobj\n",
+    );
+    pdf_pages.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Type /Pages /Resources << /Font << {inherited_fonts}>> >> >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    pdf_pages.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            override_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf_pages.extend_from_slice(&override_stream);
+    pdf_pages.extend_from_slice(b"\nendstream\nendobj\n");
+    for page in 0..1_000u32 {
+        let page_obj = 100 + page;
+        pdf_pages.extend_from_slice(
+            format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /FLocal 5 0 R >> >> /Contents 6 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    pdf_pages.extend_from_slice(b"%%EOF\n");
+
+    let t1 = Instant::now();
+    let res_pages =
+        extract_attachment_text("page_local_override_1k.pdf", "application/pdf", &pdf_pages)
+            .expect(
+                "1,000 pages with local font override over 10k inherited fonts extract cleanly",
+            );
+    let elapsed_pages = t1.elapsed();
+    assert!(
+        elapsed_pages < Duration::from_millis(150),
+        "1,000 pages overriding 1 local font over 10k inherited /Pages fonts took {elapsed_pages:?}"
+    );
+    let pages_text = res_pages
+        .text
+        .as_deref()
+        .expect("expected 1,000-page override text");
+    assert_eq!(pages_text.lines().count(), 1_000);
+    assert!(
+        pages_text.lines().all(|line| line == "\u{00ED}\u{2019}"),
+        "pages should resolve local MacRoman override and inherited WinAnsi font"
+    );
+}
+
+#[test]
+fn pdf_form_xobject_draw_cap_truncates_with_diagnostic_note() {
+    let mut xobj_entries = String::new();
+    let mut page_stream_src = String::new();
+    for i in 1..=70u32 {
+        xobj_entries.push_str(&format!("/Fm{i} {} 0 R ", 100 + i));
+        page_stream_src.push_str(&format!("/Fm{i} Do\n"));
+    }
+    let page_stream = zlib_compress(page_stream_src.as_bytes());
+    let first_form = b"BT (First) Tj ET";
+    let empty_form = b"BT () Tj ET";
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        format!("3 0 obj\n<< /XObject << {xobj_entries}>> >>\nendobj\n").as_bytes(),
+    );
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            page_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&page_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for i in 1..=70u32 {
+        let obj_num = 100 + i;
+        let body: &[u8] = if i == 1 { first_form } else { empty_form };
+        pdf.extend_from_slice(
+            format!(
+                "{obj_num} 0 obj\n<< /Type /XObject /Subtype /Form /Length {} >>\nstream\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    for page in 0..1_000u32 {
+        let page_obj = 500 + page;
+        pdf.extend_from_slice(
+            format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Resources 3 0 R /Contents 6 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let res = extract_attachment_text("xobject_draw_cap.pdf", "application/pdf", &pdf)
+        .expect("exceeding 65,536 Form XObject draws should truncate cleanly");
+    assert!(res.truncated, "expected truncated=true when draw cap hit");
+    assert!(
+        res.note
+            .as_deref()
+            .is_some_and(|n| n.contains("65,536 Form XObject draw")),
+        "expected Form XObject draw cap diagnostic note, got {:?}",
+        res.note
+    );
+    assert!(
+        res.text.as_deref().is_some_and(|t| t.contains("First")),
+        "expected earlier Form XObjects to still extract"
+    );
+}

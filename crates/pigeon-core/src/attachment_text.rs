@@ -32,6 +32,8 @@ const MAX_PDF_CONTENT_STREAM_REFS: usize = 65_536;
 const MAX_PDF_CONTENT_SCAN_BYTES: usize = MAX_DECOMPRESSED_ARCHIVE_BYTES;
 const MAX_PDF_CMAP_SCAN_BYTES: usize = MAX_DECOMPRESSED_ARCHIVE_BYTES;
 const MAX_PDF_XOBJECT_DEPTH: usize = 8;
+const MAX_PDF_XOBJECT_DRAWS: usize = 65_536;
+const MAX_PDF_RESOURCE_SCOPE_LAYERS: usize = 64;
 const TRUNCATED_OUTPUT_NOTE: &str = "Extracted text was truncated at the 256 KiB safety limit.";
 const OBJSTM_CAP_NOTE: &str =
     "PDF exceeded the 65,536 object safety cap; later pages may be omitted.";
@@ -40,6 +42,8 @@ const PDF_BUDGET_EXHAUSTED_NOTE: &str =
 const PDF_CMAP_BUDGET_EXHAUSTED_NOTE: &str =
     "PDF exceeded the ToUnicode CMap safety limit; some font mappings were omitted.";
 const PDF_CONTENT_REFS_CAP_NOTE: &str = "PDF exceeded the 65,536 content stream reference safety limit; later pages or streams were omitted.";
+const PDF_XOBJECT_DRAWS_CAP_NOTE: &str =
+    "PDF exceeded the 65,536 Form XObject draw safety limit; later Form XObjects were omitted.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentExtractionKind {
@@ -1489,6 +1493,69 @@ struct ResolvedPageResources {
     xobjects: Arc<HashMap<Vec<u8>, u32>>,
 }
 
+#[derive(Clone, Default)]
+struct PdfResourceScope {
+    fonts: Vec<Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
+    xobjects: Vec<Arc<HashMap<Vec<u8>, u32>>>,
+}
+
+impl PdfResourceScope {
+    fn has_fonts(&self) -> bool {
+        !self.fonts.is_empty()
+    }
+
+    fn get_font(&self, name: &[u8]) -> Option<&PdfFontInfo> {
+        self.fonts.iter().rev().find_map(|layer| layer.get(name))
+    }
+
+    fn get_xobject(&self, name: &[u8]) -> Option<u32> {
+        self.xobjects
+            .iter()
+            .rev()
+            .find_map(|layer| layer.get(name).copied())
+    }
+
+    fn push_overlay(&mut self, overlay: &ResolvedPageResources) -> (bool, bool) {
+        let pushed_fonts = if !overlay.fonts.is_empty() {
+            self.fonts.push(Arc::clone(&overlay.fonts));
+            true
+        } else {
+            false
+        };
+        let pushed_xobjects = if !overlay.xobjects.is_empty() {
+            self.xobjects.push(Arc::clone(&overlay.xobjects));
+            true
+        } else {
+            false
+        };
+        (pushed_fonts, pushed_xobjects)
+    }
+
+    fn pop_overlay(&mut self, pushed: (bool, bool)) {
+        if pushed.0 {
+            self.fonts.pop();
+        }
+        if pushed.1 {
+            self.xobjects.pop();
+        }
+    }
+
+    fn push_inherited_overlay(&mut self, overlay: &ResolvedPageResources) {
+        if !overlay.fonts.is_empty() {
+            if self.fonts.len() >= MAX_PDF_RESOURCE_SCOPE_LAYERS {
+                self.fonts.remove(0);
+            }
+            self.fonts.push(Arc::clone(&overlay.fonts));
+        }
+        if !overlay.xobjects.is_empty() {
+            if self.xobjects.len() >= MAX_PDF_RESOURCE_SCOPE_LAYERS {
+                self.xobjects.remove(0);
+            }
+            self.xobjects.push(Arc::clone(&overlay.xobjects));
+        }
+    }
+}
+
 #[derive(Clone)]
 enum CachedXObjectMeta {
     NonForm,
@@ -1503,12 +1570,14 @@ struct PdfExtractionState {
     remaining_cmap_scan_bytes: usize,
     remaining_cmap_entries: usize,
     visited_content_stream_refs: usize,
+    visited_xobject_draws: usize,
     saw_oversized_stream: bool,
     exhausted_decompression_budget: bool,
     exhausted_cmap_budget: bool,
     had_unmapped_cid: bool,
     hit_objstm_object_cap: bool,
     hit_content_stream_ref_cap: bool,
+    hit_xobject_draw_cap: bool,
     decoded_stream_cache: HashMap<u32, Option<Arc<[u8]>>>,
     cmap_cache: HashMap<u32, Option<Arc<PdfCMap>>>,
     encoding_cache: HashMap<u32, CachedPdfEncoding>,
@@ -1518,7 +1587,7 @@ struct PdfExtractionState {
     xobject_meta_cache: HashMap<u32, CachedXObjectMeta>,
     resource_font_cache: HashMap<u32, Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
     resource_xobject_cache: HashMap<u32, Arc<HashMap<Vec<u8>, u32>>>,
-    parent_resources_cache: HashMap<u32, ResolvedPageResources>,
+    parent_resources_cache: HashMap<u32, PdfResourceScope>,
     indirect_contents_cache: HashMap<u32, Vec<u32>>,
 }
 
@@ -1536,12 +1605,14 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
         remaining_cmap_scan_bytes: MAX_PDF_CMAP_SCAN_BYTES,
         remaining_cmap_entries: MAX_TOTAL_PDF_CMAP_ENTRIES,
         visited_content_stream_refs: 0,
+        visited_xobject_draws: 0,
         saw_oversized_stream: false,
         exhausted_decompression_budget: false,
         exhausted_cmap_budget: false,
         had_unmapped_cid: false,
         hit_objstm_object_cap: false,
         hit_content_stream_ref_cap: false,
+        hit_xobject_draw_cap: false,
         decoded_stream_cache: HashMap::new(),
         cmap_cache: HashMap::new(),
         encoding_cache: HashMap::new(),
@@ -1600,7 +1671,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
                 break;
             }
             let page_dict = objects[page_idx].header_bytes;
-            let resources = resolve_page_resources_cached(page_dict, &objects, &by_num, &mut state);
+            let mut resources =
+                resolve_page_resources_cached(page_dict, &objects, &by_num, &mut state);
             let (content_refs, page_refs_capped) =
                 parse_pdf_contents_refs(page_dict, &objects, &by_num, &mut state, remaining_refs);
 
@@ -1631,9 +1703,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
                 }
                 extract_text_from_pdf_content_stream(
                     &decoded,
-                    resources.fonts.as_ref(),
+                    &mut resources,
                     None,
-                    resources.xobjects.as_ref(),
                     &objects,
                     &by_num,
                     &mut state,
@@ -1656,7 +1727,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
         || state.hit_objstm_object_cap
         || state.exhausted_decompression_budget
         || state.exhausted_cmap_budget
-        || state.hit_content_stream_ref_cap;
+        || state.hit_content_stream_ref_cap
+        || state.hit_xobject_draw_cap;
     let cleaned = raw_text.trim().to_owned();
     let readable = !cleaned.is_empty() && is_readable_extracted_text(&cleaned);
 
@@ -1677,6 +1749,9 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
         if state.hit_content_stream_ref_cap {
             notes.push(PDF_CONTENT_REFS_CAP_NOTE);
         }
+        if state.hit_xobject_draw_cap {
+            notes.push(PDF_XOBJECT_DRAWS_CAP_NOTE);
+        }
         notes.push(
             "PDF contains no extractable text (it may be scanned/image-only, encrypted, or use embedded fonts without a Unicode map).",
         );
@@ -1688,7 +1763,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
             truncated: state.hit_objstm_object_cap
                 || state.exhausted_decompression_budget
                 || state.exhausted_cmap_budget
-                || state.hit_content_stream_ref_cap,
+                || state.hit_content_stream_ref_cap
+                || state.hit_xobject_draw_cap,
         });
     }
 
@@ -1707,6 +1783,9 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
     }
     if state.hit_content_stream_ref_cap {
         notes.push(PDF_CONTENT_REFS_CAP_NOTE);
+    }
+    if state.hit_xobject_draw_cap {
+        notes.push(PDF_XOBJECT_DRAWS_CAP_NOTE);
     }
     if state.had_unmapped_cid {
         notes.push(
@@ -1797,8 +1876,7 @@ fn extract_pdf_fallback_streams(
     }
 
     let single_cmap = standalone_cmaps.first();
-    let empty_fonts = HashMap::new();
-    let empty_xobjs = HashMap::new();
+    let mut empty_scope = PdfResourceScope::default();
     let empty_by_num = HashMap::new();
     let mut visited = HashSet::new();
     for stream in &content_streams {
@@ -1814,9 +1892,8 @@ fn extract_pdf_fallback_streams(
         }
         extract_text_from_pdf_content_stream(
             stream,
-            &empty_fonts,
+            &mut empty_scope,
             single_cmap,
-            &empty_xobjs,
             &[],
             &empty_by_num,
             state,
@@ -2364,16 +2441,19 @@ fn resolve_page_resources_cached(
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
-) -> ResolvedPageResources {
-    if let Some(res_val) = pdf_dict_value_slice(page_dict, b"Resources") {
-        return resolve_resources_value(res_val, objects, by_num, state);
-    }
-    if let Some(parent_val) = pdf_dict_value_slice(page_dict, b"Parent")
+) -> PdfResourceScope {
+    let mut scope = if let Some(parent_val) = pdf_dict_value_slice(page_dict, b"Parent")
         && let Some(parent_num) = parse_leading_indirect_ref(parent_val)
     {
-        return resolve_parent_resources_cached(parent_num, objects, by_num, state);
+        resolve_parent_resources_cached(parent_num, objects, by_num, state)
+    } else {
+        PdfResourceScope::default()
+    };
+    if let Some(res_val) = pdf_dict_value_slice(page_dict, b"Resources") {
+        let local = resolve_resources_value(res_val, objects, by_num, state);
+        scope.push_overlay(&local);
     }
-    ResolvedPageResources::default()
+    scope
 }
 
 fn resolve_parent_resources_cached(
@@ -2381,11 +2461,11 @@ fn resolve_parent_resources_cached(
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
-) -> ResolvedPageResources {
-    let mut chain: Vec<u32> = Vec::new();
+) -> PdfResourceScope {
+    let mut chain: Vec<(u32, Option<ResolvedPageResources>)> = Vec::new();
     let mut visited: HashSet<u32> = HashSet::new();
     let mut cur = start_parent_num;
-    let mut resolved = ResolvedPageResources::default();
+    let mut resolved = PdfResourceScope::default();
 
     loop {
         if let Some(cached) = state.parent_resources_cache.get(&cur) {
@@ -2399,11 +2479,9 @@ fn resolve_parent_resources_cached(
             break;
         };
         let parent_dict = objects[parent_idx].header_bytes;
-        chain.push(cur);
-        if let Some(res_val) = pdf_dict_value_slice(parent_dict, b"Resources") {
-            resolved = resolve_resources_value(res_val, objects, by_num, state);
-            break;
-        }
+        let local = pdf_dict_value_slice(parent_dict, b"Resources")
+            .map(|res_val| resolve_resources_value(res_val, objects, by_num, state));
+        chain.push((cur, local));
         if let Some(grandparent_val) = pdf_dict_value_slice(parent_dict, b"Parent")
             && let Some(grandparent_num) = parse_leading_indirect_ref(grandparent_val)
         {
@@ -2413,7 +2491,10 @@ fn resolve_parent_resources_cached(
         break;
     }
 
-    for node_num in chain {
+    for (node_num, local) in chain.into_iter().rev() {
+        if let Some(res) = local {
+            resolved.push_inherited_overlay(&res);
+        }
         state
             .parent_resources_cache
             .insert(node_num, resolved.clone());
@@ -3440,9 +3521,8 @@ fn decode_utf16be_hex(bytes: &[u8]) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn extract_text_from_pdf_content_stream(
     stream: &[u8],
-    font_map: &HashMap<Vec<u8>, PdfFontInfo>,
+    resources: &mut PdfResourceScope,
     single_fallback_cmap: Option<&PdfCMap>,
-    xobjects: &HashMap<Vec<u8>, u32>,
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
@@ -3535,36 +3615,42 @@ fn extract_text_from_pdf_content_stream(
                     PdfOperand::Name(n) => Some(n.clone()),
                     _ => None,
                 }) {
-                    if font_map.is_empty() && single_fallback_cmap.is_some() {
+                    if !resources.has_fonts() && single_fallback_cmap.is_some() {
                         distinct_fallback_fonts.insert(name.clone());
                     }
                     current_font = Some(name);
                 }
             }
-            b"Do" if depth < MAX_PDF_XOBJECT_DEPTH => {
+            b"Do"
+                if depth < MAX_PDF_XOBJECT_DEPTH
+                    && !out.is_full()
+                    && !state.hit_xobject_draw_cap =>
+            {
                 if let Some(PdfOperand::Name(xobj_name)) = operands.last()
-                    && let Some(&obj_num) = xobjects.get(xobj_name)
+                    && let Some(obj_num) = resources.get_xobject(xobj_name)
                     && visited_xobjs.insert(obj_num)
-                    && let CachedXObjectMeta::Form { resources } =
-                        resolve_xobject_meta_cached(obj_num, objects, by_num, state)
-                    && let Some(&idx) = by_num.get(&obj_num)
-                    && let Some(xobj_stream) = &objects[idx].stream
-                    && let Some(decoded) = decode_pdf_stream_cached(obj_num, xobj_stream, state)
-                    && !decoded.is_empty()
-                    && consume_content_scan_budget(decoded.len(), state)
+                    && let CachedXObjectMeta::Form {
+                        resources: form_resources,
+                    } = resolve_xobject_meta_cached(obj_num, objects, by_num, state)
                 {
-                    match resources {
-                        Some(res) => {
-                            let mut merged_fonts = font_map.clone();
-                            merged_fonts
-                                .extend(res.fonts.iter().map(|(k, v)| (k.clone(), v.clone())));
-                            let mut merged_xobjs = xobjects.clone();
-                            merged_xobjs.extend(res.xobjects.iter().map(|(k, &v)| (k.clone(), v)));
+                    if state.visited_xobject_draws >= MAX_PDF_XOBJECT_DRAWS {
+                        state.hit_xobject_draw_cap = true;
+                    } else {
+                        state.visited_xobject_draws += 1;
+                        if let Some(&idx) = by_num.get(&obj_num)
+                            && let Some(xobj_stream) = &objects[idx].stream
+                            && let Some(decoded) =
+                                decode_pdf_stream_cached(obj_num, xobj_stream, state)
+                            && !decoded.is_empty()
+                            && consume_content_scan_budget(decoded.len(), state)
+                        {
+                            let pushed = form_resources
+                                .as_ref()
+                                .map(|res| resources.push_overlay(res));
                             extract_text_from_pdf_content_stream(
                                 &decoded,
-                                &merged_fonts,
+                                resources,
                                 single_fallback_cmap,
-                                &merged_xobjs,
                                 objects,
                                 by_num,
                                 state,
@@ -3572,20 +3658,9 @@ fn extract_text_from_pdf_content_stream(
                                 visited_xobjs,
                                 depth + 1,
                             );
-                        }
-                        None => {
-                            extract_text_from_pdf_content_stream(
-                                &decoded,
-                                font_map,
-                                single_fallback_cmap,
-                                xobjects,
-                                objects,
-                                by_num,
-                                state,
-                                out,
-                                visited_xobjs,
-                                depth + 1,
-                            );
+                            if let Some(pushed) = pushed {
+                                resources.pop_overlay(pushed);
+                            }
                         }
                     }
                 }
@@ -3594,7 +3669,7 @@ fn extract_text_from_pdf_content_stream(
                 if let Some(PdfOperand::Bytes(raw)) = operands.last()
                     && let Some((font_info, fallback_cmap)) = resolve_active_font(
                         current_font.as_deref(),
-                        font_map,
+                        resources,
                         single_fallback_cmap,
                         distinct_fallback_fonts.len(),
                         state,
@@ -3610,7 +3685,7 @@ fn extract_text_from_pdf_content_stream(
                 if let Some(PdfOperand::Bytes(raw)) = operands.last()
                     && let Some((font_info, fallback_cmap)) = resolve_active_font(
                         current_font.as_deref(),
-                        font_map,
+                        resources,
                         single_fallback_cmap,
                         distinct_fallback_fonts.len(),
                         state,
@@ -3623,7 +3698,7 @@ fn extract_text_from_pdf_content_stream(
                 if let Some(PdfOperand::Array(items)) = operands.last()
                     && let Some((font_info, fallback_cmap)) = resolve_active_font(
                         current_font.as_deref(),
-                        font_map,
+                        resources,
                         single_fallback_cmap,
                         distinct_fallback_fonts.len(),
                         state,
@@ -3675,13 +3750,13 @@ fn extract_text_from_pdf_content_stream(
 
 fn resolve_active_font<'a>(
     current_font: Option<&[u8]>,
-    font_map: &'a HashMap<Vec<u8>, PdfFontInfo>,
+    resources: &'a PdfResourceScope,
     single_fallback_cmap: Option<&'a PdfCMap>,
     distinct_fallback_font_count: usize,
     state: &mut PdfExtractionState,
 ) -> Option<(Option<&'a PdfFontInfo>, Option<&'a PdfCMap>)> {
-    if !font_map.is_empty() {
-        return Some((current_font.and_then(|name| font_map.get(name)), None));
+    if resources.has_fonts() {
+        return Some((current_font.and_then(|name| resources.get_font(name)), None));
     }
     if let Some(cmap) = single_fallback_cmap {
         if distinct_fallback_font_count <= 1 {

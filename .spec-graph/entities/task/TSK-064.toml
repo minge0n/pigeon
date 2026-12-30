@@ -3,9 +3,9 @@ id = "TSK-064"
 type = "task"
 title = "Two-phase Inbox-first cross-account mailbox sync ordering"
 description = "Order mailbox synchronization across active accounts so every account's Inbox syncs first in Phase 1 (committing and notifying ThreadsChanged immediately with per-account fault isolation), followed by strictly sequential syncing of remaining non-Inbox mailboxes in deterministic role order in Phase 2, preserving lossless cursors across IMAP, Microsoft Graph, and Gmail without touching UI crates."
-status = "active"
+status = "resolved"
 created_at = 2026-12-31T01:00:00+09:00
-updated_at = 2026-12-31T08:00:00+09:00
+updated_at = 2026-12-31T10:00:00+09:00
 
 [metadata]
 acceptance = [
@@ -39,8 +39,8 @@ must_not = [
 ]
 order = 2.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full workspace pre-push gate passes with 0 failures."},
-  {command = "PIGEON_QA_BACKGROUND=1 cargo xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings", evidence = "", expected = "Windows cross-compilation clippy passes with 0 warnings."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-064.md", expected = "Full workspace pre-push gate passes with 0 failures."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings", evidence = ".spec-graph/evidence/TSK-064.md", expected = "Windows cross-compilation clippy passes with 0 warnings."},
 ]
 references = [
   "crates/pigeon-store/src/writer.rs",

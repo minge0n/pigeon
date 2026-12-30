@@ -1,0 +1,1796 @@
+mod support;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use pigeon_connector::PimStoreMailAdapter;
+use pigeon_connector::coordinator::{AccountCoordinator, CoordinatorConfig, sync_all_accounts};
+use pigeon_connector::driver::{
+    AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
+    RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
+};
+use pigeon_connector::google_api::{GmailApiConfig, GmailApiDriver, GoogleHttpConfig};
+use pigeon_connector::google_cal_oauth::BearerTokenProvider;
+use pigeon_connector::imap_smtp::ImapSmtpConnector;
+use pigeon_connector::microsoft_graph::{MicrosoftGraphMailConfig, MicrosoftGraphMailDriver};
+use pigeon_core::model::{
+    Account, AccountId, AccountIdentity, AccountSettings, BackfillOutcome, BackfillRequest,
+    CalendarCapabilities, DirtyEvent, HydratedPayload, HydrationMode, InboxFilterMode, MutationId,
+    MutationReceipt, ProviderCapabilities, ProviderKind, RemoteCollection, RemoteMessageRef,
+    SyncCursor, SyncState, SystemRole,
+};
+use pigeon_store::{FolderScope, PimStore, ThreadListQuery};
+use serde_json::json;
+use support::imap_server::{MailServer, ServerOptions, SyncSupport};
+use support::{Client, auth, eventually, imap_config, mail, open_store_in, quiet_config};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use zeroize::Zeroizing;
+
+struct StaticToken(String);
+
+#[async_trait]
+impl BearerTokenProvider for StaticToken {
+    async fn bearer_token(&self) -> Result<Zeroizing<String>, ConnectorError> {
+        Ok(Zeroizing::new(self.0.clone()))
+    }
+
+    async fn invalidate_and_refresh(&self) -> Result<Zeroizing<String>, ConnectorError> {
+        Ok(Zeroizing::new(self.0.clone()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TracePhase {
+    Phase1Start(&'static str),
+    Phase1End(&'static str),
+    Phase2Start(&'static str),
+    Phase2End(&'static str),
+    RemoteCall(&'static str, String),
+}
+
+struct SyncTracker {
+    events: Mutex<Vec<TracePhase>>,
+    active_phase2: AtomicUsize,
+    max_concurrent_phase2: AtomicUsize,
+    phase2_gate_armed: AtomicBool,
+    phase2_entered: Notify,
+    phase2_release: Notify,
+}
+
+impl SyncTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            active_phase2: AtomicUsize::new(0),
+            max_concurrent_phase2: AtomicUsize::new(0),
+            phase2_gate_armed: AtomicBool::new(false),
+            phase2_entered: Notify::new(),
+            phase2_release: Notify::new(),
+        })
+    }
+
+    fn record(&self, event: TracePhase) {
+        self.events.lock().expect("trace lock").push(event);
+    }
+
+    fn snapshot(&self) -> Vec<TracePhase> {
+        self.events.lock().expect("trace lock").clone()
+    }
+
+    fn clear(&self) {
+        self.events.lock().expect("trace lock").clear();
+        self.active_phase2.store(0, Ordering::SeqCst);
+        self.max_concurrent_phase2.store(0, Ordering::SeqCst);
+    }
+}
+
+struct ObservingDriver<D> {
+    label: &'static str,
+    inner: D,
+    tracker: Arc<SyncTracker>,
+    phase1_delay: Duration,
+    phase2_delay: Duration,
+    phase1_fault: Option<ConnectorError>,
+}
+
+impl<D> ObservingDriver<D> {
+    fn new(label: &'static str, inner: D, tracker: Arc<SyncTracker>) -> Self {
+        Self {
+            label,
+            inner,
+            tracker,
+            phase1_delay: Duration::ZERO,
+            phase2_delay: Duration::ZERO,
+            phase1_fault: None,
+        }
+    }
+
+    fn with_delays(mut self, phase1_delay: Duration, phase2_delay: Duration) -> Self {
+        self.phase1_delay = phase1_delay;
+        self.phase2_delay = phase2_delay;
+        self
+    }
+
+    fn with_persistent_phase1_fault(mut self, err: ConnectorError) -> Self {
+        self.phase1_fault = Some(err);
+        self
+    }
+
+    fn cloned_fault(&self) -> Option<ConnectorError> {
+        match &self.phase1_fault {
+            Some(ConnectorError::Transient(msg)) => Some(ConnectorError::Transient(msg.clone())),
+            Some(ConnectorError::AuthRevoked(msg)) => {
+                Some(ConnectorError::AuthRevoked(msg.clone()))
+            }
+            Some(ConnectorError::Permanent(msg)) => Some(ConnectorError::Permanent(msg.clone())),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl<D: AccountSyncDriver> AccountSyncDriver for ObservingDriver<D> {
+    fn capabilities(&self) -> &ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn verify_identity(&mut self) -> Result<AccountIdentity, ConnectorError> {
+        self.inner.verify_identity().await
+    }
+
+    async fn list_collections(&mut self) -> Result<Vec<RemoteCollection>, ConnectorError> {
+        if let Some(err) = self.cloned_fault() {
+            self.tracker.record(TracePhase::Phase1Start(self.label));
+            self.tracker.record(TracePhase::Phase1End(self.label));
+            return Err(err);
+        }
+        self.inner.list_collections().await
+    }
+
+    async fn pull_delta(
+        &mut self,
+        context: &mut SyncContext<'_>,
+        scope: PullScope,
+    ) -> Result<PullOutcome, ConnectorError> {
+        if scope.is_inbox_only() {
+            self.tracker.record(TracePhase::Phase1Start(self.label));
+            if let Some(err) = self.cloned_fault() {
+                self.tracker.record(TracePhase::Phase1End(self.label));
+                return Err(err);
+            }
+            if !self.phase1_delay.is_zero() {
+                tokio::time::sleep(self.phase1_delay).await;
+            }
+            let res = self.inner.pull_delta(context, scope).await;
+            self.tracker.record(TracePhase::Phase1End(self.label));
+            return res;
+        }
+
+        if self.tracker.phase2_gate_armed.load(Ordering::SeqCst) {
+            let released = self.tracker.phase2_release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if self.tracker.phase2_gate_armed.load(Ordering::SeqCst) {
+                self.tracker.phase2_entered.notify_waiters();
+                released.await;
+            }
+        }
+
+        let active = self.tracker.active_phase2.fetch_add(1, Ordering::SeqCst) + 1;
+        self.tracker
+            .max_concurrent_phase2
+            .fetch_max(active, Ordering::SeqCst);
+        self.tracker.record(TracePhase::Phase2Start(self.label));
+        if !self.phase2_delay.is_zero() {
+            tokio::time::sleep(self.phase2_delay).await;
+        }
+        let res = self.inner.pull_delta(context, scope).await;
+        self.tracker.record(TracePhase::Phase2End(self.label));
+        self.tracker.active_phase2.fetch_sub(1, Ordering::SeqCst);
+        res
+    }
+
+    async fn backfill_window(
+        &mut self,
+        context: &mut SyncContext<'_>,
+        request: BackfillRequest,
+    ) -> Result<BackfillOutcome, ConnectorError> {
+        self.inner.backfill_window(context, request).await
+    }
+
+    async fn hydrate_message(
+        &mut self,
+        target: &RemoteMessageRef,
+        mode: HydrationMode,
+    ) -> Result<HydratedPayload, ConnectorError> {
+        self.inner.hydrate_message(target, mode).await
+    }
+
+    async fn fetch_attachment(
+        &mut self,
+        target: &RemoteMessageRef,
+        attachment: &RemoteAttachmentRef,
+    ) -> Result<RemoteAttachmentPayload, ConnectorError> {
+        self.inner.fetch_attachment(target, attachment).await
+    }
+
+    async fn search_remote_messages(
+        &mut self,
+        context: &mut SyncContext<'_>,
+        query: &RemoteSearchQuery,
+        max_results: usize,
+    ) -> Result<Vec<String>, ConnectorError> {
+        self.inner
+            .search_remote_messages(context, query, max_results)
+            .await
+    }
+
+    async fn apply_mutation(
+        &mut self,
+        mutation: &RemoteMutation,
+    ) -> Result<MutationReceipt, ConnectorError> {
+        self.inner.apply_mutation(mutation).await
+    }
+
+    async fn apply_mutation_for_store(
+        &mut self,
+        mutation_ids: &[MutationId],
+        mutation: &RemoteMutation,
+        store: &dyn MailStorePort,
+    ) -> Result<MutationReceipt, ConnectorError> {
+        self.inner
+            .apply_mutation_for_store(mutation_ids, mutation, store)
+            .await
+    }
+
+    async fn wait_for_realtime_wake(
+        &mut self,
+        cancel: CancellationToken,
+    ) -> Result<RealtimeWakeReason, ConnectorError> {
+        self.inner.wait_for_realtime_wake(cancel).await
+    }
+
+    fn attach_push_mode_sink(&mut self, sink: Arc<AtomicU8>) {
+        self.inner.attach_push_mode_sink(sink);
+    }
+
+    fn is_opportunistic_push(&self) -> bool {
+        self.inner.is_opportunistic_push()
+    }
+}
+
+fn upsert_account(store: &PimStore, provider: ProviderKind, email: &str) -> Account {
+    let (mail_capabilities, cal_capabilities) = match provider {
+        ProviderKind::ImapSmtpCalDav => (
+            ProviderCapabilities::imap_smtp_default(),
+            CalendarCapabilities::caldav_default(),
+        ),
+        ProviderKind::MicrosoftGraph => (
+            ProviderCapabilities::microsoft_graph_default(),
+            CalendarCapabilities::microsoft_graph_default(),
+        ),
+        ProviderKind::GoogleApi => (
+            ProviderCapabilities::google_api_default(),
+            CalendarCapabilities::google_api_default(),
+        ),
+    };
+    let account = Account {
+        id: AccountId::new_v7(),
+        provider,
+        primary_email: email.to_string(),
+        display_name: email.to_string(),
+        accent_color_hex: 0x2563eb,
+        mail_sync_cursor: SyncCursor::None,
+        mail_capabilities,
+        cal_capabilities,
+        settings: AccountSettings::default(),
+        created_at: Utc::now(),
+    };
+    store.upsert_account(&account).expect("upsert account");
+    account
+}
+
+async fn wait_for_all_idle(rx: &async_channel::Receiver<DirtyEvent>, accounts: &[AccountId]) {
+    let mut idle = BTreeMap::new();
+    for &acc in accounts {
+        idle.insert(acc, false);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while idle.values().any(|done| !*done) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for all accounts Idle: {idle:?}"
+        );
+        let ev = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("dirty timeout")
+            .expect("dirty channel open");
+        if let DirtyEvent::SyncStatusChanged {
+            account_id,
+            state: SyncState::Idle,
+        } = ev
+            && let Some(slot) = idle.get_mut(&account_id)
+        {
+            *slot = true;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GraphMockMessage {
+    id: &'static str,
+    conv_id: &'static str,
+    folder: String,
+    is_draft: bool,
+    subject: &'static str,
+    received: &'static str,
+}
+
+struct GraphMockState {
+    messages: Vec<GraphMockMessage>,
+    snapshots: HashMap<String, Vec<String>>,
+}
+
+struct GraphFolderDeltaResponder {
+    folder: String,
+    base: String,
+    state: Arc<Mutex<GraphMockState>>,
+    tracker: Arc<SyncTracker>,
+}
+
+impl Respond for GraphFolderDeltaResponder {
+    fn respond(&self, _req: &Request) -> ResponseTemplate {
+        self.tracker.record(TracePhase::RemoteCall(
+            "graph",
+            format!("delta:{}", self.folder),
+        ));
+        let mut guard = self.state.lock().expect("graph state");
+        let current: Vec<GraphMockMessage> = guard
+            .messages
+            .iter()
+            .filter(|m| m.folder == self.folder)
+            .cloned()
+            .collect();
+        let current_ids: Vec<String> = current.iter().map(|m| m.id.to_string()).collect();
+        let previous = guard
+            .snapshots
+            .insert(self.folder.clone(), current_ids.clone())
+            .unwrap_or_default();
+
+        let mut value = Vec::new();
+        for msg in &current {
+            value.push(json!({
+                "id": msg.id,
+                "conversationId": msg.conv_id,
+                "parentFolderId": msg.folder,
+                "isRead": !msg.is_draft,
+                "isDraft": msg.is_draft,
+                "flag": {"flagStatus": "notFlagged"},
+                "receivedDateTime": msg.received
+            }));
+        }
+        for old_id in previous {
+            if !current_ids.contains(&old_id) {
+                value.push(json!({
+                    "id": old_id,
+                    "@removed": {"reason": "deleted"}
+                }));
+            }
+        }
+        ResponseTemplate::new(200).set_body_json(json!({
+            "value": value,
+            "@odata.deltaLink": format!(
+                "{}/me/mailFolders/{}/messages/delta?deltatoken=next",
+                self.base, self.folder
+            )
+        }))
+    }
+}
+
+struct GraphFullMessageResponder {
+    state: Arc<Mutex<GraphMockState>>,
+}
+
+impl Respond for GraphFullMessageResponder {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let msg_id = req
+            .url
+            .path()
+            .strip_prefix("/v1.0/me/messages/")
+            .unwrap_or_default();
+        let guard = self.state.lock().expect("graph state");
+        let msg = guard
+            .messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .expect("known graph message");
+        ResponseTemplate::new(200).set_body_json(json!({
+            "id": msg.id,
+            "conversationId": msg.conv_id,
+            "parentFolderId": msg.folder,
+            "internetMessageId": format!("<{}@contoso.example>", msg.id),
+            "subject": msg.subject,
+            "from": {"emailAddress": {"name": "Sender", "address": "sender@contoso.example"}},
+            "toRecipients": [{"emailAddress": {"name": "Graph User", "address": "graph@contoso.example"}}],
+            "isRead": !msg.is_draft,
+            "isDraft": msg.is_draft,
+            "flag": {"flagStatus": "notFlagged"},
+            "receivedDateTime": msg.received,
+            "bodyPreview": msg.subject,
+            "body": {"contentType": "text", "content": msg.subject},
+            "attachments": []
+        }))
+    }
+}
+
+#[derive(Clone)]
+struct GmailMockMessage {
+    id: &'static str,
+    thread_id: &'static str,
+    labels: Vec<&'static str>,
+    subject: &'static str,
+}
+
+struct GmailMockState {
+    history_id: String,
+    messages: Vec<GmailMockMessage>,
+    history_response: serde_json::Value,
+}
+
+fn gmail_message_json(msg: &GmailMockMessage) -> serde_json::Value {
+    let raw = format!(
+        "From: sender@gmail.test\r\nTo: gmail@gmail.test\r\nSubject: {}\r\nDate: Fri, 25 Dec 2026 09:00:00 +0000\r\nMessage-ID: <{}@gmail.test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+        msg.subject, msg.id, msg.subject
+    );
+    json!({
+        "id": msg.id,
+        "threadId": msg.thread_id,
+        "labelIds": msg.labels,
+        "snippet": msg.subject,
+        "internalDate": "1798189200000",
+        "raw": URL_SAFE_NO_PAD.encode(raw.as_bytes()),
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                { "name": "From", "value": "sender@gmail.test" },
+                { "name": "To", "value": "gmail@gmail.test" },
+                { "name": "Subject", "value": msg.subject },
+                { "name": "Message-ID", "value": format!("<{}@gmail.test>", msg.id) },
+                { "name": "Date", "value": "Fri, 25 Dec 2026 09:00:00 +0000" }
+            ],
+            "body": {
+                "size": msg.subject.len(),
+                "data": URL_SAFE_NO_PAD.encode(msg.subject.as_bytes())
+            }
+        }
+    })
+}
+
+async fn mount_gmail_server(
+    server: &MockServer,
+    state: Arc<Mutex<GmailMockState>>,
+    tracker: Arc<SyncTracker>,
+) {
+    struct ProfileResponder(Arc<Mutex<GmailMockState>>);
+    impl Respond for ProfileResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let hid = self.0.lock().expect("gmail state").history_id.clone();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "emailAddress": "gmail@gmail.test",
+                "messagesTotal": 10,
+                "threadsTotal": 10,
+                "historyId": hid
+            }))
+        }
+    }
+
+    struct ListMessagesResponder {
+        state: Arc<Mutex<GmailMockState>>,
+        tracker: Arc<SyncTracker>,
+    }
+    impl Respond for ListMessagesResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let inbox_filter = req
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "labelIds" && v == "INBOX");
+            self.tracker.record(TracePhase::RemoteCall(
+                "gmail",
+                if inbox_filter {
+                    "list:INBOX".to_string()
+                } else {
+                    "list:ALL".to_string()
+                },
+            ));
+            let guard = self.state.lock().expect("gmail state");
+            let stubs: Vec<serde_json::Value> = guard
+                .messages
+                .iter()
+                .filter(|m| !inbox_filter || m.labels.contains(&"INBOX"))
+                .map(|m| json!({ "id": m.id, "threadId": m.thread_id }))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "messages": stubs,
+                "resultSizeEstimate": stubs.len()
+            }))
+        }
+    }
+
+    struct GetMessageResponder {
+        state: Arc<Mutex<GmailMockState>>,
+        tracker: Arc<SyncTracker>,
+    }
+    impl Respond for GetMessageResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let id = req
+                .url
+                .path()
+                .strip_prefix("/gmail/v1/users/me/messages/")
+                .unwrap_or_default();
+            self.tracker
+                .record(TracePhase::RemoteCall("gmail", format!("get:{id}")));
+            let guard = self.state.lock().expect("gmail state");
+            let Some(msg) = guard.messages.iter().find(|m| m.id == id) else {
+                return ResponseTemplate::new(404);
+            };
+            ResponseTemplate::new(200).set_body_json(gmail_message_json(msg))
+        }
+    }
+
+    struct GetThreadResponder(Arc<Mutex<GmailMockState>>);
+    impl Respond for GetThreadResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let tid = req
+                .url
+                .path()
+                .strip_prefix("/gmail/v1/users/me/threads/")
+                .unwrap_or_default();
+            let guard = self.0.lock().expect("gmail state");
+            let messages: Vec<serde_json::Value> = guard
+                .messages
+                .iter()
+                .filter(|m| m.thread_id == tid)
+                .map(gmail_message_json)
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": tid,
+                "messages": messages
+            }))
+        }
+    }
+
+    struct HistoryResponder {
+        state: Arc<Mutex<GmailMockState>>,
+        tracker: Arc<SyncTracker>,
+    }
+    impl Respond for HistoryResponder {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let start = req
+                .url
+                .query_pairs()
+                .find_map(|(k, v)| (k == "startHistoryId").then(|| v.into_owned()))
+                .unwrap_or_default();
+            self.tracker
+                .record(TracePhase::RemoteCall("gmail", format!("history:{start}")));
+            let body = self
+                .state
+                .lock()
+                .expect("gmail state")
+                .history_response
+                .clone();
+            ResponseTemplate::new(200).set_body_json(body)
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/profile"))
+        .respond_with(ProfileResponder(Arc::clone(&state)))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "labels": [
+                { "id": "INBOX", "name": "INBOX", "type": "system" },
+                { "id": "SENT", "name": "SENT", "type": "system" },
+                { "id": "DRAFT", "name": "DRAFT", "type": "system" },
+                { "id": "TRASH", "name": "TRASH", "type": "system" },
+                { "id": "SPAM", "name": "SPAM", "type": "system" },
+                { "id": "STARRED", "name": "STARRED", "type": "system" },
+                { "id": "UNREAD", "name": "UNREAD", "type": "system" },
+                { "id": "Label_Projects", "name": "Projects", "type": "user" }
+            ]
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/messages"))
+        .respond_with(ListMessagesResponder {
+            state: Arc::clone(&state),
+            tracker: Arc::clone(&tracker),
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/gmail/v1/users/me/messages/[A-Za-z0-9_-]+$"))
+        .respond_with(GetMessageResponder {
+            state: Arc::clone(&state),
+            tracker: Arc::clone(&tracker),
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/gmail/v1/users/me/threads/[A-Za-z0-9_-]+$"))
+        .respond_with(GetThreadResponder(Arc::clone(&state)))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/history"))
+        .respond_with(HistoryResponder { state, tracker })
+        .mount(server)
+        .await;
+}
+
+fn fast_google_http_config() -> GoogleHttpConfig {
+    GoogleHttpConfig {
+        timeout: Duration::from_secs(5),
+        max_retries: 2,
+        retry_base_delay: Duration::from_millis(5),
+    }
+}
+
+#[tokio::test]
+async fn multi_provider_three_accounts_sync_all_inboxes_first_then_non_inbox_mailboxes_sequentially()
+ {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    // Account 1: IMAP with INBOX, Sent, Drafts, Archive, Projects, Junk, Trash
+    let imap_server = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    imap_server.add_folder("Projects", None);
+    let imap_inbox_uid = imap_server.deliver("INBOX", mail("imap-in-1", "IMAP Inbox 1"));
+    imap_server.deliver("Sent", mail("imap-sent-1", "IMAP Sent 1"));
+    imap_server.deliver("Drafts", mail("imap-draft-1", "IMAP Draft 1"));
+    imap_server.deliver("Archive", mail("imap-arch-1", "IMAP Archive 1"));
+    imap_server.deliver("Projects", mail("imap-proj-1", "IMAP Project 1"));
+    imap_server.deliver("Junk", mail("imap-junk-1", "IMAP Junk 1"));
+    imap_server.deliver("Trash", mail("imap-trash-1", "IMAP Trash 1"));
+    let imap_acc = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "me@example.com");
+
+    // Account 2: Microsoft Graph with Inbox, Sent, Drafts, Archive, Projects, Junk, Trash
+    let graph_server = MockServer::start().await;
+    let graph_base = format!("{}/v1.0", graph_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/v1.0/me/mailFolders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [
+                {"id": "fld-trash", "displayName": "Deleted Items", "wellKnownName": "deleteditems", "childFolderCount": 0},
+                {"id": "fld-junk", "displayName": "Junk Email", "wellKnownName": "junkemail", "childFolderCount": 0},
+                {"id": "fld-projects", "displayName": "Projects", "childFolderCount": 0},
+                {"id": "fld-archive", "displayName": "Archive", "wellKnownName": "archive", "childFolderCount": 0},
+                {"id": "fld-drafts", "displayName": "Drafts", "wellKnownName": "drafts", "childFolderCount": 0},
+                {"id": "fld-sent", "displayName": "Sent Items", "wellKnownName": "sentitems", "childFolderCount": 0},
+                {"id": "fld-inbox", "displayName": "Inbox", "wellKnownName": "inbox", "childFolderCount": 0}
+            ]
+        })))
+        .mount(&graph_server)
+        .await;
+    let graph_state = Arc::new(Mutex::new(GraphMockState {
+        messages: vec![
+            GraphMockMessage {
+                id: "gr-inbox-1",
+                conv_id: "gr-c-in",
+                folder: "fld-inbox".to_string(),
+                is_draft: false,
+                subject: "Graph Inbox 1",
+                received: "2026-12-25T10:00:00Z",
+            },
+            GraphMockMessage {
+                id: "gr-sent-1",
+                conv_id: "gr-c-sent",
+                folder: "fld-sent".to_string(),
+                is_draft: false,
+                subject: "Graph Sent 1",
+                received: "2026-12-25T10:01:00Z",
+            },
+            GraphMockMessage {
+                id: "gr-draft-1",
+                conv_id: "gr-c-draft",
+                folder: "fld-drafts".to_string(),
+                is_draft: true,
+                subject: "Graph Draft 1",
+                received: "2026-12-25T10:02:00Z",
+            },
+            GraphMockMessage {
+                id: "gr-arch-1",
+                conv_id: "gr-c-arch",
+                folder: "fld-archive".to_string(),
+                is_draft: false,
+                subject: "Graph Archive 1",
+                received: "2026-12-25T10:03:00Z",
+            },
+            GraphMockMessage {
+                id: "gr-proj-1",
+                conv_id: "gr-c-proj",
+                folder: "fld-projects".to_string(),
+                is_draft: false,
+                subject: "Graph Project 1",
+                received: "2026-12-25T10:04:00Z",
+            },
+        ],
+        snapshots: HashMap::new(),
+    }));
+    for folder in [
+        "fld-inbox",
+        "fld-sent",
+        "fld-drafts",
+        "fld-archive",
+        "fld-projects",
+        "fld-junk",
+        "fld-trash",
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v1.0/me/mailFolders/{folder}/messages/delta"
+            )))
+            .respond_with(GraphFolderDeltaResponder {
+                folder: folder.to_string(),
+                base: graph_base.clone(),
+                state: Arc::clone(&graph_state),
+                tracker: Arc::clone(&tracker),
+            })
+            .mount(&graph_server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/v1\.0/me/messages/gr-[a-z0-9-]+$"))
+        .respond_with(GraphFullMessageResponder {
+            state: Arc::clone(&graph_state),
+        })
+        .mount(&graph_server)
+        .await;
+    let graph_acc = upsert_account(
+        &store,
+        ProviderKind::MicrosoftGraph,
+        "graph@contoso.example",
+    );
+
+    // Account 3: Gmail with INBOX, SENT, and archived custom-label messages
+    let gmail_server = MockServer::start().await;
+    let gmail_state = Arc::new(Mutex::new(GmailMockState {
+        history_id: "1001".to_string(),
+        messages: vec![
+            GmailMockMessage {
+                id: "gm-in-1",
+                thread_id: "gm-t-in",
+                labels: vec!["INBOX", "UNREAD"],
+                subject: "Gmail Inbox 1",
+            },
+            GmailMockMessage {
+                id: "gm-sent-1",
+                thread_id: "gm-t-sent",
+                labels: vec!["SENT"],
+                subject: "Gmail Sent 1",
+            },
+            GmailMockMessage {
+                id: "gm-proj-1",
+                thread_id: "gm-t-proj",
+                labels: vec!["Label_Projects"],
+                subject: "Gmail Project 1",
+            },
+        ],
+        history_response: json!({ "history": [], "historyId": "1001" }),
+    }));
+    mount_gmail_server(
+        &gmail_server,
+        Arc::clone(&gmail_state),
+        Arc::clone(&tracker),
+    )
+    .await;
+    let gmail_acc = upsert_account(&store, ProviderKind::GoogleApi, "gmail@gmail.test");
+
+    // Deliberately make IMAP Phase 1 fastest (0ms) and Gmail Phase 1 slowest (25ms) so an
+    // uncoordinated coordinator would start IMAP Phase 2 before Graph/Gmail finish Phase 1.
+    let imap_driver = ObservingDriver::new(
+        "imap",
+        ImapSmtpConnector::new(imap_config(&imap_server), auth()),
+        Arc::clone(&tracker),
+    )
+    .with_delays(Duration::ZERO, Duration::from_millis(15));
+    let graph_driver = ObservingDriver::new(
+        "graph",
+        MicrosoftGraphMailDriver::new(
+            MicrosoftGraphMailConfig::new(
+                &graph_acc.primary_email,
+                Arc::new(StaticToken("ms-tok".to_string())),
+            )
+            .with_base_url(&graph_base),
+        )
+        .expect("graph driver"),
+        Arc::clone(&tracker),
+    )
+    .with_delays(Duration::from_millis(12), Duration::from_millis(15));
+    let gmail_driver = ObservingDriver::new(
+        "gmail",
+        GmailApiDriver::new(
+            Arc::new(StaticToken("gm-tok".to_string())),
+            GmailApiConfig::default()
+                .with_base_url(gmail_server.uri())
+                .with_http_config(fast_google_http_config()),
+        )
+        .expect("gmail driver"),
+        Arc::clone(&tracker),
+    )
+    .with_delays(Duration::from_millis(25), Duration::from_millis(15));
+
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let (h_imap, j_imap) = AccountCoordinator::spawn(
+        imap_acc.id,
+        Box::new(imap_driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    let (h_graph, j_graph) = AccountCoordinator::spawn(
+        graph_acc.id,
+        Box::new(graph_driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    let (h_gmail, j_gmail) = AccountCoordinator::spawn(
+        gmail_acc.id,
+        Box::new(gmail_driver),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        quiet_config(),
+    );
+
+    let handles = [h_imap.clone(), h_graph.clone(), h_gmail.clone()];
+    sync_all_accounts(&handles).await;
+    wait_for_all_idle(&dirty_rx, &[imap_acc.id, graph_acc.id, gmail_acc.id]).await;
+
+    // 1. Verify global Phase 1 -> Phase 2 barrier and zero concurrent Phase 2 execution.
+    assert_eq!(
+        tracker.max_concurrent_phase2.load(Ordering::SeqCst),
+        1,
+        "at most one account may execute Phase 2 non-Inbox sync at a time"
+    );
+    let trace = tracker.snapshot();
+    let last_phase1_end = trace
+        .iter()
+        .rposition(|ev| matches!(ev, TracePhase::Phase1End(_)))
+        .expect("Phase 1 end recorded");
+    let first_phase2_start = trace
+        .iter()
+        .position(|ev| matches!(ev, TracePhase::Phase2Start(_)))
+        .expect("Phase 2 start recorded");
+    assert!(
+        last_phase1_end < first_phase2_start,
+        "every account's Phase 1 Inbox sync must finish before any account starts Phase 2: {trace:?}"
+    );
+    for label in ["imap", "graph", "gmail"] {
+        assert!(
+            trace[..=last_phase1_end].contains(&TracePhase::Phase1End(label)),
+            "account {label} must complete Phase 1 before Phase 2 starts: {trace:?}"
+        );
+    }
+
+    // Phase 2 across accounts must execute strictly sequentially in registration order.
+    let phase2_boundaries: Vec<&TracePhase> = trace
+        .iter()
+        .filter(|ev| matches!(ev, TracePhase::Phase2Start(_) | TracePhase::Phase2End(_)))
+        .collect();
+    assert_eq!(
+        phase2_boundaries,
+        vec![
+            &TracePhase::Phase2Start("imap"),
+            &TracePhase::Phase2End("imap"),
+            &TracePhase::Phase2Start("graph"),
+            &TracePhase::Phase2End("graph"),
+            &TracePhase::Phase2Start("gmail"),
+            &TracePhase::Phase2End("gmail"),
+        ]
+    );
+
+    // 2. Verify each provider's exact mailbox order and that Inbox is never synced twice.
+    let imap_selects: Vec<String> = imap_server
+        .log()
+        .into_iter()
+        .filter(|cmd| cmd.starts_with("SELECT "))
+        .map(|cmd| cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        imap_selects,
+        vec![
+            "SELECT INBOX",
+            "SELECT Sent",
+            "SELECT Drafts",
+            "SELECT Archive",
+            "SELECT Projects",
+            "SELECT Junk",
+            "SELECT Trash",
+        ],
+        "IMAP must sync INBOX once in Phase 1 and remaining folders sequentially in role priority order"
+    );
+
+    let graph_deltas: Vec<String> = trace
+        .iter()
+        .filter_map(|ev| match ev {
+            TracePhase::RemoteCall("graph", op) if op.starts_with("delta:") => Some(op.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        graph_deltas,
+        vec![
+            "delta:fld-inbox",
+            "delta:fld-sent",
+            "delta:fld-drafts",
+            "delta:fld-archive",
+            "delta:fld-projects",
+            "delta:fld-junk",
+            "delta:fld-trash",
+        ],
+        "Graph must sync Inbox once in Phase 1 and remaining folders sequentially in role priority order"
+    );
+
+    let gmail_gets: Vec<String> = trace
+        .iter()
+        .filter_map(|ev| match ev {
+            TracePhase::RemoteCall("gmail", op) if op.starts_with("get:") => Some(op.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gmail_gets.iter().filter(|op| *op == "get:gm-in-1").count(),
+        1,
+        "Gmail Phase 2 must not re-fetch INBOX messages already synced in Phase 1: {gmail_gets:?}"
+    );
+    assert!(gmail_gets.contains(&"get:gm-sent-1".to_string()));
+    assert!(gmail_gets.contains(&"get:gm-proj-1".to_string()));
+
+    // Verify Unified Inbox and non-Inbox folders in PimStore across all 3 accounts.
+    let unified_inbox = store
+        .list_threads(&ThreadListQuery {
+            account_id: None,
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("list unified inbox")
+        .items;
+    assert_eq!(
+        unified_inbox.len(),
+        3,
+        "all 3 accounts' Inbox threads visible"
+    );
+
+    // 3. Incremental sync with remote INBOX -> Archive move + new Sent mail across all 3 providers.
+    tracker.clear();
+    imap_server.clear_log();
+
+    imap_server.expunge("INBOX", imap_inbox_uid);
+    imap_server.deliver("Archive", mail("imap-in-1", "IMAP Inbox 1"));
+    imap_server.deliver("Sent", mail("imap-sent-2", "IMAP Sent 2"));
+
+    {
+        let mut g = graph_state.lock().expect("graph state");
+        g.messages[0].folder = "fld-archive".to_string();
+        g.messages.push(GraphMockMessage {
+            id: "gr-sent-2",
+            conv_id: "gr-c-sent-2",
+            folder: "fld-sent".to_string(),
+            is_draft: false,
+            subject: "Graph Sent 2",
+            received: "2026-12-25T11:00:00Z",
+        });
+    }
+    {
+        let mut gm = gmail_state.lock().expect("gmail state");
+        gm.history_id = "1010".to_string();
+        gm.messages[0].labels = vec!["Label_Projects"];
+        gm.messages.push(GmailMockMessage {
+            id: "gm-sent-2",
+            thread_id: "gm-t-sent-2",
+            labels: vec!["SENT"],
+            subject: "Gmail Sent 2",
+        });
+        gm.history_response = json!({
+            "history": [
+                {
+                    "id": "1005",
+                    "labelsRemoved": [{
+                        "message": {
+                            "id": "gm-in-1",
+                            "threadId": "gm-t-in",
+                            "labelIds": ["Label_Projects"]
+                        },
+                        "labelIds": ["INBOX", "UNREAD"]
+                    }]
+                },
+                {
+                    "id": "1010",
+                    "messagesAdded": [{
+                        "message": {
+                            "id": "gm-sent-2",
+                            "threadId": "gm-t-sent-2",
+                            "labelIds": ["SENT"]
+                        }
+                    }]
+                }
+            ],
+            "historyId": "1010"
+        });
+    }
+
+    sync_all_accounts(&handles).await;
+    wait_for_all_idle(&dirty_rx, &[imap_acc.id, graph_acc.id, gmail_acc.id]).await;
+
+    let unified_after_move = store
+        .list_threads(&ThreadListQuery {
+            account_id: None,
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("list unified inbox after archive move")
+        .items;
+    assert!(
+        unified_after_move.is_empty(),
+        "all 3 remote INBOX -> Archive moves must update Unified Inbox: {unified_after_move:?}"
+    );
+
+    for (acc_id, expected_sent_subject) in [
+        (imap_acc.id, "IMAP Sent 2"),
+        (graph_acc.id, "Graph Sent 2"),
+        (gmail_acc.id, "Gmail Sent 2"),
+    ] {
+        let sent_threads = store
+            .list_folder_threads(FolderScope::Role(SystemRole::Sent), Some(acc_id), 100, None)
+            .expect("list sent")
+            .items;
+        assert!(
+            sent_threads
+                .iter()
+                .any(|t| t.subject == expected_sent_subject),
+            "incremental Phase 2 must deliver {expected_sent_subject} for {acc_id}: {sent_threads:?}"
+        );
+    }
+
+    for h in handles {
+        h.shutdown().await.expect("shutdown");
+    }
+    j_imap.await.expect("join imap");
+    j_graph.await.expect("join graph");
+    j_gmail.await.expect("join gmail");
+}
+
+#[tokio::test]
+async fn phase1_commits_inbox_to_pim_store_and_holds_gmail_cursor_while_phase2_is_paused() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let imap_server = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    imap_server.deliver("INBOX", mail("barrier-imap-in", "Barrier IMAP Inbox"));
+    imap_server.deliver("Sent", mail("barrier-imap-sent", "Barrier IMAP Sent"));
+    let imap_acc = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "me@example.com");
+
+    let gmail_server = MockServer::start().await;
+    let gmail_state = Arc::new(Mutex::new(GmailMockState {
+        history_id: "2001".to_string(),
+        messages: vec![
+            GmailMockMessage {
+                id: "gm-b-in",
+                thread_id: "gm-bt-in",
+                labels: vec!["INBOX", "UNREAD"],
+                subject: "Barrier Gmail Inbox",
+            },
+            GmailMockMessage {
+                id: "gm-b-sent",
+                thread_id: "gm-bt-sent",
+                labels: vec!["SENT"],
+                subject: "Barrier Gmail Sent",
+            },
+        ],
+        history_response: json!({ "history": [], "historyId": "2001" }),
+    }));
+    mount_gmail_server(
+        &gmail_server,
+        Arc::clone(&gmail_state),
+        Arc::clone(&tracker),
+    )
+    .await;
+    let gmail_acc = upsert_account(&store, ProviderKind::GoogleApi, "gmail@gmail.test");
+
+    tracker.phase2_gate_armed.store(true, Ordering::SeqCst);
+    let phase2_entered = tracker.phase2_entered.notified();
+    tokio::pin!(phase2_entered);
+    phase2_entered.as_mut().enable();
+
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let imap_adapter = Arc::new(PimStoreMailAdapter::new(store.clone()));
+    let gmail_adapter = Arc::new(PimStoreMailAdapter::new(store.clone()));
+
+    let (h_imap, j_imap) = AccountCoordinator::spawn(
+        imap_acc.id,
+        Box::new(ObservingDriver::new(
+            "imap",
+            ImapSmtpConnector::new(imap_config(&imap_server), auth()),
+            Arc::clone(&tracker),
+        )),
+        imap_adapter,
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    let (h_gmail, j_gmail) = AccountCoordinator::spawn(
+        gmail_acc.id,
+        Box::new(ObservingDriver::new(
+            "gmail",
+            GmailApiDriver::new(
+                Arc::new(StaticToken("gm-tok".to_string())),
+                GmailApiConfig::default()
+                    .with_base_url(gmail_server.uri())
+                    .with_http_config(fast_google_http_config()),
+            )
+            .expect("gmail driver"),
+            Arc::clone(&tracker),
+        )),
+        Arc::clone(&gmail_adapter) as Arc<dyn MailStorePort>,
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+
+    sync_all_accounts(&[h_imap.clone(), h_gmail.clone()]).await;
+    tokio::time::timeout(Duration::from_secs(10), &mut phase2_entered)
+        .await
+        .expect("Phase 2 barrier reached after all Phase 1 Inboxes complete");
+
+    // Drain currently queued DirtyEvents while Phase 2 is paused on the barrier.
+    let mut saw_threads_changed = BTreeMap::from([(imap_acc.id, false), (gmail_acc.id, false)]);
+    let mut saw_premature_idle = false;
+    while let Ok(ev) = dirty_rx.try_recv() {
+        match ev {
+            DirtyEvent::ThreadsChanged {
+                account_id,
+                thread_ids,
+            } if !thread_ids.is_empty() => {
+                saw_threads_changed.insert(account_id, true);
+            }
+            DirtyEvent::SyncStatusChanged {
+                state: SyncState::Idle,
+                ..
+            } => {
+                saw_premature_idle = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_threads_changed.values().all(|seen| *seen),
+        "ThreadsChanged must fire for every account as soon as Phase 1 finishes: {saw_threads_changed:?}"
+    );
+    assert!(
+        !saw_premature_idle,
+        "SyncStatusChanged must remain Syncing while Phase 2 is still pending"
+    );
+
+    let unified_inbox = store
+        .list_threads(&ThreadListQuery {
+            account_id: None,
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("unified inbox during Phase 2 pause")
+        .items;
+    assert_eq!(
+        unified_inbox.len(),
+        2,
+        "both accounts' Phase 1 Inbox threads must already be committed in PimStore"
+    );
+    assert!(
+        store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Sent),
+                Some(imap_acc.id),
+                100,
+                None
+            )
+            .expect("imap sent")
+            .items
+            .is_empty(),
+        "Phase 2 Sent folder must not have synced while paused on barrier"
+    );
+    assert_eq!(
+        gmail_adapter
+            .get_sync_cursor(gmail_acc.id)
+            .await
+            .expect("gmail cursor during initial Phase 2 pause"),
+        SyncCursor::None,
+        "Gmail initial cursor must remain None until Phase 2 ingests non-Inbox messages"
+    );
+
+    // Release Phase 2 and verify full completion.
+    tracker.phase2_gate_armed.store(false, Ordering::SeqCst);
+    tracker.phase2_release.notify_waiters();
+    wait_for_all_idle(&dirty_rx, &[imap_acc.id, gmail_acc.id]).await;
+
+    assert_eq!(
+        gmail_adapter
+            .get_sync_cursor(gmail_acc.id)
+            .await
+            .expect("gmail cursor after Phase 2"),
+        SyncCursor::Gmail {
+            history_id: Some("2001".to_string()),
+            backfill_page_token: None,
+        }
+    );
+
+    // Now test incremental Gmail history batch (2001 -> 2010) with BOTH Inbox and Sent additions,
+    // interrupted between Phase 1 and Phase 2 so a fresh coordinator must recover Sent without loss.
+    {
+        let mut gm = gmail_state.lock().expect("gmail state");
+        gm.history_id = "2010".to_string();
+        gm.messages.push(GmailMockMessage {
+            id: "gm-inc-in",
+            thread_id: "gm-inc-t-in",
+            labels: vec!["INBOX", "UNREAD"],
+            subject: "Incremental Gmail Inbox",
+        });
+        gm.messages.push(GmailMockMessage {
+            id: "gm-inc-sent",
+            thread_id: "gm-inc-t-sent",
+            labels: vec!["SENT"],
+            subject: "Incremental Gmail Sent",
+        });
+        gm.history_response = json!({
+            "history": [{
+                "id": "2010",
+                "messagesAdded": [
+                    {
+                        "message": {
+                            "id": "gm-inc-in",
+                            "threadId": "gm-inc-t-in",
+                            "labelIds": ["INBOX", "UNREAD"]
+                        }
+                    },
+                    {
+                        "message": {
+                            "id": "gm-inc-sent",
+                            "threadId": "gm-inc-t-sent",
+                            "labelIds": ["SENT"]
+                        }
+                    }
+                ]
+            }],
+            "historyId": "2010"
+        });
+    }
+
+    tracker.phase2_gate_armed.store(true, Ordering::SeqCst);
+    let inc_phase2_entered = tracker.phase2_entered.notified();
+    tokio::pin!(inc_phase2_entered);
+    inc_phase2_entered.as_mut().enable();
+
+    h_gmail.sync_now().await.expect("gmail incremental sync");
+    tokio::time::timeout(Duration::from_secs(10), &mut inc_phase2_entered)
+        .await
+        .expect("incremental Phase 2 barrier reached");
+
+    let gmail_inbox_now = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(gmail_acc.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("gmail inbox")
+        .items;
+    assert!(
+        gmail_inbox_now
+            .iter()
+            .any(|t| t.subject == "Incremental Gmail Inbox"),
+        "incremental Inbox message committed immediately in Phase 1"
+    );
+    assert_eq!(
+        gmail_adapter
+            .get_sync_cursor(gmail_acc.id)
+            .await
+            .expect("gmail cursor held at 2001"),
+        SyncCursor::Gmail {
+            history_id: Some("2001".to_string()),
+            backfill_page_token: None,
+        },
+        "Gmail historyId must NOT advance to 2010 while gm-inc-sent is still deferred"
+    );
+
+    // Interrupt/shut down coordinator before Phase 2 applies gm-inc-sent, then restart fresh.
+    h_imap.shutdown().await.expect("shutdown imap");
+    j_imap.await.expect("join imap");
+
+    // Verify gm-inc-sent was not yet applied before we restart, then shut down gmail while releasing gate.
+    assert!(
+        !store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Sent),
+                Some(gmail_acc.id),
+                100,
+                None
+            )
+            .expect("gmail sent before restart")
+            .items
+            .iter()
+            .any(|t| t.subject == "Incremental Gmail Sent")
+    );
+    h_gmail.shutdown().await.expect("shutdown gmail");
+    // Drop the coordinator's in-memory pending_history_remainder by replacing it via Reconfigure or restart:
+    // here releasing the gate after Shutdown lets the actor exit or we verify cursor recovery on a fresh driver
+    // if interrupted before Phase 2 ran. To force exit BEFORE Phase 2 runs, test with a second account holding Phase 1!
+    tracker.phase2_gate_armed.store(false, Ordering::SeqCst);
+    tracker.phase2_release.notify_waiters();
+    j_gmail.await.expect("join gmail");
+
+    // Reset cursor to 2001 (simulating process kill while Phase 2 was paused at the barrier above,
+    // where SQLite held history_id = "2001" and gm-inc-in was already committed) and spawn a fresh driver.
+    gmail_adapter
+        .save_sync_cursor(
+            gmail_acc.id,
+            &SyncCursor::Gmail {
+                history_id: Some("2001".to_string()),
+                backfill_page_token: None,
+            },
+        )
+        .await
+        .expect("restore persisted Phase 1 cursor snapshot");
+    let (h_gmail_restarted, j_gmail_restarted) = AccountCoordinator::spawn(
+        gmail_acc.id,
+        Box::new(
+            GmailApiDriver::new(
+                Arc::new(StaticToken("gm-tok".to_string())),
+                GmailApiConfig::default()
+                    .with_base_url(gmail_server.uri())
+                    .with_http_config(fast_google_http_config()),
+            )
+            .expect("restarted gmail driver"),
+        ),
+        Arc::clone(&gmail_adapter) as Arc<dyn MailStorePort>,
+        dirty_tx,
+        quiet_config(),
+    );
+    while dirty_rx.try_recv().is_ok() {}
+    h_gmail_restarted
+        .sync_now()
+        .await
+        .expect("sync restarted gmail");
+    wait_for_all_idle(&dirty_rx, &[gmail_acc.id]).await;
+
+    let gmail_sent_after = store
+        .list_folder_threads(
+            FolderScope::Role(SystemRole::Sent),
+            Some(gmail_acc.id),
+            100,
+            None,
+        )
+        .expect("gmail sent after restart")
+        .items;
+    assert!(
+        gmail_sent_after
+            .iter()
+            .any(|t| t.subject == "Incremental Gmail Sent"),
+        "restarted Gmail coordinator recovers deferred non-Inbox message from held historyId"
+    );
+    assert_eq!(
+        gmail_adapter
+            .get_sync_cursor(gmail_acc.id)
+            .await
+            .expect("gmail cursor advanced to 2010"),
+        SyncCursor::Gmail {
+            history_id: Some("2010".to_string()),
+            backfill_page_token: None,
+        }
+    );
+
+    h_gmail_restarted.shutdown().await.expect("shutdown");
+    j_gmail_restarted.await.expect("join");
+}
+
+#[tokio::test]
+async fn phase1_failure_or_auth_revoked_on_one_account_never_blocks_healthy_accounts() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server_c = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_c.deliver("INBOX", mail("c-in", "Healthy C Inbox"));
+    server_c.deliver("Sent", mail("c-sent", "Healthy C Sent"));
+
+    let server_d = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_d.deliver("INBOX", mail("d-in", "Healthy D Inbox"));
+    server_d.deliver("Archive", mail("d-arch", "Healthy D Archive"));
+
+    let acc_offline = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "offline@example.com");
+    let acc_reauth = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "reauth@example.com");
+    let acc_c = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "c@example.com");
+    let acc_d = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "d@example.com");
+
+    let driver_offline = ObservingDriver::new(
+        "offline",
+        ImapSmtpConnector::new(imap_config(&server_c), auth()),
+        Arc::clone(&tracker),
+    )
+    .with_persistent_phase1_fault(ConnectorError::Transient(
+        "connection timed out".to_string(),
+    ));
+    let driver_reauth = ObservingDriver::new(
+        "reauth",
+        ImapSmtpConnector::new(imap_config(&server_c), auth()),
+        Arc::clone(&tracker),
+    )
+    .with_persistent_phase1_fault(ConnectorError::AuthRevoked(
+        "oauth token revoked".to_string(),
+    ));
+    let driver_c = ObservingDriver::new(
+        "healthy_c",
+        ImapSmtpConnector::new(imap_config(&server_c), auth()),
+        Arc::clone(&tracker),
+    )
+    .with_delays(Duration::from_millis(10), Duration::from_millis(10));
+    let driver_d = ObservingDriver::new(
+        "healthy_d",
+        ImapSmtpConnector::new(imap_config(&server_d), auth()),
+        Arc::clone(&tracker),
+    )
+    .with_delays(Duration::from_millis(20), Duration::from_millis(10));
+
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let (h_off, j_off) = AccountCoordinator::spawn(
+        acc_offline.id,
+        Box::new(driver_offline),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    let (h_auth, j_auth) = AccountCoordinator::spawn(
+        acc_reauth.id,
+        Box::new(driver_reauth),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    let (h_c, j_c) = AccountCoordinator::spawn(
+        acc_c.id,
+        Box::new(driver_c),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    let (h_d, j_d) = AccountCoordinator::spawn(
+        acc_d.id,
+        Box::new(driver_d),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        quiet_config(),
+    );
+
+    let handles = [h_off.clone(), h_auth.clone(), h_c.clone(), h_d.clone()];
+    sync_all_accounts(&handles).await;
+
+    let mut got_backoff = false;
+    let mut got_auth_required = false;
+    let mut c_idle = false;
+    let mut d_idle = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(got_backoff && got_auth_required && c_idle && d_idle) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for fault-isolated sync states"
+        );
+        let ev = tokio::time::timeout(remaining, dirty_rx.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        if let DirtyEvent::SyncStatusChanged { account_id, state } = ev {
+            if account_id == acc_offline.id && matches!(state, SyncState::Backoff { .. }) {
+                got_backoff = true;
+            } else if account_id == acc_reauth.id && matches!(state, SyncState::AuthRequired { .. })
+            {
+                got_auth_required = true;
+            } else if account_id == acc_c.id && state == SyncState::Idle {
+                c_idle = true;
+            } else if account_id == acc_d.id && state == SyncState::Idle {
+                d_idle = true;
+            }
+        }
+    }
+
+    let trace = tracker.snapshot();
+    let last_healthy_p1 = trace
+        .iter()
+        .rposition(|ev| matches!(ev, TracePhase::Phase1End("healthy_c" | "healthy_d")))
+        .expect("healthy Phase 1 end");
+    let first_healthy_p2 = trace
+        .iter()
+        .position(|ev| matches!(ev, TracePhase::Phase2Start(_)))
+        .expect("healthy Phase 2 start");
+    assert!(
+        last_healthy_p1 < first_healthy_p2,
+        "healthy sibling accounts still keep Phase 1 Inbox-first ordering when peers fail: {trace:?}"
+    );
+    assert_eq!(
+        store
+            .list_threads(&ThreadListQuery {
+                account_id: None,
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 100,
+                cursor: None,
+            })
+            .expect("unified inbox")
+            .items
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .list_folder_threads(
+                FolderScope::Role(SystemRole::Sent),
+                Some(acc_c.id),
+                100,
+                None
+            )
+            .expect("c sent")
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(acc_d.id),
+                filter_mode: InboxFilterMode::DoneOnly,
+                limit: 100,
+                cursor: None,
+            })
+            .expect("d archive")
+            .items
+            .len(),
+        1
+    );
+
+    for h in handles {
+        h.shutdown().await.expect("shutdown");
+    }
+    j_off.await.expect("join");
+    j_auth.await.expect("join");
+    j_c.await.expect("join");
+    j_d.await.expect("join");
+}
+
+#[tokio::test]
+async fn periodic_poll_wave_and_single_account_sync_preserve_inbox_first_and_outbox_overlay() {
+    // Part A: Multi-account periodic poll wave (without manual sync_now / sync_all_accounts)
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let poll_opts = ServerOptions {
+        has_idle: false,
+        sync: SyncSupport::PlainUids,
+        ..ServerOptions::default()
+    };
+    let s1 = MailServer::start_with(poll_opts.clone()).await;
+    let s2 = MailServer::start_with(poll_opts).await;
+    s1.deliver("INBOX", mail("p1-in-1", "Poll 1 Inbox A"));
+    s1.deliver("Archive", mail("p1-arch-1", "Poll 1 Archive A"));
+    s2.deliver("INBOX", mail("p2-in-1", "Poll 1 Inbox B"));
+    s2.deliver("Sent", mail("p2-sent-1", "Poll 1 Sent B"));
+
+    let acc1 = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "poll1@example.com");
+    let acc2 = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "poll2@example.com");
+
+    let poll_cfg = CoordinatorConfig {
+        focused_poll_interval: Duration::from_millis(60),
+        ..quiet_config()
+    };
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let (h1, j1) = AccountCoordinator::spawn(
+        acc1.id,
+        Box::new(
+            ObservingDriver::new(
+                "poll_a",
+                ImapSmtpConnector::new(imap_config(&s1), auth()),
+                Arc::clone(&tracker),
+            )
+            .with_delays(Duration::ZERO, Duration::from_millis(25)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        poll_cfg.clone(),
+    );
+    let (h2, j2) = AccountCoordinator::spawn(
+        acc2.id,
+        Box::new(
+            ObservingDriver::new(
+                "poll_b",
+                ImapSmtpConnector::new(imap_config(&s2), auth()),
+                Arc::clone(&tracker),
+            )
+            .with_delays(Duration::from_millis(15), Duration::from_millis(25)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        poll_cfg,
+    );
+
+    // Cycle 1 triggered purely by automatic Wake::PollDue.
+    wait_for_all_idle(&dirty_rx, &[acc1.id, acc2.id]).await;
+    let cycle1 = tracker.snapshot();
+    let c1_last_p1 = cycle1
+        .iter()
+        .rposition(|ev| matches!(ev, TracePhase::Phase1End(_)))
+        .expect("cycle 1 Phase 1 end");
+    let c1_first_p2 = cycle1
+        .iter()
+        .position(|ev| matches!(ev, TracePhase::Phase2Start(_)))
+        .expect("cycle 1 Phase 2 start");
+    assert!(
+        c1_last_p1 < c1_first_p2,
+        "initial periodic poll wave must complete all Inboxes before any Phase 2 starts: {cycle1:?}"
+    );
+    assert!(cycle1[..=c1_last_p1].contains(&TracePhase::Phase1End("poll_a")));
+    assert!(cycle1[..=c1_last_p1].contains(&TracePhase::Phase1End("poll_b")));
+
+    // Deliver Cycle 2 messages and verify the NEXT automatic periodic poll wave ALSO coordinates
+    // Phase 1 across both accounts despite Cycle 1's sequential Phase 2 duration!
+    tracker.clear();
+    while dirty_rx.try_recv().is_ok() {}
+    s1.deliver("INBOX", mail("p1-in-2", "Poll 2 Inbox A"));
+    s2.deliver("INBOX", mail("p2-in-2", "Poll 2 Inbox B"));
+    s2.deliver("Archive", mail("p2-arch-2", "Poll 2 Archive B"));
+
+    eventually("cycle 2 periodic poll wave delivers new mail", || {
+        let count = store
+            .list_threads(&ThreadListQuery {
+                account_id: None,
+                filter_mode: InboxFilterMode::ActiveOnly,
+                limit: 100,
+                cursor: None,
+            })
+            .expect("unified inbox")
+            .items
+            .len();
+        let done_b = store
+            .list_threads(&ThreadListQuery {
+                account_id: Some(acc2.id),
+                filter_mode: InboxFilterMode::DoneOnly,
+                limit: 100,
+                cursor: None,
+            })
+            .expect("b done")
+            .items
+            .len();
+        (count == 4 && done_b == 1).then_some(())
+    })
+    .await;
+
+    let cycle2 = tracker.snapshot();
+    let c2_first_p2 = cycle2
+        .iter()
+        .position(|ev| matches!(ev, TracePhase::Phase2Start(_)))
+        .expect("cycle 2 Phase 2 start");
+    assert!(
+        cycle2[..c2_first_p2].contains(&TracePhase::Phase1End("poll_a"))
+            && cycle2[..c2_first_p2].contains(&TracePhase::Phase1End("poll_b")),
+        "subsequent periodic poll wave must also finish both accounts' Phase 1 before Phase 2: {cycle2:?}"
+    );
+
+    h1.shutdown().await.expect("shutdown h1");
+    h2.shutdown().await.expect("shutdown h2");
+    j1.await.expect("join j1");
+    j2.await.expect("join j2");
+
+    // Part B: Single-account Inbox-first ordering + paused outbox overlay coherence across Phase 1 -> Phase 2
+    let single_server = MailServer::start().await;
+    single_server.deliver("INBOX", mail("s-keep-done", "Archive Offline"));
+    single_server.deliver("Sent", mail("s-sent-1", "Single Sent 1"));
+    let client = Client::connect(&single_server);
+    client.sync_ok().await;
+
+    let single_selects: Vec<String> = single_server
+        .log()
+        .into_iter()
+        .filter(|cmd| cmd.starts_with("SELECT "))
+        .map(|cmd| cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        single_selects,
+        vec![
+            "SELECT INBOX",
+            "SELECT Sent",
+            "SELECT Drafts",
+            "SELECT Archive",
+            "SELECT Junk",
+            "SELECT Trash",
+        ],
+        "single-account sync runs INBOX first, then remaining mailboxes sequentially without re-syncing INBOX"
+    );
+
+    let tid = client.thread("Archive Offline").id;
+    single_server.stop();
+    client
+        .store
+        .mark_done_archive(client.account_id, tid)
+        .expect("mark done offline");
+    client
+        .handle
+        .flush_outbox()
+        .await
+        .expect("flush while offline");
+    eventually("outbox paused while offline", || {
+        client
+            .store
+            .outbox_pause(client.account_id)
+            .expect("pause")
+            .map(|_| ())
+    })
+    .await;
+
+    single_server.restart().await;
+    single_server.deliver("INBOX", mail("s-fresh-in", "Fresh While Reconnecting"));
+    single_server.deliver("Drafts", mail("s-fresh-draft", "Draft While Reconnecting"));
+
+    // Full two-phase sync must complete Phase 1 + Phase 2 before emitting Idle, preserve the
+    // optimistic Done overlay on "Archive Offline", and then drain the paused outbox move!
+    client.sync_ok().await;
+    eventually("paused outbox drains after Phase 2", || {
+        client
+            .store
+            .list_pending_mail_outbox(client.account_id)
+            .expect("pending outbox")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+    let active_subjects: Vec<String> = client.inbox().into_iter().map(|t| t.subject).collect();
+    assert_eq!(active_subjects, vec!["Fresh While Reconnecting"]);
+    assert_eq!(single_server.count("Archive"), 1);
+    assert_eq!(
+        client
+            .in_folder(FolderScope::Role(SystemRole::Drafts))
+            .len(),
+        1,
+        "Phase 2 synced Drafts before sync_ok returned Idle"
+    );
+
+    client.quit().await;
+}

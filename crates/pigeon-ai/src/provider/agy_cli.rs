@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::error::AiError;
@@ -38,7 +38,7 @@ const AGY_EPHEMERAL_FILES: [&str; 4] = [
     "conversation_summaries.db-shm",
 ];
 
-pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)","unsandboxed(*)"]}}"#;
+pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"agentMode":"plan","permissions":{"deny":["*","read_file(*)","write_file(*)","edit_file(*)","command(*)","run_command(*)","mcp(*)","read_url(*)","read_url_content(*)","execute_url(*)","search_web(*)","web_search(*)","unsandboxed(*)","subagent(*)"]}}"#;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgyModelCatalog {
@@ -207,6 +207,32 @@ impl AgyCliProvider {
         sync_unified_session_marker(home.as_deref(), &app_data_dir);
 
         Ok((root, guard))
+    }
+
+    fn prepare_acp_state_dir(&self) -> Result<(PathBuf, TempDir), AiError> {
+        let tmp = TempDir::new().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create isolated agy acp state dir: {err}"),
+        })?;
+        let root = tmp.path().to_path_buf();
+        let config_dir = root.join("config");
+        let app_data_dir = root.join(AGY_APP_DATA_DIR_NAME);
+        fs::create_dir_all(&config_dir).map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create agy acp config dir: {err}"),
+        })?;
+        fs::create_dir_all(&app_data_dir).map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create agy acp app data dir: {err}"),
+        })?;
+
+        let home = user_home_dir();
+        sync_unified_session_marker(home.as_deref(), &app_data_dir);
+
+        fs::write(app_data_dir.join("settings.json"), AGY_DENY_ALL_SETTINGS).map_err(|err| {
+            AiError::Subprocess {
+                detail: format!("failed to write agy acp deny-all settings: {err}"),
+            }
+        })?;
+
+        Ok((root, tmp))
     }
 
     fn build_command(
@@ -442,7 +468,7 @@ impl AgyCliProvider {
         let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
             detail: format!("failed to create sandbox temp dir: {err}"),
         })?;
-        let (state_dir, _state_guard) = self.prepare_isolated_state_dir()?;
+        let (state_dir, _state_guard) = self.prepare_acp_state_dir()?;
         let timeout = self.request_timeout(&ai_req);
 
         let mut cmd = prepare_sandboxed_command(&binary, sandbox_dir.path());
@@ -491,8 +517,7 @@ impl AgyCliProvider {
             .collect();
 
         let protocol_fut = async {
-            let mut reader = BufReader::new(stdout);
-            let mut total_stdout_bytes = 0usize;
+            let mut reader = BoundedAcpReader::new(stdout, MAX_CLI_OUTPUT_BYTES);
             let mut ignored_text = String::new();
 
             send_acp_json(
@@ -508,14 +533,7 @@ impl AgyCliProvider {
                 }),
             )
             .await?;
-            let _ = read_acp_response(
-                &mut reader,
-                &mut stdin,
-                1,
-                &mut total_stdout_bytes,
-                &mut ignored_text,
-            )
-            .await?;
+            let _ = read_acp_response(&mut reader, &mut stdin, 1, &mut ignored_text).await?;
 
             send_acp_json(
                 &mut stdin,
@@ -530,14 +548,7 @@ impl AgyCliProvider {
                 }),
             )
             .await?;
-            let new_res = read_acp_response(
-                &mut reader,
-                &mut stdin,
-                2,
-                &mut total_stdout_bytes,
-                &mut ignored_text,
-            )
-            .await?;
+            let new_res = read_acp_response(&mut reader, &mut stdin, 2, &mut ignored_text).await?;
 
             let session_id = new_res
                 .get("sessionId")
@@ -548,6 +559,28 @@ impl AgyCliProvider {
                     AcpStepError::Io("agy acp session/new omitted sessionId".to_owned())
                 })?
                 .to_owned();
+
+            if acp_advertises_plan_mode(&new_res)
+                && new_res
+                    .pointer("/modes/currentModeId")
+                    .and_then(|v| v.as_str())
+                    != Some("plan")
+            {
+                send_acp_json(
+                    &mut stdin,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 5,
+                        "method": "session/set_mode",
+                        "params": {
+                            "sessionId": session_id,
+                            "modeId": "plan",
+                        }
+                    }),
+                )
+                .await?;
+                let _ = read_acp_response(&mut reader, &mut stdin, 5, &mut ignored_text).await?;
+            }
 
             let (available_models, current_model_id) = extract_acp_models(&new_res);
             let chosen_model_id = resolve_acp_model_id(
@@ -570,14 +603,7 @@ impl AgyCliProvider {
                     }),
                 )
                 .await?;
-                let _ = read_acp_response(
-                    &mut reader,
-                    &mut stdin,
-                    3,
-                    &mut total_stdout_bytes,
-                    &mut ignored_text,
-                )
-                .await?;
+                let _ = read_acp_response(&mut reader, &mut stdin, 3, &mut ignored_text).await?;
             }
 
             let mut accumulated_text = String::new();
@@ -594,14 +620,8 @@ impl AgyCliProvider {
                 }),
             )
             .await?;
-            let prompt_res = read_acp_response(
-                &mut reader,
-                &mut stdin,
-                4,
-                &mut total_stdout_bytes,
-                &mut accumulated_text,
-            )
-            .await?;
+            let prompt_res =
+                read_acp_response(&mut reader, &mut stdin, 4, &mut accumulated_text).await?;
 
             if accumulated_text.trim().is_empty()
                 && let Some(fallback) = prompt_res
@@ -714,27 +734,94 @@ async fn send_acp_json(
         .map_err(|err| AcpStepError::Io(format!("failed flushing agy acp stdin: {err}")))
 }
 
-async fn read_acp_response(
-    reader: &mut BufReader<tokio::process::ChildStdout>,
+struct BoundedAcpReader<R> {
+    inner: R,
+    pending: Vec<u8>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl<R: AsyncRead + Unpin> BoundedAcpReader<R> {
+    fn new(inner: R, max_bytes: usize) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    async fn next_line(&mut self) -> Result<Option<Vec<u8>>, AcpStepError> {
+        if let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            return Ok(Some(self.pending.drain(..=pos).collect()));
+        }
+
+        let mut chunk = [0u8; 8 * 1024];
+        loop {
+            let n =
+                self.inner.read(&mut chunk).await.map_err(|err| {
+                    AcpStepError::Io(format!("failed reading agy acp stdout: {err}"))
+                })?;
+            if n == 0 {
+                if self.pending.is_empty() {
+                    return Ok(None);
+                }
+                return Ok(Some(std::mem::take(&mut self.pending)));
+            }
+            self.total_bytes = self.total_bytes.saturating_add(n);
+            if self.total_bytes > self.max_bytes {
+                return Err(AcpStepError::OutputLimit);
+            }
+            let old_len = self.pending.len();
+            self.pending.extend_from_slice(&chunk[..n]);
+            if let Some(rel_nl) = chunk[..n].iter().position(|&b| b == b'\n') {
+                return Ok(Some(self.pending.drain(..=old_len + rel_nl).collect()));
+            }
+        }
+    }
+}
+
+fn acp_advertises_plan_mode(session_new_result: &serde_json::Value) -> bool {
+    let in_modes = session_new_result
+        .pointer("/modes/availableModes")
+        .and_then(|v| v.as_array())
+        .is_some_and(|modes| {
+            modes.iter().any(|item| {
+                item.as_str() == Some("plan")
+                    || item.get("id").and_then(|v| v.as_str()) == Some("plan")
+            })
+        });
+    if in_modes {
+        return true;
+    }
+    session_new_result
+        .pointer("/configOptions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|opts| {
+            opts.iter().any(|opt| {
+                opt.get("id").and_then(|v| v.as_str()) == Some("mode")
+                    && opt
+                        .get("options")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|vals| {
+                            vals.iter().any(|v| {
+                                v.get("value").and_then(|val| val.as_str()) == Some("plan")
+                            })
+                        })
+            })
+        })
+}
+
+async fn read_acp_response<R: AsyncRead + Unpin>(
+    reader: &mut BoundedAcpReader<R>,
     stdin: &mut tokio::process::ChildStdin,
     expected_id: u64,
-    total_stdout_bytes: &mut usize,
     accumulated_text: &mut String,
 ) -> Result<serde_json::Value, AcpStepError> {
-    let mut line_buf = Vec::new();
     loop {
-        line_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut line_buf)
-            .await
-            .map_err(|err| AcpStepError::Io(format!("failed reading agy acp stdout: {err}")))?;
-        if n == 0 {
+        let Some(line_buf) = reader.next_line().await? else {
             return Err(AcpStepError::Eof);
-        }
-        *total_stdout_bytes = total_stdout_bytes.saturating_add(n);
-        if *total_stdout_bytes > MAX_CLI_OUTPUT_BYTES {
-            return Err(AcpStepError::OutputLimit);
-        }
+        };
 
         let line = String::from_utf8_lossy(&line_buf);
         let trimmed = line.trim();

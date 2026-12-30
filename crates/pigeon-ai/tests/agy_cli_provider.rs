@@ -917,3 +917,154 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"OK"}}'
     };
     assert!(!model.is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_acp_enforces_isolated_deny_all_settings_plan_mode_and_bounded_stdout() {
+    use std::collections::BTreeMap;
+
+    use pigeon_ai::{ChatImageAttachment, ChatTranscriptMessage, ProviderToolTurnRequest};
+    use serde_json::json;
+
+    const MINIMAL_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00,
+    ];
+
+    let dir = TempDir::new().expect("tempdir");
+    let captured_settings = dir.path().join("captured_settings.json");
+    let req_log = dir.path().join("acp_reqs.ndjson");
+
+    let agy_script = write_mock_agy(
+        dir.path(),
+        "mock-agy-acp-sandbox",
+        &format!(
+            r#"
+gemini_dir=""
+app_data_dir=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--gemini_dir" ]; then gemini_dir="$a"; fi
+    if [ "$prev" = "--app_data_dir" ]; then app_data_dir="$a"; fi
+    prev="$a"
+done
+cp "$gemini_dir/$app_data_dir/settings.json" "{captured}"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{reqs}"
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+            ;;
+        *'"method":"session/new"'*)
+            printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-sandbox","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
+            ;;
+        *'"method":"session/set_mode"'*)
+            printf '%s\n' '{{"jsonrpc":"2.0","id":5,"result":{{}}}}'
+            ;;
+        *'"method":"session/prompt"'*)
+            printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-sandbox","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\"step_type\":\"respond\",\"assistant_text\":\"Sandboxed OK\",\"tool_calls\":[]}}"}}}}}}}}'
+            printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
+            ;;
+    esac
+done
+"#,
+            captured = captured_settings.display(),
+            reqs = req_log.display(),
+        ),
+    );
+
+    let img =
+        ChatImageAttachment::from_bytes(Some("shot.png".to_owned()), "image/png", MINIMAL_PNG)
+            .expect("png");
+    let mut images = BTreeMap::new();
+    images.insert(0, vec![img]);
+    let req = ProviderToolTurnRequest {
+        capability: AiCapability::SidebarChat,
+        system_prompt: Some("Assist".to_owned()),
+        messages: vec![ChatTranscriptMessage::User {
+            content: "Check image".to_owned(),
+        }],
+        message_images: images,
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        timeout_ms: Some(10_000),
+    };
+
+    let persistent_state = dir.path().join("persistent_state");
+    let agy =
+        AgyCliProvider::new(Some(agy_script), None, None, 15).with_state_dir(&persistent_state);
+    let resp = agy
+        .complete_tool_turn(&req)
+        .await
+        .expect("sandboxed agy acp succeeds");
+    assert_eq!(resp.text, "Sandboxed OK");
+    assert!(
+        !persistent_state.exists(),
+        "agy acp must use an ephemeral TempDir rather than mutating persistent state_dir"
+    );
+
+    let settings_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&captured_settings).expect("settings.json written before spawn"),
+    )
+    .expect("valid settings JSON");
+    assert_eq!(settings_json["agentMode"], json!("plan"));
+    let deny = settings_json["permissions"]["deny"]
+        .as_array()
+        .expect("permissions.deny array");
+    for rule in [
+        "*",
+        "read_file(*)",
+        "write_file(*)",
+        "edit_file(*)",
+        "command(*)",
+        "run_command(*)",
+        "mcp(*)",
+        "read_url(*)",
+        "read_url_content(*)",
+        "search_web(*)",
+        "unsandboxed(*)",
+    ] {
+        assert!(
+            deny.iter().any(|v| v.as_str() == Some(rule)),
+            "missing deny rule {rule} in {settings_json}"
+        );
+    }
+
+    let reqs: Vec<serde_json::Value> = std::fs::read_to_string(&req_log)
+        .expect("read req log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
+        .collect();
+    let set_mode_idx = reqs
+        .iter()
+        .position(|v| {
+            v["method"] == "session/set_mode"
+                && v["params"]["sessionId"] == "sess-sandbox"
+                && v["params"]["modeId"] == "plan"
+        })
+        .expect("session/set_mode plan must be sent when advertised");
+    let prompt_idx = reqs
+        .iter()
+        .position(|v| v["method"] == "session/prompt")
+        .expect("session/prompt sent");
+    assert!(
+        set_mode_idx < prompt_idx,
+        "session/set_mode must precede session/prompt"
+    );
+
+    let flood_script = write_mock_agy(
+        dir.path(),
+        "mock-agy-acp-flood",
+        "head -c 6000000 /dev/zero | tr '\\0' 'A'",
+    );
+    let flood_provider = AgyCliProvider::new(Some(flood_script), None, None, 15);
+    let err = flood_provider
+        .complete_tool_turn(&req)
+        .await
+        .expect_err("newline-free >4 MiB stdout flood must fail immediately");
+    assert!(
+        matches!(err, AiError::Subprocess { ref detail } if detail.contains("limit")),
+        "expected output limit error, got {err:?}"
+    );
+}

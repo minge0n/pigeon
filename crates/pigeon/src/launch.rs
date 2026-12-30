@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use gpui::{App, Global, prelude::*};
 use noon::ThemePreference;
-use pigeon_connector::coordinator::CoordinatorConfig;
+use pigeon_connector::coordinator::{CoordinatorConfig, sync_all_accounts};
 use pigeon_store::schema::DATABASE_FILE_NAME;
 use pigeon_store::{
     CredentialVault, MemoryCredentialVault, PimStore, StoreConfig, StoreError,
@@ -289,20 +289,22 @@ impl LiveMailbox {
 }
 
 fn start_saved_accounts(backend: &SqliteMailUiBackend, coordinator_config: &CoordinatorConfig) {
+    let mut handles = Vec::new();
     for account in backend.accounts() {
         let started =
             backend.spawn_saved_imap_caldav_coordinator(&account, coordinator_config.clone());
         match started {
-            Ok(handle) => {
-                backend.tokio_handle().spawn(async move {
-                    let _ = handle.sync_now().await;
-                });
-            }
+            Ok(handle) => handles.push(handle),
             Err(err) => {
                 tracing::warn!(account_id = %account.id, error = %err, "could not start an account");
                 backend.require_sign_in(account.id, err.message());
             }
         }
+    }
+    if !handles.is_empty() {
+        backend.tokio_handle().spawn(async move {
+            sync_all_accounts(&handles).await;
+        });
     }
 }
 

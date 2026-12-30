@@ -897,3 +897,143 @@ async fn runtime_chat_turn_with_images_persists_attachments_and_respects_kill_sw
     assert_eq!(outcome.assistant_text, "Analyzed image.");
     assert_eq!(session.message_images(0), &[img]);
 }
+
+#[tokio::test]
+async fn prepares_24mp_jpeg_tall_png_and_exif_rotated_portrait_jpeg() {
+    use base64::Engine as _;
+    use image::ImageEncoder;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::codecs::png::PngEncoder;
+
+    let make_rgb = |w: u32, h: u32, amp: u8| -> Vec<u8> {
+        let mut s = 88_172_645_463_325_252u64;
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 3];
+        for (i, b) in buf.iter_mut().enumerate() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = (((i / 3 / 64) % 180) as u8).wrapping_add((s as u8) % amp.max(1));
+        }
+        buf
+    };
+
+    let mut jpeg_24mp = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg_24mp, 70)
+        .write_image(
+            &make_rgb(5_712, 4_284, 40),
+            5_712,
+            4_284,
+            image::ExtendedColorType::Rgb8,
+        )
+        .expect("encode 24MP jpeg");
+    let att_24mp = ChatImageAttachment::from_bytes(
+        Some("iphone_24mp.jpg".to_owned()),
+        "image/jpeg",
+        &jpeg_24mp,
+    )
+    .expect("24MP attachment");
+
+    let mut tall_png = Vec::new();
+    let tall_rgba = vec![240u8; 1_200 * 9_000 * 4];
+    PngEncoder::new(&mut tall_png)
+        .write_image(&tall_rgba, 1_200, 9_000, image::ExtendedColorType::Rgba8)
+        .expect("encode tall png");
+    let att_tall =
+        ChatImageAttachment::from_bytes(Some("tall.png".to_owned()), "image/png", &tall_png)
+            .expect("tall png attachment");
+    assert!(
+        att_tall.data_base64.len() < MAX_PROVIDER_IMAGE_BASE64_BYTES,
+        "tall PNG fixture must be below byte cap so dimension trigger is exercised"
+    );
+
+    let mut rotated_jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut rotated_jpeg, 80)
+        .write_image(
+            &make_rgb(600, 400, 40),
+            600,
+            400,
+            image::ExtendedColorType::Rgb8,
+        )
+        .expect("encode landscape jpeg");
+    let exif_payload: &[u8] =
+        b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let mut app1 = vec![0xFF, 0xE1];
+    app1.extend_from_slice(&((exif_payload.len() + 2) as u16).to_be_bytes());
+    app1.extend_from_slice(exif_payload);
+    rotated_jpeg.splice(2..2, app1);
+    let att_exif = ChatImageAttachment::from_bytes(
+        Some("portrait_exif6.jpg".to_owned()),
+        "image/jpeg",
+        &rotated_jpeg,
+    )
+    .expect("exif jpeg attachment");
+
+    let ok_resp = || MockResponse::Json {
+        status: 200,
+        headers: vec![],
+        body: json!({
+            "model": "claude-sonnet-5-6",
+            "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": "ok" }]
+        })
+        .to_string(),
+    };
+    let server = MockHttpServer::start(vec![ok_resp(), ok_resp(), ok_resp()]).await;
+    let provider = AnthropicProvider::new(
+        server.base_url.clone(),
+        "claude-sonnet-5-6",
+        SecretString::new("sk-ant-test"),
+    )
+    .expect("anthropic");
+
+    for att in [att_24mp, att_tall, att_exif] {
+        let mut images = BTreeMap::new();
+        images.insert(0, vec![att]);
+        provider
+            .complete_tool_turn(&ProviderToolTurnRequest {
+                capability: AiCapability::SidebarChat,
+                system_prompt: None,
+                messages: vec![ChatTranscriptMessage::User {
+                    content: "inspect".to_owned(),
+                }],
+                message_images: images,
+                tools: vec![],
+                max_tokens: None,
+                temperature: None,
+                timeout_ms: None,
+            })
+            .await
+            .expect("image turn succeeds");
+    }
+
+    let reqs = server.requests();
+    let decode_sent = |idx: usize| -> (usize, u32, u32) {
+        let body: serde_json::Value = serde_json::from_str(&reqs[idx].body).expect("json");
+        let b64 = body["messages"][0]["content"][0]["source"]["data"]
+            .as_str()
+            .expect("base64 data");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("decode base64");
+        let img = image::load_from_memory(&raw).expect("decode sent image");
+        (b64.len(), img.width(), img.height())
+    };
+
+    let (b64_24mp, w_24mp, h_24mp) = decode_sent(0);
+    assert!(b64_24mp <= MAX_PROVIDER_IMAGE_BASE64_BYTES);
+    assert!(w_24mp <= 2_048 && h_24mp <= 2_048);
+
+    let (b64_tall, w_tall, h_tall) = decode_sent(1);
+    assert!(b64_tall <= MAX_PROVIDER_IMAGE_BASE64_BYTES);
+    assert!(
+        w_tall <= 2_048 && h_tall <= 2_048,
+        "tall 1200x9000 PNG must be downscaled below 8000px (got {w_tall}x{h_tall})"
+    );
+
+    let (_b64_exif, w_exif, h_exif) = decode_sent(2);
+    assert_eq!(
+        (w_exif, h_exif),
+        (400, 600),
+        "EXIF orientation 6 (Rotate90) must be applied so 600x400 arrives upright as 400x600"
+    );
+}

@@ -5,7 +5,7 @@ title = "Two-phase Inbox-first cross-account mailbox sync ordering"
 description = "Order mailbox synchronization across active accounts so every account's Inbox syncs first in Phase 1 (committing and notifying ThreadsChanged immediately with per-account fault isolation), followed by strictly sequential syncing of remaining non-Inbox mailboxes in deterministic role order in Phase 2, preserving lossless cursors across IMAP, Microsoft Graph, and Gmail without touching UI crates."
 status = "active"
 created_at = 2026-12-31T01:00:00+09:00
-updated_at = 2026-12-31T02:00:00+09:00
+updated_at = 2026-12-31T08:00:00+09:00
 
 [metadata]
 acceptance = [
@@ -21,6 +21,12 @@ acceptance = [
   "Gmail initial sync commits phase1_fetched_ids and full-body counts only after push_batch succeeds, so a transient store failure never drops Inbox or thread-sibling messages.",
   "Periodic Inbox polling runs on idle due accounts even while another account holds the Phase 2 permit, queueing the polled account's Phase 2 behind the active permit.",
   "Non-Inbox backfill windows acquire the Phase 2 sequential permit and yield between windows while Phase 1 is pending, so backfill never overlaps another account's Phase 1 or Phase 2.",
+  "A waiting polling account whose Phase 1 finishes last still runs background Inbox-only polls on its own interval while a peer holds the Phase 2 permit, and a peer that already finished its own Phase 2 keeps polling its Inbox without waiting for slower wave siblings.",
+  "Background Inbox polls while another account holds the Phase 2 permit never count as barrier Phase 1 work, and a Phase 2 turn completes at least one non-Inbox folder before yielding to peer barrier Phase 1.",
+  "An explicit user FlushOutbox runs before Phase2Ready even when Phase 2 is queued, and outbox work never emits terminal Idle or Backoff while a pull cycle remains pending unless auth is paused.",
+  "AuthRevoked during outbox clears pending Phase 2 and scheduler holds so AuthRequired is never overwritten by Idle and reconnecting recovers cleanly.",
+  "Explicit early re-poll deadlines from look_again_after and push-reconnect retries are never clamped upward to the poll interval.",
+  "Gmail Phase 2 initial sync yields retain unfetched active thread IDs and sync cursor None until all thread siblings and non-Inbox pages complete.",
 ]
 instructions = [
   "Keep all implementation changes within backend/bootstrap crates (pigeon-store, pigeon-connector, pigeon/src/launch.rs) with zero edits to crates/pigeon-ui or crates/noon.",

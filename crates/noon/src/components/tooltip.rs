@@ -1,6 +1,6 @@
 use gpui::{
-    AnyView, App, AppContext, Context, Global, IntoElement, ParentElement, Pixels, Point, Render,
-    RenderOnce, SharedString, Styled, Window, anchored, deferred, div, px,
+    AnyView, App, AppContext, Context, Global, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Point, Render, RenderOnce, SharedString, Styled, Window, anchored, deferred, div, px,
 };
 
 use crate::components::kbd::Kbd;
@@ -65,8 +65,14 @@ impl RenderOnce for Tooltip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let tokens = cx.noon();
         let colors = tokens.colors;
+        let selector = format!(
+            "tooltip-{}-{}",
+            self.label,
+            self.kbd.as_deref().unwrap_or("none")
+        );
 
         let mut pill = div()
+            .debug_selector(move || selector)
             .flex()
             .items_center()
             .gap(px(8.0))

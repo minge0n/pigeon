@@ -14,7 +14,9 @@ use pigeon_ui::{
     InMemoryDemoBackend, MenuState, PigeonWorkspace, Preferences, SettingsTab, SettingsWindow,
     ThreadListDensity, WorkspaceMode, app_menus,
 };
-use support::{click, front, open_demo, open_settings, preferences, press, shows, windows_of};
+use support::{
+    click, front, open_demo, open_settings, preferences, press, settle, shows, windows_of,
+};
 use tempfile::TempDir;
 
 struct Pigeon {
@@ -99,6 +101,33 @@ fn the_palette_names_the_new_keys(cx: &mut TestAppContext) {
     record(&mut pigeon.settings, "snooze.quick", "z");
     assert!(shows(&mut pigeon.main, "palette-keys-Snooze-Z"));
     assert!(!shows(&mut pigeon.main, "palette-keys-Snooze-H"));
+}
+
+fn hover(main: &mut VisualTestContext, button: &'static str) {
+    settle(main);
+    let button = main.debug_bounds(button).expect("the button").center();
+    main.simulate_mouse_move(button, None, gpui::Modifiers::none());
+    settle(main);
+}
+
+#[gpui::test]
+fn the_tooltips_of_the_list_name_the_new_keys(cx: &mut TestAppContext) {
+    let mut pigeon = open(cx);
+    cx.update(|cx| Preferences::update(cx, |it| it.thread_list_width = Some(460.0)));
+    pigeon
+        .main
+        .simulate_resize(gpui::size(px(1500.0), px(900.0)));
+    hover(&mut pigeon.main, "list-search");
+    assert!(shows(&mut pigeon.main, "tooltip-Search-⌘F"));
+    hover(&mut pigeon.main, "list-density");
+    assert!(shows(&mut pigeon.main, "tooltip-Compact list-⇧⌘L"));
+
+    record(&mut pigeon.settings, "search", "secondary-shift-y");
+    record(&mut pigeon.settings, "density", "secondary-l");
+    hover(&mut pigeon.main, "list-search");
+    assert!(shows(&mut pigeon.main, "tooltip-Search-⇧⌘Y"));
+    hover(&mut pigeon.main, "list-density");
+    assert!(shows(&mut pigeon.main, "tooltip-Compact list-⌘L"));
 }
 
 /// Every binding is made again after a change, so the ones that nobody can change must come back.

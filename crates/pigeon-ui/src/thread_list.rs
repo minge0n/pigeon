@@ -9,9 +9,9 @@ use gpui::{
     uniform_list,
 };
 use noon::{
-    Badge, BadgeTone, Button, ButtonSize, EmptyBlock, Icon, IconName, MotionDuration, MotionExt,
-    NoonAppExt, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl, SegmentedSize, TypeScale,
-    tabular_nums,
+    Badge, BadgeTone, Button, ButtonSize, EmptyBlock, Icon, IconButton, IconName, MotionDuration,
+    MotionExt, NoonAppExt, SETTLE_RISE_PX, SearchField, Segment, SegmentedControl, SegmentedSize,
+    TypeScale, tabular_nums,
 };
 use pigeon_ai::AiCapability;
 use pigeon_core::ical::Tz;
@@ -21,7 +21,7 @@ use pigeon_core::model::{
 use serde::{Deserialize, Serialize};
 
 use crate::account_identity::person_label;
-use crate::ai;
+use crate::actions::{FocusSearch, ToggleThreadListDensity};
 use crate::bridge::{MailboxScope, MessageSummary, ThreadDetail, ThreadListQuery};
 use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::folder_actions::drag_label;
@@ -39,6 +39,7 @@ use crate::thread_pages::{Listing, ThreadPages};
 use crate::webview::WebViewClearElement;
 use crate::windows::show_add_account;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
+use crate::{ai, shortcuts};
 
 pub const THREAD_ROW_HEIGHT_COMPACT_PX: f32 = 74.0;
 pub const THREAD_ROW_HEIGHT_ULTRA_DENSE_PX: f32 = 34.0;
@@ -903,7 +904,7 @@ impl PigeonWorkspace {
                             toolbar_button("list-search", IconName::Search)
                                 .active(self.mail.search_open)
                                 .tooltip("Search")
-                                .shortcut("/")
+                                .when_some(shortcuts::hint(&FocusSearch, cx), IconButton::shortcut)
                                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                     if this.mail.search_open {
                                         this.close_search(window, cx);
@@ -915,13 +916,18 @@ impl PigeonWorkspace {
                     )
                     .when(list_width >= DENSITY_BUTTON_MIN_WIDTH_PX, |el| {
                         el.child(
-                            toolbar_button("list-density", IconName::List)
-                                .active(self.density == ThreadListDensity::UltraDense)
-                                .tooltip("Compact list")
-                                .shortcut("⇧⌘L")
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.toggle_density(window, cx)
-                                })),
+                            div().debug_selector(|| "list-density".to_string()).child(
+                                toolbar_button("list-density", IconName::List)
+                                    .active(self.density == ThreadListDensity::UltraDense)
+                                    .tooltip("Compact list")
+                                    .when_some(
+                                        shortcuts::hint(&ToggleThreadListDensity, cx),
+                                        IconButton::shortcut,
+                                    )
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.toggle_density(window, cx)
+                                    })),
+                            ),
                         )
                     }),
             )

@@ -405,6 +405,105 @@ fn a_cleared_value_does_not_come_back_from_another_file_or_name() {
     assert_eq!(env.data_dir(), env.default_data_dir());
 }
 
+/// `lines` in the managed file of a new home folder.
+fn env_with_file(lines: &str) -> (TempDir, PigeonEnv) {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().to_string_lossy().into_owned();
+    let env = PigeonEnv::from_pairs([("HOME", home.as_str())]);
+    let file = env.data_dir_env_path();
+    std::fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
+    std::fs::write(&file, lines).expect("write");
+    let env = env.reloaded().expect("read");
+    (dir, env)
+}
+
+fn google_client(env: &PigeonEnv) -> (String, Option<String>) {
+    let client = env.google_oauth_client().expect("a client");
+    (client.client_id, client.client_secret)
+}
+
+/// Before one client signed in to both Gmail and Google Calendar, the calendar had its own names.
+#[test]
+fn the_names_of_the_google_calendar_client_still_count() {
+    let (_home, env) = env_with_file(
+        "PIGEON_GOOGLE_CALENDAR_CLIENT_ID=old-id\nPIGEON_GOOGLE_CALENDAR_CLIENT_SECRET=old-secret\n",
+    );
+    let shown = |env: &PigeonEnv, key| {
+        let mut entries = env.managed_entries().into_iter();
+        let entry = entries.find(|entry| entry.key == key).expect("an entry");
+        (entry.managed_file_value, entry.source)
+    };
+    for (key, value) in [
+        (ManagedEnvKey::GoogleClientId, "old-id"),
+        (ManagedEnvKey::GoogleClientSecret, "old-secret"),
+    ] {
+        let expected = (Some(value.to_string()), EnvValueSource::ManagedEnvFile);
+        assert_eq!(shown(&env, key), expected);
+    }
+
+    let env = env
+        .save_managed_updates(&[(ManagedEnvKey::GoogleClientId, Some("new-id".to_string()))])
+        .expect("save");
+    let file = std::fs::read_to_string(env.data_dir_env_path()).expect("read");
+    assert_eq!(
+        file,
+        "PIGEON_GOOGLE_CLIENT_ID=\"new-id\"\nPIGEON_GOOGLE_CALENDAR_CLIENT_SECRET=old-secret\n"
+    );
+    assert_eq!(
+        google_client(&env),
+        ("new-id".to_string(), Some("old-secret".to_string()))
+    );
+}
+
+#[test]
+fn any_save_removes_what_a_current_name_overrides() {
+    let (_home, env) = env_with_file(
+        "# Mine\n\
+         PIGEON_GOOGLE_CALENDAR_CLIENT_ID=old-id\n\
+         PIGEON_GOOGLE_CLIENT_ID=new-id\n\
+         PIGEON_GOOGLE_CLIENT_SECRET=new-secret\n\
+         export PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET=old-secret\n",
+    );
+    let client = ("new-id".to_string(), Some("new-secret".to_string()));
+    assert_eq!(google_client(&env), client);
+    assert_eq!(
+        env.effective_value(ManagedEnvKey::GoogleClientId)
+            .as_deref(),
+        Some("new-id")
+    );
+
+    let env = env
+        .save_managed_updates(&[(ManagedEnvKey::TimeZone, Some("UTC".to_string()))])
+        .expect("save");
+    let file = std::fs::read_to_string(env.data_dir_env_path()).expect("read");
+    assert_eq!(
+        file,
+        "# Mine\nPIGEON_GOOGLE_CLIENT_ID=new-id\nPIGEON_GOOGLE_CLIENT_SECRET=new-secret\nTZ=\"UTC\"\n"
+    );
+    assert_eq!(google_client(&env), client);
+}
+
+/// Without a current ID, the sign-in uses the old ID with the old secret.
+#[test]
+fn a_save_never_takes_a_client_apart() {
+    for lines in [
+        "PIGEON_GOOGLE_CLIENT_SECRET=other\n\
+         PIGEON_GOOGLE_CALENDAR_CLIENT_ID=old-id\n\
+         PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET=old-secret\n",
+        "PIGEON_GOOGLE_CLIENT_ID=\n\
+         PIGEON_GOOGLE_CALENDAR_CLIENT_ID=old-id\n\
+         PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET=old-secret\n",
+    ] {
+        let (_home, env) = env_with_file(lines);
+        let before = google_client(&env);
+        let env = env
+            .save_managed_updates(&[(ManagedEnvKey::TimeZone, Some("UTC".to_string()))])
+            .expect("save");
+        assert_eq!(google_client(&env), before);
+        assert_eq!(before.1.as_deref(), Some("old-secret"));
+    }
+}
+
 /// The bootstrap file of another profile is neither shown nor changed.
 #[test]
 fn a_folder_from_the_shell_keeps_to_its_own_file() {

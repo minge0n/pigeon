@@ -127,7 +127,37 @@ fn a_build_never_shows_its_own_oauth_clients(cx: &mut TestAppContext) {
         );
         assert!(!shows(&mut tab.cx, &format!("{name}-reset")));
     }
-    assert!(!shows(&mut tab.cx, "PIGEON_GOOGLE_CALENDAR_CLIENT_ID"));
+}
+
+/// The file of someone who set both names shows each value once.
+#[gpui::test]
+fn a_google_client_has_one_row_for_each_value(cx: &mut TestAppContext) {
+    let mut tab = Tab::open(
+        &[],
+        &[
+            (ManagedEnvKey::GoogleClientId, "new-id"),
+            (ManagedEnvKey::GoogleClientSecret, "new-secret"),
+        ],
+        cx,
+    );
+    let file = tab.file()
+        + "PIGEON_GOOGLE_CALENDAR_CLIENT_ID=old-id\n\
+           PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET=old-secret\n";
+    std::fs::write(tab.env.data_dir_env_path(), file).expect("write");
+    let editor = tab.editor.clone();
+    tab.cx.update(|window, cx| {
+        editor.update(cx, |editor, cx| editor.reload(window, cx));
+    });
+    assert_eq!(tab.text(ManagedEnvKey::GoogleClientId), "new-id");
+    assert_eq!(tab.text(ManagedEnvKey::GoogleClientSecret), "new-secret");
+    let labels = ManagedEnvKey::ALL.map(ManagedEnvKey::label);
+    let about_google = labels.iter().filter(|label| label.contains("Google"));
+    assert_eq!(about_google.count(), 2);
+
+    tab.enter(ManagedEnvKey::RustLog, "debug");
+    tab.save();
+    assert!(tab.file().contains("new-id") && tab.file().contains("new-secret"));
+    assert!(!tab.file().contains("CALENDAR"), "{}", tab.file());
 }
 
 #[gpui::test]
@@ -135,8 +165,7 @@ fn a_saved_secret_cannot_be_copied(cx: &mut TestAppContext) {
     let mut tab = Tab::open(
         &[],
         &[
-            (ManagedEnvKey::GoogleCalendarClientId, "legacy-id"),
-            (ManagedEnvKey::GoogleCalendarClientSecret, "legacy-secret"),
+            (ManagedEnvKey::GoogleClientId, "google-id"),
             (ManagedEnvKey::GoogleClientSecret, "google-secret"),
             (ManagedEnvKey::MicrosoftClientSecret, "microsoft-secret"),
         ],

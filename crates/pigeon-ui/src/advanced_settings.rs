@@ -17,12 +17,10 @@ use crate::windows::reveal_in_finder;
 const FIELD_WIDTH: f32 = 260.0;
 
 /// From top to bottom, which is also the order of the Tab key.
-const TEXT_KEYS: [ManagedEnvKey; 11] = [
+const TEXT_KEYS: [ManagedEnvKey; 9] = [
     ManagedEnvKey::DataDir,
     ManagedEnvKey::GoogleClientId,
     ManagedEnvKey::GoogleClientSecret,
-    ManagedEnvKey::GoogleCalendarClientId,
-    ManagedEnvKey::GoogleCalendarClientSecret,
     ManagedEnvKey::MicrosoftClientId,
     ManagedEnvKey::MicrosoftClientSecret,
     ManagedEnvKey::TimeZone,
@@ -32,24 +30,18 @@ const TEXT_KEYS: [ManagedEnvKey; 11] = [
 ];
 
 struct OAuthClientKeys {
-    ids: &'static [ManagedEnvKey],
-    secrets: &'static [ManagedEnvKey],
+    id: ManagedEnvKey,
+    secret: ManagedEnvKey,
 }
 
 const GOOGLE_CLIENT: OAuthClientKeys = OAuthClientKeys {
-    ids: &[
-        ManagedEnvKey::GoogleClientId,
-        ManagedEnvKey::GoogleCalendarClientId,
-    ],
-    secrets: &[
-        ManagedEnvKey::GoogleClientSecret,
-        ManagedEnvKey::GoogleCalendarClientSecret,
-    ],
+    id: ManagedEnvKey::GoogleClientId,
+    secret: ManagedEnvKey::GoogleClientSecret,
 };
 
 const MICROSOFT_CLIENT: OAuthClientKeys = OAuthClientKeys {
-    ids: &[ManagedEnvKey::MicrosoftClientId],
-    secrets: &[ManagedEnvKey::MicrosoftClientSecret],
+    id: ManagedEnvKey::MicrosoftClientId,
+    secret: ManagedEnvKey::MicrosoftClientSecret,
 };
 
 type Edit = (ManagedEnvKey, Option<String>);
@@ -262,21 +254,21 @@ impl AdvancedSettings {
         }
     }
 
+    fn is_set_by_user(&self, key: ManagedEnvKey, cx: &App) -> bool {
+        !self.draft(key, cx).is_empty() || self.saved.source_of(key).is_externally_overridden()
+    }
+
     /// A secret without its client ID would be ignored without a word.
     fn unused_secret(&self, edits: &[Edit], cx: &App) -> Option<EditProblem> {
-        let is_set = |key: &ManagedEnvKey| {
-            !self.draft(*key, cx).is_empty()
-                || self.saved.source_of(*key).is_externally_overridden()
-        };
-        let is_edited = |key: &ManagedEnvKey| edits.iter().any(|(edited, _)| edited == key);
+        let is_edited = |key: ManagedEnvKey| edits.iter().any(|(edited, _)| *edited == key);
         let mut clients = [GOOGLE_CLIENT, MICROSOFT_CLIENT].into_iter();
         let client = clients.find(|client| {
-            client.ids.iter().chain(client.secrets).any(is_edited)
-                && client.secrets.iter().any(is_set)
-                && !client.ids.iter().any(is_set)
+            (is_edited(client.id) || is_edited(client.secret))
+                && self.is_set_by_user(client.secret, cx)
+                && !self.is_set_by_user(client.id, cx)
         })?;
         Some(EditProblem {
-            key: client.ids.first().copied(),
+            key: Some(client.id),
             fix: "Enter the client ID that this secret belongs to".into(),
         })
     }
@@ -446,22 +438,14 @@ impl AdvancedSettings {
     /// Tells which client signs in while the user has entered none. Which one that is stays a
     /// secret of the build.
     fn render_client_badge(&self, client: &OAuthClientKeys, cx: &App) -> Option<Div> {
-        let is_custom = client.ids.iter().any(|key| {
-            !self.draft(*key, cx).is_empty()
-                || self.saved.source_of(*key).is_externally_overridden()
-        });
-        if is_custom {
+        if self.is_set_by_user(client.id, cx) {
             return None;
         }
-        let is_built_in = client
-            .ids
-            .iter()
-            .any(|key| key.compiled_default().is_some());
-        let (selector, label) = match is_built_in {
+        let (selector, label) = match client.id.compiled_default().is_some() {
             true => ("built-in-client", "Using built-in client"),
             false => ("no-client", "Not configured"),
         };
-        let id = client.ids.first()?.env_name();
+        let id = client.id.env_name();
         Some(
             div()
                 .debug_selector(move || format!("{id}-{selector}"))
@@ -507,25 +491,9 @@ impl AdvancedSettings {
     fn render_oauth_clients(&self, cx: &mut Context<Self>) -> Div {
         let google = self.render_client_badge(&GOOGLE_CLIENT, cx);
         let microsoft = self.render_client_badge(&MICROSOFT_CLIENT, cx);
-        let legacy = [
-            ManagedEnvKey::GoogleCalendarClientId,
-            ManagedEnvKey::GoogleCalendarClientSecret,
-        ];
-        let uses_legacy = legacy.iter().any(|key| {
-            self.saved_text(*key).is_some() || self.saved.source_of(*key).is_externally_overridden()
-        });
-
         let mut rows = Vec::new();
         rows.extend(self.render_field(ManagedEnvKey::GoogleClientId, google, cx));
         rows.extend(self.render_field(ManagedEnvKey::GoogleClientSecret, None, cx));
-        if uses_legacy {
-            rows.extend(
-                legacy
-                    .map(|key| self.render_field(key, None, cx))
-                    .into_iter()
-                    .flatten(),
-            );
-        }
         rows.extend(self.render_field(ManagedEnvKey::MicrosoftClientId, microsoft, cx));
         rows.extend(self.render_field(ManagedEnvKey::MicrosoftClientSecret, None, cx));
         div()

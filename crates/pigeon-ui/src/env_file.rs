@@ -43,8 +43,6 @@ pub enum ManagedEnvKey {
     MemoryVault,
     GoogleClientId,
     GoogleClientSecret,
-    GoogleCalendarClientId,
-    GoogleCalendarClientSecret,
     MicrosoftClientId,
     MicrosoftClientSecret,
     UpdateFeedUrl,
@@ -89,13 +87,11 @@ impl EnvValueSource {
 }
 
 impl ManagedEnvKey {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 10] = [
         Self::DataDir,
         Self::MemoryVault,
         Self::GoogleClientId,
         Self::GoogleClientSecret,
-        Self::GoogleCalendarClientId,
-        Self::GoogleCalendarClientSecret,
         Self::MicrosoftClientId,
         Self::MicrosoftClientSecret,
         Self::UpdateFeedUrl,
@@ -110,8 +106,6 @@ impl ManagedEnvKey {
             Self::MemoryVault => "PIGEON_MEMORY_VAULT",
             Self::GoogleClientId => "PIGEON_GOOGLE_CLIENT_ID",
             Self::GoogleClientSecret => "PIGEON_GOOGLE_CLIENT_SECRET",
-            Self::GoogleCalendarClientId => "PIGEON_GOOGLE_CALENDAR_CLIENT_ID",
-            Self::GoogleCalendarClientSecret => "PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET",
             Self::MicrosoftClientId => "PIGEON_MICROSOFT_CLIENT_ID",
             Self::MicrosoftClientSecret => "PIGEON_MICROSOFT_CLIENT_SECRET",
             Self::UpdateFeedUrl => "PIGEON_UPDATE_FEED_URL",
@@ -125,6 +119,8 @@ impl ManagedEnvKey {
         match self {
             Self::DataDir => &["GPUI_MAIL_DATA_DIR"],
             Self::MemoryVault => &["GPUI_MAIL_MEMORY_VAULT"],
+            Self::GoogleClientId => &["PIGEON_GOOGLE_CALENDAR_CLIENT_ID"],
+            Self::GoogleClientSecret => &["PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET"],
             _ => &[],
         }
     }
@@ -133,13 +129,10 @@ impl ManagedEnvKey {
         match self {
             Self::DataDir => ManagedEnvValueKind::Path,
             Self::MemoryVault => ManagedEnvValueKind::Bool,
-            Self::GoogleClientId
-            | Self::GoogleCalendarClientId
-            | Self::MicrosoftClientId
-            | Self::RustLog => ManagedEnvValueKind::Text,
-            Self::GoogleClientSecret
-            | Self::GoogleCalendarClientSecret
-            | Self::MicrosoftClientSecret => ManagedEnvValueKind::Secret,
+            Self::GoogleClientId | Self::MicrosoftClientId | Self::RustLog => {
+                ManagedEnvValueKind::Text
+            }
+            Self::GoogleClientSecret | Self::MicrosoftClientSecret => ManagedEnvValueKind::Secret,
             Self::UpdateFeedUrl | Self::AlphaUpdateFeedUrl => ManagedEnvValueKind::HttpsUrl,
             Self::TimeZone => ManagedEnvValueKind::Timezone,
         }
@@ -171,8 +164,6 @@ impl ManagedEnvKey {
             Self::MemoryVault => "Keep passwords in memory only",
             Self::GoogleClientId => "Google client ID",
             Self::GoogleClientSecret => "Google client secret",
-            Self::GoogleCalendarClientId => "Google Calendar client ID (legacy)",
-            Self::GoogleCalendarClientSecret => "Google Calendar client secret (legacy)",
             Self::MicrosoftClientId => "Microsoft client ID",
             Self::MicrosoftClientSecret => "Microsoft client secret",
             Self::UpdateFeedUrl => "Stable update feed URL",
@@ -196,8 +187,6 @@ impl ManagedEnvKey {
             }
             Self::GoogleClientId => "For signing in to Gmail and Google Calendar",
             Self::GoogleClientSecret => "Belongs to the Google client ID",
-            Self::GoogleCalendarClientId => "Used only while there is no Google client ID",
-            Self::GoogleCalendarClientSecret => "Belongs to the legacy client ID",
             Self::MicrosoftClientId => "For signing in to Outlook and Microsoft 365",
             Self::MicrosoftClientSecret => {
                 "Optional — not needed for standard PKCE public desktop clients"
@@ -218,8 +207,6 @@ impl ManagedEnvKey {
             Self::MemoryVault => "0 or 1",
             Self::GoogleClientId => "1234567890-example",
             Self::GoogleClientSecret => "Paste the client secret",
-            Self::GoogleCalendarClientId => "1234567890-example",
-            Self::GoogleCalendarClientSecret => "Paste the client secret",
             Self::MicrosoftClientId => "00000000-0000-0000-0000-000000000000",
             Self::MicrosoftClientSecret => "Optional",
             Self::UpdateFeedUrl => "https://example.com/pigeon/releases.json",
@@ -236,16 +223,28 @@ impl ManagedEnvKey {
     }
 
     pub fn compiled_default(self) -> Option<&'static str> {
-        let raw = match self {
-            Self::GoogleClientId => option_env!("PIGEON_GOOGLE_CLIENT_ID"),
-            Self::GoogleClientSecret => option_env!("PIGEON_GOOGLE_CLIENT_SECRET"),
-            Self::GoogleCalendarClientId => option_env!("PIGEON_GOOGLE_CALENDAR_CLIENT_ID"),
-            Self::GoogleCalendarClientSecret => option_env!("PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET"),
-            Self::MicrosoftClientId => option_env!("PIGEON_MICROSOFT_CLIENT_ID"),
-            Self::MicrosoftClientSecret => option_env!("PIGEON_MICROSOFT_CLIENT_SECRET"),
-            _ => None,
+        let (current, legacy) = match self {
+            Self::GoogleClientId => (
+                option_env!("PIGEON_GOOGLE_CLIENT_ID"),
+                option_env!("PIGEON_GOOGLE_CALENDAR_CLIENT_ID"),
+            ),
+            Self::GoogleClientSecret => (
+                option_env!("PIGEON_GOOGLE_CLIENT_SECRET"),
+                option_env!("PIGEON_GOOGLE_CALENDAR_CLIENT_SECRET"),
+            ),
+            Self::MicrosoftClientId => (option_env!("PIGEON_MICROSOFT_CLIENT_ID"), None),
+            Self::MicrosoftClientSecret => (option_env!("PIGEON_MICROSOFT_CLIENT_SECRET"), None),
+            _ => (None, None),
         };
-        raw.map(str::trim).filter(|value| !value.is_empty())
+        let values = [current, legacy].into_iter().flatten().map(str::trim);
+        values.into_iter().find(|value| !value.is_empty())
+    }
+
+    /// Whether a legacy name of this key says nothing in a file where `is_set` tells which keys
+    /// have a value under their current name. A legacy Google client ID signs in with the legacy
+    /// secret, so that secret counts until there is a current ID.
+    fn overrides_legacy_names(self, is_set: impl Fn(Self) -> bool) -> bool {
+        is_set(self) && (self != Self::GoogleClientSecret || is_set(Self::GoogleClientId))
     }
 
     pub fn validate_value(self, raw: &str) -> Result<Option<String>, ManagedEnvError> {
@@ -815,7 +814,7 @@ impl PigeonEnv {
 }
 
 /// Atomically updates managed keys in a `.env` file while preserving comments, blank lines, and
-/// unknown keys. Enforces `0600` file permissions on Unix and requires no database or Keychain.
+/// unknown keys. Lines with a legacy name go once a current name overrides them. Enforces `0600` file permissions on Unix and requires no database or Keychain.
 pub fn update_managed_dotenv_file(
     path: &Path,
     updates: &[(ManagedEnvKey, Option<String>)],
@@ -872,6 +871,7 @@ pub fn update_managed_dotenv_file(
         }
     }
 
+    drop_overridden_lines(&mut output_lines);
     let mut rendered = output_lines.join("\n");
     if !rendered.is_empty() {
         rendered.push('\n');
@@ -881,6 +881,21 @@ pub fn update_managed_dotenv_file(
         path: path.to_path_buf(),
         source,
     })
+}
+
+fn drop_overridden_lines(lines: &mut Vec<String>) {
+    let values = parse_dotenv(&lines.join("\n"));
+    let is_set = |key: ManagedEnvKey| {
+        let mut values = values.iter();
+        values.any(|(name, value)| name == key.env_name() && !value.trim().is_empty())
+    };
+    lines.retain(|line| {
+        let Some(name) = extract_dotenv_line_key(line) else {
+            return true;
+        };
+        let key = ManagedEnvKey::from_env_name(name).filter(|key| key.env_name() != name);
+        !key.is_some_and(|key| key.overrides_legacy_names(is_set))
+    });
 }
 
 pub(crate) fn is_switched_on(value: &str) -> bool {

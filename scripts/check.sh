@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-8}"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-8}"
+
 MODE="full"
 
 while [[ $# -gt 0 ]]; do

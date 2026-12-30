@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-8}"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-8}"
+
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 # Apple's /usr/bin/git xcrun shim injects these variables, invalidating Cargo
 # build-script caches for C crates between shell runs and git hooks.

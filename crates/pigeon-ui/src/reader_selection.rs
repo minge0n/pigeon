@@ -14,6 +14,7 @@ use noon::IconName;
 use pigeon_core::model::MessageId;
 use pigeon_core::text_buffer::{TextBuffer, grapheme_range_at};
 
+use crate::actions::{InputCopy, InputSelectAll};
 use crate::composer::blocks_to_plain_text;
 use crate::webview::{WebViewSlot, WindowWebViewRegistry};
 use crate::workspace::PigeonWorkspace;
@@ -722,12 +723,12 @@ impl SelectsText for PigeonWorkspace {
             MenuSpec::item("Copy", IconName::Copy, |this, window, cx| {
                 this.copy_selected_text(window, cx)
             })
-            .keys("⌘C"),
+            .shortcut(InputCopy),
             MenuSpec::item("Select All", IconName::FileText, move |this, _, cx| {
                 this.reader.text.select_all(source);
                 cx.notify();
             })
-            .keys("⌘A"),
+            .shortcut(InputSelectAll),
             MenuSpec::Separator,
             MenuSpec::item(label, IconName::Copy, move |this, _, cx| {
                 this.copy_text(whole.clone(), copied, cx)

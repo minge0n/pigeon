@@ -9,13 +9,13 @@ use gpui::{
     Task, Window, div, point, prelude::*, px, relative,
 };
 use noon::{
-    AvatarSize, FontWeight, Icon, IconName, MotionDuration, MotionExt, NoonAppExt, Radius, Spinner,
-    ToastTone, TypeScale, tabular_nums,
+    AvatarSize, FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt, NoonAppExt,
+    Radius, Spinner, ToastTone, TypeScale, tabular_nums,
 };
 use pigeon_core::email_ast::OriginalHtml;
 use pigeon_core::model::MessageId;
 
-use crate::actions::{OpenThread, QuickLookAttachment};
+use crate::actions::{OpenThread, QuickLookAttachment, ToggleOriginalHtml};
 use crate::bridge::{MailUiBackend, MessageDetail, ThreadDetail};
 use crate::chrome::{toolbar_button, toolbar_group};
 use crate::conversation_page::{ConversationMessage, SandboxedConversation, html_from_blocks};
@@ -27,6 +27,7 @@ use crate::reader::{
 };
 use crate::reader_selection::{SelectionArea, TextSource, render_selection_layer};
 use crate::remote_sources::has_remote_images;
+use crate::shortcuts;
 use crate::theme::ThemeMode;
 use crate::webview::{
     InlineCidResource, SandboxedMessageDocument, SandboxedPage, WebViewSlotElement,
@@ -727,7 +728,10 @@ impl PigeonWorkspace {
             .icon_size(VIEW_ICON_SIZE)
             .active(!shows_page)
             .tooltip("Simplified view")
-            .shortcut("⇧⌘O")
+            .when_some(
+                shortcuts::hint(&ToggleOriginalHtml, cx),
+                IconButton::shortcut,
+            )
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_html_view(window, cx)),
             );

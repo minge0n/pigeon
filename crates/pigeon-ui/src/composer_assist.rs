@@ -13,9 +13,11 @@ use pigeon_ai::{AiCapability, AiError};
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::text_buffer::TextEdit;
 
-use crate::actions::{CTX_POPOVER, ConfirmItem, Dismiss, SelectNextItem, SelectPrevItem};
-use crate::ai;
+use crate::actions::{
+    CTX_POPOVER, ConfirmItem, Dismiss, SelectNextItem, SelectPrevItem, ShowWritingHelp,
+};
 use crate::composer::{Composer, ComposerPane};
+use crate::{ai, shortcuts};
 
 const MENU_WIDTH: f32 = 208.0;
 const MENU_SCRIM_LAYER: usize = 65;
@@ -312,7 +314,9 @@ impl Composer {
                 .id("composer-assist-place")
                 .debug_selector(|| "composer-assist".to_string())
                 .when(self.assist.menu.is_none(), |el| {
-                    el.tooltip(|_, cx| tooltip_view("Write with AI", Some("⌘J".into()), cx))
+                    el.tooltip(|_, cx| {
+                        tooltip_view("Write with AI", shortcuts::hint(&ShowWritingHelp, cx), cx)
+                    })
                 })
                 .key_context(CTX_POPOVER)
                 .on_action(

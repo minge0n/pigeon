@@ -3,6 +3,11 @@ use noon::{IconName, ToastTone};
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{InboxFilterMode, SystemRole, ThreadId, ThreadSummary};
 
+use crate::actions::{
+    DeleteForever, ForwardThread, MarkAsSpam, MoveToFolder, MoveToTrash, OpenInNewWindow,
+    OpenThread, ReplyAllThread, ReplyThread, SnoozeThread, ToggleDone, ToggleMute, TogglePin,
+    ToggleRead, ToggleStar,
+};
 use crate::bridge::{BackendError, ComposerDraftPayload, UndoReceipt};
 use crate::composer::{UnsavedEdits, draft_from_saved_message};
 use crate::composer_window::HeldDrafts;
@@ -250,7 +255,7 @@ impl PigeonWorkspace {
             MenuSpec::item("Move to…", IconName::Folder, move |this, window, cx| {
                 this.open_folder_picker_for(moved.clone(), window, cx)
             })
-            .keys("V"),
+            .shortcut(MoveToFolder),
         ];
         if !is_trash {
             let label = if is_spam { "Not Spam" } else { "Mark as Spam" };
@@ -258,14 +263,14 @@ impl PigeonWorkspace {
                 MenuSpec::item(label, IconName::AlertCircle, move |this, window, cx| {
                     this.set_spam(marked.clone(), !is_spam, window, cx)
                 })
-                .keys("!"),
+                .shortcut(MarkAsSpam),
             );
             let trashed = targets.to_vec();
             entries.push(
                 MenuSpec::item("Move to Trash", IconName::Trash, move |this, window, cx| {
                     this.triage(Triage::Trash, trashed.clone(), window, cx)
                 })
-                .keys("#")
+                .shortcut(MoveToTrash)
                 .danger(),
             );
         }
@@ -277,7 +282,7 @@ impl PigeonWorkspace {
                     IconName::Trash,
                     move |this, window, cx| this.ask_to_delete_forever(deleted.clone(), window, cx),
                 )
-                .keys("⌥⌘⌫")
+                .shortcut(DeleteForever)
                 .danger(),
             );
         }
@@ -339,7 +344,7 @@ impl PigeonWorkspace {
                 MenuSpec::item("Move to Trash", IconName::Trash, move |this, window, cx| {
                     this.triage(Triage::Trash, targets.clone(), window, cx)
                 });
-            return vec![trash.keys("#").danger()];
+            return vec![trash.shortcut(MoveToTrash).danger()];
         };
         let (thread_id, draft) = (draft.id, draft.clone());
         let edit = MenuSpec::item(
@@ -359,8 +364,8 @@ impl PigeonWorkspace {
             this.delete_draft(&draft, window, cx)
         });
         vec![
-            edit.keys("↵"),
-            open.keys("⌘O"),
+            edit.shortcut(OpenThread),
+            open.shortcut(OpenInNewWindow),
             MenuSpec::Separator,
             delete.danger(),
         ]
@@ -419,13 +424,14 @@ impl PigeonWorkspace {
                 ("Mark as Done", IconName::Check),
                 ("Reopen", IconName::Undo),
             )
-            .keys("E"),
+            .shortcut(ToggleDone),
         ];
         if is_single {
             entries.extend([
-                respond("Reply", IconName::Reply, ComposeMode::Reply).keys("R"),
-                respond("Reply All", IconName::ReplyAll, ComposeMode::ReplyAll).keys("A"),
-                respond("Forward", IconName::Forward, ComposeMode::Forward).keys("F"),
+                respond("Reply", IconName::Reply, ComposeMode::Reply).shortcut(ReplyThread),
+                respond("Reply All", IconName::ReplyAll, ComposeMode::ReplyAll)
+                    .shortcut(ReplyAllThread),
+                respond("Forward", IconName::Forward, ComposeMode::Forward).shortcut(ForwardThread),
             ]);
             entries.push(
                 MenuSpec::item(
@@ -433,7 +439,7 @@ impl PigeonWorkspace {
                     IconName::External,
                     move |this, _, cx| this.view_thread(thread_id, cx),
                 )
-                .keys("⌘O"),
+                .shortcut(OpenInNewWindow),
             );
         }
         entries.extend([
@@ -441,31 +447,31 @@ impl PigeonWorkspace {
             MenuSpec::item("Snooze…", IconName::Clock, move |this, window, cx| {
                 this.open_snooze_picker_for(ids.clone(), window, cx)
             })
-            .keys("H"),
+            .shortcut(SnoozeThread),
             toggle(
                 Triage::Read,
                 ("Mark as Read", IconName::Mail),
                 ("Mark as Unread", IconName::Mail),
             )
-            .keys("U"),
+            .shortcut(ToggleRead),
             toggle(
                 Triage::Pin,
                 ("Pin", IconName::Pin),
                 ("Unpin", IconName::Pin),
             )
-            .keys("P"),
+            .shortcut(TogglePin),
             toggle(
                 Triage::Star,
                 ("Star", IconName::Star),
                 ("Unstar", IconName::Star),
             )
-            .keys("S"),
+            .shortcut(ToggleStar),
             toggle(
                 Triage::Mute,
                 ("Mute", IconName::VolumeOff),
                 ("Unmute", IconName::VolumeOff),
             )
-            .keys("M"),
+            .shortcut(ToggleMute),
             MenuSpec::Separator,
         ]);
         entries.extend(self.filing_entries(&targets));

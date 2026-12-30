@@ -4,7 +4,7 @@ use gpui::{
     App, ClickEvent, Context, Entity, FocusHandle, Focusable, Render, Subscription, Window, div,
     prelude::*, px,
 };
-use noon::{FontWeight, IconName, NoonAppExt, PigeonMark, Radius, TypeScale};
+use noon::{FontWeight, IconButton, IconName, NoonAppExt, PigeonMark, Radius, TypeScale};
 
 use crate::LaunchOptions;
 use crate::account_setup::{AccountSetup, AccountSetupEvent, SetupStep};
@@ -14,6 +14,7 @@ use crate::actions::{
 use crate::bridge::MailUiBackend;
 use crate::chrome::{appearance_switch, leading_inset, toolbar, toolbar_button, toolbar_group};
 use crate::lifecycle::{close_main_window, follow_activation, hide_instead_of_closing};
+use crate::shortcuts;
 use crate::theme::toggle_appearance;
 use crate::window_frame::window_frame;
 use crate::windows::open_main_window_replacing;
@@ -122,7 +123,7 @@ impl OnboardingWindow {
                     toolbar_button("onboarding-theme", theme_icon)
                         .icon_size(14.0)
                         .tooltip(theme_hint)
-                        .shortcut("⇧⌘T")
+                        .when_some(shortcuts::hint(&ToggleTheme, cx), IconButton::shortcut)
                         .on_click(|_, _, cx| toggle_appearance(cx)),
                 ),
             )

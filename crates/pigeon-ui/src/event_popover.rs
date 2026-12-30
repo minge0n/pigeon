@@ -6,12 +6,13 @@ use noon::{
     Button, ButtonSize, IconButton, IconName, MotionDuration, MotionExt, PopoverSurface, ToastTone,
 };
 
-use crate::actions::{CTX_POPOVER, ConfirmItem};
+use crate::actions::{CTX_POPOVER, ConfirmItem, OpenInNewWindow};
 use crate::bridge::CalendarEventCardVm;
 use crate::calendar_drag::is_past_threshold;
 use crate::event_details::{EventDetails, EventDetailsEvent};
 use crate::event_scope::CalendarChange;
 use crate::invite_card::rsvp_confirmation;
+use crate::shortcuts;
 use crate::workspace::{Overlay, PigeonWorkspace, WorkspaceMode};
 
 const POPOVER_WIDTH: f32 = 360.0;
@@ -164,7 +165,7 @@ impl PigeonWorkspace {
                     .child(
                         Button::ghost("event-popover-open", "Open in New Window")
                             .size(ButtonSize::Sm)
-                            .kbd("⌘O")
+                            .when_some(shortcuts::hint(&OpenInNewWindow, cx), Button::kbd)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.view_popover_event(window, cx)
                             })),

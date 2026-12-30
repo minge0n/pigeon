@@ -9,10 +9,14 @@ use noon::{
 };
 use pigeon_core::model::{AccountId, Collection, SyncProgress, SyncState};
 
-use crate::actions::CreateEvent;
+use crate::actions::{
+    ComposeNew, CreateEvent, OpenSettings, SyncNow, ToggleCommandPalette, ToggleSidebar,
+    ToggleTheme,
+};
 use crate::composer::ComposeRequest;
 use crate::folder_tree::folder_name;
 use crate::settings::SettingsTab;
+use crate::shortcuts;
 use crate::theme::{ThemeMode, toggle_appearance};
 use crate::updater_ui::render_update_banner;
 use crate::windows::show_settings;
@@ -247,15 +251,21 @@ impl PigeonWorkspace {
             } else {
                 "Show sidebar"
             })
-            .shortcut("⌘\\")
+            .when_some(shortcuts::hint(&ToggleSidebar, cx), IconButton::shortcut)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_sidebar(cx)))
     }
 
     /// What the button at the top of the sidebar makes in the current mode, and its shortcut.
-    fn creation(&self) -> (&'static str, IconName, &'static str) {
+    fn creation(&self, cx: &App) -> (&'static str, IconName, Option<SharedString>) {
         match self.mode {
-            WorkspaceMode::Mail => ("New Mail", IconName::SquarePen, "⌘N"),
-            WorkspaceMode::Calendar => ("New Event", IconName::Plus, "⇧⌘N"),
+            WorkspaceMode::Mail => {
+                let keys = shortcuts::hint(&ComposeNew, cx);
+                ("New Mail", IconName::SquarePen, keys)
+            }
+            WorkspaceMode::Calendar => {
+                let keys = shortcuts::hint(&CreateEvent, cx);
+                ("New Event", IconName::Plus, keys)
+            }
         }
     }
 
@@ -267,22 +277,22 @@ impl PigeonWorkspace {
     }
 
     fn render_create_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (label, icon, keys) = self.creation();
+        let (label, icon, keys) = self.creation(cx);
         div().debug_selector(|| "create".to_string()).child(
             Button::primary("create", label)
                 .size(ButtonSize::Sm)
                 .block(true)
                 .leading_icon(icon)
-                .kbd(keys)
+                .when_some(keys, Button::kbd)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.create(window, cx))),
         )
     }
 
     fn render_collapsed_create_button(&self, cx: &mut Context<Self>) -> IconButton {
-        let (label, icon, keys) = self.creation();
+        let (label, icon, keys) = self.creation(cx);
         toolbar_button("create", icon)
             .tooltip(label)
-            .shortcut(keys)
+            .when_some(keys, IconButton::shortcut)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.create(window, cx)))
     }
 
@@ -343,7 +353,10 @@ impl PigeonWorkspace {
             } else {
                 toolbar_button("palette-trigger", IconName::Search)
                     .tooltip("Run a command")
-                    .shortcut("⌘K")
+                    .when_some(
+                        shortcuts::hint(&ToggleCommandPalette, cx),
+                        IconButton::shortcut,
+                    )
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.open_palette(window, cx)
@@ -377,7 +390,7 @@ impl PigeonWorkspace {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_palette(window, cx)))
             .child(Icon::new(IconName::Search).size(12.0).color(colors.text_3))
             .child(div().flex_1().min_w_0().truncate().child("Commands"))
-            .child(Kbd::new("⌘K"))
+            .children(shortcuts::hint(&ToggleCommandPalette, cx).map(Kbd::new))
             .into_any_element()
     }
 
@@ -437,7 +450,7 @@ impl PigeonWorkspace {
             let button = toolbar_button("sync-now", IconName::RefreshCw)
                 .icon_size(14.0)
                 .tooltip("Sync all accounts")
-                .shortcut("⌘R")
+                .when_some(shortcuts::hint(&SyncNow, cx), IconButton::shortcut)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.sync_now(cx)));
             return Some(button.into_any_element());
         }
@@ -476,14 +489,14 @@ impl PigeonWorkspace {
                 toolbar_button("toggle-theme", theme_icon)
                     .icon_size(14.0)
                     .tooltip(theme_hint)
-                    .shortcut("⇧⌘T")
+                    .when_some(shortcuts::hint(&ToggleTheme, cx), IconButton::shortcut)
                     .on_click(|_, _, cx| toggle_appearance(cx)),
             )
             .child(
                 toolbar_button("open-settings", IconName::Settings)
                     .icon_size(14.0)
                     .tooltip("Settings")
-                    .shortcut("⌘,")
+                    .when_some(shortcuts::hint(&OpenSettings, cx), IconButton::shortcut)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         show_settings(this.backend.clone(), SettingsTab::General, cx)
                     })),

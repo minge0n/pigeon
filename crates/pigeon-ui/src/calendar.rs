@@ -4,14 +4,14 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, ModifiersChangedEvent, MouseButton,
+    Action, AnyElement, App, Bounds, ClickEvent, Context, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Task, Window, div, point,
     prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, Dot, FontWeight, Icon, IconName, MotionDuration, MotionExt, NoonAppExt,
-    ProjectHue, Radius, SETTLE_RISE_PX, Segment, SegmentedControl, SegmentedSize, ToastTone,
-    TypeScale, tabular_nums,
+    Button, ButtonSize, Dot, FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt,
+    NoonAppExt, ProjectHue, Radius, SETTLE_RISE_PX, Segment, SegmentedControl, SegmentedSize,
+    ToastTone, TypeScale, tabular_nums,
 };
 use pigeon_core::ical::{Tz, clamp_calendar_timestamp};
 use pigeon_core::model::{Calendar, CalendarId, EventId, WorkSchedule};
@@ -30,6 +30,7 @@ use crate::event_editor_window::{close_event_editors, next_slot, open_event_edit
 use crate::event_viewer::open_event_viewer;
 use crate::local_time::local_time;
 use crate::preferences::{Preferences, WeekStart};
+use crate::shortcuts;
 use crate::window_frame::content_size;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
@@ -523,11 +524,11 @@ impl PigeonWorkspace {
             CalendarViewMode::WorkWeek | CalendarViewMode::Week => ("Previous week", "Next week"),
             CalendarViewMode::Month => ("Previous month", "Next month"),
         };
-        let page = |id: &'static str, icon, tooltip: &'static str, keys: &'static str, steps| {
+        let page = |id: &'static str, icon, tooltip: &'static str, action: &dyn Action, steps| {
             div().debug_selector(move || id.to_string()).child(
                 toolbar_button(id, icon)
                     .tooltip(tooltip)
-                    .shortcut(keys)
+                    .when_some(shortcuts::hint(action, cx), IconButton::shortcut)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.page_calendar(steps, cx)
                     })),
@@ -538,14 +539,14 @@ impl PigeonWorkspace {
                 "calendar-prev",
                 IconName::ChevronLeft,
                 tooltip_prev,
-                "[",
+                &CalendarPrev,
                 -1,
             ))
             .child(page(
                 "calendar-next",
                 IconName::ChevronRight,
                 tooltip_next,
-                "]",
+                &CalendarNext,
                 1,
             ));
         let today = toolbar_group().child(

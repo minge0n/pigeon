@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
-use gpui::{AnyElement, ClickEvent, Context, ScrollStrategy, Window, prelude::*};
+use gpui::{Action, AnyElement, ClickEvent, Context, ScrollStrategy, Window, prelude::*};
 use noon::{IconName, SelectionBar, SelectionBarButton, SelectionBarDock};
 use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
 
+use crate::actions::{MoveToTrash, SnoozeThread, ToggleDone, TogglePin, ToggleRead, ToggleStar};
+use crate::shortcuts;
 use crate::thread_list::MailFolder;
 use crate::thread_list_triage::Triage;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
@@ -252,10 +254,10 @@ impl PigeonWorkspace {
         let triage_button = |id: &'static str,
                              icon: IconName,
                              label: &'static str,
-                             keys: &'static str,
+                             action: &dyn Action,
                              triage: Triage| {
             SelectionBarButton::new(id, icon, label)
-                .shortcut(keys)
+                .when_some(shortcuts::hint(action, cx), SelectionBarButton::shortcut)
                 .compact(is_compact)
                 .danger(triage == Triage::Trash)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -271,7 +273,10 @@ impl PigeonWorkspace {
         let pin_label = if on(Triage::Pin) { "Pin" } else { "Unpin" };
         let star_label = if on(Triage::Star) { "Star" } else { "Unstar" };
         let snooze = SelectionBarButton::new("bulk-snooze", IconName::Clock, "Snooze")
-            .shortcut("H")
+            .when_some(
+                shortcuts::hint(&SnoozeThread, cx),
+                SelectionBarButton::shortcut,
+            )
             .compact(is_compact)
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.open_snooze_picker(window, cx)),
@@ -281,7 +286,7 @@ impl PigeonWorkspace {
                 "bulk-done",
                 done_icon,
                 done_label,
-                "E",
+                &ToggleDone,
                 Triage::Done,
             ))
             .action(snooze)
@@ -289,28 +294,28 @@ impl PigeonWorkspace {
                 "bulk-read",
                 IconName::Mail,
                 read_label,
-                "U",
+                &ToggleRead,
                 Triage::Read,
             ))
             .action(triage_button(
                 "bulk-pin",
                 IconName::Pin,
                 pin_label,
-                "P",
+                &TogglePin,
                 Triage::Pin,
             ))
             .action(triage_button(
                 "bulk-star",
                 IconName::Star,
                 star_label,
-                "S",
+                &ToggleStar,
                 Triage::Star,
             ))
             .action(triage_button(
                 "bulk-trash",
                 IconName::Trash,
                 "Trash",
-                "#",
+                &MoveToTrash,
                 Triage::Trash,
             ))
             .on_clear(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_multi_selection(cx)));

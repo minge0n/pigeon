@@ -1,13 +1,14 @@
 use gpui::{AnyElement, App, ClickEvent, Context, SharedString, Task, Window, div, prelude::*, px};
-use noon::{IconName, MotionDuration, MotionExt, NoonAppExt};
+use noon::{IconButton, IconName, MotionDuration, MotionExt, NoonAppExt};
 use pigeon_ai::AiCapability;
 
-use crate::ai;
+use crate::actions::{ToggleAiChat, ToggleMyDayDrawer};
 use crate::chrome::toolbar_button;
 use crate::pane_divider::{PaneDivider, PaneEdge, PaneResize};
 use crate::preferences::Preferences;
 use crate::thread_list_width::{LIST_MIN_WIDTH_PX, READER_MIN_WIDTH_PX};
 use crate::workspace::{MY_DAY_WIDTH, PigeonWorkspace, SIDEBAR_WIDTH};
+use crate::{ai, shortcuts};
 
 const AI_CHAT_WIDTH: f32 = 340.0;
 /// The narrowest room beside the rail in which AI Chat gets its full width.
@@ -195,7 +196,7 @@ impl PigeonWorkspace {
             let button = toolbar_button("toggle-ai-chat", IconName::Chat)
                 .active(self.rail.shows(RailContent::AiChat))
                 .tooltip("AI Chat")
-                .shortcut("⌘J")
+                .when_some(shortcuts::hint(&ToggleAiChat, cx), IconButton::shortcut)
                 .on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_ai_chat(window, cx)),
                 );
@@ -206,7 +207,10 @@ impl PigeonWorkspace {
         let my_day = toolbar_button("toggle-my-day", IconName::CalendarClock)
             .active(self.rail.shows(RailContent::MyDay))
             .tooltip("My Day")
-            .shortcut("⇧⌘D")
+            .when_some(
+                shortcuts::hint(&ToggleMyDayDrawer, cx),
+                IconButton::shortcut,
+            )
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_my_day(window, cx)),
             );

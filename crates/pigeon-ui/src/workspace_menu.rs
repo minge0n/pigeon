@@ -1,13 +1,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, ClipboardItem, Context, MouseButton, Pixels, Point, SharedString,
-    Window, deferred, div, prelude::*,
+    Action, AnyElement, ClickEvent, ClipboardItem, Context, MouseButton, Pixels, Point,
+    SharedString, Window, deferred, div, prelude::*,
 };
 use noon::{ContextMenu, IconName, MenuEntry, MenuEntryItem, ToastTone, step_menu_index};
 use pigeon_core::model::ThreadId;
 
 use crate::actions::{CTX_POPOVER, ConfirmItem, SelectNextItem, SelectPrevItem};
+use crate::shortcuts;
 use crate::workspace::{Overlay, PigeonWorkspace};
 
 const MENU_SCRIM_LAYER: usize = 65;
@@ -18,7 +19,8 @@ type MenuCommand = Rc<dyn Fn(&mut PigeonWorkspace, &mut Window, &mut Context<Pig
 pub(crate) struct MenuItemSpec {
     label: SharedString,
     icon: IconName,
-    keys: Option<&'static str>,
+    /// The menu shows the keys that run this.
+    shortcut: Option<Box<dyn Action>>,
     is_danger: bool,
     is_disabled: bool,
     run: MenuCommand,
@@ -38,16 +40,16 @@ impl MenuSpec {
         Self::Item(MenuItemSpec {
             label: label.into(),
             icon,
-            keys: None,
+            shortcut: None,
             is_danger: false,
             is_disabled: false,
             run: Rc::new(run),
         })
     }
 
-    pub(crate) fn keys(mut self, keys: &'static str) -> Self {
+    pub(crate) fn shortcut(mut self, action: impl Action) -> Self {
         if let Self::Item(item) = &mut self {
-            item.keys = Some(keys);
+            item.shortcut = Some(Box::new(action));
         }
         self
     }
@@ -152,7 +154,8 @@ impl PigeonWorkspace {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.run_menu_entry(index, window, cx)
                             }));
-                        if let Some(keys) = item.keys {
+                        let keys = item.shortcut.as_deref();
+                        if let Some(keys) = keys.and_then(|it| shortcuts::hint(it, cx)) {
                             row = row.shortcut(keys);
                         }
                         MenuEntry::item(row)

@@ -38,6 +38,7 @@ use crate::preferences::WeekStart;
 use crate::recipient_field::{RecipientField, RecipientFieldEvent, is_deliverable};
 use crate::rsvp::{RsvpControl, answer_sentence, rsvp_badge};
 use crate::select::{Select, SelectEvent, SelectOption};
+use crate::shortcuts;
 use crate::text_input::{TextInput, TextInputEvent};
 
 const SIDE_PADDING: f32 = 20.0;
@@ -1729,7 +1730,7 @@ impl EventEditor {
             div().debug_selector(|| "event-save".to_string()).child(
                 Button::primary("event-save", "Save")
                     .size(ButtonSize::Sm)
-                    .kbd("⌘↵")
+                    .when_some(shortcuts::hint(&SaveEvent, cx), Button::kbd)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
                     ),

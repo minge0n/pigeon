@@ -5,6 +5,10 @@ use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId};
 
 use crate::account_identity::{person_label, visible_name, visible_text};
+use crate::actions::{
+    ExportMessage, ForwardThread, OpenInNewWindow, ReplyAllThread, ToggleMute, ToggleOriginalHtml,
+    TogglePin, ToggleQuotes, ToggleRead, ToggleStar,
+};
 use crate::ai;
 use crate::bridge::MessageDetail;
 use crate::composer::{ComposeRequest, blocks_to_plain_text};
@@ -237,36 +241,36 @@ impl PigeonWorkspace {
             MenuSpec::item("Reply All", IconName::ReplyAll, |this, _, cx| {
                 this.open_reply(ComposeMode::ReplyAll, cx)
             })
-            .keys("A"),
+            .shortcut(ReplyAllThread),
             MenuSpec::item("Forward", IconName::Forward, |this, _, cx| {
                 this.open_reply(ComposeMode::Forward, cx)
             })
-            .keys("F"),
+            .shortcut(ForwardThread),
             MenuSpec::Separator,
             MenuSpec::item(
                 label(summary.unread_count == 0, "Mark as Read", "Mark as Unread"),
                 IconName::Mail,
                 Self::toggle_read,
             )
-            .keys("U"),
+            .shortcut(ToggleRead),
             MenuSpec::item(
                 label(summary.is_pinned, "Pin", "Unpin"),
                 IconName::Pin,
                 Self::toggle_pin,
             )
-            .keys("P"),
+            .shortcut(TogglePin),
             MenuSpec::item(
                 label(summary.is_starred, "Star", "Unstar"),
                 IconName::Star,
                 Self::toggle_star,
             )
-            .keys("S"),
+            .shortcut(ToggleStar),
             MenuSpec::item(
                 label(summary.is_muted, "Mute", "Unmute"),
                 IconName::VolumeOff,
                 Self::toggle_mute,
             )
-            .keys("M"),
+            .shortcut(ToggleMute),
             MenuSpec::Separator,
         ];
         if supports_embedded_webview() {
@@ -275,18 +279,18 @@ impl PigeonWorkspace {
                 IconName::FileText,
                 Self::toggle_html_view,
             );
-            entries.push(view.keys("⇧⌘O").disabled(!has_html));
+            entries.push(view.shortcut(ToggleOriginalHtml).disabled(!has_html));
         }
         entries.extend([
             MenuSpec::item(quotes.label, IconName::Quote, Self::toggle_latest_quotes)
-                .keys("X")
+                .shortcut(ToggleQuotes)
                 .disabled(!quotes.is_enabled),
             MenuSpec::item(
                 "Export Message…",
                 IconName::Download,
                 Self::export_focused_message,
             )
-            .keys("⌘S"),
+            .shortcut(ExportMessage),
             MenuSpec::Separator,
         ]);
         entries.extend(self.filing_entries(std::slice::from_ref(summary)));
@@ -296,7 +300,7 @@ impl PigeonWorkspace {
                 IconName::External,
                 move |this, _, cx| this.view_thread(thread_id, cx),
             );
-            entries.splice(0..0, [open.keys("⌘O"), MenuSpec::Separator]);
+            entries.splice(0..0, [open.shortcut(OpenInNewWindow), MenuSpec::Separator]);
         }
         self.open_menu(MenuPlacement::ReaderOverflow, None, entries, window, cx);
     }

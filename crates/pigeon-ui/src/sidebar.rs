@@ -8,6 +8,7 @@ use noon::{
 };
 use pigeon_core::model::{Account, AccountId, InboxFilterMode, SystemRole};
 
+use crate::actions::SyncNow;
 use crate::bridge::{BackendError, MailUiBackend, ThreadListQuery, UndoReceipt};
 use crate::folder_actions::DraggedThreads;
 use crate::folder_picker::folder_icon;
@@ -108,7 +109,7 @@ impl PigeonWorkspace {
             MenuSpec::item("Sync All Accounts", IconName::RefreshCw, |this, _, cx| {
                 this.sync_now(cx)
             })
-            .keys("⌘R"),
+            .shortcut(SyncNow),
         ]);
         self.open_menu(MenuPlacement::At(position), None, entries, window, cx);
     }

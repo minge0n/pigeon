@@ -6,13 +6,14 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Datelike, Utc};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, FocusHandle, Hsla, MouseButton, MouseDownEvent,
-    Pixels, ScrollHandle, SharedString, Window, canvas, div, point, prelude::*, px, relative,
+    Action, AnyElement, App, Bounds, ClickEvent, Context, FocusHandle, Hsla, MouseButton,
+    MouseDownEvent, Pixels, ScrollHandle, SharedString, Window, canvas, div, point, prelude::*, px,
+    relative,
 };
 use noon::{
-    Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconName, Kbd,
-    MotionDuration, MotionExt, NoonAppExt, NoonColors, Radius, SETTLE_RISE_PX, ToastTone,
-    TypeScale, tabular_nums,
+    Avatar, AvatarSize, Badge, Button, ButtonSize, DropdownMenu, FontWeight, Icon, IconButton,
+    IconName, Kbd, MotionDuration, MotionExt, NoonAppExt, NoonColors, Radius, SETTLE_RISE_PX,
+    ToastTone, TypeScale, tabular_nums,
 };
 use pigeon_core::email_ast::ImageSource;
 use pigeon_core::ical::Tz;
@@ -20,6 +21,10 @@ use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId, SystemRole};
 
 use crate::account_identity::visible_text;
+use crate::actions::{
+    ForwardThread, NextThread, OpenInNewWindow, OpenThread, PrevThread, ReplyAllThread,
+    ReplyThread, SnoozeThread, ToggleDone,
+};
 use crate::bridge::{MessageDetail, ThreadDetail};
 use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group};
 use crate::composer::{ComposeRequest, draft_from_saved_message};
@@ -33,6 +38,7 @@ use crate::reader_images::{ReaderImages, sender_of};
 use crate::reader_original::{OriginalView, view_control_slots};
 use crate::reader_selection::{ReaderText, SelectionArea, TextSource, render_selection_layer};
 use crate::secondary_windows::is_being_written;
+use crate::shortcuts;
 use crate::webview::{WebViewClearElement, WindowWebViewRegistry};
 use crate::workspace::PigeonWorkspace;
 use crate::workspace_menu::MenuPlacement;
@@ -134,7 +140,7 @@ struct BarAction {
     id: &'static str,
     icon: IconName,
     label: &'static str,
-    keys: &'static str,
+    shortcut: Option<&'static dyn Action>,
     active: bool,
     disabled: bool,
     run: WorkspaceCommand,
@@ -234,7 +240,7 @@ impl PigeonWorkspace {
         let Some(detail) = self.mail.detail.as_ref().filter(|_| picked.is_none()) else {
             let placeholder = match picked {
                 Some(count) => self.render_reader_selection(count, colors),
-                None => self.render_reader_empty(colors),
+                None => self.render_reader_empty(colors, cx),
             };
             return root
                 .when(self.viewed_thread.is_none(), |el| {
@@ -368,8 +374,12 @@ impl PigeonWorkspace {
             .into_any_element()
     }
 
-    fn render_reader_empty(&self, colors: NoonColors) -> AnyElement {
+    fn render_reader_empty(&self, colors: NoonColors, cx: &App) -> AnyElement {
         let is_viewer = self.viewed_thread.is_some();
+        let next = shortcuts::hint(&NextThread, cx);
+        let moves = next
+            .zip(shortcuts::hint(&PrevThread, cx))
+            .filter(|_| !is_viewer);
         div()
             .debug_selector(|| "reader-empty".to_string())
             .flex_1()
@@ -392,7 +402,7 @@ impl PigeonWorkspace {
                         "No conversation selected"
                     }),
             )
-            .when(!is_viewer, |el| {
+            .when_some(moves, |el, (next, previous)| {
                 el.child(
                     div()
                         .flex()
@@ -400,9 +410,9 @@ impl PigeonWorkspace {
                         .gap(px(6.0))
                         .text_size(px(TypeScale::XS))
                         .text_color(colors.text_3)
-                        .child(Kbd::new("J"))
+                        .child(Kbd::new(next))
                         .child("/")
-                        .child(Kbd::new("K"))
+                        .child(Kbd::new(previous))
                         .child("to move"),
                 )
             })
@@ -424,7 +434,7 @@ impl PigeonWorkspace {
                 id: "reader-edit",
                 icon: IconName::SquarePen,
                 label: "Edit Draft",
-                keys: "↵",
+                shortcut: Some(&OpenThread),
                 active: false,
                 disabled: false,
                 run: |this, _, cx| this.resume_draft(cx),
@@ -433,7 +443,7 @@ impl PigeonWorkspace {
                 id: "reader-delete-draft",
                 icon: IconName::Trash,
                 label: "Delete Draft",
-                keys: "",
+                shortcut: None,
                 active: false,
                 disabled: false,
                 run: |this, window, cx| {
@@ -453,7 +463,7 @@ impl PigeonWorkspace {
                     IconName::Check
                 },
                 label: if done { "Reopen" } else { "Done" },
-                keys: "E",
+                shortcut: Some(&ToggleDone),
                 active: false,
                 disabled: false,
                 run: Self::toggle_done,
@@ -462,7 +472,7 @@ impl PigeonWorkspace {
                 id: "reader-snooze",
                 icon: IconName::Clock,
                 label: "Snooze",
-                keys: "H",
+                shortcut: Some(&SnoozeThread),
                 active: summary.snoozed_until.is_some(),
                 disabled: false,
                 run: Self::open_snooze_picker,
@@ -471,7 +481,7 @@ impl PigeonWorkspace {
                 id: "reader-reply",
                 icon: IconName::Reply,
                 label: "Reply",
-                keys: "R",
+                shortcut: Some(&ReplyThread),
                 active: false,
                 disabled: false,
                 run: |this, _, cx| this.open_reply(ComposeMode::Reply, cx),
@@ -482,7 +492,7 @@ impl PigeonWorkspace {
                 id: "reader-reply-all",
                 icon: IconName::ReplyAll,
                 label: "Reply all",
-                keys: "A",
+                shortcut: Some(&ReplyAllThread),
                 active: false,
                 disabled: false,
                 run: |this, _, cx| this.open_reply(ComposeMode::ReplyAll, cx),
@@ -491,7 +501,7 @@ impl PigeonWorkspace {
                 id: "reader-forward",
                 icon: IconName::Forward,
                 label: "Forward",
-                keys: "F",
+                shortcut: Some(&ForwardThread),
                 active: false,
                 disabled: false,
                 run: |this, _, cx| this.open_reply(ComposeMode::Forward, cx),
@@ -502,7 +512,7 @@ impl PigeonWorkspace {
                 id: "reader-pin",
                 icon: IconName::Pin,
                 label: if summary.is_pinned { "Unpin" } else { "Pin" },
-                keys: "",
+                shortcut: None,
                 active: summary.is_pinned,
                 disabled: false,
                 run: Self::toggle_pin,
@@ -511,7 +521,7 @@ impl PigeonWorkspace {
                 id: "reader-star",
                 icon: IconName::Star,
                 label: if summary.is_starred { "Unstar" } else { "Star" },
-                keys: "",
+                shortcut: None,
                 active: summary.is_starred,
                 disabled: false,
                 run: Self::toggle_star,
@@ -520,7 +530,7 @@ impl PigeonWorkspace {
                 id: "reader-mute",
                 icon: IconName::VolumeOff,
                 label: if summary.is_muted { "Unmute" } else { "Mute" },
-                keys: "",
+                shortcut: None,
                 active: summary.is_muted,
                 disabled: false,
                 run: Self::toggle_mute,
@@ -529,7 +539,7 @@ impl PigeonWorkspace {
                 id: "reader-trash",
                 icon: IconName::Trash,
                 label: "Move to Trash",
-                keys: "",
+                shortcut: None,
                 active: false,
                 disabled: false,
                 run: Self::trash_selected,
@@ -562,7 +572,7 @@ impl PigeonWorkspace {
         let labeled = |action: BarAction, cx: &mut Context<Self>| {
             let run = action.run;
             let label: SharedString = action.label.into();
-            let keys = (!action.keys.is_empty()).then(|| SharedString::from(action.keys));
+            let keys = action.shortcut.and_then(|it| shortcuts::hint(it, cx));
             div()
                 .id(SharedString::from(format!("{}-tip", action.id)))
                 .debug_selector(move || action.id.to_string())
@@ -585,9 +595,10 @@ impl PigeonWorkspace {
                 .active(action.active)
                 .disabled(action.disabled)
                 .tooltip(action.label)
-                .when(!action.keys.is_empty(), |button| {
-                    button.shortcut(action.keys)
-                })
+                .when_some(
+                    action.shortcut.and_then(|it| shortcuts::hint(it, cx)),
+                    IconButton::shortcut,
+                )
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, window, cx| run(this, window, cx)),
                 );
@@ -654,7 +665,7 @@ impl PigeonWorkspace {
                     toolbar_button("reader-open-window", IconName::External)
                         .icon_size(15.0)
                         .tooltip("Open in new window")
-                        .shortcut("⌘O")
+                        .when_some(shortcuts::hint(&OpenInNewWindow, cx), IconButton::shortcut)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(thread_id) = this.mail.selected {
                                 this.view_thread(thread_id, cx);

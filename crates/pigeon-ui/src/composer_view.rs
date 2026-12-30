@@ -1,7 +1,7 @@
 use gpui::{
-    AnyElement, App, ClickEvent, Context, DragMoveEvent, ExternalPaths, MouseButton, PlatformInput,
-    Render, Role, SharedString, Toggled, Window, anchored, deferred, div, point, prelude::*, px,
-    relative,
+    Action, AnyElement, App, ClickEvent, Context, DragMoveEvent, ExternalPaths, MouseButton,
+    PlatformInput, Render, Role, SharedString, Toggled, Window, anchored, deferred, div, point,
+    prelude::*, px, relative,
 };
 use noon::{
     Badge, Button, ButtonSize, Checkbox, Chip, DropdownMenu, FontWeight, Icon, IconButton,
@@ -17,7 +17,6 @@ use crate::actions::{
     FormatCode, FormatItalic, FormatNumberedList, FormatQuote, FormatStrikethrough, InsertLink,
     SelectNextItem, SelectPrevItem, SendMessage, ShowWritingHelp, TogglePreview,
 };
-use crate::ai;
 use crate::attachment_files::human_size;
 use crate::chrome::{leading_inset, toolbar, toolbar_group};
 use crate::composer::{
@@ -26,6 +25,7 @@ use crate::composer::{
 use crate::composer_format::MarkdownFormat;
 use crate::reader_body::{BodyImage, BodyRenderer};
 use crate::signatures::{render_signature, signature_card};
+use crate::{ai, shortcuts};
 
 const SIDE_PADDING: f32 = 20.0;
 const BODY_PADDING_TOP: f32 = 8.0;
@@ -38,7 +38,7 @@ struct FormatButton {
     id: &'static str,
     icon: IconName,
     label: &'static str,
-    keys: &'static str,
+    shortcut: &'static dyn Action,
     format: MarkdownFormat,
 }
 
@@ -47,35 +47,35 @@ const INLINE_FORMATS: [FormatButton; 5] = [
         id: "format-bold",
         icon: IconName::Bold,
         label: "Bold",
-        keys: "⌘B",
+        shortcut: &FormatBold,
         format: MarkdownFormat::Bold,
     },
     FormatButton {
         id: "format-italic",
         icon: IconName::Italic,
         label: "Italic",
-        keys: "⌘I",
+        shortcut: &FormatItalic,
         format: MarkdownFormat::Italic,
     },
     FormatButton {
         id: "format-strikethrough",
         icon: IconName::Strikethrough,
         label: "Strikethrough",
-        keys: "⇧⌘X",
+        shortcut: &FormatStrikethrough,
         format: MarkdownFormat::Strikethrough,
     },
     FormatButton {
         id: "format-code",
         icon: IconName::Code,
         label: "Code",
-        keys: "⌘E",
+        shortcut: &FormatCode,
         format: MarkdownFormat::Code,
     },
     FormatButton {
         id: "format-link",
         icon: IconName::Link,
         label: "Link",
-        keys: "⇧⌘K",
+        shortcut: &InsertLink,
         format: MarkdownFormat::Link,
     },
 ];
@@ -85,21 +85,21 @@ const BLOCK_FORMATS: [FormatButton; 3] = [
         id: "format-bulleted-list",
         icon: IconName::List,
         label: "Bulleted list",
-        keys: "⇧⌘8",
+        shortcut: &FormatBulletedList,
         format: MarkdownFormat::BulletedList,
     },
     FormatButton {
         id: "format-numbered-list",
         icon: IconName::ListOrdered,
         label: "Numbered list",
-        keys: "⇧⌘7",
+        shortcut: &FormatNumberedList,
         format: MarkdownFormat::NumberedList,
     },
     FormatButton {
         id: "format-quote",
         icon: IconName::Quote,
         label: "Quote",
-        keys: "⇧⌘.",
+        shortcut: &FormatQuote,
         format: MarkdownFormat::Quote,
     },
 ];
@@ -442,7 +442,7 @@ impl Composer {
                 .icon_size(15.0)
                 .disabled(is_disabled)
                 .tooltip(action.label)
-                .shortcut(action.keys)
+                .when_some(shortcuts::hint(action.shortcut, cx), IconButton::shortcut)
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.format(format, window, cx)
                 }))
@@ -665,7 +665,7 @@ impl Composer {
             .child(
                 Button::primary("composer-send", "Send")
                     .size(ButtonSize::Sm)
-                    .kbd("⌘↵")
+                    .when_some(shortcuts::hint(&SendMessage, cx), Button::kbd)
                     .loading(self.is_sending)
                     .on_click(
                         cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)),
@@ -676,7 +676,7 @@ impl Composer {
                     .size(28.0)
                     .icon_size(15.0)
                     .tooltip("Attach files…")
-                    .shortcut("⇧⌘U")
+                    .when_some(shortcuts::hint(&AttachFiles, cx), IconButton::shortcut)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.prompt_for_attachments(window, cx)
                     })),

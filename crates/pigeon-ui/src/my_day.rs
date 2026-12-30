@@ -5,8 +5,8 @@ use gpui::{
 };
 use noon::utils::dates::format_duration_en;
 use noon::{
-    Button, ButtonSize, Dot, FontWeight, Icon, IconName, NoonAppExt, ProjectHue, Radius, TypeScale,
-    tabular_nums,
+    Button, ButtonSize, Dot, FontWeight, Icon, IconButton, IconName, NoonAppExt, ProjectHue,
+    Radius, TypeScale, tabular_nums,
 };
 use pigeon_core::model::RsvpStatus;
 
@@ -15,6 +15,7 @@ use crate::bridge::CalendarEventCardVm;
 use crate::calendar_layout::{EventSpan, conflict_partners, fills_whole_days, format_time_range};
 use crate::calendar_menu::join_button;
 use crate::chrome::{toolbar, toolbar_button, toolbar_group};
+use crate::shortcuts;
 use crate::workspace::PigeonWorkspace;
 
 impl PigeonWorkspace {
@@ -219,7 +220,7 @@ impl PigeonWorkspace {
                     .child(
                         toolbar_button("my-day-create", IconName::Plus)
                             .tooltip("New event")
-                            .shortcut("⇧⌘N")
+                            .when_some(shortcuts::hint(&CreateEvent, cx), IconButton::shortcut)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.on_create_event(&CreateEvent, window, cx)
                             })),

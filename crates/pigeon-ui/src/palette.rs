@@ -92,7 +92,6 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             "Close conversation",
             "clear empty reader deselect 닫기 비우기",
             IconName::X,
-            None,
             CloseConversation,
         ),
         C::new(

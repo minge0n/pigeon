@@ -1743,3 +1743,238 @@ fn pdf_indirect_contents_array_extracts_all_streams() {
         Some("Indirect Part One\nIndirect Part Two")
     );
 }
+
+#[test]
+fn pdf_indirect_non_array_contents_caches_and_extracts_linearly() {
+    use std::time::{Duration, Instant};
+
+    let real_stream = zlib_compress(b"BT (Non-Array Contents Cached OK) Tj ET");
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(b"5 0 obj\n");
+    pdf.resize(pdf.len() + 4 * 1024 * 1024, b' ');
+    pdf.extend_from_slice(b"null\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            real_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&real_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for i in 0..20_000u32 {
+        let page_obj = 100 + i;
+        pdf.extend_from_slice(
+            format!("{page_obj} 0 obj\n<< /Type /Page /Contents 5 0 R >>\nendobj\n").as_bytes(),
+        );
+    }
+    pdf.extend_from_slice(b"25000 0 obj\n<< /Type /Page /Contents 6 0 R >>\nendobj\n%%EOF\n");
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("non_array_contents_20k.pdf", "application/pdf", &pdf)
+        .expect("20k pages referencing padded non-array /Contents extract linearly");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "20k pages referencing padded non-array /Contents took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref(), Some("Non-Array Contents Cached OK"));
+}
+
+#[test]
+fn pdf_flate_streams_ending_in_eol_bytes_decompress_losslessly() {
+    fn pad_payload_for_zlib_s1(mut payload: Vec<u8>, target_s1: u32) -> Vec<u8> {
+        payload.extend_from_slice(b"\n%");
+        let current_s1 = payload
+            .iter()
+            .fold(1u32, |acc, &b| (acc + u32::from(b)) % 65_521);
+        let mut delta = (target_s1 + 65_521 - current_s1) % 65_521;
+        while delta > 122 {
+            payload.push(b'a');
+            delta -= u32::from(b'a');
+        }
+        if delta > 0 {
+            if delta < 32 {
+                delta += 65_521;
+                while delta > 122 {
+                    payload.push(b'a');
+                    delta -= u32::from(b'a');
+                }
+            }
+            payload.push(delta as u8);
+        }
+        payload
+    }
+
+    let cases: [(&str, u32, &[u8]); 3] = [
+        ("LF-End", 0x050A, b"\x0A"),
+        ("CR-End", 0x050D, b"\x0D"),
+        ("CRLF-End", 0x0D0A, b"\x0D\x0A"),
+    ];
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut next_obj = 10u32;
+
+    for (label, target_s1, expected_suffix) in cases {
+        let content_raw =
+            pad_payload_for_zlib_s1(format!("BT (Direct {label}) Tj ET").into_bytes(), target_s1);
+        let content_flate = zlib_compress(&content_raw);
+        assert!(
+            content_flate.ends_with(expected_suffix),
+            "expected {label} content zlib stream to end with {expected_suffix:02X?}, got {:02X?}",
+            &content_flate[content_flate.len().saturating_sub(4)..]
+        );
+
+        let page_obj = next_obj;
+        let stream_obj = next_obj + 1;
+        next_obj += 2;
+        pdf.extend_from_slice(
+            format!("{page_obj} 0 obj\n<< /Type /Page /Contents {stream_obj} 0 R >>\nendobj\n")
+                .as_bytes(),
+        );
+        pdf.extend_from_slice(
+            format!(
+                "{stream_obj} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                content_flate.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&content_flate);
+        pdf.extend_from_slice(b"endstream\nendobj\n");
+
+        let fallback_raw = pad_payload_for_zlib_s1(
+            format!("BT (Fallback {label}) Tj ET").into_bytes(),
+            target_s1,
+        );
+        let fallback_flate = zlib_compress(&fallback_raw);
+        assert!(fallback_flate.ends_with(expected_suffix));
+
+        let fb_page_obj = next_obj;
+        let fb_stream_obj = next_obj + 1;
+        next_obj += 2;
+        pdf.extend_from_slice(
+            format!(
+                "{fb_page_obj} 0 obj\n<< /Type /Page /Contents {fb_stream_obj} 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(
+            format!(
+                "{fb_stream_obj} 0 obj\n<< /Length 99999 0 R /Filter /FlateDecode >>\nstream\n"
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&fallback_flate);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let objstm_page_num = next_obj;
+        let objstm_stream_num = next_obj + 1;
+        let objstm_num = next_obj + 2;
+        next_obj += 3;
+
+        let objstm_text = zlib_compress(format!("BT (ObjStm {label}) Tj ET").as_bytes());
+        pdf.extend_from_slice(
+            format!(
+                "{objstm_stream_num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                objstm_text.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&objstm_text);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let objstm_header = format!("{objstm_page_num} 0 ");
+        let objstm_body = format!("<< /Type /Page /Contents {objstm_stream_num} 0 R >>");
+        let mut objstm_plain = Vec::new();
+        objstm_plain.extend_from_slice(objstm_header.as_bytes());
+        objstm_plain.extend_from_slice(objstm_body.as_bytes());
+        let objstm_padded = pad_payload_for_zlib_s1(objstm_plain, target_s1);
+        let objstm_flate = zlib_compress(&objstm_padded);
+        assert!(
+            objstm_flate.ends_with(expected_suffix),
+            "expected {label} ObjStm zlib stream to end with {expected_suffix:02X?}"
+        );
+        pdf.extend_from_slice(
+            format!(
+                "{objstm_num} 0 obj\n<< /Type /ObjStm /N 1 /First {} /Length {} /Filter /FlateDecode >>\nstream\n",
+                objstm_header.len(),
+                objstm_flate.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&objstm_flate);
+        pdf.extend_from_slice(b"endstream\nendobj\n");
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let res = extract_attachment_text("flate_eol_endings.pdf", "application/pdf", &pdf)
+        .expect("Flate streams ending in 0x0A, 0x0D, and 0x0D 0x0A decompress losslessly");
+    let text = res.text.expect("expected extracted text");
+    for (label, _, _) in cases {
+        assert!(
+            text.contains(&format!("Direct {label}")),
+            "missing Direct {label} in {text:?}"
+        );
+        assert!(
+            text.contains(&format!("Fallback {label}")),
+            "missing Fallback {label} in {text:?}"
+        );
+        assert!(
+            text.contains(&format!("ObjStm {label}")),
+            "missing ObjStm {label} in {text:?}"
+        );
+    }
+}
+
+#[test]
+fn pdf_shared_indirect_encoding_dict_is_cached_across_fonts() {
+    use std::time::{Duration, Instant};
+
+    let pad = "/Pad 1 ".repeat(300_000);
+    let content = zlib_compress(b"BT /F1 12 Tf (Shared\\222Encoding OK) Tj ET");
+    let mut font_entries = String::new();
+    for i in 1..=1_000u32 {
+        font_entries.push_str(&format!("/F{i} {} 0 R ", 100 + i));
+    }
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /Page /Contents 2 0 R /Resources << /Font << {font_entries}>> >> >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        format!("9 0 obj\n<< /Type /Encoding {pad}/BaseEncoding /WinAnsiEncoding >>\nendobj\n")
+            .as_bytes(),
+    );
+    for i in 1..=1_000u32 {
+        let font_obj = 100 + i;
+        pdf.extend_from_slice(
+            format!(
+                "{font_obj} 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding 9 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("shared_indirect_encoding.pdf", "application/pdf", &pdf)
+        .expect("1000 fonts sharing a multi-MB indirect /Encoding dict extract linearly");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "1000 fonts sharing a multi-MB indirect /Encoding dict took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref(), Some("Shared\u{2019}Encoding OK"));
+}

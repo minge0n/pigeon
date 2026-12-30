@@ -1439,6 +1439,7 @@ struct PdfStreamSlice<'a> {
     dict: &'a [u8],
     raw: &'a [u8],
     is_flate: bool,
+    exact_length: bool,
 }
 
 struct PdfIndirectObject<'a> {
@@ -1466,6 +1467,14 @@ enum PdfFontEncoding {
     WinAnsi,
     MacRoman,
     UnmappedCid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedPdfEncoding {
+    Other,
+    WinAnsi,
+    MacRoman,
+    Identity,
 }
 
 #[derive(Clone)]
@@ -1502,6 +1511,7 @@ struct PdfExtractionState {
     hit_content_stream_ref_cap: bool,
     decoded_stream_cache: HashMap<u32, Option<Arc<[u8]>>>,
     cmap_cache: HashMap<u32, Option<Arc<PdfCMap>>>,
+    encoding_cache: HashMap<u32, CachedPdfEncoding>,
     font_info_cache: HashMap<u32, PdfFontInfo>,
     font_dict_cache: HashMap<u32, Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
     xobject_dict_cache: HashMap<u32, Arc<HashMap<Vec<u8>, u32>>>,
@@ -1534,6 +1544,7 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
         hit_content_stream_ref_cap: false,
         decoded_stream_cache: HashMap::new(),
         cmap_cache: HashMap::new(),
+        encoding_cache: HashMap::new(),
         font_info_cache: HashMap::new(),
         font_dict_cache: HashMap::new(),
         xobject_dict_cache: HashMap::new(),
@@ -1751,7 +1762,7 @@ fn extract_pdf_fallback_streams(
         let is_flate = has_pdf_name_token(dict_window, b"FlateDecode");
 
         let endstream_pos = locate_endstream(bytes, data_start, dict_window);
-        let Some(data_end) = endstream_pos else {
+        let Some((data_end, exact_length)) = endstream_pos else {
             break;
         };
 
@@ -1759,6 +1770,7 @@ fn extract_pdf_fallback_streams(
             dict: dict_window,
             raw: &bytes[data_start..data_end],
             is_flate,
+            exact_length,
         };
         if let Some(decoded) = decode_pdf_stream_if_text(&stream, state) {
             if find_subsequence(&decoded, b"beginbfchar").is_some()
@@ -1963,7 +1975,9 @@ fn parse_pdf_indirect_objects(bytes: &[u8]) -> Vec<PdfIndirectObject<'_>> {
                     && let Some(data_start) = stream_data_start(bytes, after_dict + 6)
                 {
                     let dict_slice = &bytes[val_start..dict_end];
-                    let Some(data_end) = locate_endstream(bytes, data_start, dict_slice) else {
+                    let Some((data_end, exact_length)) =
+                        locate_endstream(bytes, data_start, dict_slice)
+                    else {
                         break;
                     };
                     let mut endstream_kw = data_end;
@@ -1995,6 +2009,7 @@ fn parse_pdf_indirect_objects(bytes: &[u8]) -> Vec<PdfIndirectObject<'_>> {
                             dict: dict_slice,
                             raw: &bytes[data_start..data_end],
                             is_flate,
+                            exact_length,
                         }),
                         obj_end,
                     )
@@ -2151,7 +2166,7 @@ fn find_keyword_token(haystack: &[u8], from: usize, keyword: &[u8]) -> Option<us
     None
 }
 
-fn locate_endstream(bytes: &[u8], data_start: usize, dict: &[u8]) -> Option<usize> {
+fn locate_endstream(bytes: &[u8], data_start: usize, dict: &[u8]) -> Option<(usize, bool)> {
     if let Some(len) = parse_direct_pdf_length(dict)
         && let Some(candidate) = data_start.checked_add(len)
         && candidate <= bytes.len()
@@ -2161,11 +2176,11 @@ fn locate_endstream(bytes: &[u8], data_start: usize, dict: &[u8]) -> Option<usiz
             check += 1;
         }
         if bytes.get(check..check + 9) == Some(b"endstream") {
-            return Some(candidate);
+            return Some((candidate, true));
         }
     }
     let rel_end = find_subsequence(&bytes[data_start..], b"endstream")?;
-    Some(data_start + rel_end)
+    Some((data_start + rel_end, false))
 }
 
 fn parse_direct_pdf_length(dict: &[u8]) -> Option<usize> {
@@ -2259,10 +2274,20 @@ fn decode_pdf_stream_if_text(
         return None;
     }
     if stream.is_flate {
-        let trimmed = trim_trailing_pdf_eol(stream.raw);
         let cap = state.remaining_budget.min(MAX_SINGLE_PDF_STREAM_BYTES);
         let budget_limited = state.remaining_budget < MAX_SINGLE_PDF_STREAM_BYTES;
-        match decompress_pdf_flate(trimmed, cap, &mut state.remaining_budget) {
+        let budget_before = state.remaining_budget;
+        let mut outcome = decompress_pdf_flate(stream.raw, cap, &mut state.remaining_budget);
+        if matches!(outcome, PdfDecompressOutcome::Corrupt) {
+            let trimmed = trim_trailing_pdf_eol(stream.raw);
+            if trimmed.len() < stream.raw.len() {
+                let mut retry_budget = budget_before;
+                let retry_outcome = decompress_pdf_flate(trimmed, cap, &mut retry_budget);
+                state.remaining_budget = state.remaining_budget.min(retry_budget);
+                outcome = retry_outcome;
+            }
+        }
+        match outcome {
             PdfDecompressOutcome::Ok(buf) => Some(buf),
             PdfDecompressOutcome::Oversized => {
                 state.saw_oversized_stream = true;
@@ -2274,16 +2299,20 @@ fn decode_pdf_stream_if_text(
             PdfDecompressOutcome::Corrupt => None,
         }
     } else {
-        let trimmed = trim_trailing_pdf_eol(stream.raw);
-        if trimmed.len() > MAX_SINGLE_PDF_STREAM_BYTES || trimmed.len() > state.remaining_budget {
+        let raw = if stream.exact_length {
+            stream.raw
+        } else {
+            trim_trailing_pdf_eol(stream.raw)
+        };
+        if raw.len() > MAX_SINGLE_PDF_STREAM_BYTES || raw.len() > state.remaining_budget {
             state.saw_oversized_stream = true;
-            if trimmed.len() > state.remaining_budget {
+            if raw.len() > state.remaining_budget {
                 state.exhausted_decompression_budget = true;
             }
             return None;
         }
-        state.remaining_budget = state.remaining_budget.saturating_sub(trimmed.len());
-        Some(trimmed.to_vec())
+        state.remaining_budget = state.remaining_budget.saturating_sub(raw.len());
+        Some(raw.to_vec())
     }
 }
 
@@ -2405,7 +2434,7 @@ fn resolve_resources_value(
     {
         (Some(obj_num), objects[idx].header_bytes)
     } else {
-        (None, resolve_dict_or_ref(res_val, objects, by_num))
+        (None, extract_inline_pdf_dict(res_val))
     };
     let fonts = build_resource_font_map_cached(res_obj_num, resources_dict, objects, by_num, state);
     let xobjects =
@@ -2413,18 +2442,10 @@ fn resolve_resources_value(
     ResolvedPageResources { fonts, xobjects }
 }
 
-fn resolve_dict_or_ref<'a>(
-    value: &'a [u8],
-    objects: &'a [PdfIndirectObject<'a>],
-    by_num: &HashMap<u32, usize>,
-) -> &'a [u8] {
+fn extract_inline_pdf_dict(value: &[u8]) -> &[u8] {
     let trimmed = skip_pdf_ws(value);
     if trimmed.starts_with(b"<<") {
         extract_balanced_pdf_dict(trimmed).unwrap_or(trimmed)
-    } else if let Some(obj_num) = parse_leading_indirect_ref(trimmed)
-        && let Some(&idx) = by_num.get(&obj_num)
-    {
-        objects[idx].header_bytes
     } else {
         b""
     }
@@ -2463,7 +2484,7 @@ fn build_resource_font_map_cached(
                     parsed
                 }
             } else {
-                let font_dict = resolve_dict_or_ref(font_val, objects, by_num);
+                let font_dict = extract_inline_pdf_dict(font_val);
                 Arc::new(parse_font_dict_entries(font_dict, objects, by_num, state))
             }
         }
@@ -2504,7 +2525,7 @@ fn parse_font_dict_entries(
             fonts.insert(name, info);
             continue;
         }
-        let resolved_font_dict = resolve_dict_or_ref(val, objects, by_num);
+        let resolved_font_dict = extract_inline_pdf_dict(val);
         if resolved_font_dict.is_empty() {
             continue;
         }
@@ -2546,7 +2567,7 @@ fn build_resource_xobject_map_cached(
                     parsed
                 }
             } else {
-                let xobj_dict = resolve_dict_or_ref(xobj_val, objects, by_num);
+                let xobj_dict = extract_inline_pdf_dict(xobj_val);
                 Arc::new(parse_xobject_dict_entries(xobj_dict))
             }
         }
@@ -2609,20 +2630,15 @@ fn parse_pdf_font_info(
         });
 
     let subtype = pdf_dict_name_value(font_dict, b"Subtype");
-    let encoding_name = pdf_dict_name_value(font_dict, b"Encoding").or_else(|| {
-        let enc_val = pdf_dict_value_slice(font_dict, b"Encoding")?;
-        let enc_dict = resolve_dict_or_ref(enc_val, objects, by_num);
-        pdf_dict_name_value(enc_dict, b"BaseEncoding")
-    });
+    let base_encoding = resolve_pdf_font_encoding(font_dict, objects, by_num, state);
 
     let encoding = if to_unicode.is_none()
-        && (subtype == Some(b"Type0")
-            || matches!(encoding_name, Some(b"Identity-H" | b"Identity-V")))
+        && (subtype == Some(b"Type0") || base_encoding == CachedPdfEncoding::Identity)
     {
         PdfFontEncoding::UnmappedCid
-    } else if encoding_name == Some(b"MacRomanEncoding") {
+    } else if base_encoding == CachedPdfEncoding::MacRoman {
         PdfFontEncoding::MacRoman
-    } else if encoding_name == Some(b"WinAnsiEncoding") {
+    } else if base_encoding == CachedPdfEncoding::WinAnsi {
         PdfFontEncoding::WinAnsi
     } else {
         PdfFontEncoding::Default
@@ -2632,6 +2648,59 @@ fn parse_pdf_font_info(
         to_unicode,
         encoding,
     }
+}
+
+fn classify_pdf_encoding_name(name: Option<&[u8]>) -> CachedPdfEncoding {
+    match name {
+        Some(b"Identity-H" | b"Identity-V") => CachedPdfEncoding::Identity,
+        Some(b"MacRomanEncoding") => CachedPdfEncoding::MacRoman,
+        Some(b"WinAnsiEncoding") => CachedPdfEncoding::WinAnsi,
+        _ => CachedPdfEncoding::Other,
+    }
+}
+
+fn parse_leading_pdf_name(bytes: &[u8]) -> Option<&[u8]> {
+    let rest = skip_pdf_ws(bytes).strip_prefix(b"/")?;
+    let mut end = 0usize;
+    while end < rest.len() && !is_pdf_delimiter_or_space(rest[end]) {
+        end += 1;
+    }
+    (end > 0).then_some(&rest[..end])
+}
+
+fn resolve_pdf_font_encoding(
+    font_dict: &[u8],
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+    state: &mut PdfExtractionState,
+) -> CachedPdfEncoding {
+    if let Some(name) = pdf_dict_name_value(font_dict, b"Encoding") {
+        return classify_pdf_encoding_name(Some(name));
+    }
+    let Some(enc_val) = pdf_dict_value_slice(font_dict, b"Encoding") else {
+        return CachedPdfEncoding::Other;
+    };
+    let trimmed = skip_pdf_ws(enc_val);
+    if !trimmed.starts_with(b"<<")
+        && let Some(enc_obj_num) = parse_leading_indirect_ref(trimmed)
+    {
+        if let Some(&cached) = state.encoding_cache.get(&enc_obj_num) {
+            return cached;
+        }
+        let resolved = match by_num.get(&enc_obj_num) {
+            Some(&idx) => {
+                let body = objects[idx].header_bytes;
+                let name = parse_leading_pdf_name(body)
+                    .or_else(|| pdf_dict_name_value(body, b"BaseEncoding"));
+                classify_pdf_encoding_name(name)
+            }
+            None => CachedPdfEncoding::Other,
+        };
+        state.encoding_cache.insert(enc_obj_num, resolved);
+        return resolved;
+    }
+    let enc_dict = extract_inline_pdf_dict(enc_val);
+    classify_pdf_encoding_name(pdf_dict_name_value(enc_dict, b"BaseEncoding"))
 }
 
 fn parse_pdf_contents_refs(
@@ -2652,23 +2721,29 @@ fn parse_pdf_contents_refs(
             }
             return (cached.clone(), false);
         }
-        if let Some(&idx) = by_num.get(&single)
-            && objects[idx].stream.is_none()
-        {
-            let body_start = skip_pdf_ws_and_comments(objects[idx].header_bytes, 0);
-            let body = &objects[idx].header_bytes[body_start..];
-            if body.starts_with(b"[") {
-                let (refs, capped) = parse_pdf_ref_array(body, limit);
-                if !capped {
-                    state.indirect_contents_cache.insert(single, refs.clone());
+        let refs = if let Some(&idx) = by_num.get(&single) {
+            if objects[idx].stream.is_some() {
+                vec![single]
+            } else {
+                let body_start = skip_pdf_ws_and_comments(objects[idx].header_bytes, 0);
+                let body = &objects[idx].header_bytes[body_start..];
+                if body.starts_with(b"[") {
+                    let (refs, capped) = parse_pdf_ref_array(body, limit);
+                    if !capped {
+                        state.indirect_contents_cache.insert(single, refs.clone());
+                    }
+                    return (refs, capped);
                 }
-                return (refs, capped);
+                Vec::new()
             }
+        } else {
+            Vec::new()
+        };
+        state.indirect_contents_cache.insert(single, refs.clone());
+        if refs.len() > limit {
+            return (refs[..limit].to_vec(), true);
         }
-        if limit == 0 {
-            return (Vec::new(), true);
-        }
-        return (vec![single], false);
+        return (refs, false);
     }
     if trimmed.starts_with(b"[") {
         return parse_pdf_ref_array(trimmed, limit);

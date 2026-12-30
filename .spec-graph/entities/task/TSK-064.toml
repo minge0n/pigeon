@@ -1,0 +1,82 @@
+schema = 1
+id = "TSK-064"
+type = "task"
+title = "Two-phase Inbox-first cross-account mailbox sync ordering"
+description = "Order mailbox synchronization across active accounts so every account's Inbox syncs first in Phase 1 (committing and notifying ThreadsChanged immediately with per-account fault isolation), followed by strictly sequential syncing of remaining non-Inbox mailboxes in deterministic role order in Phase 2, preserving lossless cursors across IMAP, Microsoft Graph, and Gmail without touching UI crates."
+status = "active"
+created_at = 2026-12-31T01:00:00+09:00
+updated_at = 2026-12-31T01:00:00+09:00
+
+[metadata]
+acceptance = [
+  "Across multiple accounts in a sync cycle, every account's Inbox finishes Phase 1 before any account starts syncing a non-Inbox mailbox.",
+  "All remaining non-Inbox mailboxes across accounts sync strictly sequentially in deterministic role priority order without re-syncing Inbox in Phase 2.",
+  "After Phase 1 completes (even while Phase 2 is paused), each account's Inbox messages are committed and readable in PimStore with ThreadsChanged emitted.",
+  "A Phase 1 network or auth failure on one account records its error cleanly and never blocks other accounts' Phase 1 Inbox sync or Phase 2 remaining-mailbox sync.",
+  "IMAP per-folder cursors, Microsoft Graph per-folder delta links, and Gmail historyId cursors remain lossless across initial sync, incremental sync, and interruption between Phase 1 and Phase 2.",
+  "Single-account sync also runs Inbox first followed sequentially by remaining mailboxes in deterministic role order.",
+]
+instructions = [
+  "Keep all implementation changes within backend/bootstrap crates (pigeon-store, pigeon-connector, pigeon/src/launch.rs) with zero edits to crates/pigeon-ui or crates/noon.",
+  "Verify with PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null and Windows xwin clippy gate.",
+]
+must_not = [
+  "Never advance Gmail historyId while discarding or deferring unapplied non-Inbox history records.",
+  "Never edit crates/pigeon-ui or crates/noon unless strictly required by compiler exhaustiveness.",
+  "Never bump version, tag, push to origin/main, or mark TSK-064 resolved before independent Claude Opus 5.6 CLEAN_PASS verification.",
+]
+order = 2.0
+qa = [
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full workspace pre-push gate passes with 0 failures."},
+  {command = "PIGEON_QA_BACKGROUND=1 cargo xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings", evidence = "", expected = "Windows cross-compilation clippy passes with 0 warnings."},
+]
+references = [
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-connector/src/coordinator.rs",
+  "crates/pigeon-connector/src/imap_smtp/connector.rs",
+  "crates/pigeon-connector/src/microsoft_graph/driver.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/fake.rs",
+  "crates/pigeon/src/launch.rs",
+  "crates/pigeon-connector/tests/inbox_first_sync_tests.rs",
+  "crates/pigeon-connector/tests/coordinator_tests.rs",
+  ".spec-graph/evidence/TSK-064.md",
+]
+
+[[relations]]
+to = "PHS-016"
+type = "belongs_to"
+
+[[relations]]
+to = "REQ-189"
+type = "covers"
+
+[[relations]]
+to = "ACT-189"
+type = "covers"
+
+[[relations]]
+to = "API-189"
+type = "covers"
+
+[[relations]]
+to = "TST-189"
+type = "covers"
+
+[[relations]]
+to = "REQ-189"
+type = "delivers"
+
+[[relations]]
+to = "ACT-189"
+type = "delivers"
+
+[[relations]]
+to = "API-189"
+type = "delivers"
+
+[[relations]]
+to = "TST-189"
+type = "delivers"

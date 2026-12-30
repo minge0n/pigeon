@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-189"
+type = "test"
+title = "Two-Phase Cross-Account Mailbox Sync Ordering — Tests"
+description = "Deterministic integration tests driving AccountCoordinator across multiple accounts (IMAP, Microsoft Graph, Gmail, and scripted drivers) verifying global Inbox-first ordering, strictly sequential Phase 2 non-Inbox ordering without Inbox double-sync, immediate Phase 1 PimStore visibility and ThreadsChanged emission while Phase 2 is paused, Phase 1 fault isolation, and lossless per-provider cursor progression across initial and incremental syncs."
+status = "active"
+created_at = 2026-12-31T01:00:00+09:00
+updated_at = 2026-12-31T01:00:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-connector --test inbox_first_sync_tests --locked"
+paths = [
+  "crates/pigeon-connector/tests/inbox_first_sync_tests.rs",
+  "crates/pigeon-connector/tests/coordinator_tests.rs",
+]
+
+[[relations]]
+to = "ACT-189"
+type = "verifies"
+
+[[relations]]
+to = "API-189"
+type = "verifies"

@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-189"
+type = "criterion"
+title = "Two-Phase Cross-Account Mailbox Sync Ordering — Acceptance"
+description = "Across multiple active accounts in a sync cycle, every account's Inbox completes Phase 1 before any account starts Phase 2 on a non-Inbox mailbox, and all Phase 2 non-Inbox mailboxes run strictly sequentially in deterministic priority order (Sent, Drafts, Starred, Archive, custom folders, All Mail, Spam, Trash) without re-syncing Inbox. Each account's Inbox messages are committed to PimStore and emit ThreadsChanged as soon as its Phase 1 finishes even if Phase 2 is delayed. A Phase 1 network or auth failure on one account records its error cleanly without blocking other accounts' Phase 1 or Phase 2. IMAP per-folder cursors, Microsoft Graph per-folder delta links, and Gmail historyId cursors never lose non-Inbox messages across initial sync, incremental sync, or interruption between Phase 1 and Phase 2."
+status = "active"
+created_at = 2026-12-31T01:00:00+09:00
+updated_at = 2026-12-31T01:00:00+09:00
+
+[metadata]
+given = "Two or more accounts (IMAP, Microsoft Graph, Gmail, or scripted drivers) driven through AccountCoordinator with Inbox and multiple non-Inbox folders"
+when = "A multi-account or single-account sync cycle runs (startup, manual sync, or periodic poll), including with one account failing in Phase 1 or Phase 2 held on a barrier"
+then = "All healthy accounts finish Inbox sync and commit Inbox threads to PimStore before any non-Inbox folder starts, remaining non-Inbox folders run strictly sequentially without duplicating Inbox, and subsequent incremental syncs lose zero non-Inbox updates"

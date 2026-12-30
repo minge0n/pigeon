@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-189"
+type = "requirement"
+title = "Two-Phase Cross-Account Mailbox Sync Ordering"
+description = "Mailbox sync across active accounts must sync every account's Inbox first (Phase 1) before any account begins syncing non-Inbox mailboxes, and then sync all remaining non-Inbox mailboxes sequentially in deterministic role priority order (Phase 2). Phase 1 Inbox updates must become visible in PimStore immediately upon each account's Phase 1 completion, one account failing in Phase 1 must never block other accounts, and per-provider cursors (IMAP per-folder UID/MODSEQ, Microsoft Graph per-folder deltaLink, and Gmail account-wide historyId) must remain completely lossless across both phases and across restarts."
+status = "active"
+created_at = 2026-12-31T01:00:00+09:00
+updated_at = 2026-12-31T01:00:00+09:00
+
+[metadata]
+source = "User request of 2026-12-31 for Inbox-first cross-account mailbox sync ordering"
+
+[[relations]]
+to = "ACT-189"
+type = "has_criterion"

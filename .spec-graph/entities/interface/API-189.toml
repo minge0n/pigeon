@@ -1,0 +1,25 @@
+schema = 1
+id = "API-189"
+type = "interface"
+title = "Two-Phase Cross-Account Mailbox Sync Scheduler and Provider Scopes"
+description = "PimStore::instance_id and MailStorePort::sync_scheduler_group_id associate coordinators sharing one store with a shared MailboxSyncScheduler. AccountCoordinator executes Phase 1 (Inbox / ChangedInbox) first with an RAII Phase1Guard, commits Inbox updates immediately, and awaits an interruptible sequential Phase2Permit in next_wake before running Phase 2 (NonInboxFolders / ChangedNonInboxFolders). PullScope gains ChangedInbox, NonInboxFolders, and ChangedNonInboxFolders handled across ImapSmtpConnector, MicrosoftGraphMailDriver, GmailApiDriver (holding historyId until deferred non-Inbox records commit), and FakeMailConnector. launch.rs starts saved accounts using sync_all_accounts."
+status = "active"
+created_at = 2026-12-31T01:00:00+09:00
+updated_at = 2026-12-31T01:00:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-store/src/writer.rs",
+  "crates/pigeon-connector/src/driver.rs",
+  "crates/pigeon-connector/src/store_adapter.rs",
+  "crates/pigeon-connector/src/coordinator.rs",
+  "crates/pigeon-connector/src/imap_smtp/connector.rs",
+  "crates/pigeon-connector/src/microsoft_graph/driver.rs",
+  "crates/pigeon-connector/src/google_api/gmail.rs",
+  "crates/pigeon-connector/src/fake.rs",
+  "crates/pigeon/src/launch.rs",
+]
+
+[[relations]]
+to = "REQ-189"
+type = "implements"

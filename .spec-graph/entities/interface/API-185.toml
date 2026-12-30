@@ -1,0 +1,38 @@
+schema = 1
+id = "API-185"
+type = "interface"
+title = "Desktop UI Refinements after 0.3.0"
+description = "ai_provider_settings.rs reads models for ready providers by itself and stays quiet when that fails. ai_settings.rs has the response language. env_file.rs treats the Google Calendar names as legacy names of the Google client keys. thread_list_messages.rs closes other conversations at the one place that notices a new selection. reader_selection.rs selects in messages and in the summary, and each selection layer knows which text and which scroll area it covers. pane_divider.rs is the divider that thread_list_width.rs and right_rail.rs share. ai_chat_view.rs folds the steps of an answer."
+status = "active"
+created_at = 2026-12-30T19:00:00+09:00
+updated_at = 2026-12-30T19:00:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-ui/src/advanced_settings.rs",
+  "crates/pigeon-ui/src/ai.rs",
+  "crates/pigeon-ui/src/ai_chat.rs",
+  "crates/pigeon-ui/src/ai_chat_view.rs",
+  "crates/pigeon-ui/src/ai_provider_settings.rs",
+  "crates/pigeon-ui/src/ai_settings.rs",
+  "crates/pigeon-ui/src/chrome.rs",
+  "crates/pigeon-ui/src/conversation_summary.rs",
+  "crates/pigeon-ui/src/env_file.rs",
+  "crates/pigeon-ui/src/lib.rs",
+  "crates/pigeon-ui/src/pane_divider.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_body.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/reader_selection.rs",
+  "crates/pigeon-ui/src/right_rail.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/thread_list_messages.rs",
+  "crates/pigeon-ui/src/thread_list_selection.rs",
+  "crates/pigeon-ui/src/thread_list_width.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+]
+
+[[relations]]
+to = "REQ-185"
+type = "implements"

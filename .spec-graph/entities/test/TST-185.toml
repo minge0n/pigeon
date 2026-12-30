@@ -1,0 +1,29 @@
+schema = 1
+id = "TST-185"
+type = "test"
+title = "Desktop UI Refinements after 0.3.0 — Tests"
+description = "GPUI tests go through the Settings window, the main window and a viewer on a stored mailbox with a scripted AI provider, and through the .env files on disk."
+status = "active"
+created_at = 2026-12-30T19:00:00+09:00
+updated_at = 2026-12-30T19:00:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-ui --test ai_settings --test ai_in_context --test ai_chat --test env_file --test advanced_settings --test thread_list_messages --test reader_selection --test right_rail_width --locked"
+paths = [
+  "crates/pigeon-ui/tests/advanced_settings.rs",
+  "crates/pigeon-ui/tests/ai_chat.rs",
+  "crates/pigeon-ui/tests/ai_in_context.rs",
+  "crates/pigeon-ui/tests/ai_settings.rs",
+  "crates/pigeon-ui/tests/env_file.rs",
+  "crates/pigeon-ui/tests/reader_selection.rs",
+  "crates/pigeon-ui/tests/right_rail_width.rs",
+  "crates/pigeon-ui/tests/thread_list_messages.rs",
+]
+
+[[relations]]
+to = "ACT-185"
+type = "verifies"
+
+[[relations]]
+to = "API-185"
+type = "verifies"

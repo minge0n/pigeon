@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-185"
+type = "criterion"
+title = "Desktop UI Refinements after 0.3.0 — Acceptance"
+description = "Before a command-line provider or ChatGPT answers, the model menu has only Default, the saved model and Other. The list is read when the AI tab opens with AI on, when such a provider is picked, and after a ChatGPT sign-in. A typed effort suffix moves to the Effort menu. A new response language drops the open summary. A .env file with only the legacy Google Calendar names fills the Google fields, and saving removes the names that a current name overrides. An expanded conversation closes when another one is selected or expanded, or when the folder changes, and a double click still opens the conversation of its first click. A drag, a double click, Select All and Copy work on the summary in both views of the reader, and the page keeps its own selection. The rail divider keeps the rail and the content within their bounds, saves the width on release, and a double click restores the default. Tool steps are folded into Used N tools, and every proposed action stays in view."
+status = "active"
+created_at = 2026-12-30T19:00:00+09:00
+updated_at = 2026-12-30T19:00:00+09:00
+
+[metadata]
+given = "The desktop app with AI on or off, the Settings window, a stored mailbox, and the right rail"
+when = "The user picks a provider, a language or a conversation, selects text in the summary, drags the rail divider, or asks AI Chat something that needs tools"
+then = "Each part behaves as described, choices survive a restart, and nothing of AI runs or shows while AI is off"

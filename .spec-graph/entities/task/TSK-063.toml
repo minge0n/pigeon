@@ -1,11 +1,11 @@
 schema = 1
 id = "TSK-063"
 type = "task"
-title = "Dynamic CLI/SIWC model discovery, agy effort resolution, and configurable AI output language"
-description = "Deduplicate agy models output and resolve/clamp (model, effort) cleanly with legacy setting normalization; implement dynamic Claude Code CLI model listing via stream-json initialize; filter ChatGPT OAuth /v1/models to chat/responses-capable models with zero static fallback; and add configurable AiOutputLanguage persisted in AiSettings and injected across AI prompts without corrupting structured schemas or search queries."
+title = "Dynamic AI model discovery, AI output language, and desktop UI refinements after 0.3.0"
+description = "Deduplicate agy models output and resolve/clamp (model, effort) cleanly with legacy setting normalization; implement dynamic Claude Code CLI model listing via stream-json initialize; filter ChatGPT OAuth /v1/models to chat/responses-capable models with zero static fallback; and add configurable AiOutputLanguage persisted in AiSettings and injected across AI prompts without corrupting structured schemas or search queries. Then bring it to the desktop: model menus that read themselves, a response language, one row for each Google client value, a list that closes the conversation the user left, a selectable AI summary, a resizable right rail, and folded tool steps in AI Chat."
 status = "active"
 created_at = 2026-12-30T17:30:00+09:00
-updated_at = 2026-12-30T17:35:00+09:00
+updated_at = 2026-12-30T19:00:00+09:00
 
 [metadata]
 acceptance = [
@@ -14,14 +14,22 @@ acceptance = [
   "ClaudeAgentCliProvider::list_models queries the installed claude CLI via sandboxed stream-json initialize without persisting sessions and returns deduplicated live models with no static fallback.",
   "ChatGptOAuthProvider::list_models fetches live /v1/models filtered to chat/responses-capable visible models with no static fallback.",
   "AiSettings persists backward-compatible output_language (default Auto) and heals legacy effort-suffixed AgyCli settings on load and save.",
+  "The AI tab has no built-in model names for agy, Claude Code and ChatGPT, reads their models by itself once they are ready, and keeps List Models for a refresh.",
+  "A model typed or saved with an effort suffix shows as a base model and an effort at once.",
+  "The AI tab saves a response language while AI is on, and a change drops the summary that was written in another one.",
+  "Settings shows each Google client value once, reads the legacy Google Calendar names, and removes overridden legacy lines on save.",
+  "At most one conversation is open in the list, and it closes when the selection leaves it, while a double click still opens what its first click hit.",
+  "The AI summary can be selected with the pointer and copied in both views of the reader.",
+  "The right rail follows a divider within bounds, saves its width, returns to its default on a double click, and never overlaps the page.",
+  "AI Chat folds its steps into Used 1 tool or Used N tools, and proposed actions stay outside of the fold.",
   "AiRuntime injects output_language directives for SidebarChat, ThreadSummary, ComposeAssist, and EventExtraction while leaving NaturalLanguageSearch and JSON/tool schemas untranslated.",
 ]
 instructions = [
-  "Keep all edits within pigeon-ai, pigeon-core, pigeon-store, and .spec-graph (no pigeon-ui or noon edits).",
+  "Backend work stays within pigeon-ai, pigeon-core, and pigeon-store, and UI work within pigeon-ui and noon.",
   "Follow TDD red-green-refactor and verify with PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null.",
 ]
 must_not = [
-  "Never edit crates/pigeon-ui or crates/noon.",
+  "Never push, tag, or bump the version before the user asks for a release.",
   "Never run macOS security CLI, agy login --status, or touch live user SQLite/Keychain/Pigeon.app.",
   "Never mark TSK-063 resolved before independent Claude Opus 5.6 verification.",
 ]
@@ -45,6 +53,17 @@ references = [
   "crates/pigeon-store/src/ai_credentials.rs",
   "crates/pigeon-store/src/ai_service.rs",
   "crates/pigeon-store/tests/ai_service_integration.rs",
+  "crates/pigeon-ui/src/advanced_settings.rs",
+  "crates/pigeon-ui/src/ai.rs",
+  "crates/pigeon-ui/src/ai_chat_view.rs",
+  "crates/pigeon-ui/src/ai_provider_settings.rs",
+  "crates/pigeon-ui/src/ai_settings.rs",
+  "crates/pigeon-ui/src/conversation_summary.rs",
+  "crates/pigeon-ui/src/env_file.rs",
+  "crates/pigeon-ui/src/pane_divider.rs",
+  "crates/pigeon-ui/src/reader_selection.rs",
+  "crates/pigeon-ui/src/right_rail.rs",
+  "crates/pigeon-ui/src/thread_list_messages.rs",
 ]
 
 [[relations]]
@@ -81,4 +100,36 @@ type = "delivers"
 
 [[relations]]
 to = "TST-184"
+type = "delivers"
+
+[[relations]]
+to = "REQ-185"
+type = "covers"
+
+[[relations]]
+to = "ACT-185"
+type = "covers"
+
+[[relations]]
+to = "API-185"
+type = "covers"
+
+[[relations]]
+to = "TST-185"
+type = "covers"
+
+[[relations]]
+to = "REQ-185"
+type = "delivers"
+
+[[relations]]
+to = "ACT-185"
+type = "delivers"
+
+[[relations]]
+to = "API-185"
+type = "delivers"
+
+[[relations]]
+to = "TST-185"
 type = "delivers"

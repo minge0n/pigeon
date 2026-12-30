@@ -20,12 +20,11 @@ acceptance = [
   "Settings shows each Google client value once, reads the legacy Google Calendar names, and removes overridden legacy lines on save.",
   "At most one conversation is open in the list, and it closes when the selection leaves it, while a double click still opens what its first click hit.",
   "The AI summary can be selected with the pointer and copied in both views of the reader.",
-  "The right rail follows a divider within bounds, saves its width, returns to its default on a double click, and never overlaps the page.",
+  "The right rail follows a divider within bounds for both My Day and AI Chat, saves its width, returns to its default on a double click, and never overlaps the page.",
   "AI Chat folds its steps into Used 1 tool or Used N tools, and proposed actions stay outside of the fold.",
   "AI Chat never takes the open mail by itself, and a question carries only the conversations that the user linked to it.",
   "A pigeon://thread link in an answer opens the conversation without a question, web links still ask, and other schemes stay closed.",
   "Questions, answers and code in AI Chat can be selected and copied without taking clicks from links and buttons.",
-  "The field of AI Chat has a divider for its height, and a double click restores the automatic height.",
   "AI Chat attaches, previews, removes and refuses images, and hands them to MailUiBackend::ask_ai.",
   "AiRuntime injects output_language directives for SidebarChat, ThreadSummary, ComposeAssist, and EventExtraction while leaving NaturalLanguageSearch and JSON/tool schemas untranslated.",
 ]

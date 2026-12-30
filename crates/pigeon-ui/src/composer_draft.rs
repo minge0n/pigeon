@@ -5,8 +5,9 @@ use pigeon_core::markdown_mime::{
     compute_reply_recipients, strip_quoted_plain_body,
 };
 use pigeon_core::mime::{OutgoingAttachment, ParsedMimeMessage, parse_mime_message};
-use pigeon_core::model::{Account, EmailAddress, SignatureTemplate, normalize_message_id};
+use pigeon_core::model::{Account, EmailAddress, Message, SignatureTemplate, normalize_message_id};
 
+use crate::account_identity::{mailbox_text, visible_text};
 use crate::bridge::{
     BackendError, ComposerDraftPayload, MailUiBackend, MessageDetail, ThreadDetail,
 };
@@ -14,7 +15,7 @@ use crate::preferences::Preferences;
 use crate::reader_body::{MAX_READER_NESTING_DEPTH, all_blocks, holds_blocks};
 use crate::recipient_field::parse_recipient;
 use crate::signatures::plain_form_at_end;
-use crate::webview::MailtoTarget;
+use crate::webview::{MailtoTarget, escape_html_text};
 
 fn spans_text(spans: &[InlineSpan]) -> String {
     spans
@@ -152,7 +153,7 @@ pub(crate) fn response_draft(
     draft.subject = build_reply_subject(mode, &message.subject);
     draft.in_reply_to = in_reply_to;
     draft.references = references;
-    draft.quoted_context = quoted_context(parent);
+    draft.quoted_context = quoted_context(mode, parent);
     Some(draft)
 }
 
@@ -218,7 +219,45 @@ pub(crate) fn signature_of_draft(
     Some(template)
 }
 
-fn quoted_context(parent: &MessageDetail) -> Option<QuotedReplyContext> {
+/// What a reply says about the message below it. Only the message itself knows who it went to, so
+/// this is a part of the original here. A forwarded message gets its header when it is sent.
+fn original_header(message: &Message) -> Vec<String> {
+    let people = |label: &str, people: &[EmailAddress]| {
+        let names: Vec<String> = people.iter().map(mailbox_text).collect();
+        (!names.is_empty()).then(|| format!("{label}: {}", names.join(", ")))
+    };
+    let date = message.sent_at.format("%Y-%m-%d %H:%M UTC");
+    [
+        Some("-----Original Message-----".to_string()),
+        people("From", &message.from),
+        Some(format!("Date: {date}")),
+        people("To", &message.to),
+        people("Cc", &message.cc),
+        Some(format!("Subject: {}", visible_text(&message.subject))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn quoted_context(mode: ComposeMode, parent: &MessageDetail) -> Option<QuotedReplyContext> {
+    let quote = bare_quote(parent)?;
+    if mode == ComposeMode::Forward {
+        return Some(quote);
+    }
+    let header = original_header(&parent.message);
+    let html = quote.original_html.map(|html| {
+        let lines: Vec<String> = header.iter().map(|line| escape_html_text(line)).collect();
+        format!("<p>{}</p>{html}", lines.join("<br>"))
+    });
+    Some(QuotedReplyContext {
+        original_plain: format!("{}\n\n{}", header.join("\n"), quote.original_plain),
+        original_html: html,
+        ..quote
+    })
+}
+
+fn bare_quote(parent: &MessageDetail) -> Option<QuotedReplyContext> {
     let message = &parent.message;
     Some(QuotedReplyContext {
         sender: message.from.first()?.clone(),
@@ -319,10 +358,15 @@ fn split_saved_body(
         Some(plain) => plain.replace("\r\n", "\n").trim_end().to_string(),
         None => blocks_to_plain_text(&saved.ast.blocks),
     };
-    let Some(mut quote) = parent.and_then(quoted_context) else {
+    let Some(mut quote) = parent.and_then(|parent| quoted_context(mode, parent)) else {
         return (plain, None);
     };
-    match strip_quoted_plain_body(mode, &plain, &quote) {
+    // Drafts of Pigeon 0.3.0 have no header above the original.
+    let without_header = || {
+        let quote = parent.and_then(bare_quote)?;
+        strip_quoted_plain_body(mode, &plain, &quote)
+    };
+    match strip_quoted_plain_body(mode, &plain, &quote).or_else(without_header) {
         Some(body) => (body, Some(quote)),
         None => {
             quote.include_in_send = false;

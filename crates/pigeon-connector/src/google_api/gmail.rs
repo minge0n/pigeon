@@ -751,6 +751,7 @@ pub struct GmailApiDriver {
     pending_initial_history_id: Option<String>,
     phase1_fetched_ids: HashSet<String>,
     phase1_full_body_count: usize,
+    phase1_active_threads: Vec<String>,
     pending_history_remainder: Option<PendingGmailHistory>,
     history_completed_at_id: Option<String>,
 }
@@ -787,6 +788,7 @@ impl GmailApiDriver {
             pending_initial_history_id: None,
             phase1_fetched_ids: HashSet::new(),
             phase1_full_body_count: 0,
+            phase1_active_threads: Vec::new(),
             pending_history_remainder: None,
             history_completed_at_id: None,
         })
@@ -1209,8 +1211,6 @@ impl GmailApiDriver {
         let split_at = full_body_budget.min(ids.len());
         let (full_ids, header_only_ids) = ids.split_at(split_at);
         let mut synced = 0u32;
-        let mut active_thread_ids: Vec<String> = Vec::new();
-        let mut seen_active_threads: HashSet<String> = HashSet::new();
 
         for (is_full_tier, tier_ids) in [(true, full_ids), (false, header_only_ids)] {
             for chunk in tier_ids.chunks(DELTA_FLUSH_BATCH_SIZE) {
@@ -1222,30 +1222,37 @@ impl GmailApiDriver {
                 } else {
                     self.fetch_metadata_messages_bounded(chunk).await?
                 };
-                if is_full_tier {
-                    self.phase1_full_body_count =
-                        self.phase1_full_body_count.saturating_add(payloads.len());
-                }
-                for payload in &payloads {
-                    self.phase1_fetched_ids.insert(payload.remote_id.clone());
-                    let is_active = payload
-                        .collection_remote_ids
-                        .iter()
-                        .any(|col| col == "INBOX" || col == "DRAFT");
-                    if is_active
-                        && let Some(tid) = payload.remote_thread_id.as_deref()
-                        && !tid.is_empty()
-                        && seen_active_threads.insert(tid.to_string())
-                    {
-                        active_thread_ids.push(tid.to_string());
-                    }
-                }
+                let batch_ids: Vec<String> = payloads.iter().map(|p| p.remote_id.clone()).collect();
+                let batch_active_threads: Vec<String> = payloads
+                    .iter()
+                    .filter(|payload| {
+                        payload
+                            .collection_remote_ids
+                            .iter()
+                            .any(|col| col == "INBOX" || col == "DRAFT")
+                    })
+                    .filter_map(|payload| payload.remote_thread_id.as_deref())
+                    .filter(|tid| !tid.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let batch_full_body_count = if is_full_tier { payloads.len() } else { 0 };
                 let items: Vec<SyncDeltaItem> = payloads
                     .into_iter()
                     .map(SyncDeltaItem::MessageUpserted)
                     .collect();
                 if !items.is_empty() {
                     context.sink.push_batch(items).await?;
+                }
+                if batch_full_body_count > 0 {
+                    self.phase1_full_body_count = self
+                        .phase1_full_body_count
+                        .saturating_add(batch_full_body_count);
+                }
+                self.phase1_fetched_ids.extend(batch_ids);
+                for tid in batch_active_threads {
+                    if !self.phase1_active_threads.contains(&tid) {
+                        self.phase1_active_threads.push(tid);
+                    }
                 }
                 synced = synced.saturating_add(u32::try_from(chunk.len()).unwrap_or(0));
                 context
@@ -1260,15 +1267,18 @@ impl GmailApiDriver {
             }
         }
 
-        if !active_thread_ids.is_empty() && !context.should_yield() {
-            let expanded_threads = self
-                .fetch_threads_metadata_bounded(&active_thread_ids)
-                .await?;
-            let mut sibling_items: Vec<SyncDeltaItem> = Vec::new();
+        if !self.phase1_active_threads.is_empty() && !context.should_yield() {
+            let thread_ids = self.phase1_active_threads.clone();
+            let expanded_threads = self.fetch_threads_metadata_bounded(&thread_ids).await?;
+            let mut sibling_items: Vec<(String, SyncDeltaItem)> = Vec::new();
+            let mut staged_ids: HashSet<String> = HashSet::new();
             for thread in expanded_threads {
                 self.expanded_thread_ids.insert(thread.id.clone());
                 for mut msg in thread.messages {
-                    if !self.phase1_fetched_ids.insert(msg.id.clone()) {
+                    let msg_id = msg.id.clone();
+                    if self.phase1_fetched_ids.contains(&msg_id)
+                        || !staged_ids.insert(msg_id.clone())
+                    {
                         continue;
                     }
                     if msg
@@ -1279,14 +1289,20 @@ impl GmailApiDriver {
                     {
                         msg.thread_id = Some(thread.id.clone());
                     }
-                    sibling_items.push(SyncDeltaItem::MessageUpserted(
-                        self.metadata_message_to_payload(msg),
+                    sibling_items.push((
+                        msg_id,
+                        SyncDeltaItem::MessageUpserted(self.metadata_message_to_payload(msg)),
                     ));
                 }
             }
             for chunk in sibling_items.chunks(DELTA_FLUSH_BATCH_SIZE) {
-                context.sink.push_batch(chunk.to_vec()).await?;
+                let chunk_ids: Vec<String> = chunk.iter().map(|(id, _)| id.clone()).collect();
+                let chunk_items: Vec<SyncDeltaItem> =
+                    chunk.iter().map(|(_, item)| item.clone()).collect();
+                context.sink.push_batch(chunk_items).await?;
+                self.phase1_fetched_ids.extend(chunk_ids);
             }
+            self.phase1_active_threads.clear();
         }
 
         Ok(true)
@@ -1299,6 +1315,9 @@ impl GmailApiDriver {
         self.pending_history_remainder = None;
         self.history_completed_at_id = None;
         if self.pending_initial_history_id.is_none() {
+            self.phase1_fetched_ids.clear();
+            self.phase1_full_body_count = 0;
+            self.phase1_active_threads.clear();
             let profile = self
                 .client
                 .get_profile()
@@ -1324,6 +1343,7 @@ impl GmailApiDriver {
         Ok(PullOutcome {
             cursor: SyncCursor::None,
             is_complete,
+            deferred_non_inbox: is_complete,
         })
     }
 
@@ -1356,18 +1376,21 @@ impl GmailApiDriver {
             return Ok(PullOutcome {
                 cursor: SyncCursor::None,
                 is_complete: false,
+                deferred_non_inbox: false,
             });
         }
 
         let history_id = self.pending_initial_history_id.take();
         self.phase1_fetched_ids.clear();
         self.phase1_full_body_count = 0;
+        self.phase1_active_threads.clear();
         Ok(PullOutcome {
             cursor: SyncCursor::Gmail {
                 history_id,
                 backfill_page_token: next_backfill_token,
             },
             is_complete: true,
+            deferred_non_inbox: false,
         })
     }
 
@@ -1604,6 +1627,7 @@ impl GmailApiDriver {
                             backfill_page_token,
                         },
                         is_complete: true,
+                        deferred_non_inbox: false,
                     });
                 }
             } else if self.history_completed_at_id.as_deref() == Some(start_history_id) {
@@ -1614,6 +1638,7 @@ impl GmailApiDriver {
                         backfill_page_token,
                     },
                     is_complete: true,
+                    deferred_non_inbox: false,
                 });
             }
         }
@@ -1771,6 +1796,7 @@ impl GmailApiDriver {
                         backfill_page_token,
                     },
                     is_complete: true,
+                    deferred_non_inbox: true,
                 });
             }
             self.history_completed_at_id = Some(latest_history_id.clone());
@@ -1780,6 +1806,7 @@ impl GmailApiDriver {
                     backfill_page_token,
                 },
                 is_complete: true,
+                deferred_non_inbox: false,
             });
         }
 
@@ -1799,6 +1826,7 @@ impl GmailApiDriver {
                 backfill_page_token,
             },
             is_complete: true,
+            deferred_non_inbox: false,
         })
     }
 

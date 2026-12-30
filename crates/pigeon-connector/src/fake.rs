@@ -391,6 +391,7 @@ impl AccountSyncDriver for FakeMailConnector {
         Ok(PullOutcome {
             cursor,
             is_complete: true,
+            deferred_non_inbox: false,
         })
     }
 

@@ -235,6 +235,7 @@ impl ImapSmtpConnector {
                 return Ok(PullOutcome {
                     cursor: SyncCursor::Imap { folders: cursors },
                     is_complete: false,
+                    deferred_non_inbox: false,
                 });
             }
             let pulled = if scope.changed_only()
@@ -260,6 +261,7 @@ impl ImapSmtpConnector {
                     return Ok(PullOutcome {
                         cursor: SyncCursor::Imap { folders: cursors },
                         is_complete: false,
+                        deferred_non_inbox: false,
                     });
                 }
                 Err(ConnectorError::Refused(reason)) if name != INBOX && !session.is_broken() => {
@@ -274,6 +276,7 @@ impl ImapSmtpConnector {
         Ok(PullOutcome {
             cursor: SyncCursor::Imap { folders: cursors },
             is_complete: true,
+            deferred_non_inbox: false,
         })
     }
 

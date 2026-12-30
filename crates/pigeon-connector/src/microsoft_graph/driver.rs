@@ -858,6 +858,7 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
                 return Ok(PullOutcome {
                     cursor: SyncCursor::MicrosoftGraph { folder_delta_links },
                     is_complete: false,
+                    deferred_non_inbox: false,
                 });
             }
             let folders_done = u16::try_from(idx).unwrap_or(u16::MAX);
@@ -874,6 +875,7 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
                 return Ok(PullOutcome {
                     cursor: SyncCursor::MicrosoftGraph { folder_delta_links },
                     is_complete: false,
+                    deferred_non_inbox: false,
                 });
             }
         }
@@ -881,6 +883,7 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
         Ok(PullOutcome {
             cursor: SyncCursor::MicrosoftGraph { folder_delta_links },
             is_complete: true,
+            deferred_non_inbox: false,
         })
     }
 

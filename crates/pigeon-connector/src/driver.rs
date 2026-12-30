@@ -147,6 +147,8 @@ pub struct PullOutcome {
     pub cursor: SyncCursor,
     /// `false` when the pull stopped early to let something more urgent through.
     pub is_complete: bool,
+    /// `true` when the pull held back non-Inbox work that a Phase 2 pull must commit.
+    pub deferred_non_inbox: bool,
 }
 
 #[async_trait]
@@ -162,6 +164,7 @@ pub struct SyncContext<'a> {
     /// Applies every batch at once, so the store already knows it when the next folder is read.
     pub sink: &'a mut dyn SyncBatchSink<SyncDeltaItem>,
     yield_requested: &'a AtomicBool,
+    yield_check: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
     progress_sink: Option<&'a mut dyn SyncProgressSink>,
 }
 
@@ -179,12 +182,18 @@ impl<'a> SyncContext<'a> {
             store,
             sink,
             yield_requested,
+            yield_check: None,
             progress_sink: None,
         }
     }
 
     pub fn with_progress_sink(mut self, progress_sink: &'a mut dyn SyncProgressSink) -> Self {
         self.progress_sink = Some(progress_sink);
+        self
+    }
+
+    pub fn with_yield_check(mut self, yield_check: &'a (dyn Fn() -> bool + Send + Sync)) -> Self {
+        self.yield_check = Some(yield_check);
         self
     }
 
@@ -196,7 +205,7 @@ impl<'a> SyncContext<'a> {
 
     /// Whether a request of the user is waiting for the connection.
     pub fn should_yield(&self) -> bool {
-        self.yield_requested.load(Ordering::SeqCst)
+        self.yield_requested.load(Ordering::SeqCst) || self.yield_check.is_some_and(|check| check())
     }
 }
 

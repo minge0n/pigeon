@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::{MockHttpServer, MockResponse};
+#[cfg(unix)]
+use pigeon_ai::{AgyCliProvider, ClaudeAgentCliProvider};
 use pigeon_ai::{
-    AgyCliProvider, AiCapability, AiChatSession, AiError, AiProvider, AiProviderConfig, AiRuntime,
-    AiSettings, AnthropicProvider, ChatGptOAuthCredentials, ChatGptOAuthProvider,
-    ChatImageAttachment, ChatTranscriptMessage, ClaudeAgentCliProvider, GeminiProvider,
-    MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES_PER_TURN, NoCredentials, OpenAiCompatibleProvider,
-    PersistedChatSession, PigeonReadToolCall, PigeonToolExecutor, ProviderToolTurnRequest,
-    SecretString, StaticCredentialStore, validate_chat_images,
+    AiCapability, AiChatSession, AiError, AiProvider, AiProviderConfig, AiRuntime, AiSettings,
+    AnthropicProvider, ChatGptOAuthCredentials, ChatGptOAuthProvider, ChatImageAttachment,
+    ChatTranscriptMessage, GeminiProvider, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES_PER_TURN,
+    NoCredentials, OpenAiCompatibleProvider, PersistedChatSession, PigeonReadToolCall,
+    PigeonToolExecutor, ProviderToolTurnRequest, SecretString, StaticCredentialStore,
+    validate_chat_images,
 };
 use serde_json::json;
 #[cfg(unix)]

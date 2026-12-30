@@ -27,13 +27,14 @@ use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::folder_actions::drag_label;
 use crate::folder_tree::folder_name;
 use crate::local_time::local_time;
+use crate::pane_divider::PaneResize;
 use crate::preferences::{MarkAsRead, Preferences};
 use crate::rsvp::answer_badge;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::thread_list_exit::{RowExits, RowOffsets};
 use crate::thread_list_messages::{ListRow, ListRows};
 use crate::thread_list_selection::MultiSelection;
-use crate::thread_list_width::{ListResize, ListWidthChange};
+use crate::thread_list_width::ListWidthChange;
 use crate::thread_pages::{Listing, ThreadPages};
 use crate::webview::WebViewClearElement;
 use crate::windows::show_add_account;
@@ -272,7 +273,7 @@ pub struct MailState {
     pub inbox_filter: InboxFilterMode,
     pub filter_generation: u64,
     pub(crate) width_change: ListWidthChange,
-    pub(crate) resize: Option<ListResize>,
+    pub(crate) resize: Option<PaneResize>,
     pub threads: Vec<ThreadSummary>,
     /// The messages of the conversation that is open in the list.
     pub(crate) expanded: HashMap<ThreadId, Vec<MessageSummary>>,
@@ -692,7 +693,7 @@ impl PigeonWorkspace {
             return self.render_no_mail_account(window, cx);
         }
         let colors = cx.noon().colors;
-        let content_width = self.content_width(window);
+        let content_width = self.content_width(window, cx);
         let list_width = self.list_width(window, cx);
         let list_pane = div()
             .debug_selector(|| "thread-list-pane".to_string())
@@ -758,7 +759,7 @@ impl PigeonWorkspace {
                     .pr(px(8.0))
                     .children(self.render_leading_toolbar(window, cx))
                     .child(div().flex_1())
-                    .child(self.render_trailing_toolbar(self.content_width(window), cx)),
+                    .child(self.render_trailing_toolbar(self.content_width(window, cx), cx)),
             )
             .child(
                 div()

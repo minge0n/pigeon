@@ -605,7 +605,7 @@ impl PigeonWorkspace {
         } else {
             COLLAPSED_CONTROLS_WIDTH
         };
-        let room = self.content_width(window) - controls_width;
+        let room = self.content_width(window, cx) - controls_width;
         let is_tight = room < TIGHT_TOOLBAR_WIDTH;
         let segments = CalendarViewMode::ALL.map(|view| {
             Segment::new(

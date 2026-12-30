@@ -213,12 +213,12 @@ pub(crate) fn appearance_switch(cx: &App) -> (IconName, &'static str) {
 }
 
 impl PigeonWorkspace {
-    pub(crate) fn content_width(&self, window: &Window) -> f32 {
+    pub(crate) fn content_width(&self, window: &Window, cx: &App) -> f32 {
         let mut width = window.viewport_size().width / px(1.0);
         if self.sidebar.open {
             width -= SIDEBAR_WIDTH;
         }
-        (width - self.rail_width(window)).max(0.0)
+        (width - self.rail_width(window, cx)).max(0.0)
     }
 
     fn render_mode_switch(&self, full_width: bool, cx: &mut Context<Self>) -> SegmentedControl {

@@ -74,6 +74,7 @@ pub mod notifications;
 pub mod onboarding;
 mod outbox_status;
 pub mod palette;
+mod pane_divider;
 mod platform_text;
 pub mod preferences;
 mod privacy_settings;

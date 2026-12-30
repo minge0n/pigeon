@@ -135,6 +135,8 @@ pub struct Preferences {
     pub density: ThreadListDensity,
     /// In logical pixels. `None` takes the width that fits the density.
     pub thread_list_width: Option<f32>,
+    /// In logical pixels, for My Day and AI Chat. `None` takes the default width of each.
+    pub right_rail_width: Option<f32>,
     pub inbox_filter: InboxFilterMode,
     pub sidebar_open: bool,
     pub my_day_open: bool,
@@ -185,6 +187,7 @@ impl Default for Preferences {
             dark_style: DarkStyle::default(),
             density: ThreadListDensity::default(),
             thread_list_width: None,
+            right_rail_width: None,
             inbox_filter: InboxFilterMode::default(),
             sidebar_open: true,
             my_day_open: false,

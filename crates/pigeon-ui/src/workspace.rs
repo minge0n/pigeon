@@ -1406,11 +1406,13 @@ impl PigeonWorkspace {
         };
         let sidebar_content = self.render_sidebar(window, cx);
         let right_rail = self.render_right_rail(window, cx);
+        let rail_divider = self.render_rail_divider(window, cx);
         let sign_in_alert = self.render_sign_in_alert(cx);
         let outbox_strip = self.render_outbox_strip(cx);
         let colors = cx.noon().colors;
 
         div()
+            .relative()
             .size_full()
             .flex()
             .child(
@@ -1440,6 +1442,7 @@ impl PigeonWorkspace {
                     .children(sign_in_alert),
             )
             .child(right_rail)
+            .children(rail_divider)
             .into_any_element()
     }
 

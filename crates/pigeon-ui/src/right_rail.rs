@@ -1,17 +1,30 @@
-use gpui::{AnyElement, ClickEvent, Context, SharedString, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, Context, SharedString, Task, Window, div, prelude::*, px};
 use noon::{IconName, MotionDuration, MotionExt, NoonAppExt};
 use pigeon_ai::AiCapability;
 
 use crate::ai;
 use crate::chrome::toolbar_button;
+use crate::pane_divider::{PaneDivider, PaneEdge, PaneResize};
 use crate::preferences::Preferences;
+use crate::thread_list_width::{LIST_MIN_WIDTH_PX, READER_MIN_WIDTH_PX};
 use crate::workspace::{MY_DAY_WIDTH, PigeonWorkspace, SIDEBAR_WIDTH};
 
 const AI_CHAT_WIDTH: f32 = 340.0;
 /// The narrowest room beside the rail in which AI Chat gets its full width.
 const ROOMY_CONTENT_WIDTH: f32 = 720.0;
 /// The narrowest room beside the rail that fits a conversation list and a reader.
-const CROWDED_CONTENT_WIDTH: f32 = 660.0;
+const CROWDED_CONTENT_WIDTH: f32 = LIST_MIN_WIDTH_PX + READER_MIN_WIDTH_PX;
+const RAIL_MIN_WIDTH: f32 = 280.0;
+const RAIL_MAX_WIDTH: f32 = 560.0;
+
+const DIVIDER: PaneDivider = PaneDivider {
+    id: "right-rail-divider",
+    label: "Right sidebar width",
+    edge: PaneEdge::Left,
+    resize: |workspace| &mut workspace.rail.resize,
+    width: PigeonWorkspace::rail_width,
+    save: PigeonWorkspace::save_rail_width,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RailContent {
@@ -31,6 +44,7 @@ pub(crate) struct RightRail {
     closing: Task<()>,
     /// Whether the sidebar closed to make room, and nobody opened or closed it since.
     displaced_sidebar: bool,
+    resize: Option<PaneResize>,
 }
 
 impl RightRail {
@@ -42,6 +56,7 @@ impl RightRail {
             previous_width: 0.0,
             closing: Task::ready(()),
             displaced_sidebar: false,
+            resize: None,
         }
     }
 
@@ -60,24 +75,52 @@ impl RightRail {
 }
 
 impl PigeonWorkspace {
-    pub(crate) fn rail_width(&self, window: &Window) -> f32 {
+    pub(crate) fn rail_width(&self, window: &Window, cx: &App) -> f32 {
         match self.rail.open {
-            Some(content) => self.width_of(content, window),
+            Some(content) => self.width_of(content, window, cx),
             None => 0.0,
         }
     }
 
-    fn width_of(&self, content: RailContent, window: &Window) -> f32 {
+    fn width_of(&self, content: RailContent, window: &Window, cx: &App) -> f32 {
         let sidebar = if self.sidebar.open {
             SIDEBAR_WIDTH
         } else {
             0.0
         };
         let room = window.viewport_size().width / px(1.0) - sidebar;
+        let held = self.rail.resize.as_ref().map(|resize| resize.width);
+        if let Some(chosen) = held.or(Preferences::global(cx).right_rail_width) {
+            return chosen
+                .min(RAIL_MAX_WIDTH)
+                .min(room - CROWDED_CONTENT_WIDTH)
+                .max(RAIL_MIN_WIDTH);
+        }
         match content {
             RailContent::AiChat if room - AI_CHAT_WIDTH >= ROOMY_CONTENT_WIDTH => AI_CHAT_WIDTH,
             RailContent::AiChat | RailContent::MyDay => MY_DAY_WIDTH,
         }
+    }
+
+    fn save_rail_width(&mut self, width: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        if width.is_none() {
+            self.rail.previous_width = self.rail_width(window, cx);
+            self.rail.generation += 1;
+        }
+        Preferences::update(cx, |preferences| preferences.right_rail_width = width);
+    }
+
+    /// `None` while the rail is closed.
+    pub(crate) fn render_rail_divider(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let width = self.rail_width(window, cx);
+        let is_held = self.rail.resize.is_some();
+        self.rail
+            .is_open()
+            .then(|| DIVIDER.render(width, is_held, cx))
     }
 
     pub(crate) fn show_in_rail(
@@ -89,11 +132,12 @@ impl PigeonWorkspace {
         if self.rail.open == content {
             return;
         }
-        self.rail.previous_width = self.rail_width(window);
+        self.rail.previous_width = self.rail_width(window, cx);
+        self.rail.resize = None;
         self.rail.generation += 1;
         self.rail.leaving = self.rail.open.filter(|_| content.is_none());
         self.rail.open = content;
-        self.make_room_for_chat(window);
+        self.make_room_for_chat(window, cx);
         self.rail.closing = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(MotionDuration::PANEL).await;
             this.update(cx, |this, cx| {
@@ -109,12 +153,12 @@ impl PigeonWorkspace {
 
     /// A window too small for the sidebar and AI Chat shows only the chat, until it goes again.
     /// This is not a choice of the user, so it is not saved. My Day takes no room from the sidebar.
-    fn make_room_for_chat(&mut self, window: &Window) {
+    fn make_room_for_chat(&mut self, window: &Window, cx: &App) {
         if !self.rail.shows(RailContent::AiChat) {
             if std::mem::take(&mut self.rail.displaced_sidebar) {
                 self.sidebar.set_open(true);
             }
-        } else if self.sidebar.open && self.content_width(window) < CROWDED_CONTENT_WIDTH {
+        } else if self.sidebar.open && self.content_width(window, cx) < CROWDED_CONTENT_WIDTH {
             self.sidebar.set_open(false);
             self.rail.displaced_sidebar = true;
         }
@@ -194,7 +238,7 @@ impl PigeonWorkspace {
     ) -> AnyElement {
         let colors = cx.noon().colors;
         let shown = self.rail.open.or(self.rail.leaving);
-        let width = self.rail_width(window);
+        let width = self.rail_width(window, cx);
         let from = match self.rail.generation {
             0 => width,
             _ => self.rail.previous_width,
@@ -206,7 +250,7 @@ impl PigeonWorkspace {
             };
             div()
                 .debug_selector(move || id.to_string())
-                .w(px(self.width_of(shown, window)))
+                .w(px(self.width_of(shown, window, cx)))
                 .h_full()
                 .child(content)
         });

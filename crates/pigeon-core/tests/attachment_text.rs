@@ -824,3 +824,163 @@ fn pdf_shares_cmaps_across_fonts_and_scans_many_non_stream_objects_linearly() {
         .expect("50k non-stream objects extract linearly");
     assert_eq!(many_res.text.as_deref(), Some("Linear Scan OK"));
 }
+
+#[test]
+fn pdf_avoids_objstm_aliasing_and_quadratic_paths_and_flags_object_cap() {
+    use std::time::{Duration, Instant};
+
+    let mut aliased_header = String::with_capacity(65_537 * 10);
+    for obj_num in 10..65_547u32 {
+        aliased_header.push_str(&format!("{obj_num} 0 "));
+    }
+    let first = aliased_header.len();
+    let mut aliased_plain = aliased_header.into_bytes();
+    aliased_plain.extend_from_slice(b"<< /Type /Page /Contents 5 0 R >>");
+    aliased_plain.resize(first + 1024 * 1024, b' ');
+    let aliased_compressed = zlib_compress(&aliased_plain);
+    let page_content = zlib_compress(b"BT (Aliased ObjStm OK) Tj ET");
+
+    let mut aliased_pdf = b"%PDF-1.5\n".to_vec();
+    aliased_pdf.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /ObjStm /N 65537 /First {first} /Length {} /Filter /FlateDecode >>\nstream\n",
+            aliased_compressed.len()
+        )
+        .as_bytes(),
+    );
+    aliased_pdf.extend_from_slice(&aliased_compressed);
+    aliased_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    aliased_pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            page_content.len()
+        )
+        .as_bytes(),
+    );
+    aliased_pdf.extend_from_slice(&page_content);
+    aliased_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let t0 = Instant::now();
+    let aliased_res =
+        extract_attachment_text("aliased_objstm.pdf", "application/pdf", &aliased_pdf)
+            .expect("aliased ObjStm extracts cleanly");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "aliased ObjStm took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(aliased_res.text.as_deref(), Some("Aliased ObjStm OK"));
+    assert!(
+        aliased_res.truncated,
+        "exceeding 65,536 ObjStm entries must mark truncated"
+    );
+    assert!(
+        aliased_res
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("65,536")),
+        "expected object-cap diagnostic note, got {:?}",
+        aliased_res.note
+    );
+
+    let mut blank_pdf = b"%PDF-1.4\n".to_vec();
+    blank_pdf.resize(blank_pdf.len() + 400 * 1024, b'\n');
+    let blank_content = zlib_compress(b"BT (Blank Lines OK) Tj ET");
+    blank_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n");
+    blank_pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            blank_content.len()
+        )
+        .as_bytes(),
+    );
+    blank_pdf.extend_from_slice(&blank_content);
+    blank_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let t1 = Instant::now();
+    let blank_res = extract_attachment_text("blank_lines.pdf", "application/pdf", &blank_pdf)
+        .expect("400 KiB blank lines extract linearly");
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "400 KiB blank lines took {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(blank_res.text.as_deref(), Some("Blank Lines OK"));
+
+    let mut missing_endobj_pdf = b"%PDF-1.4\n".to_vec();
+    let ok_stream = zlib_compress(b"BT (Missing Endobj OK) Tj ET");
+    missing_endobj_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n");
+    missing_endobj_pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            ok_stream.len()
+        )
+        .as_bytes(),
+    );
+    missing_endobj_pdf.extend_from_slice(&ok_stream);
+    missing_endobj_pdf.extend_from_slice(b"\nendstream\n");
+    for obj_num in 10..20_010u32 {
+        missing_endobj_pdf.extend_from_slice(
+            format!("{obj_num} 0 obj\n<< /Length 0 >>\nstream\n\nendstream\n").as_bytes(),
+        );
+    }
+    missing_endobj_pdf.extend_from_slice(b"%%EOF\n");
+
+    let t2 = Instant::now();
+    let missing_endobj_res =
+        extract_attachment_text("missing_endobj.pdf", "application/pdf", &missing_endobj_pdf)
+            .expect("20k streams missing endobj extract linearly");
+    assert!(
+        t2.elapsed() < Duration::from_secs(2),
+        "20k missing endobj streams took {:?}",
+        t2.elapsed()
+    );
+    assert_eq!(
+        missing_endobj_res.text.as_deref(),
+        Some("Missing Endobj OK")
+    );
+
+    let xobj_entries: String = (0..100).map(|i| format!("/Im{i} 8 0 R ")).collect();
+    let shared_xobj_content = zlib_compress(b"BT (Shared XObj) Tj ET");
+    let mut shared_xobj_pdf = b"%PDF-1.4\n".to_vec();
+    shared_xobj_pdf.extend_from_slice(
+        format!("7 0 obj\n<< /XObject << {xobj_entries}>> >>\nendobj\n").as_bytes(),
+    );
+    shared_xobj_pdf.extend_from_slice(
+        b"8 0 obj\n<< /Type /XObject /Subtype /Image /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    );
+    shared_xobj_pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            shared_xobj_content.len()
+        )
+        .as_bytes(),
+    );
+    shared_xobj_pdf.extend_from_slice(&shared_xobj_content);
+    shared_xobj_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for obj_num in 100..10_100u32 {
+        shared_xobj_pdf.extend_from_slice(
+            format!(
+                "{obj_num} 0 obj\n<< /Type /Page /Contents 5 0 R /Resources 7 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    shared_xobj_pdf.extend_from_slice(b"%%EOF\n");
+
+    let t3 = Instant::now();
+    let shared_xobj_res =
+        extract_attachment_text("shared_xobj.pdf", "application/pdf", &shared_xobj_pdf)
+            .expect("10k pages sharing /Resources /XObject extract linearly");
+    assert!(
+        t3.elapsed() < Duration::from_secs(2),
+        "10k shared /XObject pages took {:?}",
+        t3.elapsed()
+    );
+    assert!(
+        shared_xobj_res
+            .text
+            .as_deref()
+            .is_some_and(|t| t.starts_with("Shared XObj"))
+    );
+}

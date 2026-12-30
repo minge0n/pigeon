@@ -3,23 +3,28 @@ use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle,
-    SharedString, Subscription, Task, Window, prelude::*, px,
+    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, PathPromptOptions,
+    ScrollHandle, SharedString, Subscription, Task, Window, prelude::*, px,
 };
-use noon::{IconName, ToastTone};
+use noon::ToastTone;
 use pigeon_ai::{
     AiCapability, AiChatSession, AiError, ChatTranscriptMessage, ChatTurnEvent, ChatTurnOutcome,
     PendingChatAction, PersistedChatSession, PigeonToolCall, PigeonToolId, parse_pigeon_tool_call,
 };
 use pigeon_core::email_ast::EmailBlock;
 use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
+use pigeon_core::text_buffer::TextEdit;
 use pigeon_store::AiWorkspaceContext;
 
 use crate::ai::{self, AiFeatures, AiProblem};
 use crate::ai_chat_history::StoredChat;
+use crate::ai_chat_images::{ChatImage, ImageSource, MAX_IMAGES, pasted_images, read_image};
 use crate::ai_chat_link::ClickedLink;
+use crate::ai_chat_mentions::{
+    Mention, MentionPicker, MentionPickerEvent, with_links, without_links,
+};
 use crate::ai_proposals::{Proposal, TriageChange};
-use crate::bridge::{ComposerDraftPayload, MailUiBackend};
+use crate::bridge::{ChatQuestion, ComposerDraftPayload, MailUiBackend};
 use crate::calendar_change::note_applied_change;
 use crate::calendar_editor::EventEditorTarget;
 use crate::calendar_layout::instant_at;
@@ -44,27 +49,31 @@ use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 const INPUT_MIN_HEIGHT: f32 = 22.0;
 const INPUT_MAX_HEIGHT: f32 = 132.0;
 
-/// What the user has open next to the chat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContextSubject {
-    Thread(ThreadId),
-    Dates(NaiveDate, NaiveDate),
-}
+/// The first and the last day of a calendar.
+type Dates = (NaiveDate, NaiveDate);
 
+/// The calendar that is open next to the chat. Mail that is open is never taken by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChatContext {
-    pub(crate) subject: ContextSubject,
+    dates: Dates,
     pub(crate) label: SharedString,
     workspace: AiWorkspaceContext,
 }
 
-impl ChatContext {
-    pub(crate) fn icon(&self) -> IconName {
-        match self.subject {
-            ContextSubject::Thread(_) => IconName::Mail,
-            ContextSubject::Dates(..) => IconName::Calendar,
-        }
-    }
+/// What the user asks, and what they put into it.
+#[derive(Debug, Clone)]
+pub(crate) struct Question {
+    pub(crate) text: SharedString,
+    pub(crate) mentions: Vec<Mention>,
+    pub(crate) images: Vec<ChatImage>,
+}
+
+/// The list of conversations to link, while it is open.
+pub(crate) struct OpenPicker {
+    pub(crate) view: Entity<MentionPicker>,
+    /// Where the @ that opened it is in the field.
+    sign: Option<usize>,
+    _events: Subscription,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +204,7 @@ pub(crate) enum Ending {
 /// A question and all that came back.
 #[derive(Debug)]
 pub(crate) struct Exchange {
-    pub(crate) question: SharedString,
+    pub(crate) question: Question,
     pub(crate) steps: Vec<ToolStep>,
     /// Whether the user unfolded the steps.
     pub(crate) shows_steps: bool,
@@ -208,9 +217,9 @@ pub(crate) struct Exchange {
 }
 
 impl Exchange {
-    fn new(question: String) -> Self {
+    fn new(question: Question) -> Self {
         Self {
-            question: question.into(),
+            question,
             steps: Vec::new(),
             shows_steps: false,
             answer: String::new(),
@@ -265,10 +274,20 @@ pub struct AiChat {
     save_count: u64,
     pub(crate) exchanges: Vec<Exchange>,
     pub(crate) input: Entity<MultilineTextInput>,
-    /// What the user has open.
+    /// The calendar that the user has open.
     pub(crate) context: Option<ChatContext>,
-    /// What the user took out of the chat. Opening something else brings the context back.
-    detached: Option<ContextSubject>,
+    /// What the user took out of the chat. Other days bring the context back.
+    detached: Option<Dates>,
+    /// The conversation that the user has open, which comes first in the picker.
+    open_thread: Option<Mention>,
+    /// What the user linked to the next question.
+    pub(crate) mentions: Vec<Mention>,
+    pub(crate) picker: Option<OpenPicker>,
+    /// How long the text in the field was, to tell typing from deleting.
+    typed_len: usize,
+    /// What the user attached to the next question.
+    pub(crate) images: Vec<ChatImage>,
+    image_problem: Option<SharedString>,
     /// The answer on its way. Dropping it stops the assistant.
     running: Option<Task<()>>,
     pub(crate) text: ReaderText,
@@ -302,9 +321,12 @@ impl AiChat {
             MultilineInputEvent::BackTabPressed => window.focus_prev(cx),
             MultilineInputEvent::Changed => {
                 this.text.clear();
+                this.follow_typing(window, cx);
                 cx.notify();
             }
-            MultilineInputEvent::PastedFiles(_) => {}
+            MultilineInputEvent::PastedFiles(item) => {
+                this.add_images(pasted_images(item.clone()), cx)
+            }
         });
         let clearings = ai::history_clearings(cx);
         let history = cx.observe_global::<AiFeatures>(move |this, cx| {
@@ -321,6 +343,12 @@ impl AiChat {
             input,
             context: None,
             detached: None,
+            open_thread: None,
+            mentions: Vec::new(),
+            picker: None,
+            typed_len: 0,
+            images: Vec::new(),
+            image_problem: None,
             running: None,
             text: ReaderText::default(),
             open_quotes: HashSet::new(),
@@ -344,10 +372,20 @@ impl AiChat {
         let mut waiting = saved.pending_actions;
         for message in saved.messages {
             match message {
-                ChatTranscriptMessage::User { content } => self.exchanges.push(Exchange {
-                    ending: Ending::Answered,
-                    ..Exchange::new(content)
-                }),
+                ChatTranscriptMessage::User { content } => {
+                    let (text, threads) = without_links(&content);
+                    let threads = threads.into_iter();
+                    let threads = threads.filter_map(|id| self.backend.thread_summary(id));
+                    let question = Question {
+                        text: text.to_string().into(),
+                        mentions: threads.map(|thread| Mention::of(&thread)).collect(),
+                        images: Vec::new(),
+                    };
+                    self.exchanges.push(Exchange {
+                        ending: Ending::Answered,
+                        ..Exchange::new(question)
+                    })
+                }
                 ChatTranscriptMessage::Assistant { text, tool_calls } if tool_calls.is_empty() => {
                     self.follow(ChatTurnEvent::AssistantTextDelta(text), cx)
                 }
@@ -425,7 +463,7 @@ impl AiChat {
 
     pub(crate) fn attached_context(&self) -> Option<&ChatContext> {
         let context = self.context.as_ref()?;
-        (self.detached != Some(context.subject)).then_some(context)
+        (self.detached != Some(context.dates)).then_some(context)
     }
 
     /// The control that was just used goes away, and the keyboard belongs in the field then.
@@ -434,8 +472,137 @@ impl AiChat {
         cx.notify();
     }
 
+    /// An @ that starts a word opens the list of conversations.
+    fn follow_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.input.read(cx);
+        let (text, caret) = (input.text(), input.caret_offset());
+        let has_grown = text.len() > std::mem::replace(&mut self.typed_len, text.len());
+        let before = text[..caret].strip_suffix('@');
+        let starts_word = before.is_some_and(|before| {
+            let previous = before.chars().next_back();
+            previous.is_none_or(char::is_whitespace)
+        });
+        if has_grown && starts_word {
+            self.open_picker(Some(caret - 1), window, cx);
+        }
+    }
+
+    pub(crate) fn open_picker(
+        &mut self,
+        sign: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (backend, open_thread) = (self.backend.clone(), self.open_thread.clone());
+        let view = cx.new(|cx| MentionPicker::new(backend, open_thread, window, cx));
+        view.focus_handle(cx).focus(window, cx);
+        let events = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            MentionPickerEvent::Dismissed => this.close_picker(window, cx),
+            MentionPickerEvent::Picked(mention) => this.mention(mention.clone(), window, cx),
+        });
+        self.picker = Some(OpenPicker {
+            view,
+            sign,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.focus_input(window, cx);
+    }
+
+    fn mention(&mut self, mention: Mention, window: &mut Window, cx: &mut Context<Self>) {
+        let sign = self.picker.take().and_then(|picker| picker.sign);
+        if let Some(sign) = sign {
+            self.input.update(cx, |input, cx| {
+                if input.text().get(sign..=sign) == Some("@") {
+                    let edit = TextEdit {
+                        range: sign..sign + 1,
+                        replacement: String::new(),
+                        selection: sign..sign,
+                    };
+                    input.apply_edit(edit, window, cx);
+                }
+            });
+        }
+        let mut linked = self.mentions.iter();
+        if !linked.any(|it| it.thread_id == mention.thread_id) {
+            self.mentions.push(mention);
+        }
+        self.focus_input(window, cx);
+    }
+
+    pub(crate) fn unmention(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.mentions.remove(index);
+        cx.notify();
+    }
+
+    pub(crate) fn prompt_for_images(&mut self, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match selection.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "the file picker did not open");
+                    return;
+                }
+                _ => return,
+            };
+            let images = paths.into_iter().map(ImageSource::File).collect();
+            this.update(cx, |this, cx| this.add_images(images, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Reads images away from the window, and adds those that the chat can take.
+    fn add_images(&mut self, mut images: Vec<ImageSource>, cx: &mut Context<Self>) {
+        // One too many is enough to know that they are too many.
+        images.truncate(MAX_IMAGES + 1);
+        let reading = cx.background_executor().spawn(async move {
+            let images = images.into_iter().map(read_image);
+            images.collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let images = reading.await;
+            this.update(cx, |this, cx| {
+                this.image_problem = None;
+                for image in images {
+                    match image {
+                        Ok(image) if this.images.len() < MAX_IMAGES => this.images.push(image),
+                        Ok(_) => {
+                            let limit = format!("A question can have up to {MAX_IMAGES} images");
+                            this.image_problem = Some(limit.into());
+                        }
+                        Err(reason) => this.image_problem = Some(reason.into()),
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.images.remove(index);
+        self.image_problem = None;
+        cx.notify();
+    }
+
+    /// Why an image was not added.
+    pub fn image_problem(&self) -> Option<&SharedString> {
+        self.image_problem.as_ref()
+    }
+
     pub(crate) fn detach_context(&mut self) {
-        self.detached = self.context.as_ref().map(|context| context.subject);
+        self.detached = self.context.as_ref().map(|context| context.dates);
     }
 
     pub(crate) fn attach_context(&mut self) {
@@ -443,8 +610,8 @@ impl AiChat {
     }
 
     fn follow_context(&mut self, context: Option<ChatContext>) {
-        let subject = context.as_ref().map(|context| context.subject);
-        if self.detached.is_some() && self.detached != subject {
+        let dates = context.as_ref().map(|context| context.dates);
+        if self.detached.is_some() && self.detached != dates {
             self.detached = None;
         }
         self.context = context;
@@ -457,13 +624,25 @@ impl AiChat {
         }
         self.input
             .update(cx, |input, cx| input.set_text("", window, cx));
-        self.ask(question, cx);
+        self.typed_len = 0;
+        self.ask_with_links(question, cx);
     }
 
-    pub(crate) fn ask(&mut self, question: String, cx: &mut Context<Self>) {
+    /// Asks with everything that the user put beside the field, which is empty after that.
+    pub(crate) fn ask_with_links(&mut self, text: String, cx: &mut Context<Self>) {
         if self.is_answering() {
             return;
         }
+        let question = Question {
+            text: text.into(),
+            mentions: std::mem::take(&mut self.mentions),
+            images: std::mem::take(&mut self.images),
+        };
+        self.image_problem = None;
+        self.ask(question, cx);
+    }
+
+    fn ask(&mut self, question: Question, cx: &mut Context<Self>) {
         let mut context = self
             .attached_context()
             .map(|context| context.workspace.clone())
@@ -471,8 +650,16 @@ impl AiChat {
         context.user_timezone = Some(self.backend.display_timezone().name().to_string());
         context.work_schedule = Some(Preferences::global(cx).work_schedule);
         context.current_time = Some(Utc::now());
+        if let Some(mention) = question.mentions.first() {
+            context.active_thread_id = Some(mention.thread_id);
+            context.active_account_id = Some(mention.account_id);
+        }
         let session = self.session.clone();
-        let stream = self.backend.ask_ai(session, question.clone(), context);
+        let asked = ChatQuestion {
+            text: with_links(&question.text, &question.mentions),
+            images: question.images.iter().map(|it| it.image.clone()).collect(),
+        };
+        let stream = self.backend.ask_ai(session, asked, context);
         let mut exchange = Exchange::new(question);
         match stream {
             Ok(mut stream) => {
@@ -602,7 +789,7 @@ impl AiChat {
         }
         if let Some(exchange) = self.exchanges.pop() {
             self.text.clear();
-            self.ask(exchange.question.to_string(), cx);
+            self.ask(exchange.question, cx);
         }
     }
 
@@ -618,6 +805,10 @@ impl AiChat {
         self.exchanges.clear();
         self.text.clear();
         self.clicked_link = None;
+        self.mentions.clear();
+        self.picker = None;
+        self.images.clear();
+        self.image_problem = None;
         self.detached = None;
         if let Some(stored) = self.stored.take()
             && let Err(err) = stored.delete()
@@ -750,23 +941,7 @@ impl PigeonWorkspace {
     /// What the chat can tell the assistant about the main window.
     fn chat_context(&self) -> Option<ChatContext> {
         match self.mode {
-            WorkspaceMode::Mail => {
-                let thread = self.mail.selected_summary()?;
-                let label = match thread.subject.trim() {
-                    "" => "(no subject)".to_string(),
-                    subject => subject.to_string(),
-                };
-                Some(ChatContext {
-                    subject: ContextSubject::Thread(thread.id),
-                    label: label.into(),
-                    workspace: AiWorkspaceContext {
-                        active_thread_id: Some(thread.id),
-                        active_account_id: Some(thread.account_id),
-                        active_folder_name: Some(self.folder_title().to_string()),
-                        ..AiWorkspaceContext::default()
-                    },
-                })
-            }
+            WorkspaceMode::Mail => None,
             WorkspaceMode::Calendar => {
                 let dates = self.calendar.dates();
                 let (first, last) = (*dates.first()?, *dates.last()?);
@@ -778,7 +953,7 @@ impl PigeonWorkspace {
                 let tz = self.calendar.tz;
                 let midnight = |date: NaiveDate| -> DateTime<Utc> { instant_at(date, 0, tz) };
                 Some(ChatContext {
-                    subject: ContextSubject::Dates(first, last),
+                    dates: (first, last),
                     label: label.into(),
                     workspace: AiWorkspaceContext {
                         calendar_range_start: Some(midnight(first)),
@@ -792,8 +967,13 @@ impl PigeonWorkspace {
 
     pub(crate) fn update_chat_context(&self, chat: &Entity<AiChat>, cx: &mut Context<Self>) {
         let context = self.chat_context();
-        if chat.read(cx).context != context {
-            chat.update(cx, |chat, _| chat.follow_context(context));
+        let open_thread = self.mail.selected_summary().map(Mention::of);
+        let known = chat.read(cx);
+        if known.context != context || known.open_thread != open_thread {
+            chat.update(cx, |chat, _| {
+                chat.follow_context(context);
+                chat.open_thread = open_thread;
+            });
         }
     }
 

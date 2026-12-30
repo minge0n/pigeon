@@ -195,34 +195,6 @@ fn a_failure_is_explained_and_can_be_tried_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_assistant_knows_what_is_open_until_it_is_taken_away(cx: &mut TestAppContext) {
-    let mut chat = Chat::open(cx);
-    let look = || [uses("get_workspace_context", json!({})), says("I see.")];
-    let seen = |chat: &Chat| {
-        let context = chat.ai.tool_result("get_workspace_context").expect("asked");
-        context["active_thread"]["subject"]
-            .as_str()
-            .map(str::to_string)
-    };
-    chat.ask("What is this?", look());
-    assert_eq!(seen(&chat).as_deref(), Some("Kickoff"));
-
-    chat.click("ai-chat-detach");
-    assert!(!chat.shows("ai-chat-context"));
-    chat.ask("And in general?", look());
-    assert_eq!(seen(&chat), None);
-
-    chat.click("ai-chat-attach");
-    assert!(chat.shows("ai-chat-context"));
-    chat.click("ai-chat-detach");
-    chat.cx.simulate_keystrokes("escape j");
-    assert!(
-        chat.shows("ai-chat-context"),
-        "another conversation is a new context"
-    );
-}
-
-#[gpui::test]
 fn a_new_chat_forgets_the_old_one(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx);
     chat.ask("One", [says("1")]);
@@ -240,8 +212,8 @@ fn the_keyboard_starts_a_new_chat(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx);
     for key in ["enter", "space"] {
         chat.ask("One", [says("1")]);
-        // Back over the context and the button that copies the answer.
-        chat.cx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+        // Back over the button that copies the answer.
+        chat.cx.simulate_keystrokes("shift-tab shift-tab");
         press(&mut chat.cx, key);
         assert_eq!(chat.answers(), [""; 0], "{key}");
         chat.cx.simulate_input("Two");
@@ -507,9 +479,8 @@ fn a_card_lists_every_conversation_it_changes(cx: &mut TestAppContext) {
     scroll(&mut chat, 100.0);
     assert!(!is_in_view(&mut chat));
     assert_eq!(list(&mut chat), before, "the chat behind it stays");
-    // Back over the context and the button of the card.
-    chat.cx
-        .simulate_keystrokes("shift-tab shift-tab shift-tab end");
+    // Back over the button of the answer and the one of the card.
+    chat.cx.simulate_keystrokes("shift-tab shift-tab end");
     assert!(is_in_view(&mut chat), "the keyboard scrolls it too");
 
     chat.click("ai-card-apply-0-0");

@@ -9,7 +9,9 @@ pub mod advanced_settings;
 pub mod ai;
 pub mod ai_chat;
 mod ai_chat_history;
+mod ai_chat_images;
 mod ai_chat_link;
+mod ai_chat_mentions;
 mod ai_chat_view;
 mod ai_proposals;
 mod ai_provider_settings;
@@ -136,6 +138,7 @@ pub use account_setup::{
 };
 pub use actions::{MenuState, app_menus, bind_keys, register_app_actions, register_app_menus};
 pub use advanced_settings::AdvancedSettings;
+pub use ai_chat_images::PendingChatImage;
 pub use bridge::{
     AccountServers, AccountServiceStatus, AccountSyncDetails, AccountTransportDiagnostic,
     AccountVerificationError, BackendError, BridgeError, CalendarConflictVm, CalendarEventCardVm,

@@ -80,7 +80,7 @@ use crate::bridge::{
     AbortOnDrop, AccountServers, AccountSyncDetails, AccountTransportDiagnostic,
     AccountVerificationError, AiAnswer, BackendError, CACHE_HAS_PENDING_CHANGES,
     CalendarConflictVm, CalendarEventCardVm, CalendarEventUpsertRequest, CalendarRsvpAction,
-    ChatGptSignInSession, ComposerDraftPayload, ConnectionProbe, ConnectionVerifier,
+    ChatGptSignInSession, ChatQuestion, ComposerDraftPayload, ConnectionProbe, ConnectionVerifier,
     CorrelatedInviteVm, DeveloperDiagnostics, DraftSavedReceipt, GoogleCalendarOAuthOutcome,
     GoogleCalendarOAuthRequest, GoogleCalendarOAuthSession, ImapCalDavAccountRequest,
     ImapCalDavRegistrationHook, InviteRsvpAction, MailUiBackend, MailboxScope, MessageDetail,
@@ -4834,11 +4834,18 @@ impl MailUiBackend for SqliteMailUiBackend {
     fn ask_ai(
         &self,
         session: AiChatSession,
-        question: String,
+        question: ChatQuestion,
         context: AiWorkspaceContext,
     ) -> Result<ChatTurnStream, AiError> {
+        // An answer that silently ignored the images would be a wrong one.
+        if !question.images.is_empty() {
+            return Err(AiError::InvalidRequest(
+                "the AI engine takes no images yet".to_string(),
+            ));
+        }
         let _runtime = self.tokio_handle.enter();
-        self.ai.run_sidebar_chat_turn(session, question, context)
+        self.ai
+            .run_sidebar_chat_turn(session, question.text, context)
     }
 
     fn latest_ai_chat(&self) -> Result<Option<PersistedChatSession>, BackendError> {

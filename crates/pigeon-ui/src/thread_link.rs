@@ -32,6 +32,10 @@ impl ThreadLink {
                 .and_then(|(_, id)| id.parse().ok()),
         })
     }
+
+    pub(crate) fn address(thread_id: ThreadId) -> String {
+        format!("{PREFIX}{thread_id}")
+    }
 }
 
 /// The blocks of an answer, with its links to conversations.
@@ -85,7 +89,7 @@ mod tests {
     #[test]
     fn every_part_of_an_answer_keeps_its_addresses() {
         let id = ThreadId::new_v7();
-        let address = format!("{PREFIX}{id}");
+        let address = ThreadLink::address(id);
         let markdown = format!(
             "See [this]({address}) and `{address}`.\n\n- [Again]({address}?message={id})\n\n\
              ```\n{address}\n```\n\n| Mail |\n| --- |\n| `{address}` |"

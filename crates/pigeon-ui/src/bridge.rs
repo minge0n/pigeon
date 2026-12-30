@@ -52,6 +52,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::ai_chat_images::PendingChatImage;
 use crate::calendar_layout::event_dates;
 use crate::calendar_recurrence::summarize_rrule;
 use crate::calendar_series::{
@@ -274,6 +275,13 @@ pub struct ThreadListQuery {
     pub inbox_filter: InboxFilterMode,
     pub search_chips: Vec<SearchChip>,
     pub free_text: String,
+}
+
+/// What the user asks AI Chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatQuestion {
+    pub text: String,
+    pub images: Vec<PendingChatImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -1694,7 +1702,7 @@ pub trait MailUiBackend: Send + Sync + 'static {
     fn ask_ai(
         &self,
         _session: AiChatSession,
-        _question: String,
+        _question: ChatQuestion,
         _context: AiWorkspaceContext,
     ) -> Result<ChatTurnStream, AiError> {
         Err(AiError::Disabled)

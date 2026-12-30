@@ -20,11 +20,28 @@ const MAX_KEPT_STILL_BYTES: u64 = 16 * 1024 * 1024;
 /// Enough for the reading column on a screen with two pixels per point.
 const MAX_KEPT_STILL_WIDTH_PX: u32 = 2048;
 const BYTES_PER_PIXEL: u64 = 4;
+/// Enough for a chip on a screen with two pixels per point.
+const PREVIEW_SIDE_PX: u32 = 128;
 
 /// Decodes an image that came with a message, or from an address in one. GPUI decodes without any
 /// limit, and its SVG renderer opens the files and network shares that an SVG names. So GPUI only
 /// gets the pixels from here, and no SVG.
 pub(crate) fn decode_image(mime_type: &str, bytes: &[u8]) -> ImageResult<Arc<RenderImage>> {
+    decode_frames(mime_type, bytes).map(drawable)
+}
+
+/// Decodes a small still copy of an image with the limits of [`decode_image`].
+pub(crate) fn preview_image(mime_type: &str, bytes: &[u8]) -> ImageResult<Arc<RenderImage>> {
+    let frames = decode_frames(mime_type, bytes)?;
+    let first = frames.into_iter().next().ok_or_else(too_large)?;
+    let image = DynamicImage::from(first.into_buffer());
+    let small = image
+        .thumbnail(PREVIEW_SIDE_PX, PREVIEW_SIDE_PX)
+        .into_rgba8();
+    Ok(drawable(vec![Frame::new(small)]))
+}
+
+fn decode_frames(mime_type: &str, bytes: &[u8]) -> ImageResult<Vec<Frame>> {
     let format = match ImageFormat::from_mime_type(mime_type.trim()) {
         Some(ImageFormat::Png) => image::ImageFormat::Png,
         Some(ImageFormat::Jpeg) => image::ImageFormat::Jpeg,
@@ -38,30 +55,33 @@ pub(crate) fn decode_image(mime_type: &str, bytes: &[u8]) -> ImageResult<Arc<Ren
             return Err(ImageError::Unsupported(UnsupportedError::from(hint)));
         }
     };
-    let mut frames = match format {
-        image::ImageFormat::Gif => animation(GifDecoder::new(Cursor::new(bytes))?)?,
+    match format {
+        image::ImageFormat::Gif => animation(GifDecoder::new(Cursor::new(bytes))?),
         image::ImageFormat::WebP => {
             let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
             if decoder.has_animation() {
                 decoder.set_background_color(Rgba([0, 0, 0, 0]))?;
-                animation(decoder)?
+                animation(decoder)
             } else {
-                still(decoder)?
+                still(decoder)
             }
         }
         format => {
             let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
             reader.limits(limits());
-            still(reader.into_decoder()?)?
+            still(reader.into_decoder()?)
         }
-    };
+    }
+}
+
+fn drawable(mut frames: Vec<Frame>) -> Arc<RenderImage> {
     for frame in &mut frames {
         for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
             // GPUI draws BGRA.
             pixel.swap(0, 2);
         }
     }
-    Ok(Arc::new(RenderImage::new(frames)))
+    Arc::new(RenderImage::new(frames))
 }
 
 /// How much memory the pixels of an image take.

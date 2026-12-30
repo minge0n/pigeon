@@ -1,6 +1,6 @@
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Focusable, Render, Role, ScrollHandle, SharedString,
-    Window, div, prelude::*, px, relative,
+    AnyElement, App, ClickEvent, Context, Focusable, ObjectFit, Render, Role, ScrollHandle,
+    SharedString, Window, div, img, prelude::*, px, relative,
 };
 use noon::{
     Button, ButtonSize, Dot, FontWeight, Icon, IconButton, IconName, MotionDuration, MotionExt,
@@ -13,9 +13,10 @@ use pigeon_core::model::{EmailAddress, ThreadSummary};
 use crate::account_identity::{mailbox_text, visible_text};
 use crate::actions::{CTX_AI_CHAT, InputCopy, InputSelectAll, NextControl, PrevControl};
 use crate::ai_chat::{
-    AiChat, CardPlace, CardState, ChatContext, ChatEvent, ContextSubject, Ending, Exchange,
-    StepState,
+    AiChat, CardPlace, CardState, ChatContext, ChatEvent, Ending, Exchange, StepState,
 };
+use crate::ai_chat_images::ChatImage;
+use crate::ai_chat_mentions::Mention;
 use crate::ai_proposals::{Proposal, ProposedCalendar, TriageChange};
 use crate::bridge::ComposerDraftPayload;
 use crate::chrome::{scroll_with_key, toolbar, toolbar_button, toolbar_group};
@@ -24,12 +25,14 @@ use crate::reader_body::{BodyImage, BodyRenderer};
 use crate::reader_selection::{
     Lead, SelectionArea, TextSource, render_selection_layer, selectable_text,
 };
+use crate::thread_link::ThreadLink;
 use crate::thread_list_triage::conversations;
 use crate::workspace::PigeonWorkspace;
 
 const PANEL_PADDING: f32 = 14.0;
 const CARD_LABEL_WIDTH: f32 = 60.0;
 const BODY_PREVIEW_LINES: usize = 8;
+const CHIP_HEIGHT: f32 = 26.0;
 /// A longer list scrolls inside its card.
 const CARD_CONVERSATIONS: usize = 5;
 const CONVERSATION_HEIGHT: f32 = 38.0;
@@ -75,6 +78,38 @@ fn card_line(label: &'static str, value: impl IntoElement, cx: &App) -> gpui::Di
                 .child(label),
         )
         .child(div().flex_1().min_w_0().child(value))
+}
+
+/// A small box for something that goes with a question.
+fn chip(cx: &App) -> gpui::Div {
+    let colors = cx.noon().colors;
+    div()
+        .h(px(CHIP_HEIGHT))
+        .max_w_full()
+        .min_w_0()
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(Radius::SM))
+        .bg(colors.surface_2)
+        .text_size(px(TypeScale::XS))
+        .text_color(colors.text_2)
+}
+
+fn mention_label(mention: &Mention) -> gpui::Div {
+    div()
+        .min_w_0()
+        .truncate()
+        .child(format!("@ {}", mention.subject))
+}
+
+fn preview(image: &ChatImage) -> impl IntoElement + use<> {
+    img(image.preview.clone())
+        .flex_shrink_0()
+        .size(px(CHIP_HEIGHT - 6.0))
+        .object_fit(ObjectFit::Cover)
+        .rounded(px(Radius::XS))
 }
 
 impl PigeonWorkspace {
@@ -130,11 +165,12 @@ impl AiChat {
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.noon().colors;
         let focus_ring = cx.noon().shadows.focus_ring;
-        let subject = self.attached_context().map(|context| context.subject);
-        let suggestions = match subject {
-            Some(ContextSubject::Thread(_)) => MAIL_SUGGESTIONS,
-            Some(ContextSubject::Dates(..)) => CALENDAR_SUGGESTIONS,
-            None => GENERAL_SUGGESTIONS,
+        let suggestions = if !self.mentions.is_empty() {
+            MAIL_SUGGESTIONS
+        } else if self.attached_context().is_some() {
+            CALENDAR_SUGGESTIONS
+        } else {
+            GENERAL_SUGGESTIONS
         };
         let suggestions = suggestions.into_iter().enumerate().map(|(index, text)| {
             let focus_ring = focus_ring.clone();
@@ -155,7 +191,7 @@ impl AiChat {
                 .focus_visible(move |style| style.shadow(focus_ring))
                 .hover(|style| style.bg(colors.surface_2))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.ask(text.to_string(), cx);
+                    this.ask_with_links(text.to_string(), cx);
                     this.focus_input(window, cx);
                 }))
                 .child(text)
@@ -832,7 +868,7 @@ impl AiChat {
             &self.text.texts,
             TextSource::Chat,
             self.text.selected_in(TextSource::Chat).as_ref(),
-            exchange.question.clone(),
+            exchange.question.text.clone(),
             Lead::paragraph(),
             colors.selection,
         );
@@ -854,7 +890,8 @@ impl AiChat {
                     .py(px(8.0))
                     .rounded(px(Radius::LG))
                     .bg(colors.surface_2)
-                    .child(question),
+                    .child(question)
+                    .children(self.render_question_extras(index, exchange, cx)),
             )
             .children(self.render_steps(index, exchange, cx))
             .children(self.render_answer(index, exchange, cx))
@@ -868,17 +905,13 @@ impl AiChat {
         let colors = cx.noon().colors;
         let row = div().flex().min_w_0();
         if self.attached_context().is_none() {
-            let label = match context.subject {
-                ContextSubject::Thread(_) => "Use Open Conversation",
-                ContextSubject::Dates(..) => "Use Open Calendar",
-            };
             return row
                 .child(
                     div()
                         .debug_selector(|| "ai-chat-attach".to_string())
                         .ml(px(-8.0))
                         .child(
-                            Button::ghost("ai-chat-attach", label)
+                            Button::ghost("ai-chat-attach", "Use Open Calendar")
                                 .size(ButtonSize::Xs)
                                 .leading_icon(IconName::Plus)
                                 .tab_stop(true)
@@ -917,7 +950,11 @@ impl AiChat {
                 .bg(colors.surface_2)
                 .text_size(px(TypeScale::XS))
                 .text_color(colors.text_2)
-                .child(Icon::new(context.icon()).size(12.0).color(colors.text_3))
+                .child(
+                    Icon::new(IconName::Calendar)
+                        .size(12.0)
+                        .color(colors.text_3),
+                )
                 .child(div().min_w_0().truncate().child(context.label.clone()))
                 .child(
                     div()
@@ -927,6 +964,184 @@ impl AiChat {
                 ),
         )
         .into_any_element()
+    }
+
+    /// What the user put into a question that was asked.
+    fn render_question_extras(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let question = &exchange.question;
+        if question.mentions.is_empty() && question.images.is_empty() {
+            return None;
+        }
+        let colors = cx.noon().colors;
+        let focus_ring = cx.noon().shadows.focus_ring;
+        let mentions = question
+            .mentions
+            .iter()
+            .enumerate()
+            .map(|(place, mention)| {
+                let link = ThreadLink {
+                    thread_id: mention.thread_id,
+                    message_id: None,
+                };
+                let selector = format!(
+                    "ai-chat-question-mention-{index}-{place} {}",
+                    mention.subject
+                );
+                let focus_ring = focus_ring.clone();
+                chip(cx)
+                    .id(SharedString::from(format!(
+                        "question-mention-{index}-{place}"
+                    )))
+                    .debug_selector(move || selector)
+                    .role(Role::Link)
+                    .aria_label(mention.subject.clone())
+                    .tab_index(0)
+                    .focus_visible(move |style| style.shadow(focus_ring))
+                    .bg(colors.card_bg)
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(colors.text_1))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ChatEvent::OpenThread(link))
+                    }))
+                    .child(mention_label(mention))
+                    .into_any_element()
+            });
+        let images = question.images.iter().enumerate().map(|(place, image)| {
+            let selector = format!("ai-chat-question-image-{index}-{place} {}", image.label());
+            chip(cx)
+                .debug_selector(move || selector)
+                .bg(colors.card_bg)
+                .child(preview(image))
+                .child(div().min_w_0().truncate().child(image.label()))
+                .into_any_element()
+        });
+        Some(
+            div()
+                .pt(px(6.0))
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .min_w_0()
+                .children(mentions)
+                .children(images)
+                .into_any_element(),
+        )
+    }
+
+    /// What goes with the next question, each with a button that takes it out again.
+    fn render_draft_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.mentions.is_empty() && self.images.is_empty() {
+            return None;
+        }
+        let remove = |id: String,
+                      label: &'static str,
+                      run: fn(&mut Self, usize, &mut Context<Self>),
+                      index: usize,
+                      cx: &mut Context<Self>| {
+            let selector = id.clone();
+            div()
+                .debug_selector(move || selector)
+                .flex_shrink_0()
+                .child(
+                    IconButton::new(SharedString::from(id), IconName::X)
+                        .size(20.0)
+                        .icon_size(12.0)
+                        .tooltip(label)
+                        .tab_stop(true)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            run(this, index, cx);
+                            this.focus_input(window, cx);
+                        })),
+                )
+        };
+        let mut chips: Vec<AnyElement> = Vec::new();
+        for (index, mention) in self.mentions.iter().enumerate() {
+            let selector = format!("ai-chat-mentioned-{index} {}", mention.subject);
+            let id = format!("ai-chat-unmention-{index}");
+            chips.push(
+                chip(cx)
+                    .debug_selector(move || selector)
+                    .pr(px(2.0))
+                    .child(mention_label(mention))
+                    .child(remove(id, "Remove this link", Self::unmention, index, cx))
+                    .into_any_element(),
+            );
+        }
+        for (index, image) in self.images.iter().enumerate() {
+            let selector = format!("ai-chat-image-{index} {}", image.label());
+            let id = format!("ai-chat-remove-image-{index}");
+            chips.push(
+                chip(cx)
+                    .debug_selector(move || selector)
+                    .pr(px(2.0))
+                    .child(preview(image))
+                    .child(div().min_w_0().truncate().child(image.label()))
+                    .child(remove(
+                        id,
+                        "Remove this image",
+                        Self::remove_image,
+                        index,
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .min_w_0()
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
+    fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picker = self.picker.as_ref()?;
+        Some(
+            div()
+                .debug_selector(|| "ai-chat-mentions".to_string())
+                .absolute()
+                .bottom_full()
+                .left(px(PANEL_PADDING))
+                .right(px(PANEL_PADDING))
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_picker(window, cx)))
+                .child(picker.view.clone())
+                .into_any_element(),
+        )
+    }
+
+    fn render_field_tools(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tool = |id: &'static str, icon: IconName, label: &'static str| {
+            IconButton::new(id, icon)
+                .size(24.0)
+                .icon_size(14.0)
+                .tooltip(label)
+                .tab_stop(true)
+        };
+        let place = |id: &'static str| div().debug_selector(move || id.to_string());
+        let mention = tool("ai-chat-mention", IconName::Link, "Link a conversation (@)").on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| this.open_picker(None, window, cx)),
+        );
+        let image = tool("ai-chat-attach-image", IconName::Image, "Attach images").on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.focus_input(window, cx);
+                this.prompt_for_images(cx);
+            }),
+        );
+        div()
+            .flex()
+            .gap(px(2.0))
+            .child(place("ai-chat-mention").child(mention))
+            .child(place("ai-chat-attach-image").child(image))
+            .into_any_element()
     }
 
     fn render_question_field(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -959,7 +1174,17 @@ impl AiChat {
                     })),
             )
         };
+        let problem = self.image_problem().map(|problem| {
+            div()
+                .id("ai-chat-image-problem")
+                .debug_selector(|| "ai-chat-image-problem".to_string())
+                .role(Role::Alert)
+                .text_size(px(TypeScale::XS))
+                .text_color(colors.danger.text)
+                .child(problem.clone())
+        });
         div()
+            .relative()
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -978,6 +1203,8 @@ impl AiChat {
                     .as_ref()
                     .map(|context| self.render_context(context, cx)),
             )
+            .children(self.render_draft_chips(cx))
+            .children(problem)
             .child(
                 div()
                     .debug_selector(|| "ai-chat-input".to_string())
@@ -998,8 +1225,17 @@ impl AiChat {
                     .bg(colors.field)
                     .when(is_focused, |el| el.shadow(ring))
                     .child(self.input.clone())
-                    .child(div().flex().justify_end().child(button)),
+                    .child(
+                        div()
+                            .ml(px(-6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(self.render_field_tools(cx))
+                            .child(button),
+                    ),
             )
+            .children(self.render_picker(cx))
             .into_any_element()
     }
 }

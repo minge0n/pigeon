@@ -1218,3 +1218,283 @@ fn pdf_decompression_budget_exhaustion_sets_truncated_and_note() {
         res.note
     );
 }
+
+#[test]
+fn pdf_deep_pages_hierarchy_does_not_poison_shallow_page_resources() {
+    let cmap = zlib_compress(b"1 beginbfchar\n<0001> <005A>\nendbfchar\n");
+    let shallow_content = zlib_compress(b"BT /F1 12 Tf <0001> Tj ET");
+    let deep_content = zlib_compress(b"BT /F1 12 Tf <0001> Tj ET");
+
+    let build_pdf = |depth: u32, deep_first: bool| -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 3 0 R >>\nendobj\n",
+        );
+        for (num, data) in [(3u32, &cmap), (4, &shallow_content), (5, &deep_content)] {
+            pdf.extend_from_slice(
+                format!(
+                    "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                    data.len()
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(data);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        pdf.extend_from_slice(
+            b"10 0 obj\n<< /Type /Pages /Resources << /Font << /F1 2 0 R >> >> >>\nendobj\n",
+        );
+        let deepest_parent = 10 + depth;
+        for level in 11..=deepest_parent {
+            let parent = level - 1;
+            pdf.extend_from_slice(
+                format!("{level} 0 obj\n<< /Type /Pages /Parent {parent} 0 R >>\nendobj\n")
+                    .as_bytes(),
+            );
+        }
+        let deep_page = format!(
+            "201 0 obj\n<< /Type /Page /Parent {deepest_parent} 0 R /Contents 5 0 R >>\nendobj\n"
+        );
+        let shallow_page = b"202 0 obj\n<< /Type /Page /Parent 11 0 R /Contents 4 0 R >>\nendobj\n";
+        if deep_first {
+            pdf.extend_from_slice(deep_page.as_bytes());
+            pdf.extend_from_slice(shallow_page);
+        } else {
+            pdf.extend_from_slice(shallow_page);
+            pdf.extend_from_slice(deep_page.as_bytes());
+        }
+        pdf.extend_from_slice(b"%%EOF\n");
+        pdf
+    };
+
+    let ten_deep_first = extract_attachment_text(
+        "ten_deep_first.pdf",
+        "application/pdf",
+        &build_pdf(10, true),
+    )
+    .expect("10-level deep-first PDF extracts");
+    let ten_shallow_first = extract_attachment_text(
+        "ten_shallow_first.pdf",
+        "application/pdf",
+        &build_pdf(10, false),
+    )
+    .expect("10-level shallow-first PDF extracts");
+    assert_eq!(ten_deep_first.text.as_deref(), Some("Z\nZ"));
+    assert_eq!(ten_deep_first.text, ten_shallow_first.text);
+
+    let cap_deep_first = extract_attachment_text(
+        "cap_deep_first.pdf",
+        "application/pdf",
+        &build_pdf(75, true),
+    )
+    .expect("75-level deep-first PDF extracts without cache poisoning");
+    let cap_shallow_first = extract_attachment_text(
+        "cap_shallow_first.pdf",
+        "application/pdf",
+        &build_pdf(75, false),
+    )
+    .expect("75-level shallow-first PDF extracts");
+    assert_eq!(cap_deep_first.text.as_deref(), Some("Z"));
+    assert_eq!(cap_deep_first.text, cap_shallow_first.text);
+}
+
+#[test]
+fn pdf_document_wide_cmap_entry_budget_caps_memory_and_sets_truncated() {
+    use std::time::{Duration, Instant};
+
+    let mut cmap_src = String::from("16 beginbfrange\n");
+    for block in 0..16u32 {
+        let start = block * 4_096;
+        let end = start + 4_095;
+        cmap_src.push_str(&format!("<{start:04X}> <{end:04X}> <0041>\n"));
+    }
+    cmap_src.push_str("endbfrange\n");
+    let cmap = zlib_compress(cmap_src.as_bytes());
+    let content = zlib_compress(b"BT /F0 12 Tf <0000> Tj ET");
+
+    let mut font_entries = String::new();
+    for i in 0..200u32 {
+        font_entries.push_str(&format!("/F{i} {} 0 R ", 100 + i));
+    }
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /Page /Contents 2 0 R /Resources << /Font << {font_entries}>> >> >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for i in 0..200u32 {
+        let font_obj = 100 + i;
+        let cmap_obj = 400 + i;
+        pdf.extend_from_slice(
+            format!(
+                "{font_obj} 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode {cmap_obj} 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(
+            format!(
+                "{cmap_obj} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                cmap.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&cmap);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("many_cmaps.pdf", "application/pdf", &pdf)
+        .expect("200 distinct full CMaps stay bounded");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "200 distinct full CMaps took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref(), Some("A"));
+    assert!(
+        res.truncated,
+        "exceeding document-wide CMap entry budget must set truncated = true"
+    );
+    assert!(
+        res.note.as_deref().is_some_and(|n| n.contains("CMap")),
+        "expected CMap budget note, got {:?}",
+        res.note
+    );
+}
+
+#[test]
+fn pdf_repeated_contents_stream_refs_do_not_rescan_or_reinflate() {
+    use std::time::{Duration, Instant};
+
+    let repeated_refs = "5 0 R ".repeat(4_000);
+    let ok_dict_stream = zlib_compress(b"BT (Repeated Dict OK) Tj ET");
+    let mut big_dict = String::from("<< /Subtype /Image /Length 0 ");
+    big_dict.push_str(&"/Pad 1 ".repeat(8_000));
+    big_dict.push_str(">>");
+
+    let mut huge_dict_pdf = b"%PDF-1.4\n".to_vec();
+    huge_dict_pdf.extend_from_slice(
+        format!("1 0 obj\n<< /Type /Page /Contents [ {repeated_refs}6 0 R ] >>\nendobj\n")
+            .as_bytes(),
+    );
+    huge_dict_pdf.extend_from_slice(
+        format!("5 0 obj\n{big_dict}\nstream\n\nendstream\nendobj\n").as_bytes(),
+    );
+    huge_dict_pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            ok_dict_stream.len()
+        )
+        .as_bytes(),
+    );
+    huge_dict_pdf.extend_from_slice(&ok_dict_stream);
+    huge_dict_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let t0 = Instant::now();
+    let dict_res = extract_attachment_text("repeated_dict.pdf", "application/pdf", &huge_dict_pdf)
+        .expect("repeated refs to huge-dict stream extract fast");
+    let elapsed_dict = t0.elapsed();
+    assert!(
+        elapsed_dict < Duration::from_secs(1),
+        "repeated huge-dict stream refs took {elapsed_dict:?}"
+    );
+    assert_eq!(dict_res.text.as_deref(), Some("Repeated Dict OK"));
+
+    let empty_flate = zlib_compress(b"");
+    let ok_flate_stream = zlib_compress(b"BT (Repeated Empty Flate OK) Tj ET");
+    let mut empty_flate_pdf = b"%PDF-1.4\n".to_vec();
+    empty_flate_pdf.extend_from_slice(
+        format!("1 0 obj\n<< /Type /Page /Contents [ {repeated_refs}6 0 R ] >>\nendobj\n")
+            .as_bytes(),
+    );
+    empty_flate_pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            empty_flate.len()
+        )
+        .as_bytes(),
+    );
+    empty_flate_pdf.extend_from_slice(&empty_flate);
+    empty_flate_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    empty_flate_pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            ok_flate_stream.len()
+        )
+        .as_bytes(),
+    );
+    empty_flate_pdf.extend_from_slice(&ok_flate_stream);
+    empty_flate_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let t1 = Instant::now();
+    let flate_res = extract_attachment_text(
+        "repeated_empty_flate.pdf",
+        "application/pdf",
+        &empty_flate_pdf,
+    )
+    .expect("repeated refs to zero-output Flate stream extract fast");
+    let elapsed_flate = t1.elapsed();
+    assert!(
+        elapsed_flate < Duration::from_secs(1),
+        "repeated zero-output Flate refs took {elapsed_flate:?}"
+    );
+    assert_eq!(flate_res.text.as_deref(), Some("Repeated Empty Flate OK"));
+
+    let capped_refs = "5 0 R ".repeat(70_000);
+    let mut capped_pdf = b"%PDF-1.4\n".to_vec();
+    capped_pdf.extend_from_slice(
+        format!("1 0 obj\n<< /Type /Page /Contents [ 6 0 R {capped_refs}] >>\nendobj\n").as_bytes(),
+    );
+    capped_pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            empty_flate.len()
+        )
+        .as_bytes(),
+    );
+    capped_pdf.extend_from_slice(&empty_flate);
+    capped_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    capped_pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            ok_flate_stream.len()
+        )
+        .as_bytes(),
+    );
+    capped_pdf.extend_from_slice(&ok_flate_stream);
+    capped_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let t2 = Instant::now();
+    let capped_res = extract_attachment_text("capped_refs.pdf", "application/pdf", &capped_pdf)
+        .expect("70k repeated /Contents refs cap cleanly");
+    let elapsed_capped = t2.elapsed();
+    assert!(
+        elapsed_capped < Duration::from_secs(1),
+        "70k repeated /Contents refs took {elapsed_capped:?}"
+    );
+    assert_eq!(capped_res.text.as_deref(), Some("Repeated Empty Flate OK"));
+    assert!(
+        capped_res.truncated,
+        "exceeding 65,536 content stream refs must set truncated = true"
+    );
+    assert!(
+        capped_res
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("65,536")),
+        "expected content stream ref cap note, got {:?}",
+        capped_res.note
+    );
+}

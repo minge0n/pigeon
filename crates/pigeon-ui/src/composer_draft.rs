@@ -290,18 +290,24 @@ pub(crate) fn mailto_draft(
     }
 }
 
-/// Rebuilds an editable draft from a saved message in the Drafts folder.
+/// Rebuilds an editable draft from the newest one in a conversation.
 pub fn draft_from_saved_message(
     thread: &ThreadDetail,
     backend: &dyn MailUiBackend,
 ) -> Result<Option<ComposerDraftPayload>, BackendError> {
-    let Some(saved) = thread
-        .messages
-        .iter()
-        .rfind(|detail| detail.message.is_draft)
-    else {
-        return Ok(None);
-    };
+    let mut messages = thread.messages.iter();
+    let newest = messages.rfind(|detail| detail.message.is_draft);
+    newest
+        .map(|saved| draft_of_message(thread, saved, backend))
+        .transpose()
+}
+
+/// Rebuilds an editable draft from `saved`, which is one of the messages of `thread`.
+pub(crate) fn draft_of_message(
+    thread: &ThreadDetail,
+    saved: &MessageDetail,
+    backend: &dyn MailUiBackend,
+) -> Result<ComposerDraftPayload, BackendError> {
     let message = &saved.message;
     let raw = backend.load_raw_message(message.id)?;
     let source = parse_mime_message(&raw).map_err(|err| BackendError::Failed(err.to_string()))?;
@@ -318,7 +324,7 @@ pub fn draft_from_saved_message(
         ComposeMode::New
     };
     let (markdown_body, quoted_context) = split_saved_body(mode, &source, saved, parent);
-    Ok(Some(ComposerDraftPayload {
+    Ok(ComposerDraftPayload {
         account_id: message.account_id,
         draft_message_id: Some(message.id),
         thread_id: Some(message.thread_id),
@@ -343,7 +349,7 @@ pub fn draft_from_saved_message(
                 bytes: attachment.bytes,
             })
             .collect(),
-    }))
+    })
 }
 
 /// The plain-text part of a Pigeon draft is the Markdown the user typed, with the quote below it.

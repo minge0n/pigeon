@@ -22,12 +22,12 @@ use pigeon_core::model::{AttachmentMeta, EmailAddress, MessageId, SystemRole};
 
 use crate::account_identity::visible_text;
 use crate::actions::{
-    ForwardThread, NextThread, OpenInNewWindow, OpenThread, PrevThread, ReplyAllThread,
-    ReplyThread, SnoozeThread, ToggleDone,
+    ForwardThread, MoveToTrash, NextThread, OpenInNewWindow, OpenThread, PrevThread,
+    ReplyAllThread, ReplyThread, SnoozeThread, ToggleDone,
 };
 use crate::bridge::{MessageDetail, ThreadDetail};
 use crate::chrome::{TOOLBAR_BUTTON_SIZE, toolbar, toolbar_button, toolbar_group};
-use crate::composer::{ComposeRequest, draft_from_saved_message};
+use crate::composer::{ComposeRequest, draft_of_message};
 use crate::conversation_summary::{ConversationSummary, EventExtraction};
 use crate::invite_card::FailedReply;
 use crate::local_time::local_time;
@@ -437,21 +437,16 @@ impl PigeonWorkspace {
                 shortcut: Some(&OpenThread),
                 active: false,
                 disabled: false,
-                run: |this, _, cx| this.resume_draft(cx),
+                run: |this, _, cx| this.resume_draft(None, cx),
             },
             BarAction {
                 id: "reader-delete-draft",
                 icon: IconName::Trash,
                 label: "Delete Draft",
-                shortcut: None,
+                shortcut: Some(&MoveToTrash),
                 active: false,
                 disabled: false,
-                run: |this, window, cx| {
-                    let draft = this.mail.detail.as_ref().map(|it| it.summary.clone());
-                    if let Some(draft) = draft {
-                        this.delete_draft(&draft, window, cx);
-                    }
-                },
+                run: Self::trash_selected,
             },
         ];
         let primary = vec![
@@ -693,6 +688,25 @@ impl PigeonWorkspace {
     pub(crate) fn offers_draft_actions(&self, detail: &ThreadDetail) -> bool {
         let mut messages = detail.messages.iter();
         self.is_showing(SystemRole::Drafts) || messages.all(|message| message.message.is_draft)
+    }
+
+    pub(crate) fn has_draft_open(&self) -> bool {
+        let detail = self.mail.detail.as_ref();
+        detail.is_some_and(|detail| self.offers_draft_actions(detail))
+    }
+
+    /// The draft that the user looks at in this conversation, or else its newest one.
+    pub(crate) fn draft_in_view<'a>(
+        &self,
+        detail: &'a ThreadDetail,
+        cx: &App,
+    ) -> Option<&'a MessageDetail> {
+        let is_open = self.mail.selected == Some(detail.summary.id);
+        let on_page = self.page_message(detail, cx).filter(|_| is_open);
+        let mut messages = detail.messages.iter();
+        on_page
+            .filter(|message| message.message.is_draft)
+            .or_else(|| messages.rfind(|message| message.message.is_draft))
     }
 
     fn render_reader_column(&self, detail: &ThreadDetail, cx: &mut Context<Self>) -> AnyElement {
@@ -1026,6 +1040,7 @@ impl PigeonWorkspace {
         message: &MessageDetail,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let message_id = message.message.id;
         message.message.is_draft.then(|| {
             div()
                 .debug_selector(|| "reader-edit-draft".to_string())
@@ -1035,7 +1050,9 @@ impl PigeonWorkspace {
                         .size(ButtonSize::Sm)
                         .leading_icon(IconName::SquarePen)
                         .kbd("↵")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.resume_draft(cx))),
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.resume_draft(Some(message_id), cx)
+                        })),
                 )
                 .into_any_element()
         })
@@ -1357,13 +1374,18 @@ impl PigeonWorkspace {
         )
     }
 
-    pub(crate) fn resume_draft(&mut self, cx: &mut Context<Self>) {
+    /// Opens this draft of the open conversation in a composer, or the one that is in view.
+    pub(crate) fn resume_draft(&mut self, message_id: Option<MessageId>, cx: &mut Context<Self>) {
         let Some(detail) = self.mail.detail.as_ref() else {
             return;
         };
-        match draft_from_saved_message(detail, self.backend.as_ref()) {
-            Ok(Some(draft)) => self.open_composer(ComposeRequest::Restore(Box::new(draft)), cx),
-            Ok(None) => {}
+        let mut messages = detail.messages.iter();
+        let chosen = messages.find(|message| Some(message.message.id) == message_id);
+        let Some(saved) = chosen.or_else(|| self.draft_in_view(detail, cx)) else {
+            return;
+        };
+        match draft_of_message(detail, saved, self.backend.as_ref()) {
+            Ok(draft) => self.open_composer(ComposeRequest::Restore(Box::new(draft)), cx),
             Err(err) => {
                 tracing::warn!(error = %err, "a draft was not opened");
                 self.push_toast(

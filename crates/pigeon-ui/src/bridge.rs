@@ -298,6 +298,7 @@ pub struct MessageSummary {
     pub snippet: String,
     pub sent_at: DateTime<Utc>,
     pub is_unread: bool,
+    pub is_draft: bool,
     pub has_attachments: bool,
     pub has_invite: bool,
 }
@@ -312,6 +313,7 @@ impl MessageSummary {
             snippet: message.novel_snippet.clone(),
             sent_at: message.sent_at,
             is_unread: message.is_unread,
+            is_draft: message.is_draft,
             has_attachments: files.any(|file| file.message_id == message.id),
             has_invite,
         }

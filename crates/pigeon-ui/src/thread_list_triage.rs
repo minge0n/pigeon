@@ -1,4 +1,4 @@
-use gpui::{Context, MouseDownEvent, SharedString, Window};
+use gpui::{App, Context, MouseDownEvent, SharedString, Window};
 use noon::{IconName, ToastTone};
 use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{InboxFilterMode, SystemRole, ThreadId, ThreadSummary};
@@ -9,7 +9,7 @@ use crate::actions::{
     ToggleRead, ToggleStar,
 };
 use crate::bridge::{BackendError, ComposerDraftPayload, UndoReceipt};
-use crate::composer::{UnsavedEdits, draft_from_saved_message};
+use crate::composer::{UnsavedEdits, draft_of_message};
 use crate::composer_window::HeldDrafts;
 use crate::preferences::{AfterFiling, Preferences};
 use crate::thread_list::MailFolder;
@@ -77,8 +77,28 @@ impl PigeonWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.mode == WorkspaceMode::Mail {
-            self.triage(triage, self.selected_threads(), window, cx);
+            self.triage_targets(triage, self.selected_threads(), window, cx);
         }
+    }
+
+    /// Runs a command of the user on `targets`. A draft can only be thrown away, and the mail that
+    /// it answers stays where it is.
+    fn triage_targets(
+        &mut self,
+        triage: Triage,
+        targets: Vec<ThreadSummary>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = match triage {
+            Triage::Done => self.without_drafts(targets, cx),
+            Triage::Trash if self.are_drafts(&targets) => {
+                self.delete_drafts(&targets, window, cx);
+                return;
+            }
+            _ => targets,
+        };
+        self.triage(triage, targets, window, cx);
     }
 
     pub(crate) fn toggle_done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -256,7 +276,8 @@ impl PigeonWorkspace {
         let (moved, marked) = (targets.to_vec(), targets.to_vec());
         let mut entries = vec![
             MenuSpec::item("Move to…", IconName::Folder, move |this, window, cx| {
-                this.open_folder_picker_for(moved.clone(), window, cx)
+                let moved = this.without_drafts(moved.clone(), cx);
+                this.open_folder_picker_for(moved, window, cx)
             })
             .shortcut(MoveToFolder),
         ];
@@ -264,14 +285,15 @@ impl PigeonWorkspace {
             let label = if is_spam { "Not Spam" } else { "Mark as Spam" };
             entries.push(
                 MenuSpec::item(label, IconName::AlertCircle, move |this, window, cx| {
-                    this.set_spam(marked.clone(), !is_spam, window, cx)
+                    let marked = this.without_drafts(marked.clone(), cx);
+                    this.set_spam(marked, !is_spam, window, cx)
                 })
                 .shortcut(MarkAsSpam),
             );
             let trashed = targets.to_vec();
             entries.push(
                 MenuSpec::item("Move to Trash", IconName::Trash, move |this, window, cx| {
-                    this.triage(Triage::Trash, trashed.clone(), window, cx)
+                    this.triage_targets(Triage::Trash, trashed.clone(), window, cx)
                 })
                 .shortcut(MoveToTrash)
                 .danger(),
@@ -292,70 +314,139 @@ impl PigeonWorkspace {
         entries
     }
 
+    /// Deletes the drafts of one conversation that the user chose: the one in view, or else the
+    /// newest. Of several conversations, all drafts go. Returns what brings them back. A draft that
+    /// was never downloaded has nothing to bring back.
+    fn delete_drafts_of(
+        &self,
+        thread_id: ThreadId,
+        is_only: bool,
+        cx: &App,
+    ) -> Result<Vec<ComposerDraftPayload>, BackendError> {
+        let missing = || BackendError::NotFound(thread_id.to_string());
+        let detail = self.backend.load_thread_detail(thread_id);
+        let detail = detail.ok_or_else(missing)?;
+        let drafts: Vec<_> = if is_only {
+            self.draft_in_view(&detail, cx).into_iter().collect()
+        } else {
+            let messages = detail.messages.iter();
+            messages.filter(|it| it.message.is_draft).collect()
+        };
+        if drafts.is_empty() {
+            return Err(missing());
+        }
+        let mut deleted = Vec::new();
+        for saved in drafts {
+            let content = draft_of_message(&detail, saved, self.backend.as_ref());
+            let message = &saved.message;
+            self.backend.delete_draft(message.account_id, message.id)?;
+            match content {
+                Ok(content) => deleted.push(ComposerDraftPayload {
+                    draft_message_id: None,
+                    ..content
+                }),
+                Err(err) => tracing::warn!(error = %err, "a deleted draft can't be restored"),
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Deletes what the user wrote, and leaves the mail that it answers in place.
-    pub(crate) fn delete_draft(
+    pub(crate) fn delete_drafts(
         &mut self,
-        thread: &ThreadSummary,
+        threads: &[ThreadSummary],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let threads = std::slice::from_ref(thread);
         let held = HeldDrafts::of(threads, UnsavedEdits::Save, cx);
-        let deleted = held.ensure_saved(thread.id).and_then(|()| {
-            let missing = || BackendError::NotFound(thread.id.to_string());
-            let detail = self.backend.load_thread_detail(thread.id);
-            let draft =
-                draft_from_saved_message(&detail.ok_or_else(missing)?, self.backend.as_ref())?;
-            let draft = draft.ok_or_else(missing)?;
-            let saved = draft.draft_message_id.ok_or_else(missing)?;
-            self.backend.delete_draft(draft.account_id, saved)?;
-            Ok(draft)
-        });
-        let draft = match deleted {
-            Ok(draft) => draft,
-            Err(err) => {
-                tracing::warn!(error = %err, "a draft was not deleted");
-                held.close_those_of(&[], cx);
-                let message = "Couldn't delete the draft. Try again.";
-                self.push_toast(message, ToastTone::Error, false, cx);
-                return;
+        let is_only = threads.len() == 1;
+        let mut changed = Vec::new();
+        let mut deleted = Vec::new();
+        let mut failure = None;
+        for thread in threads {
+            if let Err(err) = held.ensure_saved(thread.id) {
+                failure = Some(err.to_string());
+                continue;
             }
-        };
-        held.close_those_of(threads, cx);
-        let before = self.list_before_command();
-        if self.is_showing(SystemRole::Drafts) {
-            self.advance_past(threads, window, cx);
+            match self.delete_drafts_of(thread.id, is_only, cx) {
+                Ok(drafts) => {
+                    changed.push(thread.clone());
+                    deleted.extend(drafts);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "a draft was not deleted");
+                    failure = Some("Couldn't delete the draft. Try again.".to_string());
+                }
+            }
         }
-        self.undo_stack
-            .push(UndoEntry::DiscardedDraft(Box::new(ComposerDraftPayload {
-                draft_message_id: None,
-                ..draft
-            })));
-        self.push_toast("Draft deleted", ToastTone::Default, true, cx);
+        held.close_those_of(&changed, cx);
+        if let Some(message) = failure {
+            self.push_toast(message, ToastTone::Error, false, cx);
+        }
+        if changed.is_empty() {
+            return;
+        }
+
+        let shows_drafts = self.is_showing(SystemRole::Drafts);
+        let mut leaving = changed.clone();
+        leaving.retain(|thread| {
+            let messages = self.backend.thread_messages(thread.id);
+            messages.is_empty() || shows_drafts && !messages.iter().any(|it| it.is_draft)
+        });
+        let before = self.list_before_command();
+        self.advance_past(&leaving, window, cx);
+        let label = match changed.len() {
+            1 => "Draft deleted".to_string(),
+            count => format!("Drafts of {} deleted", conversations(count)),
+        };
+        let undo = match deleted.len() {
+            0 => None,
+            1 => deleted.pop().map(Box::new).map(UndoEntry::DiscardedDraft),
+            _ => Some(UndoEntry::DiscardedDrafts(deleted)),
+        };
+        let is_undoable = undo.is_some();
+        self.undo_stack.extend(undo);
+        self.push_toast(label, ToastTone::Default, is_undoable, cx);
         self.reload_snapshot(cx);
-        self.begin_row_exit(before, threads.to_vec(), ExitSide::Left, cx);
-        if self.backend.thread_summary(thread.id).is_none() {
+        let is_gone = !leaving.is_empty();
+        self.begin_row_exit(before, leaving, ExitSide::Left, cx);
+        if is_gone {
             self.leave_viewer(window, cx);
         }
         self.ensure_valid_focus(window, cx);
         cx.notify();
     }
 
-    fn draft_entries(targets: Vec<ThreadSummary>) -> Vec<MenuSpec> {
-        let [draft] = targets.as_slice() else {
-            let trash =
-                MenuSpec::item("Move to Trash", IconName::Trash, move |this, window, cx| {
-                    this.triage(Triage::Trash, targets.clone(), window, cx)
-                });
-            return vec![trash.shortcut(MoveToTrash).danger()];
+    fn draft_entries(&self, targets: Vec<ThreadSummary>) -> Vec<MenuSpec> {
+        let is_only = targets.len() == 1;
+        let thread_id = targets[0].id;
+        let throw_away = if self.is_showing(SystemRole::Trash) {
+            MenuSpec::item(
+                "Delete Forever…",
+                IconName::Trash,
+                move |this, window, cx| this.ask_to_delete_forever(targets.clone(), window, cx),
+            )
+            .shortcut(DeleteForever)
+        } else {
+            let label = if is_only {
+                "Delete Draft"
+            } else {
+                "Delete Drafts"
+            };
+            MenuSpec::item(label, IconName::Trash, move |this, window, cx| {
+                this.delete_drafts(&targets, window, cx)
+            })
+            .shortcut(MoveToTrash)
         };
-        let (thread_id, draft) = (draft.id, draft.clone());
+        if !is_only {
+            return vec![throw_away.danger()];
+        }
         let edit = MenuSpec::item(
             "Edit Draft",
             IconName::SquarePen,
             move |this, window, cx| {
                 this.select_thread(thread_id, window, cx);
-                this.resume_draft(cx);
+                this.resume_draft(None, cx);
             },
         );
         let open = MenuSpec::item(
@@ -363,14 +454,11 @@ impl PigeonWorkspace {
             IconName::External,
             move |this, _, cx| this.view_thread(thread_id, cx),
         );
-        let delete = MenuSpec::item("Delete Draft", IconName::Trash, move |this, window, cx| {
-            this.delete_draft(&draft, window, cx)
-        });
         vec![
             edit.shortcut(OpenThread),
             open.shortcut(OpenInNewWindow),
             MenuSpec::Separator,
-            delete.danger(),
+            throw_away.danger(),
         ]
     }
 
@@ -394,18 +482,18 @@ impl PigeonWorkspace {
         if targets.is_empty() {
             return;
         }
-        if self.is_showing(SystemRole::Drafts) {
-            let entries = Self::draft_entries(targets);
+        if self.are_drafts(&targets) {
+            let entries = self.draft_entries(targets);
             let place = MenuPlacement::At(event.position);
             self.open_menu(place, Some(thread_id), entries, window, cx);
             return;
         }
         let is_single = targets.len() == 1;
-        let ids: Vec<ThreadId> = targets.iter().map(|thread| thread.id).collect();
+        let snoozed = targets.clone();
         let command = |label: &'static str, icon: IconName, triage: Triage| {
             let targets = targets.clone();
             MenuSpec::item(label, icon, move |this, window, cx| {
-                this.triage(triage, targets.clone(), window, cx)
+                this.triage_targets(triage, targets.clone(), window, cx)
             })
         };
         let toggle =
@@ -448,7 +536,9 @@ impl PigeonWorkspace {
         entries.extend([
             MenuSpec::Separator,
             MenuSpec::item("Snooze…", IconName::Clock, move |this, window, cx| {
-                this.open_snooze_picker_for(ids.clone(), window, cx)
+                let snoozed = this.without_drafts(snoozed.clone(), cx);
+                let ids = snoozed.iter().map(|thread| thread.id).collect();
+                this.open_snooze_picker_for(ids, window, cx)
             })
             .shortcut(SnoozeThread),
             toggle(

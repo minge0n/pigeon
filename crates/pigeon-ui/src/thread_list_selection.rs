@@ -2,11 +2,10 @@ use std::collections::HashSet;
 
 use gpui::{Action, AnyElement, ClickEvent, Context, ScrollStrategy, Window, prelude::*};
 use noon::{IconName, SelectionBar, SelectionBarButton, SelectionBarDock};
-use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
+use pigeon_core::model::{MessageId, SystemRole, ThreadId, ThreadSummary};
 
 use crate::actions::{MoveToTrash, SnoozeThread, ToggleDone, TogglePin, ToggleRead, ToggleStar};
 use crate::shortcuts;
-use crate::thread_list::MailFolder;
 use crate::thread_list_triage::Triage;
 use crate::workspace::{PigeonWorkspace, WorkspaceMode};
 
@@ -113,8 +112,8 @@ impl PigeonWorkspace {
             self.clear_multi_selection(cx);
             self.select_thread_row(thread_id, window, cx);
             if event.click_count() == 2 {
-                if self.mail.folder == MailFolder::Drafts {
-                    self.resume_draft(cx);
+                if self.has_draft_open() {
+                    self.resume_draft(None, cx);
                 } else {
                     self.view_thread(thread_id, cx);
                 }
@@ -285,15 +284,19 @@ impl PigeonWorkspace {
             .on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.open_snooze_picker(window, cx)),
             );
+        let is_mail = !self.is_showing(SystemRole::Drafts);
+        let trash_label = if is_mail { "Trash" } else { "Delete" };
         let bar = SelectionBar::new(targets.len())
-            .action(triage_button(
-                "bulk-done",
-                done_icon,
-                done_label,
-                &ToggleDone,
-                Triage::Done,
-            ))
-            .action(snooze)
+            .when(is_mail, |bar| {
+                bar.action(triage_button(
+                    "bulk-done",
+                    done_icon,
+                    done_label,
+                    &ToggleDone,
+                    Triage::Done,
+                ))
+                .action(snooze)
+            })
             .action(triage_button(
                 "bulk-read",
                 IconName::Mail,
@@ -318,7 +321,7 @@ impl PigeonWorkspace {
             .action(triage_button(
                 "bulk-trash",
                 IconName::Trash,
-                "Trash",
+                trash_label,
                 &MoveToTrash,
                 Triage::Trash,
             ))

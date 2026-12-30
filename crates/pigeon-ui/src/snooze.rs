@@ -112,7 +112,7 @@ impl PigeonWorkspace {
         if self.mode != WorkspaceMode::Mail {
             return;
         }
-        let selected = self.selected_threads();
+        let selected = self.without_drafts(self.selected_threads(), cx);
         let thread_ids = selected.iter().map(|thread| thread.id).collect();
         self.open_snooze_picker_for(thread_ids, window, cx);
     }

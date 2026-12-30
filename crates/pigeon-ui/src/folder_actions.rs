@@ -127,6 +127,9 @@ impl PigeonWorkspace {
         if thread.in_trash_only {
             return MailFolder::Trash;
         }
+        if self.holds_only_drafts(thread.id) {
+            return MailFolder::Drafts;
+        }
         if thread.snoozed_until.is_some() {
             return MailFolder::Snoozed;
         }
@@ -143,6 +146,41 @@ impl PigeonWorkspace {
             Some(folder) => MailFolder::Collection(thread.account_id, folder.id),
             None => MailFolder::Sent,
         }
+    }
+
+    /// Whether the user wrote all of a conversation and has sent none of it.
+    fn holds_only_drafts(&self, thread_id: ThreadId) -> bool {
+        let messages = self.backend.thread_messages(thread_id);
+        !messages.is_empty() && messages.iter().all(|message| message.is_draft)
+    }
+
+    /// Whether these are drafts to the user, as [`Self::offers_draft_actions`] says for the open
+    /// one. In the Drafts folder that is also true for an answer to received mail.
+    pub(crate) fn are_drafts(&self, targets: &[ThreadSummary]) -> bool {
+        self.is_showing(SystemRole::Drafts)
+            || !targets.is_empty() && targets.iter().all(|it| self.holds_only_drafts(it.id))
+    }
+
+    /// The conversations that can be filed. Says so when all of them are drafts.
+    pub(crate) fn without_drafts(
+        &mut self,
+        mut targets: Vec<ThreadSummary>,
+        cx: &mut Context<Self>,
+    ) -> Vec<ThreadSummary> {
+        if targets.is_empty() {
+            return targets;
+        }
+        let shows_drafts = self.is_showing(SystemRole::Drafts);
+        targets.retain(|thread| !shows_drafts && !self.holds_only_drafts(thread.id));
+        if targets.is_empty() {
+            self.refuse_for_drafts(cx);
+        }
+        targets
+    }
+
+    pub(crate) fn refuse_for_drafts(&mut self, cx: &mut Context<Self>) {
+        let message = "Drafts can't be filed or answered";
+        self.push_toast(message, ToastTone::Default, false, cx);
     }
 
     pub(crate) fn is_showing(&self, role: SystemRole) -> bool {
@@ -209,6 +247,13 @@ impl PigeonWorkspace {
                 .into_iter()
                 .collect()
         };
+        if self.destination_role(destination) == Some(SystemRole::Trash)
+            && self.are_drafts(&targets)
+        {
+            self.delete_drafts(&targets, window, cx);
+            return;
+        }
+        let targets = self.without_drafts(targets, cx);
         self.file_threads(targets, destination, window, cx);
     }
 
@@ -302,7 +347,8 @@ impl PigeonWorkspace {
     pub(crate) fn toggle_spam(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == WorkspaceMode::Mail {
             let is_spam = !self.is_showing(SystemRole::Spam);
-            self.set_spam(self.selected_threads(), is_spam, window, cx);
+            let targets = self.without_drafts(self.selected_threads(), cx);
+            self.set_spam(targets, is_spam, window, cx);
         }
     }
 
@@ -332,7 +378,8 @@ impl PigeonWorkspace {
 
     pub(crate) fn open_folder_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == WorkspaceMode::Mail {
-            self.open_folder_picker_for(self.selected_threads(), window, cx);
+            let targets = self.without_drafts(self.selected_threads(), cx);
+            self.open_folder_picker_for(targets, window, cx);
         }
     }
 
@@ -526,7 +573,10 @@ impl PigeonWorkspace {
                 receipts.retain(|receipt| !is_gone(receipt));
                 !receipts.is_empty()
             }
-            UndoEntry::Send(_) | UndoEntry::DiscardedDraft(_) | UndoEntry::Calendar(_) => true,
+            UndoEntry::Send(_)
+            | UndoEntry::DiscardedDraft(_)
+            | UndoEntry::DiscardedDrafts(_)
+            | UndoEntry::Calendar(_) => true,
         });
     }
 

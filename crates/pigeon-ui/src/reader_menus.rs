@@ -137,8 +137,8 @@ impl PigeonWorkspace {
             MenuSpec::Separator,
         ];
         let edit = vec![
-            MenuSpec::item("Edit Draft", IconName::SquarePen, |this, _, cx| {
-                this.resume_draft(cx)
+            MenuSpec::item("Edit Draft", IconName::SquarePen, move |this, _, cx| {
+                this.resume_draft(Some(message_id), cx)
             }),
             MenuSpec::Separator,
         ];

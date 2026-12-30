@@ -130,10 +130,10 @@ impl PigeonWorkspace {
         if self.viewed_thread.is_none() {
             return;
         }
-        let undo = self.undo_stack.pop();
         let leaving: Vec<ThreadSummary> =
             self.mail.selected_summary().cloned().into_iter().collect();
         if let Some(toast) = self.toasts.pop() {
+            let undo = self.undo_stack.pop().filter(|_| toast.undoable);
             tell_main_window(
                 move |workspace, window, cx| {
                     workspace.advance_past(&leaving, window, cx);

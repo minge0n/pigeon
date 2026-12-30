@@ -557,8 +557,8 @@ impl PigeonWorkspace {
         if self.mail.selected.is_none() {
             self.select_next(0, window, cx);
         }
-        if self.mail.folder == MailFolder::Drafts {
-            self.resume_draft(cx);
+        if self.has_draft_open() {
+            self.resume_draft(None, cx);
             return;
         }
         self.focus_primary(window, cx);

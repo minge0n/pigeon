@@ -29,6 +29,7 @@ use crate::bridge::{
 };
 use crate::composer_assist::ComposerAssist;
 use crate::composer_autosave::DraftSlot;
+pub(crate) use crate::composer_draft::draft_of_message;
 use crate::composer_draft::{
     blank_draft, default_sender, mailto_draft, response_draft, signature_block, signature_html,
     signature_of_draft,

@@ -9,8 +9,8 @@ use gpui::{
 };
 use noon::TypeScale;
 use pigeon_ai::{AiError, AiSettings};
-use pigeon_core::model::ThreadId;
-use pigeon_ui::{EventEditorWindow, MailUiBackend, ThreadListDensity};
+use pigeon_core::model::{SystemRole, ThreadId};
+use pigeon_ui::{EventEditorWindow, MailFolder, MailUiBackend, ThreadListDensity};
 use serde_json::{Value, json};
 use support::ai::{Script, says, uses};
 use support::chat::Chat;
@@ -888,4 +888,73 @@ fn cards_show_who_really_gets_something(cx: &mut TestAppContext) {
     let reply = json!({ "thread_id": thread.to_string(), "body_text": "Hello" });
     chat.propose("draft_reply", reply);
     assert!(chat.shows(&format!("To: {shown}")));
+}
+
+#[gpui::test]
+fn a_link_to_a_draft_opens_the_drafts_folder(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.cx.simulate_keystrokes("escape secondary-n");
+    let composer = support::composer(&mut chat.cx).expect("a composer");
+    let mut message = support::front(&mut chat.cx);
+    message.update(|window, cx| {
+        let body = composer.read(cx).body().clone();
+        gpui::Focusable::focus_handle(&body, cx).focus(window, cx);
+    });
+    message.simulate_input("Not done yet");
+    message.simulate_keystrokes("escape");
+    let drafts = chat.backend.list_threads(&pigeon_ui::ThreadListQuery {
+        scope: pigeon_ui::MailboxScope::UnifiedDrafts,
+        ..Default::default()
+    });
+    let draft = drafts[0].id;
+    chat.click("ai-chat-input");
+    let link = format!("[My draft](pigeon://thread/{draft})");
+    chat.ask("What did I write?", [says(link)]);
+    chat.click_answer();
+    let place = |chat: &Chat| {
+        let workspace = &chat.workspace;
+        workspace.read_with(&chat.cx, |it, _| {
+            (it.mail_folder(), it.selected_thread_id())
+        })
+    };
+    assert_eq!(place(&chat), (MailFolder::Drafts, Some(draft)));
+    assert!(chat.shows(&format!("thread-row-{draft}")));
+}
+
+/// Mail of an account whose mail was turned off is in no list, and a link still opens it.
+#[gpui::test]
+fn a_conversation_that_no_list_has_can_be_closed(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let store = chat.mailbox.store.clone();
+    let other = support::add_account(&store, "old@example.com");
+    let inbox = support::add_folder(&store, other, &["INBOX"], Some(SystemRole::Inbox));
+    let other = support::Mailbox {
+        store: store.clone(),
+        account_id: other,
+        inbox,
+        dir: tempfile::TempDir::new().expect("tempdir"),
+    };
+    let unlisted = other.deliver(support::Letter::default());
+    let account = store.get_account(other.account_id).expect("read");
+    let mut account = account.expect("the account");
+    account.settings.mail_enabled = false;
+    store.upsert_account(&account).expect("turn mail off");
+    settle(&mut chat.cx);
+
+    chat.ask(
+        "Which?",
+        [says(format!("[Old](pigeon://thread/{unlisted})"))],
+    );
+    chat.click_answer();
+    let open = |chat: &Chat| {
+        let workspace = &chat.workspace;
+        workspace.read_with(&chat.cx, |it, _| it.selected_thread_id())
+    };
+    assert_eq!(open(&chat), Some(unlisted));
+    assert!(!chat.shows(&format!("thread-row-{unlisted}")));
+    chat.click("reader-close");
+    assert_eq!(open(&chat), None);
+    assert!(chat.shows("reader-empty"));
+    chat.cx.simulate_keystrokes("j");
+    assert!(open(&chat).is_some_and(|id| id != unlisted));
 }

@@ -367,6 +367,25 @@ impl CommandPalette {
         }
     }
 
+    /// Leaves out what only received mail can get.
+    pub(crate) fn for_draft(mut self) -> Self {
+        let for_mail: [&dyn Action; 7] = [
+            &ToggleDone,
+            &SnoozeThread,
+            &MoveToFolder,
+            &MarkAsSpam,
+            &ReplyThread,
+            &ReplyAllThread,
+            &ForwardThread,
+        ];
+        self.commands.retain(|command| {
+            let mut for_mail = for_mail.iter();
+            !for_mail.any(|action| command.action.partial_eq(*action))
+        });
+        self.matches = (0..self.commands.len()).collect();
+        self
+    }
+
     pub fn query(&self, cx: &App) -> String {
         self.input.read(cx).text().to_string()
     }

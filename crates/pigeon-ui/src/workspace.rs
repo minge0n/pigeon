@@ -139,6 +139,8 @@ pub enum UndoEntry {
     Bulk(Vec<UndoReceipt>),
     Send(SendQueuedReceipt),
     DiscardedDraft(Box<ComposerDraftPayload>),
+    /// Several that were thrown away together.
+    DiscardedDrafts(Vec<ComposerDraftPayload>),
     Calendar(CalendarUndoReceipt),
 }
 
@@ -838,7 +840,14 @@ impl PigeonWorkspace {
     }
 
     pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let palette = cx.new(|cx| CommandPalette::new(window, cx));
+        let is_draft = self.mode == WorkspaceMode::Mail && self.has_draft_open();
+        let palette = cx.new(|cx| {
+            let palette = CommandPalette::new(window, cx);
+            match is_draft {
+                true => palette.for_draft(),
+                false => palette,
+            }
+        });
         let subscription = cx.subscribe_in(&palette, window, Self::on_palette_event);
         self.subscriptions.push(subscription);
         self.overlay = Some(Overlay::Palette(palette));
@@ -980,6 +989,13 @@ impl PigeonWorkspace {
             UndoEntry::DiscardedDraft(draft) => {
                 self.open_composer(ComposeRequest::Restore(draft), cx);
                 Ok("Draft restored".to_string())
+            }
+            UndoEntry::DiscardedDrafts(drafts) => {
+                let saved = drafts.into_iter().map(|it| self.backend.save_draft(it));
+                let saved = saved.collect::<Result<Vec<_>, _>>();
+                saved
+                    .map(|saved| format!("{} drafts restored", saved.len()))
+                    .map_err(|err| err.to_string())
             }
             UndoEntry::Send(receipt) => match self.backend.cancel_undo_send(receipt.mutation_id) {
                 Ok(true) => {
@@ -1259,6 +1275,10 @@ impl PigeonWorkspace {
         let Some(detail) = self.mail.detail.clone() else {
             return;
         };
+        if message_id.is_none() && self.offers_draft_actions(&detail) {
+            self.refuse_for_drafts(cx);
+            return;
+        }
         self.open_composer(
             ComposeRequest::Respond {
                 mode,

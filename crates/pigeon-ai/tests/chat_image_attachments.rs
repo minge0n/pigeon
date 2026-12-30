@@ -1037,3 +1037,127 @@ async fn prepares_24mp_jpeg_tall_png_and_exif_rotated_portrait_jpeg() {
         "EXIF orientation 6 (Rotate90) must be applied so 600x400 arrives upright as 400x600"
     );
 }
+
+#[tokio::test]
+async fn rejects_decompression_bomb_and_over_16384px_png_before_decoding_or_sending() {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(chunk_type);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    fn synthetic_png(width: u32, height: u32, pad_bytes: usize) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        if pad_bytes > 0 {
+            let mut text_data = b"pad\0".to_vec();
+            text_data.resize(4 + pad_bytes, b'x');
+            png.extend_from_slice(&png_chunk(b"tEXt", &text_data));
+        }
+        png.extend_from_slice(&png_chunk(
+            b"IDAT",
+            &[
+                0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01,
+            ],
+        ));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    let small_bomb_png = synthetic_png(12_000, 12_000, 0);
+    let small_bomb = ChatImageAttachment::from_bytes(
+        Some("small_bomb.png".to_owned()),
+        "image/png",
+        &small_bomb_png,
+    )
+    .expect("small bomb png attachment");
+    assert!(small_bomb.data_base64.len() < MAX_PROVIDER_IMAGE_BASE64_BYTES);
+
+    let large_bomb_png = synthetic_png(12_000, 12_000, 3_500_000);
+    let large_bomb = ChatImageAttachment::from_bytes(
+        Some("large_bomb.png".to_owned()),
+        "image/png",
+        &large_bomb_png,
+    )
+    .expect("large bomb png attachment");
+    assert!(large_bomb.data_base64.len() > MAX_PROVIDER_IMAGE_BASE64_BYTES);
+
+    let over_dim_png = synthetic_png(1_200, 20_000, 0);
+    let over_dim = ChatImageAttachment::from_bytes(
+        Some("tall_20k.png".to_owned()),
+        "image/png",
+        &over_dim_png,
+    )
+    .expect("over-dimension png attachment");
+    assert!(over_dim.data_base64.len() < MAX_PROVIDER_IMAGE_BASE64_BYTES);
+
+    let server = MockHttpServer::start(vec![]).await;
+    let provider = AnthropicProvider::new(
+        server.base_url.clone(),
+        "claude-sonnet-5-6",
+        SecretString::new("sk-ant-test"),
+    )
+    .expect("anthropic");
+
+    for (label, att, expect_mem_msg) in [
+        ("small_bomb", small_bomb, true),
+        ("large_bomb", large_bomb, true),
+        ("over_dim_20k", over_dim, false),
+    ] {
+        let mut images = BTreeMap::new();
+        images.insert(0, vec![att]);
+        let err = provider
+            .complete_tool_turn(&ProviderToolTurnRequest {
+                capability: AiCapability::SidebarChat,
+                system_prompt: None,
+                messages: vec![ChatTranscriptMessage::User {
+                    content: "inspect".to_owned(),
+                }],
+                message_images: images,
+                tools: vec![],
+                max_tokens: None,
+                temperature: None,
+                timeout_ms: None,
+            })
+            .await
+            .expect_err(&format!("{label} must be rejected"));
+        match err {
+            AiError::InvalidRequest(msg) => {
+                if expect_mem_msg {
+                    assert!(
+                        msg.contains("256 MiB"),
+                        "{label}: expected 256 MiB error, got: {msg}"
+                    );
+                }
+            }
+            other => panic!("{label}: expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    assert!(
+        server.requests().is_empty(),
+        "rejected images must never be forwarded to the provider"
+    );
+}

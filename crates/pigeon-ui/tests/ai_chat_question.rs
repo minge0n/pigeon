@@ -148,6 +148,22 @@ fn an_at_sign_can_also_just_be_text(cx: &mut TestAppContext) {
     assert!(chat.shows("ai-chat-panel"), "Escape only closed the list");
 }
 
+#[gpui::test]
+fn a_click_on_mail_closes_the_list_and_takes_the_keyboard(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let (kickoff, invoice) = (chat.kickoff, chat.invoice);
+    chat.click("ai-chat-mention");
+    assert!(chat.shows("ai-chat-mentions"));
+    chat.click(&format!("thread-row-{invoice}"));
+    assert!(!chat.shows("ai-chat-mentions"));
+    chat.cx.simulate_keystrokes("k");
+    let selected = chat
+        .workspace
+        .read_with(&chat.cx, |it, _| it.selected_thread_id());
+    assert_eq!(selected, Some(kickoff), "the keys are for the list");
+    assert_eq!(chat.field_text(), "");
+}
+
 /// Mail must not speak for the user, so its subject is not a part of what the user says.
 #[gpui::test]
 fn the_subject_of_linked_mail_stays_out_of_the_question(cx: &mut TestAppContext) {

@@ -81,13 +81,22 @@ fi
 if [[ "$MODE" == "full" ]]; then
     if cargo nextest --version >/dev/null 2>&1; then
         run_step "workspace tests (nextest)" cargo nextest run --workspace --locked
-        run_step "macos main-thread harness tests" cargo test --workspace \
-            --test webview_sandbox \
-            --test painted_colors \
-            --test attachment_names \
-            --test hidden_app_toast \
-            --test platform_text_rendering \
-            --locked
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+            run_step "macos main-thread harness tests" cargo test --workspace \
+                --test webview_sandbox \
+                --test painted_colors \
+                --test attachment_names \
+                --test hidden_app_toast \
+                --test platform_text_rendering \
+                --locked
+        else
+            echo "==> Skipping macOS-only harnesses (attachment_names, webview_sandbox) on $(uname -s)"
+            run_step "headless main-thread harness tests" cargo test --workspace \
+                --test painted_colors \
+                --test hidden_app_toast \
+                --test platform_text_rendering \
+                --locked
+        fi
         run_step "workspace doc-tests" cargo test --workspace --doc --locked
     else
         run_step "workspace tests" cargo test --workspace --locked

@@ -6,7 +6,8 @@ use tokio::sync::mpsc;
 
 use crate::error::AiError;
 use crate::provider::AiProvider;
-use crate::settings::AiCapability;
+use crate::runtime::append_output_language_directive;
+use crate::settings::{AiCapability, AiOutputLanguage};
 use crate::tools::{
     PendingChatAction, PigeonToolCall, PigeonToolCatalog, PigeonToolExecutor,
     parse_pigeon_tool_call,
@@ -162,6 +163,7 @@ pub(crate) async fn run_chat_turn_with_provider(
     user_message: String,
     executor: Arc<dyn PigeonToolExecutor>,
     event_tx: Option<mpsc::Sender<ChatTurnEvent>>,
+    output_language: AiOutputLanguage,
 ) -> Result<ChatTurnOutcome, AiError> {
     if user_message.trim().is_empty() {
         return Err(AiError::InvalidRequest(
@@ -187,7 +189,11 @@ pub(crate) async fn run_chat_turn_with_provider(
             bounded_history_for_provider(&working_messages, MAX_CHAT_HISTORY_CHARS);
         let turn_req = ProviderToolTurnRequest {
             capability: AiCapability::SidebarChat,
-            system_prompt: session.config.system_prompt.clone(),
+            system_prompt: append_output_language_directive(
+                session.config.system_prompt.as_deref(),
+                AiCapability::SidebarChat,
+                output_language,
+            ),
             messages: bounded_messages,
             tools: session.config.tools.clone(),
             max_tokens: session.config.max_tokens,

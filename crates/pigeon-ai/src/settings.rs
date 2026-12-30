@@ -37,7 +37,7 @@ impl AiCapability {
     ];
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgyEffort {
     Low,
@@ -53,6 +53,143 @@ impl AgyEffort {
             Self::Medium => "medium",
             Self::High => "high",
             Self::Xhigh => "xhigh",
+        }
+    }
+
+    pub fn from_suffix(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            _ => None,
+        }
+    }
+}
+
+pub fn split_agy_model_effort_suffix(model: &str) -> (&str, Option<AgyEffort>) {
+    let trimmed = model.trim();
+    let Some((base, suffix)) = trimmed.rsplit_once('-') else {
+        return (trimmed, None);
+    };
+    if base.is_empty() {
+        return (trimmed, None);
+    }
+    match AgyEffort::from_suffix(suffix) {
+        Some(effort) => (base, Some(effort)),
+        None => (trimmed, None),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiOutputLanguage {
+    #[default]
+    Auto,
+    #[serde(alias = "ko")]
+    Korean,
+    #[serde(alias = "en")]
+    English,
+    #[serde(alias = "ja")]
+    Japanese,
+    #[serde(alias = "zh-Hans", alias = "zh_hans", alias = "zh-CN")]
+    ChineseSimplified,
+    #[serde(alias = "zh-Hant", alias = "zh_hant", alias = "zh-TW")]
+    ChineseTraditional,
+    #[serde(alias = "es")]
+    Spanish,
+    #[serde(alias = "fr")]
+    French,
+    #[serde(alias = "de")]
+    German,
+}
+
+impl AiOutputLanguage {
+    pub const ALL: [Self; 9] = [
+        Self::Auto,
+        Self::Korean,
+        Self::English,
+        Self::Japanese,
+        Self::ChineseSimplified,
+        Self::ChineseTraditional,
+        Self::Spanish,
+        Self::French,
+        Self::German,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Korean => "ko",
+            Self::English => "en",
+            Self::Japanese => "ja",
+            Self::ChineseSimplified => "zh-Hans",
+            Self::ChineseTraditional => "zh-Hant",
+            Self::Spanish => "es",
+            Self::French => "fr",
+            Self::German => "de",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Match email or prompt",
+            Self::Korean => "Korean",
+            Self::English => "English",
+            Self::Japanese => "Japanese",
+            Self::ChineseSimplified => "Chinese (Simplified)",
+            Self::ChineseTraditional => "Chinese (Traditional)",
+            Self::Spanish => "Spanish",
+            Self::French => "French",
+            Self::German => "German",
+        }
+    }
+
+    const fn prompt_name(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Korean => Some("Korean"),
+            Self::English => Some("English"),
+            Self::Japanese => Some("Japanese"),
+            Self::ChineseSimplified => Some("Simplified Chinese"),
+            Self::ChineseTraditional => Some("Traditional Chinese"),
+            Self::Spanish => Some("Spanish"),
+            Self::French => Some("French"),
+            Self::German => Some("German"),
+        }
+    }
+
+    pub fn prompt_directive(self, capability: AiCapability) -> Option<String> {
+        match (capability, self.prompt_name()) {
+            (AiCapability::NaturalLanguageSearch, _) => None,
+            (AiCapability::SidebarChat, None) => Some(
+                "Reply in the same language as the user's message. Never translate JSON keys, tool names, tool argument keys, or enum values."
+                    .to_owned(),
+            ),
+            (AiCapability::SidebarChat, Some(lang)) => Some(format!(
+                "Write all assistant prose replies in {lang} unless the user explicitly asks for another language in their prompt. Never translate JSON keys, tool names, tool argument keys, or enum values."
+            )),
+            (AiCapability::ThreadSummary, None) => Some(
+                "Write the summary, decisions, open_questions, and action_items in the primary language of the email thread. Keep all JSON keys and message_id citations exact and untranslated."
+                    .to_owned(),
+            ),
+            (AiCapability::ThreadSummary, Some(lang)) => Some(format!(
+                "Write the summary, decisions, open_questions, and action_items in {lang}. Keep all JSON keys and message_id citations exact and untranslated."
+            )),
+            (AiCapability::ComposeAssist, None) => Some(
+                "Write in the language of the draft, email thread, or user instruction. Keep all JSON keys untranslated."
+                    .to_owned(),
+            ),
+            (AiCapability::ComposeAssist, Some(lang)) => Some(format!(
+                "Write the reply or rewritten text in {lang} unless the user's instruction explicitly requests translating or writing in another specific language. Keep all JSON keys untranslated."
+            )),
+            (AiCapability::EventExtraction, None) => Some(
+                "Keep JSON keys, RFC 3339 timestamps, YYYY-MM-DD dates, IANA timezones, URLs, and email addresses strictly canonical and untranslated."
+                    .to_owned(),
+            ),
+            (AiCapability::EventExtraction, Some(lang)) => Some(format!(
+                "Write any descriptive extracted text in {lang} while preserving original proper-noun event titles, exact source_quote excerpts, JSON keys, RFC 3339 timestamps, YYYY-MM-DD dates, IANA timezones, URLs, and email addresses strictly canonical and untranslated."
+            )),
         }
     }
 }
@@ -236,6 +373,27 @@ impl AiProviderConfig {
             Self::ClaudeAgentCli { .. } | Self::AgyCli { .. } => None,
         }
     }
+
+    pub fn normalize(&mut self) {
+        if let Self::AgyCli { model, effort, .. } = self
+            && let Some(raw_model) = model.as_deref()
+        {
+            let trimmed = raw_model.trim();
+            if trimmed.is_empty() {
+                *model = None;
+                return;
+            }
+            let (base, suffix_effort) = split_agy_model_effort_suffix(trimmed);
+            if let Some(parsed_effort) = suffix_effort {
+                *model = Some(base.to_owned());
+                if effort.is_none() {
+                    *effort = Some(parsed_effort);
+                }
+            } else if trimmed.len() != raw_model.len() {
+                *model = Some(trimmed.to_owned());
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +405,7 @@ pub struct AiSettings {
     pub nl_search: bool,
     pub compose_assist: bool,
     pub sidebar_chat: bool,
+    pub output_language: AiOutputLanguage,
     pub provider: AiProviderConfig,
 }
 
@@ -259,12 +418,22 @@ impl Default for AiSettings {
             nl_search: true,
             compose_assist: true,
             sidebar_chat: true,
+            output_language: AiOutputLanguage::default(),
             provider: AiProviderConfig::default(),
         }
     }
 }
 
 impl AiSettings {
+    pub fn normalize(&mut self) {
+        self.provider.normalize();
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
     pub fn is_capability_enabled(&self, capability: AiCapability) -> bool {
         if !self.enabled {
             return false;

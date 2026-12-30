@@ -462,3 +462,203 @@ fn tasks_omit_temperature_and_wrap_untrusted_mail_data_with_tag_neutralization()
     .expect("build search request");
     assert_eq!(search_req.temperature, None);
 }
+
+#[tokio::test]
+async fn output_language_injects_directives_for_prose_tasks_and_chat_but_not_search() {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use pigeon_ai::{
+        AiChatSession, AiError, AiOutputLanguage, AiProvider, AiProviderConfig, AiProviderKind,
+        AiRequest, AiResponse, AiRuntime, AiSettings, AiStream, NoCredentials, PigeonReadToolCall,
+        PigeonToolExecutor, ProviderAvailability, ProviderFactory, ProviderToolTurnRequest,
+        ProviderToolTurnResponse, SecretString, TokenUsage,
+    };
+
+    #[derive(Default)]
+    struct CapturingProvider {
+        system_prompts: Mutex<Vec<(pigeon_ai::AiCapability, Option<String>)>>,
+    }
+
+    #[async_trait]
+    impl AiProvider for CapturingProvider {
+        fn kind(&self) -> AiProviderKind {
+            AiProviderKind::OpenAiCompatible
+        }
+
+        async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+            self.system_prompts
+                .lock()
+                .expect("lock")
+                .push((request.capability, request.system_prompt.clone()));
+            let text = match request.capability {
+                pigeon_ai::AiCapability::ThreadSummary => {
+                    r#"{"summary":"요약","decisions":[],"open_questions":[],"action_items":[]}"#
+                }
+                pigeon_ai::AiCapability::ComposeAssist => {
+                    if request.response_schema.is_some() {
+                        r#"{"subject":"답장","body":"안녕하세요."}"#
+                    } else {
+                        "다듬어진 문장"
+                    }
+                }
+                pigeon_ai::AiCapability::EventExtraction => {
+                    r#"{"found":false,"title":null,"start":null,"end":null,"all_day":false,"location":null,"conference_url":null,"attendees":[],"confidence":0.0,"source_quote":null}"#
+                }
+                pigeon_ai::AiCapability::NaturalLanguageSearch => {
+                    r#"{"from":[],"to":[],"subject":[],"after":null,"before":null,"in_folder":"inbox","has_attachment":null,"is_unread":null,"keywords":["invoice"]}"#
+                }
+                pigeon_ai::AiCapability::SidebarChat => "ok",
+            };
+            Ok(AiResponse {
+                text: text.to_owned(),
+                model: "mock".to_owned(),
+                usage: TokenUsage::default(),
+                finish_reason: Some("stop".to_owned()),
+            })
+        }
+
+        async fn stream(&self, _request: &AiRequest) -> Result<AiStream, AiError> {
+            Err(AiError::Cancelled)
+        }
+
+        async fn probe(&self) -> Result<ProviderAvailability, AiError> {
+            Ok(ProviderAvailability {
+                available: true,
+                authenticated: true,
+                detail: None,
+            })
+        }
+
+        async fn complete_tool_turn(
+            &self,
+            request: &ProviderToolTurnRequest,
+        ) -> Result<ProviderToolTurnResponse, AiError> {
+            self.system_prompts
+                .lock()
+                .expect("lock")
+                .push((request.capability, request.system_prompt.clone()));
+            Ok(ProviderToolTurnResponse {
+                text: "한국어 답변".to_owned(),
+                tool_calls: Vec::new(),
+                model: "mock".to_owned(),
+                usage: TokenUsage::default(),
+                finish_reason: Some("stop".to_owned()),
+            })
+        }
+    }
+
+    struct CapturingFactory(Arc<CapturingProvider>);
+    impl ProviderFactory for CapturingFactory {
+        fn build(
+            &self,
+            _config: &AiProviderConfig,
+            _api_key: Option<SecretString>,
+        ) -> Result<Arc<dyn AiProvider>, AiError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct NoopExecutor;
+    #[async_trait]
+    impl PigeonToolExecutor for NoopExecutor {
+        async fn execute_read_tool(
+            &self,
+            _call: PigeonReadToolCall,
+        ) -> Result<serde_json::Value, String> {
+            unreachable!("no tools invoked in test")
+        }
+    }
+
+    let captured = Arc::new(CapturingProvider::default());
+    let runtime = AiRuntime::with_factory(
+        AiSettings {
+            enabled: true,
+            output_language: AiOutputLanguage::Korean,
+            provider: AiProviderConfig::ollama("test-model"),
+            ..AiSettings::default()
+        },
+        Arc::new(NoCredentials),
+        Arc::new(CapturingFactory(captured.clone())),
+    );
+
+    summarize_thread(
+        &runtime,
+        &ThreadBriefInput {
+            thread_subject: "Budget".to_owned(),
+            messages: vec![ThreadBriefMessage {
+                message_id: "m1".to_owned(),
+                message_index: 1,
+                sender: "alice@example.com".to_owned(),
+                sent_at: "2026-06-11T09:00:00Z".to_owned(),
+                body_plain: "Approved.".to_owned(),
+            }],
+            omitted_message_count: 0,
+        },
+    )
+    .await
+    .expect("summarize_thread");
+
+    draft_reply(
+        &runtime,
+        &DraftReplyInput {
+            original_subject: "Budget".to_owned(),
+            original_sender: "alice@example.com".to_owned(),
+            original_body: "Can we meet?".to_owned(),
+            user_intent: "Say yes".to_owned(),
+            thread_messages: vec![],
+            sent_style_samples: vec![],
+            free_calendar_slots: vec![],
+        },
+    )
+    .await
+    .expect("draft_reply");
+
+    extract_event_from_email(
+        &runtime,
+        &CalendarExtractionInput {
+            reference_now_rfc3339: "2026-06-11T09:00:00+09:00".to_owned(),
+            message_sent_at_rfc3339: None,
+            user_timezone: "Asia/Seoul".to_owned(),
+            subject: "Budget".to_owned(),
+            sender: Some("alice@example.com".to_owned()),
+            body_plain: "No event here.".to_owned(),
+        },
+    )
+    .await
+    .expect("extract_event_from_email");
+
+    compile_natural_search(
+        &runtime,
+        &NaturalSearchInput {
+            query: "invoice in inbox".to_owned(),
+            current_date: "2026-06-11".to_owned(),
+            folder_names: vec!["Inbox".to_owned()],
+        },
+    )
+    .await
+    .expect("compile_natural_search");
+
+    let mut session = AiChatSession::new();
+    runtime
+        .run_chat_turn(
+            &mut session,
+            "Summarize my inbox",
+            Arc::new(NoopExecutor),
+            None,
+        )
+        .await
+        .expect("run_chat_turn");
+
+    let prompts = captured.system_prompts.lock().expect("lock").clone();
+    assert_eq!(prompts.len(), 5);
+    assert!(prompts[0].1.as_deref().unwrap_or("").contains("Korean"));
+    assert!(prompts[1].1.as_deref().unwrap_or("").contains("Korean"));
+    assert!(prompts[2].1.as_deref().unwrap_or("").contains("Korean"));
+    assert!(
+        !prompts[3].1.as_deref().unwrap_or("").contains("Korean"),
+        "NaturalLanguageSearch must not receive output language translation directives: {:?}",
+        prompts[3].1
+    );
+    assert!(prompts[4].1.as_deref().unwrap_or("").contains("Korean"));
+}

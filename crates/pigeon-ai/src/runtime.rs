@@ -11,14 +11,16 @@ use crate::chat::{AiChatSession, ChatTurnEvent, ChatTurnOutcome, run_chat_turn_w
 use crate::error::AiError;
 use crate::json_extract::parse_structured_json;
 use crate::provider::AiProvider;
-use crate::provider::agy_cli::AgyCliProvider;
+use crate::provider::agy_cli::{AgyCliProvider, AgyModelCatalog};
 use crate::provider::anthropic::AnthropicProvider;
 use crate::provider::chatgpt_oauth::{ChatGptOAuthCredentials, ChatGptOAuthProvider};
 use crate::provider::claude_cli::ClaudeAgentCliProvider;
 use crate::provider::gemini::GeminiProvider;
 use crate::provider::openai::OpenAiCompatibleProvider;
 use crate::secret::SecretString;
-use crate::settings::{AiCapability, AiProviderConfig, AiProviderKind, AiSettings};
+use crate::settings::{
+    AiCapability, AiOutputLanguage, AiProviderConfig, AiProviderKind, AiSettings,
+};
 use crate::tools::PigeonToolExecutor;
 use crate::types::{
     AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, StructuredAiResponse,
@@ -103,6 +105,7 @@ pub trait ProviderFactory: Send + Sync {
 pub struct DefaultProviderFactory {
     harness_root: Option<PathBuf>,
     chatgpt_refresh_lock: Arc<AsyncMutex<()>>,
+    agy_catalog: AgyModelCatalog,
 }
 
 impl Default for DefaultProviderFactory {
@@ -110,6 +113,7 @@ impl Default for DefaultProviderFactory {
         Self {
             harness_root: None,
             chatgpt_refresh_lock: Arc::new(AsyncMutex::new(())),
+            agy_catalog: AgyModelCatalog::default(),
         }
     }
 }
@@ -123,6 +127,7 @@ impl DefaultProviderFactory {
         Self {
             harness_root: Some(harness_root.into()),
             chatgpt_refresh_lock: Arc::new(AsyncMutex::new(())),
+            agy_catalog: AgyModelCatalog::default(),
         }
     }
 }
@@ -200,7 +205,8 @@ impl ProviderFactory for DefaultProviderFactory {
                 timeout_secs,
             } => {
                 let mut provider =
-                    AgyCliProvider::new(binary_path.clone(), model.clone(), *effort, *timeout_secs);
+                    AgyCliProvider::new(binary_path.clone(), model.clone(), *effort, *timeout_secs)
+                        .with_model_catalog(self.agy_catalog.clone());
                 if let Some(root) = &self.harness_root {
                     provider = provider.with_state_dir(root.join("agy"));
                 }
@@ -258,7 +264,7 @@ impl AiRuntime {
         factory: Arc<dyn ProviderFactory>,
     ) -> Self {
         Self {
-            settings: RwLock::new(settings),
+            settings: RwLock::new(settings.normalized()),
             credentials,
             factory,
             auth_epoch: Arc::new(AtomicU64::new(1)),
@@ -283,6 +289,7 @@ impl AiRuntime {
     }
 
     pub fn update_settings(&self, next: AiSettings) {
+        let next = next.normalized();
         if !next.enabled {
             self.bump_auth_epoch();
         }
@@ -302,13 +309,15 @@ impl AiRuntime {
     }
 
     pub async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
-        let provider = self.resolve_provider_for(request.capability).await?;
-        provider.complete(request).await
+        let (provider, output_language) = self.resolve_provider_for(request.capability).await?;
+        let adjusted = with_output_language(request, output_language);
+        provider.complete(&adjusted).await
     }
 
     pub async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError> {
-        let provider = self.resolve_provider_for(request.capability).await?;
-        provider.stream(request).await
+        let (provider, output_language) = self.resolve_provider_for(request.capability).await?;
+        let adjusted = with_output_language(request, output_language);
+        provider.stream(&adjusted).await
     }
 
     pub async fn complete_structured<T: DeserializeOwned>(
@@ -345,13 +354,15 @@ impl AiRuntime {
         executor: Arc<dyn PigeonToolExecutor>,
         event_tx: Option<mpsc::Sender<ChatTurnEvent>>,
     ) -> Result<ChatTurnOutcome, AiError> {
-        let provider = self.resolve_provider_for(AiCapability::SidebarChat).await?;
+        let (provider, output_language) =
+            self.resolve_provider_for(AiCapability::SidebarChat).await?;
         run_chat_turn_with_provider(
             provider.as_ref(),
             session,
             user_message.into(),
             executor,
             event_tx,
+            output_language,
         )
         .await
     }
@@ -359,12 +370,13 @@ impl AiRuntime {
     async fn resolve_provider_for(
         &self,
         capability: AiCapability,
-    ) -> Result<Arc<dyn AiProvider>, AiError> {
+    ) -> Result<(Arc<dyn AiProvider>, AiOutputLanguage), AiError> {
         let settings = self.settings();
         if !settings.is_capability_enabled(capability) {
             return Err(AiError::Disabled);
         }
-        self.build_provider(&settings.provider).await
+        let provider = self.build_provider(&settings.provider).await?;
+        Ok((provider, settings.output_language))
     }
 
     async fn build_provider(
@@ -423,4 +435,28 @@ impl CredentialStore for RuntimeEpochCredentialStore {
         self.auth_epoch.load(Ordering::Acquire) == self.captured_epoch
             && self.inner.is_epoch_current()
     }
+}
+
+pub(crate) fn append_output_language_directive(
+    existing: Option<&str>,
+    capability: AiCapability,
+    output_language: AiOutputLanguage,
+) -> Option<String> {
+    let Some(directive) = output_language.prompt_directive(capability) else {
+        return existing.map(str::to_owned);
+    };
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base) => Some(format!("{base} {directive}")),
+        None => Some(directive),
+    }
+}
+
+fn with_output_language(request: &AiRequest, output_language: AiOutputLanguage) -> AiRequest {
+    let mut adjusted = request.clone();
+    adjusted.system_prompt = append_output_language_directive(
+        request.system_prompt.as_deref(),
+        request.capability,
+        output_language,
+    );
+    adjusted
 }

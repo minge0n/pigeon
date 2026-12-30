@@ -552,3 +552,243 @@ wait "$GRANDCHILD"
         "timed-out agy probe child tree {grandchild_pid} must be killed and reaped"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_cli_list_models_deduplicates_effort_variants_and_preserves_order() {
+    let dir = TempDir::new().expect("tempdir");
+    let script = write_mock_agy(
+        dir.path(),
+        "mock-agy-models",
+        r#"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --gemini_dir|--app_data_dir) shift 2 ;;
+        --no-server) shift ;;
+        *) break ;;
+    esac
+done
+if [ "${1:-}" = "models" ]; then
+    printf 'gemini-4-neon-high\tGemini Neon (High)\n'
+    printf 'gemini-4-neon-xhigh\tGemini Neon (XHigh)\n'
+    printf 'gemini-4-neon-medium\tGemini Neon (Medium)\n'
+    printf 'gemini-4-neon-low\tGemini Neon (Low)\n'
+    printf 'gemini-4-carbon-medium\tGemini Carbon (Medium)\n'
+    printf 'gemini-4-carbon-high\tGemini Carbon (High)\n'
+    printf 'gemini-4-carbon-low\tGemini Carbon (Low)\n'
+    printf 'gemini-helium-high\tGemini Helium (High)\n'
+    printf 'gemini-helium-xhigh\tGemini Helium (XHigh)\n'
+    printf 'gemini-helium-medium\tGemini Helium (Medium)\n'
+    printf 'gemini-helium-low\tGemini Helium (Low)\n'
+    printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\n'
+    printf 'gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)\n'
+    printf 'gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)\n'
+    printf 'gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n'
+    printf 'gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n'
+    printf 'gemini-pro-orchestrator\tOrchestrator (Carbon)\n'
+    printf 'claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n'
+    printf 'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n'
+    printf 'claude-opus-5-5-high\tClaude Opus 5.5 (High)\n'
+    printf 'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n'
+    printf 'claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n'
+    printf 'claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)\n'
+    printf 'custom-edge-low\tCustom Edge Low\n'
+    exit 0
+fi
+exit 1
+"#,
+    );
+
+    let provider = AgyCliProvider::new(Some(script), None, None, 10);
+    let models = provider.list_models().await.expect("list models");
+    let got: Vec<(&str, Option<&str>)> = models
+        .iter()
+        .map(|m| (m.id.as_str(), m.display_name.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("gemini-4-neon", Some("Gemini Neon")),
+            ("gemini-4-carbon", Some("Gemini Carbon")),
+            ("gemini-helium", Some("Gemini Helium")),
+            ("gemini-4-hydrogen", Some("Gemini Hydrogen")),
+            ("gemini-pro-orchestrator-neon", Some("Orchestrator (Neon)")),
+            ("gemini-pro-orchestrator", Some("Orchestrator (Carbon)")),
+            ("claude-opus-5-5", Some("Claude Opus 5.5")),
+            ("claude-sonnet-5-5", Some("Claude Sonnet 5.5")),
+            ("custom-edge-low", Some("Custom Edge Low")),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_cli_resolves_and_clamps_effort_across_discovered_fallback_and_legacy_models() {
+    let dir = TempDir::new().expect("tempdir");
+    let args_log = dir.path().join("invocations.log");
+    let script = write_mock_agy(
+        dir.path(),
+        "mock-agy-resolve",
+        &format!(
+            r#"
+model=""
+effort=""
+is_models=0
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--model" ]; then model="$a"; fi
+    if [ "$prev" = "--effort" ]; then effort="$a"; fi
+    if [ "$a" = "models" ]; then is_models=1; fi
+    prev="$a"
+done
+if [ "$is_models" = "1" ]; then
+    printf 'gemini-5-lite-medium\tGemini 5 Lite (Medium)\n'
+    printf 'gemini-5-lite-low\tGemini 5 Lite (Low)\n'
+    printf 'gemini-5-fixed\tGemini 5 Fixed\n'
+    printf 'custom-edge-low\tCustom Edge Low\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'model=%s effort=%s\n' "$model" "$effort" >> "{log}"
+case "$model:$effort" in
+    gemini-4-carbon:xhigh)
+        printf 'error: gemini-4-carbon has no xhigh effort\n' >&2
+        exit 1
+        ;;
+    gemini-pro-orchestrator:?*|gemini-5-fixed:?*)
+        printf 'error: --effort is not supported for %s\n' "$model" >&2
+        exit 1
+        ;;
+    gemini-5-lite:high|gemini-5-lite:xhigh)
+        printf 'error: gemini-5-lite has no %s effort\n' "$effort" >&2
+        exit 1
+        ;;
+    *-xhigh:?*|*-high:?*|*-medium:?*|*-low:?*)
+        if [ "$model" != "custom-edge-low" ]; then
+            printf 'error: --model %s conflicts with --effort=%s\n' "$model" "$effort" >&2
+            exit 1
+        fi
+        ;;
+esac
+printf '%s\n' '{{"type":"result","is_error":false,"result":"OK"}}'
+"#,
+            log = args_log.display(),
+        ),
+    );
+
+    let req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")]);
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: Some(script.clone()),
+                model: Some("gemini-4-carbon".to_owned()),
+                effort: Some(AgyEffort::Xhigh),
+                timeout_secs: 10,
+            },
+            ..Default::default()
+        },
+        Arc::new(NoCredentials),
+    );
+
+    let cases: [(&str, Option<&str>, Option<AgyEffort>); 5] = [
+        (
+            "fallback carbon xhigh clamps to high",
+            Some("gemini-4-carbon"),
+            Some(AgyEffort::Xhigh),
+        ),
+        (
+            "fallback orchestrator omits effort",
+            Some("gemini-pro-orchestrator"),
+            Some(AgyEffort::High),
+        ),
+        (
+            "legacy suffixed model with default effort splits cleanly",
+            Some("gemini-4-neon-xhigh"),
+            None,
+        ),
+        (
+            "legacy suffixed model with explicit effort avoids conflict",
+            Some("gemini-4-neon-xhigh"),
+            Some(AgyEffort::Low),
+        ),
+        (
+            "default model passes explicit effort",
+            None,
+            Some(AgyEffort::Xhigh),
+        ),
+    ];
+
+    for (label, model, effort) in cases {
+        runtime.update_settings(AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: Some(script.clone()),
+                model: model.map(str::to_owned),
+                effort,
+                timeout_secs: 10,
+            },
+            ..Default::default()
+        });
+        runtime.complete(&req).await.expect(label);
+    }
+
+    let discovered = runtime.list_models().await.expect("list models");
+    let discovered_ids: Vec<&str> = discovered.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        discovered_ids,
+        vec!["gemini-5-lite", "gemini-5-fixed", "custom-edge-low"]
+    );
+
+    for (label, model, effort) in [
+        (
+            "discovered partial-effort model clamps high to medium",
+            Some("gemini-5-lite"),
+            Some(AgyEffort::High),
+        ),
+        (
+            "discovered non-effort model omits effort",
+            Some("gemini-5-fixed"),
+            Some(AgyEffort::Medium),
+        ),
+    ] {
+        runtime.update_settings(AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: Some(script.clone()),
+                model: model.map(str::to_owned),
+                effort,
+                timeout_secs: 10,
+            },
+            ..Default::default()
+        });
+        runtime.complete(&req).await.expect(label);
+    }
+
+    let direct_literal =
+        AgyCliProvider::new(Some(script), Some("custom-edge-low".to_owned()), None, 10);
+    let _ = direct_literal
+        .list_models()
+        .await
+        .expect("populate catalog for standalone model");
+    direct_literal
+        .complete(&req)
+        .await
+        .expect("standalone model ending with -low is preserved");
+
+    let recorded = std::fs::read_to_string(&args_log).expect("read invocations log");
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "model=gemini-4-carbon effort=high",
+            "model=gemini-pro-orchestrator effort=",
+            "model=gemini-4-neon effort=xhigh",
+            "model=gemini-4-neon effort=low",
+            "model= effort=xhigh",
+            "model=gemini-5-lite effort=medium",
+            "model=gemini-5-fixed effort=",
+            "model=custom-edge-low effort=",
+        ]
+    );
+}

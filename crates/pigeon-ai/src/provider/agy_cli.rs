@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -13,7 +15,9 @@ use crate::provider::cli_common::{
     format_stdin_prompt, non_empty_detail, prepare_sandboxed_command, resolve_binary,
     run_cli_complete, run_cli_output, run_cli_stream, user_home_dir,
 };
-use crate::settings::{AgyEffort, AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
+use crate::settings::{
+    AgyEffort, AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS, split_agy_model_effort_suffix,
+};
 use crate::types::{
     AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, ProviderToolTurnRequest,
     ProviderToolTurnResponse,
@@ -31,6 +35,41 @@ const AGY_EPHEMERAL_FILES: [&str; 4] = [
 
 pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)","unsandboxed(*)"]}}"#;
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AgyModelCatalog {
+    efforts_by_model: Arc<RwLock<HashMap<String, Vec<AgyEffort>>>>,
+}
+
+impl AgyModelCatalog {
+    pub(crate) fn record(&self, discovered: HashMap<String, Vec<AgyEffort>>) {
+        let mut guard = self
+            .efforts_by_model
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.extend(discovered);
+    }
+
+    fn contains_exact(&self, model_id: &str) -> bool {
+        self.efforts_by_model
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(model_id)
+    }
+
+    fn supported_efforts(&self, base_model: &str) -> Option<Vec<AgyEffort>> {
+        if let Some(discovered) = self
+            .efforts_by_model
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(base_model)
+            .cloned()
+        {
+            return Some(discovered);
+        }
+        known_agy_supported_efforts(base_model).map(|slice| slice.to_vec())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AgyCliProvider {
     binary_path: Option<PathBuf>,
@@ -39,6 +78,7 @@ pub struct AgyCliProvider {
     timeout_secs: u64,
     probe_timeout: Duration,
     state_dir: Option<PathBuf>,
+    model_catalog: AgyModelCatalog,
 }
 
 impl AgyCliProvider {
@@ -59,6 +99,7 @@ impl AgyCliProvider {
             },
             probe_timeout: Duration::from_secs(10),
             state_dir: None,
+            model_catalog: AgyModelCatalog::default(),
         }
     }
 
@@ -70,6 +111,40 @@ impl AgyCliProvider {
     pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
         self.state_dir = Some(state_dir.into());
         self
+    }
+
+    pub(crate) fn with_model_catalog(mut self, catalog: AgyModelCatalog) -> Self {
+        self.model_catalog = catalog;
+        self
+    }
+
+    fn resolve_model_and_effort(&self) -> (Option<String>, Option<AgyEffort>) {
+        let Some(raw_model) = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        else {
+            return (None, self.effort);
+        };
+
+        let (base_model, requested_effort) = if self.model_catalog.contains_exact(raw_model) {
+            (raw_model, self.effort)
+        } else {
+            let (base, suffix_effort) = split_agy_model_effort_suffix(raw_model);
+            (base, self.effort.or(suffix_effort))
+        };
+
+        let resolved_effort = match (
+            requested_effort,
+            self.model_catalog.supported_efforts(base_model),
+        ) {
+            (Some(req), Some(supported)) => clamp_agy_effort(req, &supported),
+            (req, None) => req,
+            (None, _) => None,
+        };
+
+        (Some(base_model.to_owned()), resolved_effort)
     }
 
     fn resolve_binary(&self) -> Result<PathBuf, AiError> {
@@ -145,11 +220,12 @@ impl AgyCliProvider {
             cmd.arg("--output-format").arg("json");
         }
 
-        if let Some(model) = &self.model {
+        let (resolved_model, resolved_effort) = self.resolve_model_and_effort();
+        if let Some(model) = resolved_model {
             cmd.arg("--model").arg(model);
         }
 
-        if let Some(effort) = self.effort {
+        if let Some(effort) = resolved_effort {
             cmd.arg("--effort").arg(effort.as_str());
         }
 
@@ -180,10 +256,11 @@ impl AiProvider for AgyCliProvider {
         let timeout = self.request_timeout(request);
         let cmd = self.build_command(&binary, sandbox_dir.path(), &state_dir, request, false)?;
 
+        let (resolved_model, _) = self.resolve_model_and_effort();
         let spec = CliRunSpec {
             provider: AiProviderKind::AgyCli,
             cli_label: "agy CLI",
-            default_model: self.model.clone().unwrap_or_else(|| "agy-cli".to_owned()),
+            default_model: resolved_model.unwrap_or_else(|| "agy-cli".to_owned()),
             expects_structured: request.response_schema.is_some(),
         };
         run_cli_complete(cmd, sandbox_dir, state_guard, &prompt, timeout, &spec).await
@@ -198,10 +275,11 @@ impl AiProvider for AgyCliProvider {
         let prompt = format_stdin_prompt(request);
         let timeout = self.request_timeout(request);
         let cmd = self.build_command(&binary, sandbox_dir.path(), &state_dir, request, true)?;
+        let (resolved_model, _) = self.resolve_model_and_effort();
         let spec = CliRunSpec {
             provider: AiProviderKind::AgyCli,
             cli_label: "agy CLI",
-            default_model: self.model.clone().unwrap_or_else(|| "agy-cli".to_owned()),
+            default_model: resolved_model.unwrap_or_else(|| "agy-cli".to_owned()),
             expects_structured: request.response_schema.is_some(),
         };
 
@@ -311,7 +389,9 @@ impl AiProvider for AgyCliProvider {
             ));
         }
 
-        Ok(parse_agy_models_output(&stdout))
+        let (models, discovered_efforts) = parse_agy_models_output_with_catalog(&stdout);
+        self.model_catalog.record(discovered_efforts);
+        Ok(models)
     }
 
     async fn complete_tool_turn(
@@ -412,7 +492,46 @@ fn standard_agy_dirs() -> Vec<PathBuf> {
     ]
 }
 
-fn parse_agy_models_output(stdout: &str) -> Vec<AiModelInfo> {
+fn known_agy_supported_efforts(base_model: &str) -> Option<&'static [AgyEffort]> {
+    const ALL_EFFORTS: &[AgyEffort] = &[
+        AgyEffort::Low,
+        AgyEffort::Medium,
+        AgyEffort::High,
+        AgyEffort::Xhigh,
+    ];
+    const UP_TO_HIGH: &[AgyEffort] = &[AgyEffort::Low, AgyEffort::Medium, AgyEffort::High];
+    const NO_EFFORT: &[AgyEffort] = &[];
+
+    match base_model {
+        "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" => Some(ALL_EFFORTS),
+        "gemini-4-carbon" | "claude-opus-5-5" | "claude-sonnet-5-5" => Some(UP_TO_HIGH),
+        "gemini-pro-orchestrator" | "gemini-pro-orchestrator-neon" => Some(NO_EFFORT),
+        _ => None,
+    }
+}
+
+fn clamp_agy_effort(requested: AgyEffort, supported: &[AgyEffort]) -> Option<AgyEffort> {
+    if supported.is_empty() {
+        return None;
+    }
+    if supported.contains(&requested) {
+        return Some(requested);
+    }
+    supported
+        .iter()
+        .copied()
+        .filter(|candidate| *candidate <= requested)
+        .max()
+        .or_else(|| supported.iter().copied().min())
+}
+
+struct RawAgyModelEntry {
+    id: String,
+    display_name: Option<String>,
+    owned_by: Option<String>,
+}
+
+fn parse_raw_agy_model_entries(stdout: &str) -> Vec<RawAgyModelEntry> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -427,22 +546,29 @@ fn parse_agy_models_output(stdout: &str) -> Vec<AiModelInfo> {
             let mut out = Vec::new();
             for item in items {
                 if let Some(id) = item.as_str() {
-                    out.push(AiModelInfo {
-                        id: id.to_owned(),
-                        display_name: None,
-                        owned_by: Some("antigravity".to_owned()),
-                    });
+                    let id = id.trim();
+                    if !id.is_empty() {
+                        out.push(RawAgyModelEntry {
+                            id: id.to_owned(),
+                            display_name: None,
+                            owned_by: Some("antigravity".to_owned()),
+                        });
+                    }
                 } else if let Some(id) = item
                     .get("id")
                     .or_else(|| item.get("name"))
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    out.push(AiModelInfo {
+                    out.push(RawAgyModelEntry {
                         id: id.to_owned(),
                         display_name: item
                             .get("display_name")
                             .or_else(|| item.get("displayName"))
                             .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(str::to_owned),
                         owned_by: item
                             .get("owned_by")
@@ -456,7 +582,7 @@ fn parse_agy_models_output(stdout: &str) -> Vec<AiModelInfo> {
         }
     }
 
-    let mut models = Vec::new();
+    let mut out = Vec::new();
     for line in trimmed.lines() {
         let cleaned = line.trim().trim_start_matches(['-', '*', '•']).trim();
         if cleaned.is_empty() {
@@ -464,24 +590,130 @@ fn parse_agy_models_output(stdout: &str) -> Vec<AiModelInfo> {
         }
         let lower = cleaned.to_ascii_lowercase();
         if lower.starts_with("available models")
-            || lower.starts_with("model") && cleaned.contains("  ")
+            || (lower.starts_with("model") && cleaned.contains("  "))
             || cleaned.chars().all(|c| c == '-' || c == '=')
         {
             continue;
         }
-        let Some(token) = cleaned.split_whitespace().next() else {
-            continue;
+        let (raw_id, display_name) = if let Some((left, right)) = cleaned.split_once('\t') {
+            let label = right.trim();
+            (left.trim(), (!label.is_empty()).then(|| label.to_owned()))
+        } else if let Some((left, right)) = cleaned.split_once("  ") {
+            let label = right.trim();
+            (left.trim(), (!label.is_empty()).then(|| label.to_owned()))
+        } else {
+            let Some(token) = cleaned.split_whitespace().next() else {
+                continue;
+            };
+            (token, None)
         };
-        let id = token.trim_matches(['`', ',']);
-        if !id.is_empty() && !models.iter().any(|m: &AiModelInfo| m.id == id) {
-            models.push(AiModelInfo {
+        let id = raw_id.trim_matches(['`', ',']);
+        if !id.is_empty() {
+            out.push(RawAgyModelEntry {
                 id: id.to_owned(),
-                display_name: None,
+                display_name,
                 owned_by: Some("antigravity".to_owned()),
             });
         }
     }
-    models
+    out
+}
+
+fn strip_display_name_effort_tag(display_name: &str, effort: AgyEffort) -> Option<&str> {
+    let trimmed = display_name.trim();
+    let without_close = trimmed.strip_suffix(')')?;
+    let (prefix, tag) = without_close.rsplit_once('(')?;
+    if AgyEffort::from_suffix(tag) != Some(effort) {
+        return None;
+    }
+    let clean_prefix = prefix.trim_end();
+    (!clean_prefix.is_empty()).then_some(clean_prefix)
+}
+
+fn split_extra_effort_suffix(id: &str) -> Option<&str> {
+    let (base, suffix) = id.rsplit_once('-')?;
+    if base.is_empty() {
+        return None;
+    }
+    matches!(suffix.to_ascii_lowercase().as_str(), "none" | "max").then_some(base)
+}
+
+fn parse_agy_models_output_with_catalog(
+    stdout: &str,
+) -> (Vec<AiModelInfo>, HashMap<String, Vec<AgyEffort>>) {
+    let raw_entries = parse_raw_agy_model_entries(stdout);
+    let mut effort_family_counts: HashMap<String, usize> = HashMap::new();
+    let mut bare_ids: HashMap<String, ()> = HashMap::new();
+
+    for entry in &raw_entries {
+        let (base, effort) = split_agy_model_effort_suffix(&entry.id);
+        if effort.is_some() {
+            *effort_family_counts.entry(base.to_owned()).or_insert(0) += 1;
+        } else {
+            bare_ids.insert(entry.id.clone(), ());
+        }
+    }
+
+    let mut models: Vec<AiModelInfo> = Vec::new();
+    let mut catalog: HashMap<String, Vec<AgyEffort>> = HashMap::new();
+
+    for entry in raw_entries {
+        let (base, effort) = split_agy_model_effort_suffix(&entry.id);
+        if let Some(effort) = effort {
+            let has_sibling = effort_family_counts.get(base).copied().unwrap_or(0) >= 2
+                || bare_ids.contains_key(base);
+            let stripped_display = entry
+                .display_name
+                .as_deref()
+                .and_then(|label| strip_display_name_effort_tag(label, effort));
+            let is_known_effort_family =
+                known_agy_supported_efforts(base).is_some_and(|levels| !levels.is_empty());
+
+            if has_sibling || stripped_display.is_some() || is_known_effort_family {
+                let supported = catalog.entry(base.to_owned()).or_default();
+                if !supported.contains(&effort) {
+                    supported.push(effort);
+                }
+                if !models.iter().any(|existing| existing.id == base) {
+                    models.push(AiModelInfo {
+                        id: base.to_owned(),
+                        display_name: stripped_display.map(str::to_owned),
+                        owned_by: entry.owned_by,
+                    });
+                }
+                continue;
+            }
+        }
+
+        if let Some(base) = split_extra_effort_suffix(&entry.id)
+            && effort_family_counts.contains_key(base)
+        {
+            if !models.iter().any(|existing| existing.id == base) {
+                models.push(AiModelInfo {
+                    id: base.to_owned(),
+                    display_name: None,
+                    owned_by: entry.owned_by,
+                });
+            }
+            continue;
+        }
+
+        catalog.entry(entry.id.clone()).or_default();
+        if !models.iter().any(|existing| existing.id == entry.id) {
+            models.push(AiModelInfo {
+                id: entry.id,
+                display_name: entry.display_name,
+                owned_by: entry.owned_by,
+            });
+        }
+    }
+
+    (models, catalog)
+}
+
+#[cfg(test)]
+fn parse_agy_models_output(stdout: &str) -> Vec<AiModelInfo> {
+    parse_agy_models_output_with_catalog(stdout).0
 }
 
 #[cfg(test)]
@@ -524,14 +756,11 @@ mod tests {
     #[test]
     fn parses_both_json_and_text_agy_models_output() {
         let json_models = parse_agy_models_output(
-            r#"{"models":[{"id":"gemini-4-neon","display_name":"Gemini 4 Neon"}]}"#,
+            r#"{"models":[{"id":"gemini-4-neon-high","display_name":"Gemini Neon (High)"},{"id":"gemini-4-neon-xhigh","display_name":"Gemini Neon (XHigh)"}]}"#,
         );
         assert_eq!(json_models.len(), 1);
         assert_eq!(json_models[0].id, "gemini-4-neon");
-        assert_eq!(
-            json_models[0].display_name.as_deref(),
-            Some("Gemini 4 Neon")
-        );
+        assert_eq!(json_models[0].display_name.as_deref(), Some("Gemini Neon"));
 
         let text_models = parse_agy_models_output(
             "Available models:\n- gemini-4-neon (default)\n- gemini-4-carbon\n",

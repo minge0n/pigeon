@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use futures::future::{Either, select};
-use gpui::{App, AppContext, AsyncApp, Context, Entity, Global, Subscription, Task};
+use gpui::{App, AppContext, AsyncApp, Context, Entity, Global, Subscription, Task, WeakEntity};
 use pigeon_core::model::{DirtyEvent, EventId, Message, MessageId, ThreadId, ThreadSummary};
 
 use crate::account_identity::person_label;
@@ -371,11 +371,10 @@ impl Watcher {
                 match inbox.get(id) {
                     Some(thread) => is_settled(thread),
                     // A long inbox is listed only in part.
-                    None if announced.is_some() => {
+                    None => {
                         let thread = self.backend.thread_summary(*id);
                         thread.is_none_or(|thread| is_settled(&thread))
                     }
-                    None => true,
                 }
             })
             .collect();
@@ -387,10 +386,17 @@ impl Watcher {
 
     fn note_announced(&mut self, alerts: &[DesktopNotification], inbox: &[ThreadSummary]) {
         for id in alerts.iter().filter_map(DesktopNotification::thread_id) {
-            let mut inbox = inbox.iter();
-            let has_unread = inbox.any(|thread| thread.id == id && thread.unread_count > 0);
+            let thread = self.summary_of(id, inbox);
+            let has_unread = thread.is_some_and(|thread| thread.unread_count > 0);
             self.announced.insert(id, has_unread);
         }
+    }
+
+    /// `inbox` is only the newest part of a long inbox.
+    fn summary_of(&self, id: ThreadId, inbox: &[ThreadSummary]) -> Option<ThreadSummary> {
+        let mut inbox = inbox.iter();
+        let listed = inbox.find(|thread| thread.id == id).cloned();
+        listed.or_else(|| self.backend.thread_summary(id))
     }
 
     fn new_mail(
@@ -399,12 +405,10 @@ impl Watcher {
         threads: &[ThreadSummary],
         now: DateTime<Utc>,
     ) -> Vec<DesktopNotification> {
-        let is_woken = |thread: &&ThreadSummary| woken.contains(&thread.id);
-        let back: Vec<ThreadSummary> = threads
-            .iter()
-            .filter(is_woken)
+        let back: Vec<ThreadSummary> = woken
+            .into_iter()
+            .filter_map(|id| self.summary_of(id, threads))
             .filter(|thread| thread.is_active() && !thread.is_muted)
-            .cloned()
             .collect();
         self.coordinator.mark_seen(&back);
         let mut alerts: Vec<DesktopNotification> = back
@@ -526,6 +530,8 @@ pub struct NotificationManager {
     seen_settings: NotificationSettings,
     settings_changed: async_channel::Sender<()>,
     orders: async_channel::Sender<Order>,
+    /// The conversations of every [`Order::Retract`] that still waits, once for each of them.
+    retracting: Vec<ThreadId>,
     _orders: Task<()>,
     _preferences: Subscription,
     _watch: Task<()>,
@@ -542,7 +548,7 @@ enum Order {
     },
 }
 
-struct RunningNotificationManager(#[allow(dead_code)] Entity<NotificationManager>);
+struct RunningNotificationManager(Entity<NotificationManager>);
 
 impl Global for RunningNotificationManager {}
 
@@ -581,9 +587,10 @@ impl NotificationManager {
             seen_settings: NotificationSettings::read(cx),
             settings_changed,
             orders,
-            _orders: cx.spawn(async move |_, cx| {
+            retracting: Vec::new(),
+            _orders: cx.spawn(async move |this, cx| {
                 while let Ok(order) = incoming.recv().await {
-                    Self::carry_out(order, cx).await;
+                    Self::carry_out(order, &this, cx).await;
                 }
             }),
             _preferences: cx.observe_global::<PreferenceStore>(Self::on_preferences_change),
@@ -666,10 +673,7 @@ impl NotificationManager {
         if let Some(badge) = findings.badge {
             sink.set_dock_badge(badge.as_deref());
         }
-        if !findings.settled.is_empty() {
-            retract_toasts(&findings.settled, cx);
-            self.order(Order::Retract(findings.settled));
-        }
+        self.retract(findings.settled, cx);
         if !findings.has_accounts || !(settings.mail || settings.calendar) {
             return;
         }
@@ -695,19 +699,57 @@ impl NotificationManager {
         }
     }
 
+    /// The user opened this conversation, so nothing has to point to it any more. It can have been
+    /// read before, as snoozed mail that came back often was.
+    pub(crate) fn conversation_opened(thread_id: ThreadId, cx: &mut App) {
+        let running = cx.try_global::<RunningNotificationManager>();
+        if let Some(manager) = running.map(|running| running.0.clone()) {
+            manager.update(cx, |this, cx| this.retract(vec![thread_id], cx));
+        }
+    }
+
+    fn retract(&mut self, threads: Vec<ThreadId>, cx: &mut Context<Self>) {
+        if threads.is_empty() {
+            return;
+        }
+        retract_toasts(&threads, cx);
+        self.retracting.extend(&threads);
+        self.order(Order::Retract(threads));
+    }
+
+    fn note_retracted(&mut self, threads: &[ThreadId]) {
+        for thread_id in threads {
+            if let Some(place) = self.retracting.iter().position(|it| it == thread_id) {
+                self.retracting.swap_remove(place);
+            }
+        }
+    }
+
+    /// Whether the conversation was settled while a notification about it was on its way.
+    fn is_settled(&self, alert: &DesktopNotification) -> bool {
+        let thread_id = alert.thread_id();
+        thread_id.is_some_and(|id| self.retracting.contains(&id))
+    }
+
     fn order(&self, order: Order) {
         // The channel only closes together with the manager.
         let _ = self.orders.try_send(order);
     }
 
-    async fn carry_out(order: Order, cx: &mut AsyncApp) {
+    async fn carry_out(order: Order, this: &WeakEntity<Self>, cx: &mut AsyncApp) {
         let Some(sink) = cx.update(|cx| NotificationHost::sink(cx)) else {
             return;
         };
         let executor = cx.background_executor().clone();
         let (alerts, plays_sound, has_toast) = match order {
             Order::Retract(threads) => {
-                executor.spawn(async move { sink.retract(&threads) }).await;
+                let retracted = executor.spawn(async move {
+                    sink.retract(&threads);
+                    threads
+                });
+                let retracted = retracted.await;
+                this.update(cx, |this, _| this.note_retracted(&retracted))
+                    .ok();
                 return;
             }
             Order::Deliver {
@@ -729,7 +771,12 @@ impl NotificationManager {
             };
             tracing::warn!(error = %err, "could not deliver a notification");
             if !has_toast {
-                cx.update(|cx| show_notification_toast(alert, cx));
+                this.update(cx, |this, cx| {
+                    if !this.is_settled(&alert) {
+                        show_notification_toast(alert, cx);
+                    }
+                })
+                .ok();
             }
         }
     }

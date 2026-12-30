@@ -27,6 +27,7 @@ use crate::chrome::{TOOLBAR_HEIGHT, toolbar, toolbar_button, toolbar_group};
 use crate::folder_actions::drag_label;
 use crate::folder_tree::folder_name;
 use crate::local_time::local_time;
+use crate::notifications::NotificationManager;
 use crate::pane_divider::PaneResize;
 use crate::preferences::{MarkAsRead, Preferences};
 use crate::rsvp::answer_badge;
@@ -487,6 +488,7 @@ impl PigeonWorkspace {
         let Some(thread_id) = self.mail.selected else {
             return;
         };
+        NotificationManager::conversation_opened(thread_id, cx);
         match Preferences::global(cx).mark_as_read {
             MarkAsRead::Manually => {}
             MarkAsRead::WhenOpened => self.mark_open_thread_read(cx),

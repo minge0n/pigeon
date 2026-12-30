@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{Entity, TestAppContext, VisualTestContext, WindowHandle, px};
-use pigeon_core::model::{SystemRole, ThreadId};
+use pigeon_core::model::{DirtyEvent, SystemRole, ThreadId};
 use pigeon_ui::notifications::{DesktopNotification, NotificationHost, NotificationSink};
 use pigeon_ui::{
     BackgroundQa, EventViewerWindow, InMemoryDemoBackend, LaunchOptions, MailUiBackend, MarkAsRead,
@@ -342,4 +342,131 @@ fn toasts_of_a_window_sit_in_its_bottom_right_corner(cx: &mut TestAppContext) {
     let stack = cx.debug_bounds("toast-stack").expect("a toast");
     assert_eq!(window.width - stack.right(), px(16.0));
     assert_eq!(window.height - stack.bottom(), px(16.0));
+}
+
+/// Mail that comes back from a snooze was often read before, so reading it changes nothing.
+#[gpui::test]
+fn opening_mail_that_was_read_takes_its_notification_back(cx: &mut TestAppContext) {
+    let app = start(Mailbox::open(), cx);
+    prefer(cx, |it| it.notification_style = NotificationStyle::Both);
+    let read = |subject| Letter {
+        subject,
+        sent_at: Utc::now() - chrono::Duration::hours(3),
+        ..Letter::default()
+    };
+    let back = app.mailbox.deliver(read("Back"));
+    app.mailbox.deliver(Letter {
+        sent_at: Utc::now() - chrono::Duration::hours(1),
+        ..read("Newer")
+    });
+    let now = Utc::now();
+    app.backend
+        .snooze_thread(back, now + chrono::Duration::hours(1))
+        .expect("snooze");
+    let woken = app
+        .mailbox
+        .store
+        .wake_due_snoozes(now + chrono::Duration::hours(2));
+    let woken = woken.expect("wake");
+    assert_eq!(woken, [back]);
+    app.mailbox.store.publish_dirty(DirtyEvent::SnoozesEnded {
+        account_id: app.mailbox.account_id,
+        thread_ids: woken,
+    });
+    toast(cx);
+    app.desktop.wait_for(1, cx);
+
+    let (_, mut window) = only_window::<PigeonWorkspace>(cx);
+    click(&mut window, &format!("thread-row-{back}"));
+    eventually(cx, "the retraction", |_| {
+        app.desktop.retracted().contains(&back).then_some(())
+    });
+    assert!(windows_of::<NotificationToast>(cx).is_empty());
+}
+
+/// Refuses every notification, but only after the test did something in the meantime.
+struct SlowRefusal {
+    started: std::sync::mpsc::Sender<()>,
+    refuses: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl NotificationSink for SlowRefusal {
+    fn deliver(&self, _: &DesktopNotification, _: bool) -> Result<(), String> {
+        self.started.send(()).expect("the test waits");
+        let refuses = self.refuses.lock().expect("one at a time");
+        refuses.recv().expect("the test goes on");
+        Err("no answer".to_string())
+    }
+}
+
+/// The toast that stands in for a notification comes late, and the mail can be read by then.
+#[gpui::test]
+fn no_toast_stands_in_for_mail_that_was_read_meanwhile(cx: &mut TestAppContext) {
+    let app = start(Mailbox::open(), cx);
+    prefer(cx, |it| {
+        it.notification_style = NotificationStyle::NotificationCenter
+    });
+    let (started, has_started) = std::sync::mpsc::channel();
+    let (refuse, refuses) = std::sync::mpsc::channel();
+    let sink = Arc::new(SlowRefusal {
+        started,
+        refuses: std::sync::Mutex::new(refuses),
+    });
+    cx.update(|cx| NotificationHost::configure(sink, cx));
+    cx.executor().allow_parking();
+    let read = app.receive("Read");
+    app.receive("Unread");
+    // Both alerts are on their way before the first one fails.
+    let backend = app.backend.clone();
+    std::thread::spawn(move || {
+        has_started.recv().expect("the first alert");
+        backend
+            .set_thread_unread(read, false)
+            .expect("mark as read");
+        std::thread::sleep(Duration::from_millis(300));
+        refuse.send(()).expect("refuse the first");
+        has_started.recv().expect("the second alert");
+        refuse.send(()).expect("refuse the second");
+    });
+    let subjects = |cx: &mut TestAppContext| -> Vec<String> {
+        let toasts = windows_of::<NotificationToast>(cx);
+        let subjects = toasts
+            .iter()
+            .map(|toast| toast.read_with(cx, |it, _| it.notification().subtitle().to_string()));
+        subjects.collect::<Result<_, _>>().expect("open toasts")
+    };
+    eventually(cx, "the toast for the other mail", |cx| {
+        subjects(cx).contains(&"Unread".to_string()).then_some(())
+    });
+    eventually(cx, "no toast for what was read", |cx| {
+        (subjects(cx) == ["Unread"]).then_some(())
+    });
+}
+
+/// The inbox is only read down to a limit, and this conversation lies below it.
+#[gpui::test]
+fn unread_mail_far_down_the_inbox_keeps_its_notification(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let days_ago = |days| Utc::now() - chrono::Duration::days(days);
+    let [starred, read] = ["Starred", "Read"].map(|subject| {
+        mailbox.deliver(Letter {
+            subject,
+            is_unread: true,
+            sent_at: days_ago(3),
+            ..Letter::default()
+        })
+    });
+    let newer = (0..505).map(|_| Letter {
+        sent_at: days_ago(1),
+        ..Letter::default()
+    });
+    mailbox.deliver_all(mailbox.inbox, newer.collect());
+    let backend = mailbox.backend(cx);
+    let desktop = start_notifications(backend.clone(), cx);
+    backend.set_thread_starred(starred, true).expect("star");
+    backend.set_thread_unread(read, false).expect("read");
+    eventually(cx, "the retraction", |_| {
+        desktop.retracted().contains(&read).then_some(())
+    });
+    assert!(!desktop.retracted().contains(&starred));
 }

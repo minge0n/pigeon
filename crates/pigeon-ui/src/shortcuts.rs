@@ -12,6 +12,7 @@ use crate::actions::*;
 use crate::ai;
 use crate::platform_text::host;
 use crate::preferences::{PreferenceStore, Preferences};
+use crate::webview::supports_embedded_webview;
 
 /// Moving to Trash also deletes the event in its own window.
 const TRASH_CONTEXT: &str = "PigeonRoot && !TextInput && !CommandPalette && !Composer && \
@@ -486,7 +487,13 @@ fn stroke(binding: &KeyBinding) -> &KeybindingKeystroke {
 }
 
 fn is_same_key(a: &KeyBinding, b: &KeyBinding) -> bool {
-    stroke(a).inner() == stroke(b).inner()
+    is_same_stroke(stroke(a).inner(), stroke(b).inner())
+}
+
+/// GPUI finds a binding by these two. The character that a key types is not a part of a binding,
+/// but a file can name one, as in `e->x`.
+fn is_same_stroke(a: &Keystroke, b: &Keystroke) -> bool {
+    a.key == b.key && a.modifiers == b.modifiers
 }
 
 /// Whether some place in the app hears both bindings.
@@ -527,6 +534,13 @@ impl ShortcutCommand {
 
     pub(crate) fn runs(&self, action: &dyn Action) -> bool {
         self.action_name == action.name()
+    }
+
+    /// Whether the user can have this command now. Settings never name one that they cannot.
+    pub(crate) fn is_offered(&self, cx: &App) -> bool {
+        let needs_two_views = self.runs(&ToggleOriginalHtml);
+        (!needs_two_views || supports_embedded_webview())
+            && self.needs.is_none_or(|it| ai::offers(it, cx))
     }
 
     fn bind(&self, keys: &str, context: &str, cx: &App) -> Option<KeyBinding> {
@@ -648,6 +662,10 @@ fn refusal(binding: &KeyBinding, fixed: &[KeyBinding], cx: &App) -> Option<Refus
     let is_windows_key = modifiers.platform && !cx.platform_info().is_mac();
     if modifiers.function || is_windows_key || !is_known_key(&keystroke.inner().key) {
         return Some(Refusal::Unsupported);
+    }
+    let closes_window = modifiers.alt && keystroke.inner().key == "f4";
+    if closes_window && !cx.platform_info().is_mac() {
+        return Some(Refusal::Fixed("Close window".to_string()));
     }
     let same = fixed.iter().filter(|it| is_same_key(it, binding));
     for taken in same {
@@ -776,8 +794,9 @@ pub(crate) fn is_customized(id: &str, cx: &App) -> bool {
 }
 
 pub(crate) fn has_customized(cx: &App) -> bool {
-    let active = cx.try_global::<ActiveShortcuts>();
-    active.is_some_and(|active| !active.custom.is_empty())
+    commands()
+        .filter(|command| command.is_offered(cx))
+        .any(|command| command.keys.iter().any(|key| is_customized(key.id, cx)))
 }
 
 fn glyphs(keystroke: &KeybindingKeystroke, os: OperatingSystem) -> SharedString {
@@ -846,12 +865,40 @@ fn portable(typed: &Keystroke, os: OperatingSystem) -> String {
     text + &typed.key
 }
 
+/// What `typed` stands for in this app. On some keyboard layouts only Option types a symbol, so ⌥3
+/// is the # key there, and it already runs whatever # does.
+fn shortcut_key(typed: &Keystroke, cx: &App) -> Keystroke {
+    let active = cx.global::<ActiveShortcuts>();
+    let defaults = every_key().flat_map(|(command, key)| command.default_bindings(key, cx));
+    let known: Vec<KeyBinding> = active
+        .bindings
+        .values()
+        .flatten()
+        .cloned()
+        .chain(defaults)
+        .collect();
+    let mut meant = known
+        .iter()
+        .map(stroke)
+        .filter(|known| typed.should_match(known));
+    let is_exact = |known: &&KeybindingKeystroke| is_same_stroke(known.inner(), typed);
+    match meant.clone().any(|known| is_exact(&known)) {
+        true => typed.clone(),
+        false => meant
+            .next()
+            .map_or_else(|| typed.clone(), |known| known.inner().clone()),
+    }
+}
+
 /// New keys for some shortcuts, which may take them from others.
 pub(crate) struct ShortcutChange {
     /// `None` goes back to the default.
     keys: Vec<(&'static str, Option<String>)>,
     /// The shortcuts that have one of the keys now. They end up without a key.
     pub(crate) owners: Vec<&'static str>,
+    /// Owners of commands that the user does not have now. They lose the key without a question,
+    /// because a question would name them.
+    hidden_owners: Vec<&'static str>,
 }
 
 impl ShortcutChange {
@@ -864,8 +911,17 @@ impl ShortcutChange {
                 wanted.any(|it| is_same_key(it, taken) && overlaps(it, taken))
             })
         };
-        let owners = others.filter(is_taken).map(|(_, key)| key.id).collect();
-        Self { keys, owners }
+        let (offered, hidden): (Vec<_>, Vec<_>) = others
+            .filter(is_taken)
+            .partition(|(command, _)| command.is_offered(cx));
+        let ids = |owners: Vec<(&ShortcutCommand, &ShortcutKey)>| {
+            owners.into_iter().map(|(_, key)| key.id).collect()
+        };
+        Self {
+            keys,
+            owners: ids(offered),
+            hidden_owners: ids(hidden),
+        }
     }
 
     /// Gives the shortcut with this ID the keys that the user pressed.
@@ -873,15 +929,12 @@ impl ShortcutChange {
         let (command, key) = every_key()
             .find(|(_, key)| key.id == id)
             .ok_or(Refusal::Unsupported)?;
-        let keys = portable(typed, cx.platform_info().os);
+        let typed = shortcut_key(typed, cx);
+        let keys = portable(&typed, cx.platform_info().os);
         let binding = command
             .bind(&keys, key.context, cx)
             .filter(|binding| {
-                let pressed = &typed.modifiers;
-                let is_exact = |it: &KeybindingKeystroke| {
-                    it.inner().key == typed.key && it.inner().modifiers == *pressed
-                };
-                matches!(binding.keystrokes(), [only] if is_exact(only))
+                matches!(binding.keystrokes(), [only] if is_same_stroke(only.inner(), &typed))
             })
             .ok_or(Refusal::Unsupported)?;
 
@@ -905,7 +958,8 @@ impl ShortcutChange {
 
     pub(crate) fn save(self, cx: &mut App) {
         let mut custom = cx.global::<ActiveShortcuts>().custom.clone();
-        let taken = self.owners.into_iter().map(|id| (id, Some(String::new())));
+        let owners = self.owners.into_iter().chain(self.hidden_owners);
+        let taken = owners.map(|id| (id, Some(String::new())));
         for (id, keys) in self.keys.into_iter().chain(taken) {
             match keys {
                 Some(keys) => custom.insert(id, keys),
@@ -943,7 +997,8 @@ mod tests {
                 for (command, key) in every_key() {
                     let defaults = command.default_bindings(key, cx);
                     let change = ShortcutChange::new(vec![(key.id, None)], &defaults, cx);
-                    assert!(change.owners.is_empty(), "{}: {:?}", key.id, change.owners);
+                    let owners = [change.owners, change.hidden_owners].concat();
+                    assert!(owners.is_empty(), "{}: {owners:?}", key.id);
                 }
             });
         }

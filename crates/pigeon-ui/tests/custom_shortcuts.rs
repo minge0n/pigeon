@@ -385,6 +385,7 @@ fn damaged_shortcuts_fall_back_to_the_defaults(cx: &mut TestAppContext) {
             "reply.quick": "e",
             "snooze.quick": "z",
             "mute.quick": "z",
+            "star.quick": "e->x",
             "from-the-future": "secondary-9"
         }
     }"#;
@@ -403,6 +404,7 @@ fn damaged_shortcuts_fall_back_to_the_defaults(cx: &mut TestAppContext) {
         "previous.quick-K",
         "pin.quick-P",
         "reply.quick-R",
+        "star.quick-S",
     ] {
         assert!(shows(&mut settings, &format!("keys-{keys}")), "{keys}");
     }
@@ -438,4 +440,71 @@ fn windows_records_ctrl_as_the_command_key(cx: &mut TestAppContext) {
     assert!(shows(&mut pigeon.settings, "keys-palette-⇧⌘Y"));
     pigeon.main.simulate_keystrokes("ctrl-shift-y");
     assert!(is_palette_open(&pigeon));
+}
+
+/// AI Chat has ⌘J, and AI is off in this window.
+#[gpui::test]
+fn a_command_that_is_turned_off_is_never_named(cx: &mut TestAppContext) {
+    let mut pigeon = open(cx);
+    assert!(!shows(&mut pigeon.settings, "keycap-ai-chat"));
+    record(&mut pigeon.settings, "palette", "secondary-j");
+    assert!(!shows(&mut pigeon.settings, "shortcut-replace"));
+    assert_eq!(
+        saved(cx),
+        [pair("ai-chat", ""), pair("palette", "secondary-j")]
+    );
+    pigeon.main.simulate_keystrokes("secondary-j");
+    assert!(is_palette_open(&pigeon));
+
+    cx.update(|cx| {
+        Preferences::update(cx, |it| {
+            it.custom_shortcuts = [pair("ai-chat", "secondary-k"), pair("palette", "")].into();
+        })
+    });
+    pigeon.settings.run_until_parked();
+    click(&mut pigeon.settings, "shortcut-reset-palette");
+    assert!(!shows(&mut pigeon.settings, "shortcut-replace"));
+    assert!(shows(&mut pigeon.settings, "keys-palette-⌘K"));
+    assert_eq!(saved(cx), [pair("ai-chat", "")]);
+    assert!(
+        !shows(&mut pigeon.settings, "shortcuts-reset-all"),
+        "nothing on this page is customized"
+    );
+}
+
+/// On the British layout of macOS, Option-3 types the # that moves mail to Trash.
+#[gpui::test]
+fn a_symbol_that_needs_option_is_the_key_of_that_symbol(cx: &mut TestAppContext) {
+    let mut pigeon = open(cx);
+    record(&mut pigeon.settings, "star.quick", "alt-3->#");
+    assert!(shows(
+        &mut pigeon.settings,
+        "shortcut-conflict-Move to Trash"
+    ));
+    click(&mut pigeon.settings, "shortcut-replace");
+    let count = |pigeon: &Pigeon| {
+        pigeon
+            .workspace
+            .read_with(&pigeon.main, |it, _| it.threads().len())
+    };
+    let before = count(&pigeon);
+    pigeon.main.simulate_keystrokes("alt-3->#");
+    assert_eq!(count(&pigeon), before);
+
+    // Elsewhere the same key types another symbol, and is free.
+    record(&mut pigeon.settings, "palette", "alt-secondary-3->£");
+    assert!(!shows(&mut pigeon.settings, "shortcut-replace"));
+    assert!(shows(&mut pigeon.settings, "keys-palette-⌥⌘3"));
+}
+
+#[gpui::test]
+fn alt_f4_still_closes_a_window(cx: &mut TestAppContext) {
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Windows,
+        target: PlatformTarget::Native,
+    });
+    let mut pigeon = open(cx);
+    record(&mut pigeon.settings, "palette", "alt-f4");
+    assert!(shows(&mut pigeon.settings, "shortcut-refused"));
+    assert_eq!(saved(cx), []);
 }

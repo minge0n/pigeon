@@ -4,14 +4,11 @@ use gpui::{
 };
 use noon::{Badge, Button, ButtonSize, Kbd, NoonAppExt, Radius, TypeScale};
 
-use crate::actions::ToggleOriginalHtml;
-use crate::ai;
 use crate::preferences::Preferences;
 use crate::settings::{SettingsWindow, card, section};
 use crate::shortcuts::{
     self, SHORTCUT_GROUPS, ShortcutChange, ShortcutCommand, ShortcutKey, ShortcutRow,
 };
-use crate::webview::supports_embedded_webview;
 
 const ROW_MIN_HEIGHT: f32 = 40.0;
 
@@ -72,12 +69,6 @@ fn owner_labels(change: &ShortcutChange) -> String {
     let mut labels: Vec<&'static str> = commands.map(|command| command.label).collect();
     labels.dedup();
     labels.join(", ")
-}
-
-fn is_offered(command: &ShortcutCommand, cx: &App) -> bool {
-    let has_two_views = supports_embedded_webview();
-    let needs_two_views = command.runs(&ToggleOriginalHtml);
-    (has_two_views || !needs_two_views) && command.needs.is_none_or(|it| ai::offers(it, cx))
 }
 
 impl SettingsWindow {
@@ -199,7 +190,7 @@ impl SettingsWindow {
                     ShortcutRow::Fixed(label, keys) => shortcut_row(label, cx)
                         .children(keys.iter().map(|keys| Kbd::new(*keys)))
                         .into_any_element(),
-                    ShortcutRow::Command(command) if is_offered(command, cx) => {
+                    ShortcutRow::Command(command) if command.is_offered(cx) => {
                         self.render_shortcut_command(command, cx)
                     }
                     ShortcutRow::Command(_) => continue,

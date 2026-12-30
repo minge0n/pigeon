@@ -461,7 +461,8 @@ impl SettingsWindow {
             .child(self.render_provider_card(&settings.provider, cx))
             .child(HelpText::new(
                 "Pigeon sends mail and calendar details to this provider only when you use an AI \
-                 feature.",
+                 feature. For a Google account, use a local model or a plan that doesn't train on \
+                 your data.",
             ));
         let features = self.render_feature_switches(&settings, cx);
         let history = self.render_history(cx);

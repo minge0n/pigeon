@@ -3,9 +3,9 @@ id = "TSK-063"
 type = "task"
 title = "Dynamic AI model discovery, AI output language, and desktop UI refinements after 0.3.0"
 description = "Deduplicate agy models output and resolve/clamp (model, effort) cleanly with legacy setting normalization; implement dynamic Claude Code CLI model listing via stream-json initialize; filter ChatGPT OAuth /v1/models to chat/responses-capable models with zero static fallback; and add configurable AiOutputLanguage persisted in AiSettings and injected across AI prompts without corrupting structured schemas or search queries. Then bring it to the desktop: model menus that read themselves, a response language, one row for each Google client value, a list that closes the conversation the user left, a selectable AI summary, a resizable right rail, and an AI Chat with folded steps, linked conversations, images, attachments that the assistant can read, and text that can be selected, and keyboard shortcuts that the user can change."
-status = "active"
+status = "resolved"
 created_at = 2026-12-30T17:30:00+09:00
-updated_at = 2026-12-30T20:20:00+09:00
+updated_at = 2026-12-31T00:13:00+09:00
 
 [metadata]
 acceptance = [
@@ -46,7 +46,7 @@ must_not = [
 ]
 order = 1.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "Full workspace gate passes with 0 failures."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-063.md", expected = "Full workspace gate passes with 0 failures."},
 ]
 references = [
   "crates/pigeon-ai/src/provider/agy_cli.rs",

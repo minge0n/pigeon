@@ -8,9 +8,9 @@ use noon::{Icon, IconName, Kbd, ModalSurface, NoonAppExt, TypeScale};
 use pigeon_ai::AiCapability;
 
 use crate::actions::*;
-use crate::ai;
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::webview::supports_embedded_webview;
+use crate::{ai, shortcuts};
 
 const LABEL_MATCH_BONUS: u32 = 10;
 /// Below every score of a whole phrase.
@@ -20,7 +20,6 @@ pub struct PaletteCommand {
     pub label: &'static str,
     pub keywords: &'static str,
     pub icon: IconName,
-    pub shortcut: Option<&'static str>,
     pub action: Box<dyn Action>,
 }
 
@@ -29,14 +28,12 @@ impl PaletteCommand {
         label: &'static str,
         keywords: &'static str,
         icon: IconName,
-        shortcut: Option<&'static str>,
         action: impl Action,
     ) -> Self {
         Self {
             label,
             keywords,
             icon,
-            shortcut,
             action: Box::new(action),
         }
     }
@@ -71,28 +68,24 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             "New message",
             "compose write 새 메일 작성",
             IconName::SquarePen,
-            Some("⌘N"),
             ComposeNew,
         ),
         C::new(
             "Go to Mail",
             "inbox 메일 받은편지함",
             IconName::Inbox,
-            Some("⌘1"),
             SwitchToMail,
         ),
         C::new(
             "Go to Calendar",
             "schedule 캘린더 일정",
             IconName::Calendar,
-            Some("⌘2"),
             SwitchToCalendar,
         ),
         C::new(
             "Open in new window",
             "viewer separate 새 창 열기",
             IconName::External,
-            Some("⌘O"),
             OpenInNewWindow,
         ),
         C::new(
@@ -106,231 +99,188 @@ pub fn palette_commands() -> Vec<PaletteCommand> {
             "Search mail",
             "find 검색 찾기",
             IconName::Search,
-            Some("⌘F"),
             FocusSearch,
         ),
         C::new(
             "Mark as done",
             "archive 완료 보관",
             IconName::Check,
-            Some("E"),
             ToggleDone,
         ),
         C::new(
             "Snooze",
             "later remind 나중에 미루기",
             IconName::Clock,
-            Some("H"),
             SnoozeThread,
         ),
         C::new(
             "Move to folder",
             "file label 폴더 이동 라벨",
             IconName::Folder,
-            Some("V"),
             MoveToFolder,
         ),
         C::new(
             "Mark as spam",
             "not junk 스팸 신고 해제",
             IconName::AlertCircle,
-            Some("!"),
             MarkAsSpam,
         ),
         C::new(
             "Move to Trash",
             "delete 휴지통 삭제",
             IconName::Trash,
-            Some("#"),
             MoveToTrash,
         ),
         C::new(
             "Delete forever",
             "erase permanently 영구 삭제",
             IconName::Trash,
-            Some("⌥⌘⌫"),
             DeleteForever,
         ),
         C::new(
             "Empty Trash",
             "erase deleted 휴지통 비우기",
             IconName::Trash,
-            Some("⇧⌘⌫"),
             EmptyTrash,
         ),
         C::new(
             "Empty Spam",
             "erase junk 스팸 비우기",
             IconName::AlertCircle,
-            Some("⌥⌘J"),
             EmptySpam,
         ),
-        C::new(
-            "Reply",
-            "respond 답장",
-            IconName::Reply,
-            Some("R"),
-            ReplyThread,
-        ),
+        C::new("Reply", "respond 답장", IconName::Reply, ReplyThread),
         C::new(
             "Reply all",
             "respond everyone 전체 답장",
             IconName::ReplyAll,
-            Some("A"),
             ReplyAllThread,
         ),
-        C::new(
-            "Forward",
-            "send on 전달",
-            IconName::Forward,
-            Some("F"),
-            ForwardThread,
-        ),
+        C::new("Forward", "send on 전달", IconName::Forward, ForwardThread),
         C::new(
             "Expand or collapse selected conversation",
             "thread messages replies list 대화 스레드 메시지 펼치기 접기",
             IconName::ChevronRight,
-            None,
             ToggleThreadMessages,
         ),
         C::new(
             "Show or hide quoted text",
             "show hide quote 인용문 펼치기",
             IconName::Quote,
-            Some("X"),
             ToggleQuotes,
         ),
         C::new(
             "Original or simplified view",
             "original html source design webview 원본 보기",
             IconName::FileText,
-            Some("⇧⌘O"),
             ToggleOriginalHtml,
         ),
         C::new(
             "Show attachments",
             "files documents conversation 첨부파일 모두 보기",
             IconName::Paperclip,
-            None,
             ShowAttachments,
         ),
         C::new(
             "Export message",
             "save eml download 메일 내보내기 저장",
             IconName::Download,
-            Some("⌘S"),
             ExportMessage,
         ),
         C::new(
             "Next inbox filter",
             "cycle active done both all 필터 완료 전체",
             IconName::Filter,
-            Some("D"),
             CycleInboxFilter,
         ),
         C::new(
             "Show or hide sidebar",
             "folders panel 사이드바 폴더",
             IconName::PanelLeft,
-            Some("⌘\\"),
             ToggleSidebar,
         ),
         C::new(
             "Show or hide My Day",
             "today agenda 오늘 하루",
             IconName::CalendarClock,
-            Some("⇧⌘D"),
             ToggleMyDayDrawer,
         ),
         C::new(
             "Comfortable or compact list",
             "density dense 밀도 촘촘",
             IconName::List,
-            Some("⇧⌘L"),
             ToggleThreadListDensity,
         ),
         C::new(
             "Sync now",
             "refresh fetch 동기화 새로고침",
             IconName::RefreshCw,
-            Some("⌘R"),
             SyncNow,
         ),
         C::new(
             "Undo",
             "revert 되돌리기 취소",
             IconName::Undo,
-            Some("⌘Z"),
             UndoLastAction,
         ),
         C::new(
             "Light or dark appearance",
             "theme 테마 다크 라이트",
             IconName::Moon,
-            Some("⇧⌘T"),
             ToggleTheme,
         ),
         C::new(
             "Settings",
             "preferences 설정 환경설정",
             IconName::Settings,
-            Some("⌘,"),
             OpenSettings,
         ),
         C::new(
             "Add account",
             "connect gmail icloud fastmail imap caldav 계정 추가 연결",
             IconName::UserPlus,
-            Some("⇧⌘A"),
             AddAccount,
         ),
         C::new(
             "Check for updates",
             "software version upgrade 업데이트 확인 버전",
             IconName::Download,
-            None,
             CheckForUpdates,
         ),
         C::new(
             "New event",
             "create meeting 새 일정 만들기",
             IconName::Plus,
-            Some("⇧⌘N"),
             CreateEvent,
         ),
         C::new(
             "Go to today",
             "calendar now 오늘",
             IconName::Calendar,
-            Some("T"),
             CalendarToday,
         ),
         C::new(
             "Day view",
             "calendar 일간",
             IconName::Calendar,
-            Some("1"),
             CalendarDayView,
         ),
         C::new(
             "Work week view",
             "calendar 평일 주간",
             IconName::Calendar,
-            Some("2"),
             CalendarWorkWeekView,
         ),
         C::new(
             "Week view",
             "calendar 주간",
             IconName::Calendar,
-            Some("3"),
             CalendarWeekView,
         ),
         C::new(
             "Month view",
             "calendar 월간",
             IconName::Calendar,
-            Some("4"),
             CalendarMonthView,
         ),
     ]
@@ -346,7 +296,6 @@ fn ai_commands(cx: &App) -> impl Iterator<Item = PaletteCommand> {
                 "Toggle AI Chat",
                 "show hide ask assistant panel 채팅 대화 질문",
                 IconName::Chat,
-                Some("⌘J"),
                 ToggleAiChat,
             ),
         ),
@@ -356,7 +305,6 @@ fn ai_commands(cx: &App) -> impl Iterator<Item = PaletteCommand> {
                 "Summarize conversation",
                 "ai summary catch up thread 요약 정리",
                 IconName::FileText,
-                None,
                 SummarizeConversation,
             ),
         ),
@@ -366,7 +314,6 @@ fn ai_commands(cx: &App) -> impl Iterator<Item = PaletteCommand> {
                 "Extract event from message",
                 "ai calendar meeting invite 일정 추출 등록",
                 IconName::CalendarClock,
-                None,
                 ExtractEvent,
             ),
         ),
@@ -376,7 +323,6 @@ fn ai_commands(cx: &App) -> impl Iterator<Item = PaletteCommand> {
                 "Search with AI",
                 "natural language find filter 자연어 검색",
                 IconName::Search,
-                None,
                 SearchWithAi,
             ),
         ),
@@ -501,7 +447,7 @@ pub(crate) struct PickerRow {
     pub(crate) id: SharedString,
     pub(crate) icon: IconName,
     pub(crate) label: SharedString,
-    pub(crate) shortcut: Option<&'static str>,
+    pub(crate) shortcut: Option<SharedString>,
     pub(crate) is_highlighted: bool,
 }
 
@@ -509,6 +455,7 @@ impl PickerRow {
     pub(crate) fn render(self, cx: &App) -> Stateful<Div> {
         let colors = cx.noon().colors;
         let selector = self.id.clone();
+        let label = self.label.clone();
         div()
             .id(self.id)
             .debug_selector(move || selector.to_string())
@@ -532,7 +479,11 @@ impl PickerRow {
                     }),
             )
             .child(div().flex_1().min_w_0().truncate().child(self.label))
-            .when_some(self.shortcut, |el, keys| el.child(Kbd::new(keys)))
+            .when_some(self.shortcut, |el, keys| {
+                let selector = format!("palette-keys-{label}-{keys}");
+                let keys = Kbd::new(keys);
+                el.child(div().debug_selector(move || selector).child(keys))
+            })
     }
 }
 
@@ -607,7 +558,7 @@ impl Render for CommandPalette {
                     id: SharedString::from(format!("palette-item-{index}")),
                     icon: command.icon,
                     label: command.label.into(),
-                    shortcut: command.shortcut,
+                    shortcut: shortcuts::hint(command.action.as_ref(), cx),
                     is_highlighted: position == self.highlighted,
                 }
                 .render(cx)

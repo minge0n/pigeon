@@ -6,7 +6,7 @@ use gpui::{
 };
 use pigeon_ai::AiCapability;
 
-use crate::ai;
+use crate::{ai, shortcuts};
 
 pub const CTX_ROOT: &str = "PigeonRoot";
 pub const CTX_ONBOARDING: &str = "OnboardingRoot";
@@ -41,15 +41,15 @@ pub struct ShowSettingsTab(pub usize);
 pub const SINGLE_KEY_CONTEXT: &str =
     "PigeonRoot && !TextInput && !CommandPalette && !Composer && !Popover && !AiChat";
 
-const ANY_WINDOW_CONTEXT: &str = "PigeonRoot || OnboardingRoot || SettingsRoot || AlertRoot || \
+pub(crate) const ANY_WINDOW_CONTEXT: &str = "PigeonRoot || OnboardingRoot || SettingsRoot || AlertRoot || \
                                   ComposerWindow || EventEditorWindow || EventViewer || \
                                   UpdateWindow || RecoveryRoot";
 /// The main window, and the windows for one message, event or conversation.
-const MAILBOX_WINDOW_CONTEXT: &str =
+pub(crate) const MAILBOX_WINDOW_CONTEXT: &str =
     "PigeonRoot || ComposerWindow || EventEditorWindow || EventViewer";
-const SETTINGS_KEY_CONTEXT: &str = "PigeonRoot || ComposerWindow || EventEditorWindow || \
+pub(crate) const SETTINGS_KEY_CONTEXT: &str = "PigeonRoot || ComposerWindow || EventEditorWindow || \
                                     EventViewer || SettingsRoot || UpdateWindow";
-const WORKSPACE_OR_SETTINGS_CONTEXT: &str = "PigeonRoot || SettingsRoot";
+pub(crate) const WORKSPACE_OR_SETTINGS_CONTEXT: &str = "PigeonRoot || SettingsRoot";
 const PROVIDER_LIST_CONTEXT: &str = "AccountSetup && !TextInput";
 const EVENT_EDITOR_CONTROL_CONTEXT: &str = "EventEditor && !TextInput";
 const MAIL_CONTROL_CONTEXT: &str =
@@ -230,126 +230,38 @@ fn shortcut(keys: &str, action: impl Action, context: Option<&str>, cx: &App) ->
         .expect("the shortcuts of Pigeon are valid")
 }
 
-/// Registration order matters: the macOS menu bar shows the first binding registered for an
-/// action as its key equivalent, and AppKit then swallows that key app-wide. Every action that
-/// appears in [`app_menus`] therefore gets its Command binding before any single-key alias.
+/// Makes every binding again, because one binding cannot be taken back alone.
 pub fn bind_keys(cx: &mut App) {
-    let root = Some(CTX_ROOT);
+    cx.clear_key_bindings();
+    bind_fixed_keys(cx);
+    bind_text_editing_keys(cx);
+    shortcuts::bind(cx);
+}
+
+/// The keys that nobody can change.
+fn bind_fixed_keys(cx: &mut App) {
     cx.bind_keys([
-        shortcut("secondary-n", ComposeNew, Some(MAILBOX_WINDOW_CONTEXT), cx),
-        shortcut(
-            "secondary-shift-n",
-            CreateEvent,
-            Some(MAILBOX_WINDOW_CONTEXT),
-            cx,
-        ),
-        shortcut("secondary-o", OpenInNewWindow, root, cx),
-        shortcut("secondary-k", ToggleCommandPalette, root, cx),
-        shortcut("secondary-,", OpenSettings, Some(SETTINGS_KEY_CONTEXT), cx),
-        shortcut("secondary-1", SwitchToMail, root, cx),
-        shortcut("secondary-2", SwitchToCalendar, root, cx),
-        shortcut("secondary-\\", ToggleSidebar, root, cx),
-        shortcut("secondary-shift-d", ToggleMyDayDrawer, root, cx),
-        shortcut("secondary-shift-l", ToggleThreadListDensity, root, cx),
-        shortcut("secondary-f", FocusSearch, root, cx),
-        shortcut(
-            "secondary-r",
-            SyncNow,
-            Some(WORKSPACE_OR_SETTINGS_CONTEXT),
-            cx,
-        ),
-        shortcut("secondary-z", UndoLastAction, root, cx),
-        shortcut(
-            "secondary-shift-a",
-            AddAccount,
-            Some(WORKSPACE_OR_SETTINGS_CONTEXT),
-            cx,
-        ),
-        shortcut(
-            "secondary-shift-t",
-            ToggleTheme,
-            Some(ANY_WINDOW_CONTEXT),
-            cx,
-        ),
         shortcut("secondary-0", ShowMainWindow, None, cx),
         shortcut("secondary-q", QuitApp, None, cx),
         shortcut("secondary-w", CloseWindow, None, cx),
         KeyBinding::new("escape", Dismiss, Some(ANY_WINDOW_CONTEXT)),
     ]);
-
-    let single = Some(SINGLE_KEY_CONTEXT);
     if cx.platform_info().is_mac() {
         cx.bind_keys([
             KeyBinding::new("cmd-h", HideApp, None),
             KeyBinding::new("alt-cmd-h", HideOtherApps, None),
             KeyBinding::new("cmd-m", MinimizeWindow, None),
-            KeyBinding::new("ctrl-cmd-m", MoveToFolder, single),
         ]);
-    } else {
-        cx.bind_keys([KeyBinding::new("ctrl-shift-v", MoveToFolder, single)]);
     }
+    let single = Some(SINGLE_KEY_CONTEXT);
     cx.bind_keys([
-        shortcut("secondary-shift-r", ReplyThread, single, cx),
-        shortcut("alt-secondary-r", ReplyAllThread, single, cx),
-        shortcut("secondary-shift-f", ForwardThread, single, cx),
-        shortcut("secondary-shift-e", ToggleDone, single, cx),
-        shortcut("secondary-shift-h", SnoozeThread, single, cx),
-        shortcut("secondary-shift-i", CycleInboxFilter, single, cx),
-        shortcut("secondary-shift-u", ToggleRead, single, cx),
-        shortcut("secondary-shift-p", TogglePin, single, cx),
-        shortcut("secondary-shift-s", ToggleStar, single, cx),
-        shortcut("secondary-shift-m", ToggleMute, single, cx),
-        shortcut("secondary-shift-o", ToggleOriginalHtml, single, cx),
-        shortcut("alt-secondary-x", ToggleQuotes, single, cx),
-        shortcut("secondary-s", ExportMessage, single, cx),
-        shortcut("secondary-y", QuickLookAttachment, single, cx),
-        shortcut("secondary-backspace", MoveToTrash, single, cx),
-        shortcut("secondary-shift-j", MarkAsSpam, single, cx),
-        shortcut("alt-secondary-backspace", DeleteForever, single, cx),
-        shortcut("secondary-shift-backspace", EmptyTrash, single, cx),
-        shortcut("alt-secondary-j", EmptySpam, single, cx),
-    ]);
-    cx.bind_keys([
-        KeyBinding::new("c", ComposeNew, single),
-        KeyBinding::new("j", NextThread, single),
         KeyBinding::new("down", NextThread, single),
-        KeyBinding::new("k", PrevThread, single),
         KeyBinding::new("up", PrevThread, single),
         KeyBinding::new("enter", OpenThread, single),
-        KeyBinding::new("right", ExpandThread, single),
-        KeyBinding::new("left", CollapseThread, single),
-        KeyBinding::new("e", ToggleDone, single),
-        KeyBinding::new("d", CycleInboxFilter, single),
-        KeyBinding::new("h", SnoozeThread, single),
-        KeyBinding::new("p", TogglePin, single),
-        KeyBinding::new("s", ToggleStar, single),
-        KeyBinding::new("m", ToggleMute, single),
-        KeyBinding::new("u", ToggleRead, single),
-        KeyBinding::new("#", MoveToTrash, single),
-        KeyBinding::new("shift-3", MoveToTrash, single),
-        KeyBinding::new("backspace", MoveToTrash, single),
-        KeyBinding::new("r", ReplyThread, single),
-        KeyBinding::new("a", ReplyAllThread, single),
-        KeyBinding::new("f", ForwardThread, single),
-        KeyBinding::new("/", FocusSearch, single),
-        KeyBinding::new("space", QuickLookAttachment, single),
-        KeyBinding::new("v", MoveToFolder, single),
-        KeyBinding::new("!", MarkAsSpam, single),
-        KeyBinding::new("shift-1", MarkAsSpam, single),
-        KeyBinding::new("x", ToggleQuotes, single),
-        KeyBinding::new("shift-j", SelectNextThread, single),
         KeyBinding::new("shift-down", SelectNextThread, single),
-        KeyBinding::new("shift-k", SelectPrevThread, single),
         KeyBinding::new("shift-up", SelectPrevThread, single),
         shortcut("secondary-a", InputSelectAll, single, cx),
         shortcut("secondary-c", InputCopy, single, cx),
-        KeyBinding::new("t", CalendarToday, single),
-        KeyBinding::new("[", CalendarPrev, single),
-        KeyBinding::new("]", CalendarNext, single),
-        KeyBinding::new("1", CalendarDayView, single),
-        KeyBinding::new("2", CalendarWorkWeekView, single),
-        KeyBinding::new("3", CalendarWeekView, single),
-        KeyBinding::new("4", CalendarMonthView, single),
     ]);
 
     for context in [CTX_COMMAND_PALETTE, CTX_POPOVER] {
@@ -367,13 +279,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", PrevControl, Some(CTX_UPDATE)),
         KeyBinding::new("tab", NextControl, Some(RECOVERY_CONTROL_CONTEXT)),
         KeyBinding::new("shift-tab", PrevControl, Some(RECOVERY_CONTROL_CONTEXT)),
-        shortcut("secondary-backspace", MoveToTrash, Some(CTX_VIEWER), cx),
         KeyBinding::new("left", SnoozePrevDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("right", SnoozeNextDay, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("tab", NextControl, Some(CTX_SNOOZE_SCHEDULE)),
         KeyBinding::new("shift-tab", PrevControl, Some(CTX_SNOOZE_SCHEDULE)),
-        shortcut("secondary-enter", SendMessage, Some(CTX_COMPOSER), cx),
-        shortcut("secondary-enter", SaveEvent, Some(CTX_EVENT_EDITOR), cx),
         KeyBinding::new("tab", NextControl, Some(MAIL_CONTROL_CONTEXT)),
         KeyBinding::new("shift-tab", PrevControl, Some(MAIL_CONTROL_CONTEXT)),
         KeyBinding::new("tab", NextControl, Some(EVENT_EDITOR_CONTROL_CONTEXT)),
@@ -404,52 +313,21 @@ pub fn bind_keys(cx: &mut App) {
     });
     cx.bind_keys(tab_keys);
 
-    bind_text_editing_keys(cx);
-    bind_composer_keys(cx);
     if ai::offers(AiCapability::SidebarChat, cx) {
         let controls = Some(AI_CHAT_CONTROL_CONTEXT);
         cx.bind_keys([
-            shortcut("secondary-j", ToggleAiChat, root, cx),
             KeyBinding::new("tab", NextControl, controls),
             KeyBinding::new("shift-tab", PrevControl, controls),
         ]);
     }
-    if ai::offers(AiCapability::ComposeAssist, cx) {
-        cx.bind_keys([shortcut(
-            "secondary-j",
-            ShowWritingHelp,
-            Some(CTX_COMPOSER),
-            cx,
-        )]);
-    }
 }
 
-/// A binding cannot be taken back alone, so all of them are made again.
+/// Applies a change of the shortcuts to every open window and to the menu bar.
 pub(crate) fn rebind_keys(cx: &mut App) {
-    cx.clear_key_bindings();
     bind_keys(cx);
-}
-
-/// macOS reports a shifted digit or symbol key as the character it types, so each of those has a
-/// second form.
-fn bind_composer_keys(cx: &mut App) {
-    let composer = Some(CTX_COMPOSER);
-    cx.bind_keys([
-        shortcut("secondary-b", FormatBold, composer, cx),
-        shortcut("secondary-i", FormatItalic, composer, cx),
-        shortcut("secondary-shift-x", FormatStrikethrough, composer, cx),
-        shortcut("secondary-e", FormatCode, composer, cx),
-        shortcut("secondary-`", FormatCode, composer, cx),
-        shortcut("secondary-shift-k", InsertLink, composer, cx),
-        shortcut("secondary-shift-7", FormatNumberedList, composer, cx),
-        shortcut("secondary-&", FormatNumberedList, composer, cx),
-        shortcut("secondary-shift-8", FormatBulletedList, composer, cx),
-        shortcut("secondary-*", FormatBulletedList, composer, cx),
-        shortcut("secondary-shift-.", FormatQuote, composer, cx),
-        shortcut("secondary->", FormatQuote, composer, cx),
-        shortcut("secondary-shift-u", AttachFiles, composer, cx),
-        shortcut("secondary-shift-p", TogglePreview, composer, cx),
-    ]);
+    if let Some(shown) = cx.try_global::<ShownMenus>() {
+        cx.set_menus(app_menus(shown.0));
+    }
 }
 
 fn bind_text_editing_keys(cx: &mut App) {

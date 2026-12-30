@@ -96,6 +96,8 @@ Pigeon opens dedicated native windows for the Composer, Event Editor, Mail Conve
 
 Single-key shortcuts stay active only when no text input, modal, palette, or composer has focus, so they never interfere with typing or Hangul IME composition.
 
+The tables show the defaults. To change a shortcut, open Settings > Shortcuts, click its keys, and press the new ones. `Esc` cancels.
+
 ### Global
 
 | Shortcut | Action |

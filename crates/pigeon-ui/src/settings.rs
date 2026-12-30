@@ -6,10 +6,9 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use noon::{
-    Button, ButtonSize, DarkStyle, FontWeight, Kbd, NoonAppExt, Radius, Segment, SegmentedControl,
+    Button, ButtonSize, DarkStyle, FontWeight, NoonAppExt, Radius, Segment, SegmentedControl,
     SegmentedSize, SettingRow, Switch, ThemePreference, TypeScale,
 };
-use pigeon_ai::AiCapability;
 use pigeon_core::model::{Account, AccountId, Collection, InboxFilterMode, SyncState};
 
 use crate::account_card::AccountMenu;
@@ -33,13 +32,13 @@ use crate::mail_settings::SenderField;
 use crate::platform_text::{HAS_BADGE_AND_SOUND, HAS_SYSTEM_NOTIFICATIONS, host};
 use crate::preferences::{NotificationClick, NotificationStyle, PreferenceStore, Preferences};
 use crate::privacy_settings::TrustedSenders;
+use crate::shortcut_settings::ShortcutEditor;
 use crate::signature_settings::SignatureManager;
 use crate::signatures;
 use crate::theme::toggle_appearance;
 use crate::thread_list::{ThreadListDensity, inbox_filter_label};
 use crate::updater_ui::render_software_update_section;
 use crate::visit::close_window;
-use crate::webview::supports_embedded_webview;
 use crate::window_frame::window_frame;
 use crate::windows::reveal_in_finder;
 use crate::work_schedule_settings::WorkHourFields;
@@ -96,103 +95,6 @@ impl SettingsTab {
     }
 }
 
-type ShortcutGroup = (
-    &'static str,
-    &'static [(&'static str, &'static [&'static str])],
-);
-
-/// Listed only while the user has what they are for.
-const AI_SHORTCUTS: [(&str, AiCapability); 2] = [
-    ("Show or hide AI Chat", AiCapability::SidebarChat),
-    ("Writing help", AiCapability::ComposeAssist),
-];
-
-/// Listed only where mail has two views.
-const MESSAGE_VIEW_SHORTCUT: &str = "Original or simplified view";
-
-const SHORTCUT_COLUMNS: [&[ShortcutGroup]; 2] = [
-    &[
-        (
-            "Navigation",
-            &[
-                ("Mail", &["⌘1"]),
-                ("Calendar", &["⌘2"]),
-                ("Command palette", &["⌘K"]),
-                ("Find in mail", &["⌘F", "/"]),
-                ("Show or hide sidebar", &["⌘\\"]),
-                ("Show or hide My Day", &["⇧⌘D"]),
-                ("Show or hide AI Chat", &["⌘J"]),
-                ("Comfortable or compact list", &["⇧⌘L"]),
-                ("Light or dark appearance", &["⇧⌘T"]),
-                ("Sync all accounts", &["⌘R"]),
-                ("Open in new window", &["⌘O"]),
-                ("Settings", &["⌘,"]),
-            ],
-        ),
-        (
-            "Calendar",
-            &[
-                ("New event", &["⇧⌘N"]),
-                ("Today", &["T"]),
-                ("Previous or next period", &["[", "]"]),
-                ("Day, Work Week, Week, Month", &["1", "2", "3", "4"]),
-                ("Edit selected event", &["↵"]),
-                ("Drag in 5-minute steps", &["⌥ drag"]),
-                ("Cancel a drag", &["esc"]),
-            ],
-        ),
-        (
-            "Formatting",
-            &[
-                ("Bold", &["⌘B"]),
-                ("Italic", &["⌘I"]),
-                ("Link", &["⇧⌘K"]),
-                ("Write or Preview", &["⇧⌘P"]),
-                ("Undo or redo typing", &["⌘Z", "⇧⌘Z"]),
-            ],
-        ),
-    ],
-    &[
-        (
-            "Mail",
-            &[
-                ("Next or previous conversation", &["J", "K"]),
-                ("Expand or collapse conversation", &["→", "←"]),
-                ("Select several conversations", &["⇧J", "⇧K"]),
-                ("Mark done or reopen", &["E"]),
-                ("Snooze", &["H"]),
-                ("Next inbox filter", &["D"]),
-                ("Pin", &["P"]),
-                ("Star", &["S"]),
-                ("Mute", &["M"]),
-                ("Read or unread", &["U"]),
-                ("Move to folder", &["V"]),
-                ("Spam or not spam", &["!"]),
-                ("Move to Trash", &["#", "⌘⌫"]),
-                ("Delete forever", &["⌥⌘⌫"]),
-                (concat!(host!(preview_file), " attachment"), &["space"]),
-                ("Show or hide quoted text", &["X"]),
-                ("Copy selected text", &["⌘C"]),
-                (MESSAGE_VIEW_SHORTCUT, &["⇧⌘O"]),
-                ("Undo mail or calendar action", &["⌘Z"]),
-            ],
-        ),
-        (
-            "Messages",
-            &[
-                ("New message", &["⌘N", "C"]),
-                ("Reply", &["R"]),
-                ("Reply all", &["A"]),
-                ("Forward", &["F"]),
-                ("Send", &["⌘↵"]),
-                ("Attach files", &["⇧⌘U"]),
-                ("Writing help", &["⌘J"]),
-                ("Save draft and close", &["esc"]),
-            ],
-        ),
-    ],
-];
-
 pub(crate) const SETTINGS_GUTTER: f32 = 46.0;
 const COLUMN_MAX_WIDTH: f32 = 620.0;
 
@@ -236,6 +138,7 @@ pub struct SettingsWindow {
     pub(crate) trusted_senders: TrustedSenders,
     pub(crate) ai: AiPanel,
     pub(crate) developer: DeveloperPanel,
+    pub(crate) shortcuts: ShortcutEditor,
     advanced: Option<AdvancedTab>,
     pub(crate) confirming: Option<(AccountId, AccountQuestion)>,
     pub(crate) account_menu: Option<AccountMenu>,
@@ -293,6 +196,7 @@ impl SettingsWindow {
             trusted_senders: TrustedSenders::new(window, cx),
             ai: AiPanel::new(window, cx),
             developer: DeveloperPanel::new(cx),
+            shortcuts: ShortcutEditor::default(),
             advanced: AdvancedTab::new(window, cx),
             confirming: None,
             account_menu: None,
@@ -345,6 +249,7 @@ impl SettingsWindow {
             std::mem::take(&mut self.trusted_senders.is_clearing),
             self.ai.stop_clearing_history(),
             self.signatures.stop_deleting(),
+            self.shortcuts.stop(),
         ];
         was_asking.contains(&true)
     }
@@ -645,51 +550,6 @@ impl SettingsWindow {
             );
         let row = SettingRow::new("Data folder").control(reveal);
         Some(self.render_card(vec![row.into_any_element()], cx))
-    }
-
-    fn render_shortcuts(&self, cx: &App) -> AnyElement {
-        let colors = cx.noon().colors;
-        let columns = SHORTCUT_COLUMNS.map(|groups| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(20.0))
-                .children(groups.iter().map(|(title, shortcuts)| {
-                    let shortcuts = shortcuts.iter().filter(|(label, _)| {
-                        if *label == MESSAGE_VIEW_SHORTCUT {
-                            return supports_embedded_webview();
-                        }
-                        let mut ai_shortcuts = AI_SHORTCUTS.iter();
-                        let needs = ai_shortcuts.find(|(it, _)| it == label);
-                        needs.is_none_or(|(_, capability)| ai::offers(*capability, cx))
-                    });
-                    let rows = shortcuts.map(|(label, keys)| {
-                        div()
-                            .min_h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(TypeScale::SM))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(colors.text_2)
-                                    .child(*label),
-                            )
-                            .children(keys.iter().map(|key| Kbd::new(*key)))
-                    });
-                    self.render_section(title, div().flex().flex_col().children(rows), cx)
-                }))
-        });
-        div()
-            .flex()
-            .items_start()
-            .gap(px(36.0))
-            .children(columns)
-            .into_any_element()
     }
 }
 

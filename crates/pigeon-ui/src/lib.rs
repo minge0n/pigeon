@@ -101,6 +101,8 @@ mod secondary_windows;
 pub mod select;
 pub mod settings;
 mod settings_sidebar;
+mod shortcut_settings;
+mod shortcuts;
 mod sidebar;
 mod signature_settings;
 mod signatures;

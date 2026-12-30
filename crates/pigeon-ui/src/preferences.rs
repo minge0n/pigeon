@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,8 +12,9 @@ use pigeon_core::model::{
     SignatureTemplate, WorkSchedule,
 };
 use pigeon_updater::UpdateChannel;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::actions::rebind_keys;
 use crate::event_reminders::EventReminders;
 use crate::platform_text::HAS_SYSTEM_NOTIFICATIONS;
 use crate::theme::apply_theme_preference;
@@ -178,6 +179,24 @@ pub struct Preferences {
     pub default_event_mins: u16,
     pub notification_click: NotificationClick,
     pub notification_style: NotificationStyle,
+    /// The keys that the user chose, by the ID of the shortcut. An empty text is a shortcut without
+    /// a key.
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "readable_shortcuts"
+    )]
+    pub custom_shortcuts: BTreeMap<String, String>,
+}
+
+/// One damaged shortcut must not cost the user every other preference.
+fn readable_shortcuts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    let entries = saved.as_object().into_iter().flatten();
+    Ok(entries
+        .filter_map(|(id, keys)| Some((id.clone(), keys.as_str()?.to_string())))
+        .collect())
 }
 
 impl Default for Preferences {
@@ -218,6 +237,7 @@ impl Default for Preferences {
             default_event_mins: 60,
             notification_click: NotificationClick::default(),
             notification_style: NotificationStyle::default(),
+            custom_shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -312,6 +332,7 @@ impl Preferences {
             file: Some(file),
         });
         apply_theme_preference(appearance, dark_style, cx);
+        rebind_keys(cx);
     }
 
     /// Goes back to the defaults and deletes the saved file.
@@ -327,6 +348,7 @@ impl Preferences {
             }
         });
         Self::apply_appearance(cx);
+        rebind_keys(cx);
     }
 
     fn apply_appearance(cx: &mut App) {
@@ -430,6 +452,7 @@ impl Preferences {
         saved.work_schedule.normalize();
         let is_new_appearance = current.appearance != store.current.appearance
             || current.dark_style != store.current.dark_style;
+        let has_new_shortcuts = current.custom_shortcuts != store.current.custom_shortcuts;
         let needs_write = saved != store.saved;
         if current == store.current && !needs_write {
             return;
@@ -447,6 +470,9 @@ impl Preferences {
         });
         if is_new_appearance {
             Self::apply_appearance(cx);
+        }
+        if has_new_shortcuts {
+            rebind_keys(cx);
         }
     }
 }

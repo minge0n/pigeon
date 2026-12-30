@@ -23,7 +23,7 @@ use tracing::warn;
 use crate::driver::{
     AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
     RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
-    SyntheticCalendarPart, decode_transfer_encoding, push_deduped_calendar_part,
+    SyntheticCalendarPart, decode_transfer_encoding, folder_sync_rank, push_deduped_calendar_part,
     synthesize_body_only_rfc5322,
 };
 use crate::imap_smtp::client::{FolderChanges, ImapSession};
@@ -216,9 +216,15 @@ impl ImapSmtpConnector {
         cursors.retain(|name, _| self.folders.iter().any(|folder| folder.remote_id == *name));
 
         let mut folders = self.folders.clone();
-        folders.sort_by_key(|folder| sync_rank(folder.system_role));
-        if scope == PullScope::Inbox {
-            folders.retain(|folder| folder.system_role == Some(SystemRole::Inbox));
+        folders.sort_by(|a, b| {
+            folder_sync_rank(a.system_role)
+                .cmp(&folder_sync_rank(b.system_role))
+                .then_with(|| a.remote_id.cmp(&b.remote_id))
+        });
+        if scope.is_inbox_only() {
+            folders.retain(is_inbox_collection);
+        } else if scope.is_non_inbox_only() {
+            folders.retain(|folder| !is_inbox_collection(folder));
         }
 
         let folders_total = u16::try_from(folders.len()).unwrap_or(u16::MAX);
@@ -231,7 +237,7 @@ impl ImapSmtpConnector {
                     is_complete: false,
                 });
             }
-            let pulled = if scope == PullScope::ChangedFolders
+            let pulled = if scope.changed_only()
                 && !self.has_changed(session, name, cursors.get(name)).await?
             {
                 continue;
@@ -262,7 +268,7 @@ impl ImapSmtpConnector {
                 Err(err) => return Err(err),
             }
         }
-        if scope != PullScope::Inbox {
+        if !scope.is_inbox_only() {
             self.remove_sent_duplicates(session).await?;
         }
         Ok(PullOutcome {
@@ -661,7 +667,11 @@ impl ImapSmtpConnector {
                 Some(SystemRole::Spam | SystemRole::Trash | SystemRole::Drafts)
             )
         });
-        folders.sort_by_key(|folder| sync_rank(folder.system_role));
+        folders.sort_by(|a, b| {
+            folder_sync_rank(a.system_role)
+                .cmp(&folder_sync_rank(b.system_role))
+                .then_with(|| a.remote_id.cmp(&b.remote_id))
+        });
 
         let mut hits = Vec::new();
         for folder in &folders {
@@ -1170,19 +1180,8 @@ impl ImapSmtpConnector {
     }
 }
 
-/// The folders in the order they are read, so that the inbox shows first.
-fn sync_rank(role: Option<SystemRole>) -> u8 {
-    match role {
-        Some(SystemRole::Inbox) => 0,
-        Some(SystemRole::Drafts) => 1,
-        Some(SystemRole::Sent) => 2,
-        Some(SystemRole::Archive) => 3,
-        None | Some(SystemRole::Snoozed) => 4,
-        Some(SystemRole::Starred) => 5,
-        Some(SystemRole::AllMail) => 6,
-        Some(SystemRole::Spam) => 7,
-        Some(SystemRole::Trash) => 8,
-    }
+fn is_inbox_collection(folder: &RemoteCollection) -> bool {
+    folder.system_role == Some(SystemRole::Inbox) || folder.remote_id.eq_ignore_ascii_case(INBOX)
 }
 
 /// The newest messages of a folder that was not synced before. Returns them with the UID the

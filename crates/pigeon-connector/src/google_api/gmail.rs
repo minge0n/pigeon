@@ -748,6 +748,11 @@ pub struct GmailApiDriver {
     attempted_send_message_ids: HashSet<String>,
     draft_message_ids: HashMap<String, String>,
     expanded_thread_ids: HashSet<String>,
+    pending_initial_history_id: Option<String>,
+    phase1_fetched_ids: HashSet<String>,
+    phase1_full_body_count: usize,
+    pending_history_remainder: Option<PendingGmailHistory>,
+    history_completed_at_id: Option<String>,
 }
 
 impl GmailApiDriver {
@@ -779,6 +784,11 @@ impl GmailApiDriver {
             attempted_send_message_ids: HashSet::new(),
             draft_message_ids: HashMap::new(),
             expanded_thread_ids: HashSet::new(),
+            pending_initial_history_id: None,
+            phase1_fetched_ids: HashSet::new(),
+            phase1_full_body_count: 0,
+            pending_history_remainder: None,
+            history_completed_at_id: None,
         })
     }
 
@@ -1124,15 +1134,10 @@ impl GmailApiDriver {
         })
     }
 
-    async fn pull_initial_sync(
-        &mut self,
-        context: &mut SyncContext<'_>,
-    ) -> Result<PullOutcome, ConnectorError> {
-        let profile = self
-            .client
-            .get_profile()
-            .await
-            .map_err(GoogleApiError::into_connector_error)?;
+    async fn list_initial_message_ids(
+        &self,
+        label_ids: &[&str],
+    ) -> Result<(Vec<String>, Option<String>), ConnectorError> {
         let page_size = self.initial_sync_page_size.clamp(1, 500);
         let mut ids: Vec<String> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -1142,7 +1147,7 @@ impl GmailApiDriver {
         if self.recent_full_body_count <= page_size as usize {
             let list = self
                 .client
-                .list_messages(None, &[], page_size, None, false)
+                .list_messages(None, label_ids, page_size, None, false)
                 .await
                 .map_err(GoogleApiError::into_connector_error)?;
             for stub in list.messages {
@@ -1162,7 +1167,7 @@ impl GmailApiDriver {
                 let req_limit = u32::try_from(remaining).unwrap_or(500).clamp(1, 500);
                 let list = self
                     .client
-                    .list_messages(None, &[], req_limit, page_token.as_deref(), false)
+                    .list_messages(None, label_ids, req_limit, page_token.as_deref(), false)
                     .await
                     .map_err(GoogleApiError::into_connector_error)?;
                 let returned = list.messages.len();
@@ -1178,40 +1183,51 @@ impl GmailApiDriver {
                 }
             }
         }
+        Ok((ids, next_backfill_token))
+    }
 
+    async fn ingest_initial_ids(
+        &mut self,
+        context: &mut SyncContext<'_>,
+        folder_label: &str,
+        ids: Vec<String>,
+        full_body_budget: usize,
+    ) -> Result<bool, ConnectorError> {
         let total = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        context
-            .report_progress(SyncProgress {
-                folder: Some("INBOX".to_string()),
-                synced_messages: 0,
-                total_messages: Some(total),
-                folders_done: 0,
-                folders_total: 1,
-            })
-            .await;
+        if total > 0 {
+            context
+                .report_progress(SyncProgress {
+                    folder: Some(folder_label.to_string()),
+                    synced_messages: 0,
+                    total_messages: Some(total),
+                    folders_done: 0,
+                    folders_total: 1,
+                })
+                .await;
+        }
 
-        let split_at = self.recent_full_body_count.min(ids.len());
+        let split_at = full_body_budget.min(ids.len());
         let (full_ids, header_only_ids) = ids.split_at(split_at);
         let mut synced = 0u32;
-        let mut fetched_message_ids: HashSet<String> = HashSet::with_capacity(ids.len());
         let mut active_thread_ids: Vec<String> = Vec::new();
         let mut seen_active_threads: HashSet<String> = HashSet::new();
 
         for (is_full_tier, tier_ids) in [(true, full_ids), (false, header_only_ids)] {
             for chunk in tier_ids.chunks(DELTA_FLUSH_BATCH_SIZE) {
                 if synced > 0 && context.should_yield() {
-                    return Ok(PullOutcome {
-                        cursor: SyncCursor::None,
-                        is_complete: false,
-                    });
+                    return Ok(false);
                 }
                 let payloads = if is_full_tier {
                     self.fetch_full_messages_bounded(chunk).await?
                 } else {
                     self.fetch_metadata_messages_bounded(chunk).await?
                 };
+                if is_full_tier {
+                    self.phase1_full_body_count =
+                        self.phase1_full_body_count.saturating_add(payloads.len());
+                }
                 for payload in &payloads {
-                    fetched_message_ids.insert(payload.remote_id.clone());
+                    self.phase1_fetched_ids.insert(payload.remote_id.clone());
                     let is_active = payload
                         .collection_remote_ids
                         .iter()
@@ -1234,7 +1250,7 @@ impl GmailApiDriver {
                 synced = synced.saturating_add(u32::try_from(chunk.len()).unwrap_or(0));
                 context
                     .report_progress(SyncProgress {
-                        folder: Some("INBOX".to_string()),
+                        folder: Some(folder_label.to_string()),
                         synced_messages: synced,
                         total_messages: Some(total),
                         folders_done: u16::from(synced >= total),
@@ -1252,7 +1268,7 @@ impl GmailApiDriver {
             for thread in expanded_threads {
                 self.expanded_thread_ids.insert(thread.id.clone());
                 for mut msg in thread.messages {
-                    if !fetched_message_ids.insert(msg.id.clone()) {
+                    if !self.phase1_fetched_ids.insert(msg.id.clone()) {
                         continue;
                     }
                     if msg
@@ -1273,99 +1289,115 @@ impl GmailApiDriver {
             }
         }
 
+        Ok(true)
+    }
+
+    async fn pull_initial_inbox(
+        &mut self,
+        context: &mut SyncContext<'_>,
+    ) -> Result<PullOutcome, ConnectorError> {
+        self.pending_history_remainder = None;
+        self.history_completed_at_id = None;
+        if self.pending_initial_history_id.is_none() {
+            let profile = self
+                .client
+                .get_profile()
+                .await
+                .map_err(GoogleApiError::into_connector_error)?;
+            self.pending_initial_history_id =
+                (!profile.history_id.is_empty()).then_some(profile.history_id);
+        }
+
+        let (ids, _) = self.list_initial_message_ids(&["INBOX"]).await?;
+        let remaining_inbox: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !self.phase1_fetched_ids.contains(id))
+            .collect();
+        let full_budget = self
+            .recent_full_body_count
+            .saturating_sub(self.phase1_full_body_count);
+        let is_complete = self
+            .ingest_initial_ids(context, "INBOX", remaining_inbox, full_budget)
+            .await?;
+
+        // Hold SyncCursor::None until Phase 2 completes so interruption never skips non-Inbox mail.
+        Ok(PullOutcome {
+            cursor: SyncCursor::None,
+            is_complete,
+        })
+    }
+
+    async fn pull_initial_non_inbox(
+        &mut self,
+        context: &mut SyncContext<'_>,
+    ) -> Result<PullOutcome, ConnectorError> {
+        if self.pending_initial_history_id.is_none() {
+            let profile = self
+                .client
+                .get_profile()
+                .await
+                .map_err(GoogleApiError::into_connector_error)?;
+            self.pending_initial_history_id =
+                (!profile.history_id.is_empty()).then_some(profile.history_id);
+        }
+
+        let (ids, next_backfill_token) = self.list_initial_message_ids(&[]).await?;
+        let remaining_ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !self.phase1_fetched_ids.contains(id))
+            .collect();
+        let full_budget = self
+            .recent_full_body_count
+            .saturating_sub(self.phase1_full_body_count);
+        let is_complete = self
+            .ingest_initial_ids(context, "All Mail", remaining_ids, full_budget)
+            .await?;
+        if !is_complete {
+            return Ok(PullOutcome {
+                cursor: SyncCursor::None,
+                is_complete: false,
+            });
+        }
+
+        let history_id = self.pending_initial_history_id.take();
+        self.phase1_fetched_ids.clear();
+        self.phase1_full_body_count = 0;
         Ok(PullOutcome {
             cursor: SyncCursor::Gmail {
-                history_id: (!profile.history_id.is_empty()).then_some(profile.history_id),
+                history_id,
                 backfill_page_token: next_backfill_token,
             },
             is_complete: true,
         })
     }
 
-    async fn pull_history_delta(
+    async fn pull_initial_sync(
         &mut self,
         context: &mut SyncContext<'_>,
-        start_history_id: &str,
-        backfill_page_token: Option<String>,
+        scope: PullScope,
     ) -> Result<PullOutcome, ConnectorError> {
-        let mut page_token: Option<String> = None;
-        let mut latest_history_id = start_history_id.to_string();
-        let mut added_ids: BTreeSet<String> = BTreeSet::new();
-        let mut deleted_ids: BTreeSet<String> = BTreeSet::new();
-        let mut label_changes: BTreeMap<String, HistoryLabelDelta> = BTreeMap::new();
-
-        loop {
-            let page = match self
-                .client
-                .list_history(start_history_id, page_token.as_deref())
-                .await
-            {
-                Ok(page) => page,
-                Err(err) if err.is_not_found() => {
-                    // Expired startHistoryId: reconcile cleanly via a fresh sync.
-                    return self.pull_initial_sync(context).await;
-                }
-                Err(err) => return Err(err.into_connector_error()),
-            };
-
-            if let Some(hid) = page.history_id.filter(|h| !h.is_empty()) {
-                latest_history_id = hid;
-            }
-
-            for record in page.history {
-                for added in record.messages_added {
-                    deleted_ids.remove(&added.message.id);
-                    added_ids.insert(added.message.id);
-                }
-                for deleted in record.messages_deleted {
-                    added_ids.remove(&deleted.message.id);
-                    label_changes.remove(&deleted.message.id);
-                    deleted_ids.insert(deleted.message.id);
-                }
-                for added_labels in record.labels_added {
-                    let id = added_labels.message.id;
-                    if deleted_ids.contains(&id) {
-                        continue;
-                    }
-                    let entry = label_changes.entry(id).or_default();
-                    if let Some(tid) = added_labels.message.thread_id.filter(|t| !t.is_empty()) {
-                        entry.thread_id = Some(tid);
-                    }
-                    if let Some(full) = added_labels.message.label_ids {
-                        entry.latest_label_ids = Some(full);
-                    }
-                    for label in added_labels.label_ids {
-                        entry.removed.remove(&label);
-                        entry.added.insert(label);
-                    }
-                }
-                for removed_labels in record.labels_removed {
-                    let id = removed_labels.message.id;
-                    if deleted_ids.contains(&id) {
-                        continue;
-                    }
-                    let entry = label_changes.entry(id).or_default();
-                    if let Some(tid) = removed_labels.message.thread_id.filter(|t| !t.is_empty()) {
-                        entry.thread_id = Some(tid);
-                    }
-                    if let Some(full) = removed_labels.message.label_ids {
-                        entry.latest_label_ids = Some(full);
-                    }
-                    for label in removed_labels.label_ids {
-                        entry.added.remove(&label);
-                        entry.removed.insert(label);
-                    }
-                }
-            }
-
-            match page.next_page_token.filter(|t| !t.is_empty()) {
-                Some(next) => page_token = Some(next),
-                None => break,
-            }
+        if scope.is_inbox_only() {
+            return self.pull_initial_inbox(context).await;
         }
+        if scope.is_non_inbox_only() {
+            return self.pull_initial_non_inbox(context).await;
+        }
+        let inbox = self.pull_initial_inbox(context).await?;
+        if !inbox.is_complete {
+            return Ok(inbox);
+        }
+        self.pull_initial_non_inbox(context).await
+    }
 
+    async fn apply_history_partition(
+        &mut self,
+        context: &mut SyncContext<'_>,
+        added_ids: &BTreeSet<String>,
+        deleted_ids: &BTreeSet<String>,
+        label_changes: &BTreeMap<String, HistoryLabelDelta>,
+    ) -> Result<(), ConnectorError> {
         let mut delta_items: Vec<SyncDeltaItem> = Vec::new();
-        for remote_id in &deleted_ids {
+        for remote_id in deleted_ids {
             delta_items.push(SyncDeltaItem::MessageDeleted {
                 remote_id: remote_id.clone(),
             });
@@ -1374,7 +1406,7 @@ impl GmailApiDriver {
         let mut fetch_ids: Vec<String> = added_ids.iter().cloned().collect();
         let mut known_label_deltas: Vec<(String, HistoryLabelDelta)> = Vec::new();
         for (remote_id, delta) in label_changes {
-            if added_ids.contains(&remote_id) {
+            if added_ids.contains(remote_id) {
                 continue;
             }
             let known_threads = context
@@ -1382,9 +1414,9 @@ impl GmailApiDriver {
                 .threads_of_messages(context.account_id, vec![remote_id.clone()])
                 .await?;
             if known_threads.is_empty() {
-                fetch_ids.push(remote_id);
+                fetch_ids.push(remote_id.clone());
             } else {
-                known_label_deltas.push((remote_id, delta));
+                known_label_deltas.push((remote_id.clone(), delta.clone()));
             }
         }
 
@@ -1541,6 +1573,225 @@ impl GmailApiDriver {
         if !delta_items.is_empty() {
             context.sink.push_batch(delta_items).await?;
         }
+        Ok(())
+    }
+
+    async fn pull_history_delta(
+        &mut self,
+        context: &mut SyncContext<'_>,
+        start_history_id: &str,
+        backfill_page_token: Option<String>,
+        scope: PullScope,
+    ) -> Result<PullOutcome, ConnectorError> {
+        if scope.is_non_inbox_only() {
+            if let Some(pending) = self.pending_history_remainder.take() {
+                if pending.start_history_id == start_history_id {
+                    let applied = self
+                        .apply_history_partition(
+                            context,
+                            &pending.added_ids,
+                            &pending.deleted_ids,
+                            &pending.label_changes,
+                        )
+                        .await;
+                    if let Err(err) = applied {
+                        self.pending_history_remainder = Some(pending);
+                        return Err(err);
+                    }
+                    return Ok(PullOutcome {
+                        cursor: SyncCursor::Gmail {
+                            history_id: Some(pending.latest_history_id),
+                            backfill_page_token,
+                        },
+                        is_complete: true,
+                    });
+                }
+            } else if self.history_completed_at_id.as_deref() == Some(start_history_id) {
+                self.history_completed_at_id = None;
+                return Ok(PullOutcome {
+                    cursor: SyncCursor::Gmail {
+                        history_id: Some(start_history_id.to_string()),
+                        backfill_page_token,
+                    },
+                    is_complete: true,
+                });
+            }
+        }
+
+        self.pending_history_remainder = None;
+        self.history_completed_at_id = None;
+
+        let mut page_token: Option<String> = None;
+        let mut latest_history_id = start_history_id.to_string();
+        let mut added_ids: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+        let mut deleted_ids: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+        let mut label_changes: BTreeMap<String, HistoryLabelDelta> = BTreeMap::new();
+
+        loop {
+            let page = match self
+                .client
+                .list_history(start_history_id, page_token.as_deref())
+                .await
+            {
+                Ok(page) => page,
+                Err(err) if err.is_not_found() => {
+                    return self.pull_initial_sync(context, scope).await;
+                }
+                Err(err) => return Err(err.into_connector_error()),
+            };
+
+            if let Some(hid) = page.history_id.filter(|h| !h.is_empty()) {
+                latest_history_id = hid;
+            }
+
+            for record in page.history {
+                for added in record.messages_added {
+                    deleted_ids.remove(&added.message.id);
+                    added_ids.insert(added.message.id, added.message.label_ids);
+                }
+                for deleted in record.messages_deleted {
+                    added_ids.remove(&deleted.message.id);
+                    let prev_touched_inbox = label_changes
+                        .remove(&deleted.message.id)
+                        .is_some_and(|delta| delta.touches_inbox());
+                    let labels = if prev_touched_inbox {
+                        None
+                    } else {
+                        deleted.message.label_ids
+                    };
+                    deleted_ids.insert(deleted.message.id, labels);
+                }
+                for added_labels in record.labels_added {
+                    let id = added_labels.message.id;
+                    if deleted_ids.contains_key(&id) {
+                        continue;
+                    }
+                    let entry = label_changes.entry(id).or_default();
+                    if let Some(tid) = added_labels.message.thread_id.filter(|t| !t.is_empty()) {
+                        entry.thread_id = Some(tid);
+                    }
+                    if let Some(full) = added_labels.message.label_ids {
+                        entry.latest_label_ids = Some(full);
+                    }
+                    for label in added_labels.label_ids {
+                        entry.removed.remove(&label);
+                        entry.added.insert(label);
+                    }
+                }
+                for removed_labels in record.labels_removed {
+                    let id = removed_labels.message.id;
+                    if deleted_ids.contains_key(&id) {
+                        continue;
+                    }
+                    let entry = label_changes.entry(id).or_default();
+                    if let Some(tid) = removed_labels.message.thread_id.filter(|t| !t.is_empty()) {
+                        entry.thread_id = Some(tid);
+                    }
+                    if let Some(full) = removed_labels.message.label_ids {
+                        entry.latest_label_ids = Some(full);
+                    }
+                    for label in removed_labels.label_ids {
+                        entry.added.remove(&label);
+                        entry.removed.insert(label);
+                    }
+                }
+            }
+
+            match page.next_page_token.filter(|t| !t.is_empty()) {
+                Some(next) => page_token = Some(next),
+                None => break,
+            }
+        }
+
+        let mut inbox_added = BTreeSet::new();
+        let mut non_inbox_added = BTreeSet::new();
+        for (id, labels) in added_ids {
+            let touches_inbox = labels
+                .as_ref()
+                .is_none_or(|ls| ls.iter().any(|l| l == "INBOX"))
+                || label_changes
+                    .get(&id)
+                    .is_some_and(HistoryLabelDelta::touches_inbox);
+            if touches_inbox {
+                inbox_added.insert(id);
+            } else {
+                non_inbox_added.insert(id);
+            }
+        }
+
+        let mut inbox_deleted = BTreeSet::new();
+        let mut non_inbox_deleted = BTreeSet::new();
+        for (id, labels) in deleted_ids {
+            let touches_inbox = labels
+                .as_ref()
+                .is_none_or(|ls| ls.iter().any(|l| l == "INBOX"));
+            if touches_inbox {
+                inbox_deleted.insert(id);
+            } else {
+                non_inbox_deleted.insert(id);
+            }
+        }
+
+        let mut inbox_labels = BTreeMap::new();
+        let mut non_inbox_labels = BTreeMap::new();
+        for (id, delta) in label_changes {
+            if inbox_added.contains(&id) || non_inbox_added.contains(&id) {
+                continue;
+            }
+            if delta.touches_inbox() {
+                inbox_labels.insert(id, delta);
+            } else {
+                non_inbox_labels.insert(id, delta);
+            }
+        }
+
+        if !inbox_added.is_empty() || !inbox_deleted.is_empty() || !inbox_labels.is_empty() {
+            self.apply_history_partition(context, &inbox_added, &inbox_deleted, &inbox_labels)
+                .await?;
+        }
+
+        let has_non_inbox = !non_inbox_added.is_empty()
+            || !non_inbox_deleted.is_empty()
+            || !non_inbox_labels.is_empty();
+
+        if scope.is_inbox_only() {
+            if has_non_inbox {
+                // Keep start_history_id persisted until Phase 2 commits the deferred non-Inbox
+                // records so an interruption never loses account-wide Gmail history events.
+                self.pending_history_remainder = Some(PendingGmailHistory {
+                    start_history_id: start_history_id.to_string(),
+                    latest_history_id,
+                    added_ids: non_inbox_added,
+                    deleted_ids: non_inbox_deleted,
+                    label_changes: non_inbox_labels,
+                });
+                return Ok(PullOutcome {
+                    cursor: SyncCursor::Gmail {
+                        history_id: Some(start_history_id.to_string()),
+                        backfill_page_token,
+                    },
+                    is_complete: true,
+                });
+            }
+            self.history_completed_at_id = Some(latest_history_id.clone());
+            return Ok(PullOutcome {
+                cursor: SyncCursor::Gmail {
+                    history_id: Some(latest_history_id),
+                    backfill_page_token,
+                },
+                is_complete: true,
+            });
+        }
+
+        if has_non_inbox {
+            self.apply_history_partition(
+                context,
+                &non_inbox_added,
+                &non_inbox_deleted,
+                &non_inbox_labels,
+            )
+            .await?;
+        }
 
         Ok(PullOutcome {
             cursor: SyncCursor::Gmail {
@@ -1641,12 +1892,36 @@ impl GmailApiDriver {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct HistoryLabelDelta {
     thread_id: Option<String>,
     latest_label_ids: Option<Vec<String>>,
     added: BTreeSet<String>,
     removed: BTreeSet<String>,
+}
+
+impl HistoryLabelDelta {
+    fn touches_inbox(&self) -> bool {
+        self.added.contains("INBOX")
+            || self.removed.contains("INBOX")
+            || self
+                .latest_label_ids
+                .as_ref()
+                .is_some_and(|ls| ls.iter().any(|l| l == "INBOX"))
+            || (self.latest_label_ids.is_none()
+                && (self.added.contains("UNREAD")
+                    || self.removed.contains("UNREAD")
+                    || self.added.contains("STARRED")
+                    || self.removed.contains("STARRED")))
+    }
+}
+
+struct PendingGmailHistory {
+    start_history_id: String,
+    latest_history_id: String,
+    added_ids: BTreeSet<String>,
+    deleted_ids: BTreeSet<String>,
+    label_changes: BTreeMap<String, HistoryLabelDelta>,
 }
 
 #[async_trait]
@@ -1724,17 +1999,17 @@ impl AccountSyncDriver for GmailApiDriver {
     async fn pull_delta(
         &mut self,
         context: &mut SyncContext<'_>,
-        _scope: PullScope,
+        scope: PullScope,
     ) -> Result<PullOutcome, ConnectorError> {
         match context.cursor {
             SyncCursor::Gmail {
                 history_id: Some(hid),
                 backfill_page_token,
             } if !hid.is_empty() => {
-                self.pull_history_delta(context, hid, backfill_page_token.clone())
+                self.pull_history_delta(context, hid, backfill_page_token.clone(), scope)
                     .await
             }
-            _ => self.pull_initial_sync(context).await,
+            _ => self.pull_initial_sync(context, scope).await,
         }
     }
 

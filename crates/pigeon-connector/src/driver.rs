@@ -101,14 +101,45 @@ pub enum RealtimeWakeReason {
     Cancelled,
 }
 
-/// How much of an account a pull looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PullScope {
     AllFolders,
-    /// Only the folders whose `STATUS` changed since they were last pulled.
     ChangedFolders,
-    /// The inbox alone, after the server pushed a change.
     Inbox,
+    ChangedInbox,
+    NonInboxFolders,
+    ChangedNonInboxFolders,
+}
+
+impl PullScope {
+    pub fn is_inbox_only(self) -> bool {
+        matches!(self, Self::Inbox | Self::ChangedInbox)
+    }
+
+    pub fn is_non_inbox_only(self) -> bool {
+        matches!(self, Self::NonInboxFolders | Self::ChangedNonInboxFolders)
+    }
+
+    pub fn changed_only(self) -> bool {
+        matches!(
+            self,
+            Self::ChangedFolders | Self::ChangedInbox | Self::ChangedNonInboxFolders
+        )
+    }
+}
+
+pub(crate) fn folder_sync_rank(role: Option<SystemRole>) -> u8 {
+    match role {
+        Some(SystemRole::Inbox) => 0,
+        Some(SystemRole::Sent) => 1,
+        Some(SystemRole::Drafts) => 2,
+        Some(SystemRole::Starred) => 3,
+        Some(SystemRole::Archive) => 4,
+        None | Some(SystemRole::Snoozed) => 5,
+        Some(SystemRole::AllMail) => 6,
+        Some(SystemRole::Spam) => 7,
+        Some(SystemRole::Trash) => 8,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -838,6 +869,10 @@ pub trait CalendarSyncDriver: Send {
 
 #[async_trait]
 pub trait MailStorePort: Send + Sync {
+    fn sync_scheduler_group_id(&self) -> Option<u64> {
+        None
+    }
+
     async fn get_sync_cursor(&self, account_id: AccountId) -> Result<SyncCursor, PortError>;
 
     async fn save_sync_cursor(

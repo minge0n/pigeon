@@ -74,20 +74,44 @@ async fn coordinator_syncs_fake_driver_and_drains_coalesced_outbox_with_dirty_ev
 
     handle.sync_now().await.expect("send SyncNow");
 
-    let threads_event = recv_matching(&dirty_rx, |ev| {
-        matches!(ev, DirtyEvent::ThreadsChanged { .. })
-    })
-    .await;
-    match threads_event {
-        DirtyEvent::ThreadsChanged {
-            account_id: ev_acc,
-            thread_ids,
-        } => {
-            assert_eq!(ev_acc, account_id);
-            assert_eq!(thread_ids.len(), 3);
+    let mut synced_thread_ids = Vec::new();
+    let mut phase1_batch_len = None;
+    loop {
+        let ev = recv_matching(&dirty_rx, |ev| {
+            matches!(
+                ev,
+                DirtyEvent::ThreadsChanged { .. }
+                    | DirtyEvent::SyncStatusChanged {
+                        state: SyncState::Idle,
+                        ..
+                    }
+            )
+        })
+        .await;
+        match ev {
+            DirtyEvent::ThreadsChanged {
+                account_id: ev_acc,
+                thread_ids,
+            } => {
+                assert_eq!(ev_acc, account_id);
+                if phase1_batch_len.is_none() {
+                    phase1_batch_len = Some(thread_ids.len());
+                }
+                synced_thread_ids.extend(thread_ids);
+            }
+            DirtyEvent::SyncStatusChanged {
+                state: SyncState::Idle,
+                ..
+            } => break,
+            other => panic!("unexpected event {other:?}"),
         }
-        other => panic!("unexpected event {other:?}"),
     }
+    assert_eq!(phase1_batch_len, Some(2), "Inbox threads sync in Phase 1");
+    assert_eq!(
+        synced_thread_ids.len(),
+        3,
+        "Remaining non-Inbox thread syncs in Phase 2"
+    );
 
     let t1 = store
         .thread_by_remote_id(account_id, "fake-t1")

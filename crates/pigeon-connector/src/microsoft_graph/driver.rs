@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::driver::{
     AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
     RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
+    folder_sync_rank,
 };
 use crate::google_cal_oauth::BearerTokenProvider;
 use crate::imap_smtp::{ImapAuth, ImapIdleConfig, ImapIdleWatcher};
@@ -830,27 +831,35 @@ impl AccountSyncDriver for MicrosoftGraphMailDriver {
         };
 
         let mut folders_to_sync: Vec<RemoteCollection> = match scope {
-            PullScope::Inbox => self
+            PullScope::Inbox | PullScope::ChangedInbox => self
                 .folders
                 .iter()
                 .filter(|folder| folder.system_role == Some(SystemRole::Inbox))
                 .cloned()
                 .collect(),
+            PullScope::NonInboxFolders | PullScope::ChangedNonInboxFolders => self
+                .folders
+                .iter()
+                .filter(|folder| folder.system_role != Some(SystemRole::Inbox))
+                .cloned()
+                .collect(),
             PullScope::AllFolders | PullScope::ChangedFolders => self.folders.clone(),
         };
 
-        folders_to_sync.sort_by_key(|folder| match folder.system_role {
-            Some(SystemRole::Inbox) => 0u8,
-            Some(SystemRole::Drafts) => 1,
-            Some(SystemRole::Sent) => 2,
-            Some(SystemRole::Archive) => 3,
-            Some(SystemRole::Spam) => 4,
-            Some(SystemRole::Trash) => 5,
-            _ => 6,
+        folders_to_sync.sort_by(|a, b| {
+            folder_sync_rank(a.system_role)
+                .cmp(&folder_sync_rank(b.system_role))
+                .then_with(|| a.remote_id.cmp(&b.remote_id))
         });
 
         let folders_total = u16::try_from(folders_to_sync.len()).unwrap_or(u16::MAX);
         for (idx, folder) in folders_to_sync.iter().enumerate() {
+            if idx > 0 && context.should_yield() {
+                return Ok(PullOutcome {
+                    cursor: SyncCursor::MicrosoftGraph { folder_delta_links },
+                    is_complete: false,
+                });
+            }
             let folders_done = u16::try_from(idx).unwrap_or(u16::MAX);
             let completed = self
                 .sync_single_folder(

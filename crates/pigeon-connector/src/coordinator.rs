@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -143,6 +143,499 @@ pub enum PowerFocusState {
     BatteryLowPower,
 }
 
+#[derive(Default)]
+struct SchedulerState {
+    next_seq: u64,
+    registered: HashMap<AccountId, u64>,
+    phase1_queued: HashMap<AccountId, usize>,
+    phase1_active: HashSet<AccountId>,
+    phase1_resuming: HashSet<AccountId>,
+    poll_ready: HashMap<AccountId, (Instant, Duration)>,
+    poll_invited: HashSet<AccountId>,
+    phase2_pending: HashSet<AccountId>,
+    phase2_waiters: BTreeSet<(u64, AccountId)>,
+    phase2_active: Option<AccountId>,
+    cycle_participants: HashSet<AccountId>,
+    cycle_completed_at: HashMap<AccountId, Instant>,
+}
+
+impl SchedulerState {
+    fn has_pending_phase1(&self) -> bool {
+        !self.phase1_active.is_empty()
+            || !self.phase1_queued.is_empty()
+            || !self.phase1_resuming.is_empty()
+            || !self.poll_invited.is_empty()
+    }
+
+    fn is_cycle_active(&self) -> bool {
+        self.has_pending_phase1()
+            || !self.phase2_pending.is_empty()
+            || self.phase2_active.is_some()
+            || !self.phase2_waiters.is_empty()
+    }
+
+    fn on_activity_changed(&mut self) -> bool {
+        let no_phase1 = !self.has_pending_phase1();
+        if no_phase1
+            && self.phase2_pending.is_empty()
+            && self.phase2_active.is_none()
+            && self.phase2_waiters.is_empty()
+        {
+            if !self.cycle_participants.is_empty() {
+                let finished_at = Instant::now();
+                for account_id in self.cycle_participants.drain() {
+                    self.cycle_completed_at.insert(account_id, finished_at);
+                }
+            }
+            return true;
+        }
+        no_phase1
+    }
+
+    fn decrement_queued(&mut self, account_id: AccountId) {
+        if let Some(count) = self.phase1_queued.get_mut(&account_id) {
+            if *count <= 1 {
+                self.phase1_queued.remove(&account_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct MailboxSyncSchedulerInner {
+    state: StdMutex<SchedulerState>,
+    notify: Notify,
+}
+
+#[derive(Clone, Default)]
+pub struct MailboxSyncScheduler {
+    inner: Arc<MailboxSyncSchedulerInner>,
+}
+
+impl fmt::Debug for MailboxSyncScheduler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailboxSyncScheduler")
+            .finish_non_exhaustive()
+    }
+}
+
+impl MailboxSyncScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn for_group(group_id: u64) -> Self {
+        static GROUPS: OnceLock<StdMutex<HashMap<u64, Weak<MailboxSyncSchedulerInner>>>> =
+            OnceLock::new();
+        let groups = GROUPS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut guard = groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(&group_id).and_then(Weak::upgrade) {
+            return Self { inner: existing };
+        }
+        let inner = Arc::new(MailboxSyncSchedulerInner::default());
+        guard.insert(group_id, Arc::downgrade(&inner));
+        Self { inner }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SchedulerState> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn register(&self, account_id: AccountId) -> SchedulerRegistration {
+        let mut state = self.lock_state();
+        state.next_seq = state.next_seq.saturating_add(1);
+        let seq = state.next_seq;
+        state.registered.insert(account_id, seq);
+        SchedulerRegistration {
+            scheduler: self.clone(),
+            account_id,
+            seq,
+        }
+    }
+
+    fn queue_phase1(&self, account_id: AccountId) -> QueuedSyncGuard {
+        let mut state = self.lock_state();
+        let armed = if state.registered.contains_key(&account_id) {
+            *state.phase1_queued.entry(account_id).or_insert(0) += 1;
+            true
+        } else {
+            false
+        };
+        QueuedSyncGuard {
+            scheduler: self.clone(),
+            account_id,
+            armed,
+        }
+    }
+
+    fn enter_phase1(
+        &self,
+        account_id: AccountId,
+        from_queued: bool,
+        hold_barrier: bool,
+    ) -> Phase1Guard {
+        let mut state = self.lock_state();
+        if from_queued {
+            state.decrement_queued(account_id);
+        }
+        state.poll_invited.remove(&account_id);
+        state.phase1_resuming.remove(&account_id);
+        if hold_barrier {
+            state.phase1_active.insert(account_id);
+            state.cycle_participants.insert(account_id);
+        }
+        Phase1Guard {
+            scheduler: self.clone(),
+            account_id,
+            armed: hold_barrier,
+        }
+    }
+
+    fn set_phase1_resuming(&self, account_id: AccountId, resuming: bool) {
+        let should_notify = {
+            let mut state = self.lock_state();
+            if resuming {
+                if state.registered.contains_key(&account_id) {
+                    state.phase1_resuming.insert(account_id);
+                }
+                false
+            } else if state.phase1_resuming.remove(&account_id) {
+                state.on_activity_changed()
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    fn set_phase2_pending(&self, account_id: AccountId, pending: bool) {
+        let should_notify = {
+            let mut state = self.lock_state();
+            if pending {
+                if state.registered.contains_key(&account_id) {
+                    state.phase2_pending.insert(account_id);
+                }
+                false
+            } else if state.phase2_pending.remove(&account_id) {
+                state.on_activity_changed()
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    fn clear_account_cycle_holds(&self, account_id: AccountId) {
+        let should_notify = {
+            let mut state = self.lock_state();
+            let changed = state.poll_invited.remove(&account_id)
+                | state.phase1_resuming.remove(&account_id)
+                | state.phase2_pending.remove(&account_id);
+            changed && state.on_activity_changed()
+        };
+        if should_notify {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    fn cycle_completed_at(&self, account_id: AccountId) -> Option<Instant> {
+        self.lock_state()
+            .cycle_completed_at
+            .get(&account_id)
+            .copied()
+    }
+
+    fn begin_poll_wave(&self, initiator: AccountId) -> bool {
+        let now = Instant::now();
+        let mut state = self.lock_state();
+        if !state.registered.contains_key(&initiator) {
+            return false;
+        }
+        if !state.has_pending_phase1() && state.is_cycle_active() {
+            return false;
+        }
+        state.poll_invited.insert(initiator);
+        let peers: Vec<AccountId> = state
+            .poll_ready
+            .iter()
+            .filter_map(|(&peer, &(deadline, interval))| {
+                if peer == initiator {
+                    return None;
+                }
+                let window = (interval / 4).min(Duration::from_secs(2));
+                (deadline <= now + window).then_some(peer)
+            })
+            .collect();
+        for peer in peers {
+            state.poll_invited.insert(peer);
+        }
+        drop(state);
+        self.inner.notify.notify_waiters();
+        true
+    }
+
+    async fn wait_for_poll_due(
+        &self,
+        account_id: AccountId,
+        base_deadline: Instant,
+        interval: Duration,
+    ) {
+        let mut ready_guard = PollReadyGuard {
+            scheduler: self.clone(),
+            account_id,
+            registered: false,
+        };
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let sleep_deadline = {
+                let mut state = self.lock_state();
+                if state.poll_invited.contains(&account_id) {
+                    state.poll_ready.remove(&account_id);
+                    ready_guard.registered = false;
+                    return;
+                }
+                if state.is_cycle_active() {
+                    state.poll_ready.remove(&account_id);
+                    ready_guard.registered = false;
+                    None
+                } else {
+                    let deadline = match state.cycle_completed_at.get(&account_id) {
+                        Some(&completed_at) => base_deadline.max(completed_at + interval),
+                        None => base_deadline,
+                    };
+                    state.poll_ready.insert(account_id, (deadline, interval));
+                    ready_guard.registered = true;
+                    Some(deadline)
+                }
+            };
+
+            match sleep_deadline {
+                None => notified.await,
+                Some(deadline) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {
+                            if self.begin_poll_wave(account_id) {
+                                return;
+                            }
+                        }
+                        _ = &mut notified => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_pending_phase1(&self) -> bool {
+        self.lock_state().has_pending_phase1()
+    }
+
+    async fn acquire_phase2_permit(&self, account_id: AccountId) -> Phase2Permit {
+        let mut wait_guard = {
+            let mut state = self.lock_state();
+            let seq = state
+                .registered
+                .get(&account_id)
+                .copied()
+                .unwrap_or(u64::MAX);
+            state.phase2_waiters.insert((seq, account_id));
+            Phase2WaitGuard {
+                scheduler: self.clone(),
+                key: (seq, account_id),
+                armed: true,
+            }
+        };
+
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let acquired = {
+                let mut state = self.lock_state();
+                if !state.has_pending_phase1()
+                    && state.phase2_active.is_none()
+                    && state.phase2_waiters.first().copied() == Some(wait_guard.key)
+                {
+                    state.phase2_waiters.remove(&wait_guard.key);
+                    state.phase2_active = Some(account_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if acquired {
+                wait_guard.armed = false;
+                return Phase2Permit {
+                    scheduler: self.clone(),
+                    account_id,
+                };
+            }
+            notified.await;
+        }
+    }
+}
+
+struct SchedulerRegistration {
+    scheduler: MailboxSyncScheduler,
+    account_id: AccountId,
+    seq: u64,
+}
+
+impl Drop for SchedulerRegistration {
+    fn drop(&mut self) {
+        let mut state = self.scheduler.lock_state();
+        if state.registered.get(&self.account_id) == Some(&self.seq) {
+            state.registered.remove(&self.account_id);
+            state.phase1_queued.remove(&self.account_id);
+            state.phase1_active.remove(&self.account_id);
+            state.phase1_resuming.remove(&self.account_id);
+            state.poll_ready.remove(&self.account_id);
+            state.poll_invited.remove(&self.account_id);
+            state.phase2_pending.remove(&self.account_id);
+            state.phase2_waiters.remove(&(self.seq, self.account_id));
+            state.cycle_participants.remove(&self.account_id);
+            state.cycle_completed_at.remove(&self.account_id);
+            if state.phase2_active == Some(self.account_id) {
+                state.phase2_active = None;
+            }
+            state.on_activity_changed();
+        }
+        drop(state);
+        self.scheduler.inner.notify.notify_waiters();
+    }
+}
+
+struct PollReadyGuard {
+    scheduler: MailboxSyncScheduler,
+    account_id: AccountId,
+    registered: bool,
+}
+
+impl Drop for PollReadyGuard {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        self.scheduler
+            .lock_state()
+            .poll_ready
+            .remove(&self.account_id);
+    }
+}
+
+struct QueuedSyncGuard {
+    scheduler: MailboxSyncScheduler,
+    account_id: AccountId,
+    armed: bool,
+}
+
+impl QueuedSyncGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueuedSyncGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let should_notify = {
+            let mut state = self.scheduler.lock_state();
+            state.decrement_queued(self.account_id);
+            state.on_activity_changed()
+        };
+        if should_notify {
+            self.scheduler.inner.notify.notify_waiters();
+        }
+    }
+}
+
+struct Phase1Guard {
+    scheduler: MailboxSyncScheduler,
+    account_id: AccountId,
+    armed: bool,
+}
+
+impl Drop for Phase1Guard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let should_notify = {
+            let mut state = self.scheduler.lock_state();
+            state.phase1_active.remove(&self.account_id);
+            state.on_activity_changed()
+        };
+        if should_notify {
+            self.scheduler.inner.notify.notify_waiters();
+        }
+    }
+}
+
+struct Phase2WaitGuard {
+    scheduler: MailboxSyncScheduler,
+    key: (u64, AccountId),
+    armed: bool,
+}
+
+impl Drop for Phase2WaitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.scheduler.lock_state();
+        state.phase2_waiters.remove(&self.key);
+        state.on_activity_changed();
+        drop(state);
+        self.scheduler.inner.notify.notify_waiters();
+    }
+}
+
+struct Phase2Permit {
+    scheduler: MailboxSyncScheduler,
+    account_id: AccountId,
+}
+
+impl Drop for Phase2Permit {
+    fn drop(&mut self) {
+        let mut state = self.scheduler.lock_state();
+        if state.phase2_active == Some(self.account_id) {
+            state.phase2_active = None;
+        }
+        state.on_activity_changed();
+        drop(state);
+        self.scheduler.inner.notify.notify_waiters();
+    }
+}
+
+pub async fn sync_all_accounts(handles: &[CoordinatorHandle]) {
+    let mut guards: Vec<QueuedSyncGuard> = handles
+        .iter()
+        .map(|handle| handle.scheduler.queue_phase1(handle.account_id))
+        .collect();
+    for (handle, guard) in handles.iter().zip(guards.iter_mut()) {
+        if handle.send(CoordinatorCommand::SyncNow).await.is_ok() {
+            guard.disarm();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CoordinatorConfig {
     /// How often to look for mail while the server cannot push it.
@@ -165,6 +658,7 @@ pub struct CoordinatorConfig {
     pub max_mutation_attempts: u32,
     pub jitter_ratio: f64,
     pub display_tz: Tz,
+    pub sync_scheduler: Option<MailboxSyncScheduler>,
 }
 
 impl Default for CoordinatorConfig {
@@ -186,6 +680,7 @@ impl Default for CoordinatorConfig {
             max_mutation_attempts: 5,
             jitter_ratio: 0.2,
             display_tz: Tz::UTC,
+            sync_scheduler: None,
         }
     }
 }
@@ -258,10 +753,12 @@ pub enum CoordinatorCommand {
 
 #[derive(Clone)]
 pub struct CoordinatorHandle {
+    account_id: AccountId,
     cmd_tx: mpsc::Sender<CoordinatorCommand>,
     pull_interrupt: Arc<Notify>,
     yield_requested: Arc<AtomicBool>,
     push_mode: Arc<AtomicU8>,
+    scheduler: MailboxSyncScheduler,
 }
 
 impl CoordinatorHandle {
@@ -270,7 +767,10 @@ impl CoordinatorHandle {
     }
 
     pub async fn sync_now(&self) -> Result<(), ConnectorError> {
-        self.send(CoordinatorCommand::SyncNow).await
+        let mut guard = self.scheduler.queue_phase1(self.account_id);
+        self.send(CoordinatorCommand::SyncNow).await?;
+        guard.disarm();
+        Ok(())
     }
 
     pub async fn flush_outbox(&self) -> Result<(), ConnectorError> {
@@ -381,10 +881,26 @@ const OVERDUE_RETRY: Duration = Duration::from_secs(1);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(75);
 const INVITE_REPAIR_BATCH_LIMIT: usize = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase2Kind {
+    Full,
+    Incremental,
+}
+
+impl Phase2Kind {
+    fn pull_scope(self) -> PullScope {
+        match self {
+            Self::Full => PullScope::NonInboxFolders,
+            Self::Incremental => PullScope::ChangedNonInboxFolders,
+        }
+    }
+}
+
 enum Wake {
     Command(Option<CoordinatorCommand>),
     OutboxDue,
     ResumePull(PullScope),
+    Phase2Ready(Phase2Permit),
     Backfill,
     PollDue,
     Push(Result<RealtimeWakeReason, ConnectorError>),
@@ -403,11 +919,9 @@ impl Wake {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncEnd {
+enum PullResult {
     Complete,
-    /// Stopped early for a request of the user. The rest follows after it.
-    Yielded,
-    Failed,
+    Yielded { cursor_is_none: bool },
 }
 
 enum Sent {
@@ -554,6 +1068,8 @@ pub struct AccountCoordinator {
     calendar: Option<CoordinatorCalendar>,
     dirty_tx: async_channel::Sender<DirtyEvent>,
     config: CoordinatorConfig,
+    scheduler: MailboxSyncScheduler,
+    _scheduler_registration: SchedulerRegistration,
     cmd_rx: mpsc::Receiver<CoordinatorCommand>,
     pull_interrupt: Arc<Notify>,
     yield_requested: Arc<AtomicBool>,
@@ -567,9 +1083,10 @@ pub struct AccountCoordinator {
     mail_hold: Option<OutboxHold>,
     calendar_hold: Option<OutboxHold>,
     resume_pull: Option<PullScope>,
+    pending_phase2: Option<Phase2Kind>,
+    pending_phase2_after_resume: Option<Phase2Kind>,
     has_synced: bool,
     needs_folder_list: bool,
-    /// The folders with mail that is older than what was synced so far.
     backfill_queue: Vec<String>,
     backfill_total_folders: u16,
     backfill_done_folders: u16,
@@ -629,6 +1146,16 @@ impl AccountCoordinator {
             driver.attach_push_mode_sink(Arc::clone(&push_mode));
         }
         let initial_interval = config.poll_interval_for(PowerFocusState::Focused);
+        let scheduler = config
+            .sync_scheduler
+            .clone()
+            .or_else(|| {
+                store
+                    .sync_scheduler_group_id()
+                    .map(MailboxSyncScheduler::for_group)
+            })
+            .unwrap_or_default();
+        let scheduler_registration = scheduler.register(account_id);
         let now = Instant::now();
         let actor = Self {
             account_id,
@@ -637,6 +1164,8 @@ impl AccountCoordinator {
             calendar: connection.calendar,
             dirty_tx,
             config,
+            scheduler: scheduler.clone(),
+            _scheduler_registration: scheduler_registration,
             cmd_rx,
             pull_interrupt: Arc::clone(&pull_interrupt),
             yield_requested: Arc::clone(&yield_requested),
@@ -650,6 +1179,8 @@ impl AccountCoordinator {
             mail_hold: None,
             calendar_hold: None,
             resume_pull: None,
+            pending_phase2: None,
+            pending_phase2_after_resume: None,
             has_synced: false,
             needs_folder_list: true,
             backfill_queue: Vec::new(),
@@ -666,10 +1197,12 @@ impl AccountCoordinator {
         let join = tokio::spawn(actor.run());
         (
             CoordinatorHandle {
+                account_id,
                 cmd_tx,
                 pull_interrupt,
                 yield_requested,
                 push_mode,
+                scheduler,
             },
             join,
         )
@@ -689,33 +1222,97 @@ impl AccountCoordinator {
                     self.handle_command(command).await;
                 }
                 Wake::OutboxDue => self.run_outbox(false).await,
-                Wake::ResumePull(scope) => self.sync(scope).await,
+                Wake::ResumePull(scope) => {
+                    let phase2_after = self.pending_phase2_after_resume.take();
+                    if scope.is_inbox_only() {
+                        self.run_phase1(scope, phase2_after, false).await;
+                    } else if scope.is_non_inbox_only() {
+                        self.scheduler.set_phase1_resuming(self.account_id, false);
+                        self.set_pending_phase2(Some(if scope.changed_only() {
+                            Phase2Kind::Incremental
+                        } else {
+                            Phase2Kind::Full
+                        }));
+                    } else {
+                        let (phase1, phase2) = if scope.changed_only() {
+                            (PullScope::ChangedInbox, Phase2Kind::Incremental)
+                        } else {
+                            (PullScope::Inbox, Phase2Kind::Full)
+                        };
+                        self.run_phase1(phase1, Some(phase2), false).await;
+                    }
+                }
+                Wake::Phase2Ready(permit) => {
+                    if let Some(kind) = self.pending_phase2 {
+                        self.run_phase2(kind, permit).await;
+                    }
+                }
                 Wake::Backfill => self.continue_backfill().await,
                 Wake::PollDue => {
-                    let scope = if self.has_synced {
-                        PullScope::ChangedFolders
+                    let (phase1, phase2) = if self.has_synced {
+                        (PullScope::ChangedInbox, Phase2Kind::Incremental)
                     } else {
-                        PullScope::AllFolders
+                        (PullScope::Inbox, Phase2Kind::Full)
                     };
-                    self.sync(scope).await;
+                    self.run_phase1(phase1, Some(phase2), false).await;
                 }
                 Wake::Push(outcome) => self.handle_push(outcome).await,
             }
         }
     }
 
-    /// Waits for the next thing to do. Meanwhile the server can push changes of the inbox.
     async fn next_wake(&mut self) -> Wake {
+        if self.auth_paused {
+            self.scheduler.clear_account_cycle_holds(self.account_id);
+        } else if self.sync_failures == 0
+            && let Some(completed_at) = self.scheduler.cycle_completed_at(self.account_id)
+            && completed_at > self.last_poll_at
+        {
+            self.last_poll_at = completed_at;
+            self.next_poll_deadline = completed_at + self.poll_interval();
+        }
+
         let is_listening = self.can_listen();
         let can_backfill = self.can_backfill();
         let resume_pull = self.resume_pull;
+        let pending_phase2 = self.pending_phase2;
         let backfill_pause = self.config.backfill_pause;
-        let outbox_deadline = self.next_outbox_run;
-        let poll_deadline = (!self.auth_paused).then_some(self.next_poll_deadline);
+        let outbox_deadline = pending_phase2
+            .is_none()
+            .then_some(self.next_outbox_run)
+            .flatten();
+        let poll_enabled = !self.auth_paused && pending_phase2.is_none() && resume_pull.is_none();
+        let sync_failures = self.sync_failures;
+        let next_poll_deadline = self.next_poll_deadline;
+        let poll_interval = self.poll_interval();
 
         let cancel = CancellationToken::new();
         let driver = &mut self.driver;
         let cmd_rx = &mut self.cmd_rx;
+        let scheduler = self.scheduler.clone();
+        let account_id = self.account_id;
+        let wait_phase2 = async {
+            if pending_phase2.is_some() {
+                scheduler.acquire_phase2_permit(account_id).await
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::pin!(wait_phase2);
+        let poll_scheduler = self.scheduler.clone();
+        let wait_poll = async {
+            if !poll_enabled {
+                return std::future::pending().await;
+            }
+            if sync_failures > 0 {
+                tokio::time::sleep_until(next_poll_deadline).await;
+                return;
+            }
+            poll_scheduler
+                .wait_for_poll_due(account_id, next_poll_deadline, poll_interval)
+                .await;
+        };
+        tokio::pin!(wait_poll);
         let listen = async {
             if is_listening && let Some(driver) = driver.as_mut() {
                 driver.wait_for_realtime_wake(cancel.clone()).await
@@ -733,7 +1330,8 @@ impl AccountCoordinator {
             scope = async { resume_pull.unwrap_or(PullScope::Inbox) }, if resume_pull.is_some() => {
                 Wake::ResumePull(scope)
             }
-            _ = sleep_until_or_never(poll_deadline) => Wake::PollDue,
+            permit = &mut wait_phase2, if pending_phase2.is_some() => Wake::Phase2Ready(permit),
+            _ = &mut wait_poll => Wake::PollDue,
             _ = tokio::time::sleep(backfill_pause), if can_backfill => Wake::Backfill,
             outcome = &mut listen => Wake::Push(outcome),
         };
@@ -759,6 +1357,7 @@ impl AccountCoordinator {
 
     fn can_backfill(&self) -> bool {
         !self.backfill_queue.is_empty()
+            && self.pending_phase2.is_none()
             && self.sync_failures == 0
             && !self.auth_paused
             && self.power_focus != PowerFocusState::BatteryLowPower
@@ -770,6 +1369,7 @@ impl AccountCoordinator {
             && self.sync_failures == 0
             && !self.auth_paused
             && self.resume_pull.is_none()
+            && self.pending_phase2.is_none()
             && !self.can_backfill()
             && self
                 .push_resumes_at
@@ -812,7 +1412,11 @@ impl AccountCoordinator {
                 self.auth_paused = false;
                 self.needs_folder_list = true;
                 self.resume_pull = None;
-                self.sync(PullScope::AllFolders).await;
+                self.pending_phase2_after_resume = None;
+                self.scheduler.set_phase1_resuming(self.account_id, false);
+                self.set_pending_phase2(None);
+                self.run_phase1(PullScope::Inbox, Some(Phase2Kind::Full), true)
+                    .await;
             }
             CoordinatorCommand::Reconfigure(mut connection, switched) => {
                 if let Some(driver) = connection.driver.as_mut() {
@@ -828,10 +1432,13 @@ impl AccountCoordinator {
                     self.handle_sync_error(ConnectorError::Store(err)).await;
                     return;
                 }
-                self.sync(PullScope::AllFolders).await;
+                self.run_phase1(PullScope::Inbox, Some(Phase2Kind::Full), false)
+                    .await;
             }
             CoordinatorCommand::FlushOutbox => {
-                if self.resume_pull.is_some() || self.mail_hold.is_some() {
+                if self.pending_phase2.is_some() {
+                    self.schedule_outbox_run(Instant::now());
+                } else if self.resume_pull.is_some() || self.mail_hold.is_some() {
                     self.run_outbox(true).await;
                 } else {
                     self.schedule_outbox_run(Instant::now() + self.config.outbox_batch_delay);
@@ -854,6 +1461,11 @@ impl AccountCoordinator {
                     self.emit_sync_state(SyncState::Idle).await;
                 }
                 if self.sync_failures == 0 && !self.auth_paused {
+                    if let Some(completed_at) = self.scheduler.cycle_completed_at(self.account_id)
+                        && completed_at > self.last_poll_at
+                    {
+                        self.last_poll_at = completed_at;
+                    }
                     self.next_poll_deadline =
                         (self.last_poll_at + self.poll_interval()).max(Instant::now());
                 }
@@ -894,6 +1506,9 @@ impl AccountCoordinator {
         self.mail_hold = None;
         self.calendar_hold = None;
         self.resume_pull = None;
+        self.pending_phase2 = None;
+        self.pending_phase2_after_resume = None;
+        self.scheduler.clear_account_cycle_holds(self.account_id);
         self.has_synced = false;
         self.needs_folder_list = true;
         self.backfill_queue.clear();
@@ -1093,7 +1708,7 @@ impl AccountCoordinator {
                 Ok(RealtimeWakeReason::RemoteChangeDetected) => {
                     self.push_failures = 0;
                     self.push_resumes_at = None;
-                    self.sync(PullScope::Inbox).await;
+                    self.run_phase1(PullScope::Inbox, None, false).await;
                 }
                 Ok(RealtimeWakeReason::HeartbeatElapsed | RealtimeWakeReason::Cancelled) => {
                     self.push_failures = 0;
@@ -1103,7 +1718,12 @@ impl AccountCoordinator {
                         PushTransportMode::PollingFallback.as_u8(),
                         Ordering::Relaxed,
                     );
-                    self.sync(PullScope::ChangedFolders).await;
+                    self.run_phase1(
+                        PullScope::ChangedInbox,
+                        Some(Phase2Kind::Incremental),
+                        false,
+                    )
+                    .await;
                 }
                 Err(err) if err.is_transient() => {
                     self.push_mode.store(
@@ -1129,7 +1749,7 @@ impl AccountCoordinator {
         match outcome {
             Ok(RealtimeWakeReason::RemoteChangeDetected) => {
                 self.push_failures = 0;
-                self.sync(PullScope::Inbox).await;
+                self.run_phase1(PullScope::Inbox, None, false).await;
             }
             Ok(RealtimeWakeReason::HeartbeatElapsed | RealtimeWakeReason::Cancelled) => {
                 self.push_failures = 0;
@@ -1139,7 +1759,12 @@ impl AccountCoordinator {
                     PushTransportMode::PollingFallback.as_u8(),
                     Ordering::Relaxed,
                 );
-                self.sync(PullScope::ChangedFolders).await;
+                self.run_phase1(
+                    PullScope::ChangedInbox,
+                    Some(Phase2Kind::Incremental),
+                    false,
+                )
+                .await;
             }
             Err(err) if err.is_transient() => {
                 self.push_mode.store(
@@ -1148,7 +1773,12 @@ impl AccountCoordinator {
                 );
                 self.push_failures = self.push_failures.saturating_add(1);
                 if self.push_failures == 1 {
-                    self.sync(PullScope::ChangedFolders).await;
+                    self.run_phase1(
+                        PullScope::ChangedInbox,
+                        Some(Phase2Kind::Incremental),
+                        false,
+                    )
+                    .await;
                     return;
                 }
                 let resumes_at = Instant::now() + self.retry_delay(self.push_failures, &err);
@@ -1174,72 +1804,151 @@ impl AccountCoordinator {
         }
     }
 
-    /// Only the pull can be dropped: it repeats safely, while an outbox mutation may already have
-    /// reached the server.
-    async fn sync(&mut self, scope: PullScope) {
+    fn set_pending_phase2(&mut self, next: Option<Phase2Kind>) {
+        self.pending_phase2 = next;
+        self.scheduler
+            .set_phase2_pending(self.account_id, next.is_some());
+    }
+
+    async fn run_phase1(
+        &mut self,
+        scope: PullScope,
+        phase2_after: Option<Phase2Kind>,
+        from_queued: bool,
+    ) {
+        let hold_barrier = from_queued || self.sync_failures == 0;
+        let phase1_guard = self
+            .scheduler
+            .enter_phase1(self.account_id, from_queued, hold_barrier);
         let pull_interrupt = Arc::clone(&self.pull_interrupt);
-        let end = tokio::select! {
-            _ = pull_interrupt.notified() => return,
-            end = self.sync_once(scope) => end,
-        };
-        match end {
-            SyncEnd::Complete => {
-                self.mail_hold = None;
-                self.run_outbox(true).await;
+        let result = tokio::select! {
+            _ = pull_interrupt.notified() => {
+                drop(phase1_guard);
+                return;
             }
-            SyncEnd::Yielded => self.run_outbox(false).await,
-            SyncEnd::Failed => {
+            result = async {
+                if !scope.changed_only() {
+                    self.emit_sync_state(SyncState::Syncing { progress: None }).await;
+                }
+                self.pull(scope).await
+            } => result,
+        };
+
+        match &result {
+            Ok(PullResult::Complete) => {
+                self.set_pending_phase2(phase2_after);
+            }
+            Ok(PullResult::Yielded { .. }) => {
+                if hold_barrier {
+                    self.scheduler.set_phase1_resuming(self.account_id, true);
+                }
+                self.resume_pull = Some(scope);
+                self.pending_phase2_after_resume = phase2_after;
+            }
+            Err(_) => {
+                self.pending_phase2_after_resume = None;
+                self.set_pending_phase2(None);
+            }
+        }
+        drop(phase1_guard);
+
+        match result {
+            Ok(PullResult::Complete) => {
+                if phase2_after.is_none() {
+                    self.sync_failures = 0;
+                    if !self.is_opportunistic_push() {
+                        self.push_resumes_at = None;
+                    }
+                    self.emit_sync_state(SyncState::Idle).await;
+                    self.mail_hold = None;
+                    self.run_outbox(true).await;
+                }
+            }
+            Ok(PullResult::Yielded { .. }) => {
+                self.run_outbox(false).await;
+            }
+            Err(err) => {
+                self.handle_sync_error(err).await;
                 self.release_due_changes().await;
                 self.schedule_next_outbox_run().await;
             }
         }
     }
 
-    async fn sync_once(&mut self, scope: PullScope) -> SyncEnd {
-        if scope != PullScope::ChangedFolders {
-            self.emit_sync_state(SyncState::Syncing { progress: None })
-                .await;
-        }
-        match self.pull(scope).await {
-            Ok(SyncEnd::Complete) => {}
-            Ok(end) => return end,
+    async fn run_phase2(&mut self, kind: Phase2Kind, permit: Phase2Permit) {
+        let scope = kind.pull_scope();
+        let pull_interrupt = Arc::clone(&self.pull_interrupt);
+        let result = tokio::select! {
+            _ = pull_interrupt.notified() => {
+                self.set_pending_phase2(None);
+                drop(permit);
+                return;
+            }
+            result = self.pull(scope) => result,
+        };
+
+        let result = match result {
+            Ok(PullResult::Complete) => {
+                let mut finished_state = SyncState::Idle;
+                self.has_synced = true;
+                if let Some(problem) = self.sync_calendars().await {
+                    finished_state = problem;
+                }
+                self.repair_missing_calendar_invites().await;
+                if let Err(err) = self.store.purge_expired_orphans(Utc::now()).await {
+                    warn!(account_id = %self.account_id, error = %err, "failed deleting old mail");
+                }
+                self.last_poll_at = Instant::now();
+                self.sync_failures = 0;
+                if !self.is_opportunistic_push() {
+                    self.push_resumes_at = None;
+                }
+                self.next_poll_deadline = self.last_poll_at + self.poll_interval();
+                self.emit_sync_state(finished_state).await;
+                self.set_pending_phase2(None);
+                Ok(PullResult::Complete)
+            }
+            Ok(PullResult::Yielded { cursor_is_none }) => {
+                self.set_pending_phase2(Some(if cursor_is_none {
+                    Phase2Kind::Full
+                } else {
+                    Phase2Kind::Incremental
+                }));
+                Ok(PullResult::Yielded { cursor_is_none })
+            }
+            Err(err) => {
+                self.set_pending_phase2(None);
+                Err(err)
+            }
+        };
+        drop(permit);
+
+        match result {
+            Ok(PullResult::Complete) => {
+                self.mail_hold = None;
+                self.run_outbox(true).await;
+            }
+            Ok(PullResult::Yielded { .. }) => {
+                self.run_outbox(false).await;
+            }
             Err(err) => {
                 self.handle_sync_error(err).await;
-                return SyncEnd::Failed;
+                self.release_due_changes().await;
+                self.schedule_next_outbox_run().await;
             }
         }
-
-        let mut finished_state = SyncState::Idle;
-        if scope != PullScope::Inbox {
-            self.has_synced = true;
-            if let Some(problem) = self.sync_calendars().await {
-                finished_state = problem;
-            }
-            self.repair_missing_calendar_invites().await;
-            if let Err(err) = self.store.purge_expired_orphans(Utc::now()).await {
-                warn!(account_id = %self.account_id, error = %err, "failed deleting old mail");
-            }
-            self.last_poll_at = Instant::now();
-        }
-        self.sync_failures = 0;
-        if !self.is_opportunistic_push() {
-            self.push_resumes_at = None;
-        }
-        if scope != PullScope::Inbox {
-            self.next_poll_deadline = self.last_poll_at + self.poll_interval();
-        }
-        self.emit_sync_state(finished_state).await;
-        SyncEnd::Complete
     }
 
-    async fn pull(&mut self, scope: PullScope) -> Result<SyncEnd, ConnectorError> {
+    async fn pull(&mut self, scope: PullScope) -> Result<PullResult, ConnectorError> {
         if self.driver.is_none() {
-            return Ok(SyncEnd::Complete);
+            return Ok(PullResult::Complete);
         }
         let cursor = self.store.get_sync_cursor(self.account_id).await?;
-        if self.needs_folder_list || matches!(cursor, SyncCursor::None) {
+        if self.needs_folder_list
+            || (!scope.is_non_inbox_only() && matches!(cursor, SyncCursor::None))
+        {
             let Some(driver) = self.driver.as_mut() else {
-                return Ok(SyncEnd::Complete);
+                return Ok(PullResult::Complete);
             };
             let folders = driver.list_collections().await?;
             self.store
@@ -1268,25 +1977,25 @@ impl AccountCoordinator {
         )
         .with_progress_sink(&mut progress_sink);
         let Some(driver) = self.driver.as_mut() else {
-            return Ok(SyncEnd::Complete);
+            return Ok(PullResult::Complete);
         };
         let outcome = driver.pull_delta(&mut context, scope).await?;
         self.store
             .save_sync_cursor(self.account_id, &outcome.cursor)
             .await?;
         if !outcome.is_complete {
-            // The folders that were done are not asked for again, only checked.
-            self.resume_pull = Some(match scope {
-                PullScope::Inbox => PullScope::Inbox,
-                PullScope::AllFolders | PullScope::ChangedFolders => PullScope::ChangedFolders,
+            return Ok(PullResult::Yielded {
+                cursor_is_none: matches!(outcome.cursor, SyncCursor::None),
             });
-            return Ok(SyncEnd::Yielded);
         }
-        self.backfill_queue = incomplete_folders(&outcome.cursor);
-        self.backfill_total_folders = u16::try_from(self.backfill_queue.len()).unwrap_or(u16::MAX);
-        self.backfill_done_folders = 0;
-        self.is_backfilling = false;
-        Ok(SyncEnd::Complete)
+        if !scope.is_inbox_only() {
+            self.backfill_queue = incomplete_folders(&outcome.cursor);
+            self.backfill_total_folders =
+                u16::try_from(self.backfill_queue.len()).unwrap_or(u16::MAX);
+            self.backfill_done_folders = 0;
+            self.is_backfilling = false;
+        }
+        Ok(PullResult::Complete)
     }
 
     /// Returns the state to show when the calendars could not be synced.
@@ -1336,6 +2045,9 @@ impl AccountCoordinator {
     }
 
     async fn continue_backfill(&mut self) {
+        if self.scheduler.has_pending_phase1() {
+            return;
+        }
         let Some(folder) = self.backfill_queue.first().cloned() else {
             return;
         };
@@ -1650,7 +2362,11 @@ impl AccountCoordinator {
             }
         }
         let was_waiting = self.mail_hold.take().is_some();
-        if was_waiting && self.sync_failures == 0 {
+        if was_waiting
+            && self.sync_failures == 0
+            && self.resume_pull.is_none()
+            && self.pending_phase2.is_none()
+        {
             self.emit_sync_state(SyncState::Idle).await;
         }
     }
@@ -1823,6 +2539,7 @@ impl AccountCoordinator {
     }
 
     async fn handle_sync_error(&mut self, err: ConnectorError) {
+        self.scheduler.clear_account_cycle_holds(self.account_id);
         self.needs_folder_list = true;
         if err.is_auth_revoked() {
             self.auth_paused = true;

@@ -302,35 +302,94 @@ impl AccountSyncDriver for FakeMailConnector {
     async fn pull_delta(
         &mut self,
         context: &mut SyncContext<'_>,
-        _scope: PullScope,
+        scope: PullScope,
     ) -> Result<PullOutcome, ConnectorError> {
         if let Some(err) = self.take_sync_fault() {
             return Err(err);
         }
 
-        let items = match context.cursor {
+        let is_inbox_msg = |msg: &FakeStoredMessage| msg.labels.contains("INBOX");
+        let is_inbox_delta = |item: &SyncDeltaItem| match item {
+            SyncDeltaItem::MessageUpserted(payload) => {
+                payload.collection_remote_ids.iter().any(|id| id == "INBOX")
+            }
+            _ => true,
+        };
+
+        let (items, cursor) = match context.cursor {
             SyncCursor::None | SyncCursor::Gmail { .. } | SyncCursor::MicrosoftGraph { .. } => {
-                self.pending_deltas.clear();
-                self.messages
-                    .values()
-                    .map(|msg| SyncDeltaItem::MessageUpserted(Self::to_payload(msg, true)))
-                    .collect()
+                if scope.is_inbox_only() {
+                    let inbox_items = self
+                        .messages
+                        .values()
+                        .filter(|msg| is_inbox_msg(msg))
+                        .map(|msg| SyncDeltaItem::MessageUpserted(Self::to_payload(msg, true)))
+                        .collect();
+                    (inbox_items, SyncCursor::None)
+                } else if scope.is_non_inbox_only() {
+                    self.pending_deltas.clear();
+                    let non_inbox_items = self
+                        .messages
+                        .values()
+                        .filter(|msg| !is_inbox_msg(msg))
+                        .map(|msg| SyncDeltaItem::MessageUpserted(Self::to_payload(msg, true)))
+                        .collect();
+                    (
+                        non_inbox_items,
+                        SyncCursor::Imap {
+                            folders: BTreeMap::new(),
+                        },
+                    )
+                } else {
+                    self.pending_deltas.clear();
+                    let (inbox, non_inbox): (Vec<_>, Vec<_>) =
+                        self.messages.values().partition(|msg| is_inbox_msg(msg));
+                    let all = inbox
+                        .into_iter()
+                        .chain(non_inbox)
+                        .map(|msg| SyncDeltaItem::MessageUpserted(Self::to_payload(msg, true)))
+                        .collect();
+                    (
+                        all,
+                        SyncCursor::Imap {
+                            folders: BTreeMap::new(),
+                        },
+                    )
+                }
             }
             SyncCursor::Imap { .. } => {
-                let mut batch = std::mem::take(&mut self.pending_deltas);
+                let mut combined = std::mem::take(&mut self.pending_deltas);
                 if let Ok(mut inbound) = self.inbound.write() {
-                    batch.extend(inbound.drain(..).map(SyncDeltaItem::MessageUpserted));
+                    combined.extend(inbound.drain(..).map(SyncDeltaItem::MessageUpserted));
                 }
-                batch
+                let batch = if scope.is_inbox_only() {
+                    let (inbox, rest): (Vec<_>, Vec<_>) =
+                        combined.into_iter().partition(is_inbox_delta);
+                    self.pending_deltas = rest;
+                    inbox
+                } else if scope.is_non_inbox_only() {
+                    let (inbox, rest): (Vec<_>, Vec<_>) =
+                        combined.into_iter().partition(is_inbox_delta);
+                    self.pending_deltas = inbox;
+                    rest
+                } else {
+                    let (inbox, rest): (Vec<_>, Vec<_>) =
+                        combined.into_iter().partition(is_inbox_delta);
+                    inbox.into_iter().chain(rest).collect()
+                };
+                (
+                    batch,
+                    SyncCursor::Imap {
+                        folders: BTreeMap::new(),
+                    },
+                )
             }
         };
         if !items.is_empty() {
             context.sink.push_batch(items).await?;
         }
         Ok(PullOutcome {
-            cursor: SyncCursor::Imap {
-                folders: BTreeMap::new(),
-            },
+            cursor,
             is_complete: true,
         })
     }

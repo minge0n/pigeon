@@ -85,6 +85,10 @@ fn stored_message_id(
 
 #[async_trait]
 impl MailStorePort for PimStoreMailAdapter {
+    fn sync_scheduler_group_id(&self) -> Option<u64> {
+        Some(self.store.instance_id())
+    }
+
     async fn get_sync_cursor(&self, account_id: AccountId) -> Result<SyncCursor, PortError> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {

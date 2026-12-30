@@ -152,6 +152,7 @@ struct ObservingDriver<D> {
     tracker: Arc<SyncTracker>,
     phase1_delay: Duration,
     phase2_delay: Duration,
+    backfill_delay: Duration,
     phase1_fault: Option<ConnectorError>,
     mutation_faults: VecDeque<ConnectorError>,
     push_faults: VecDeque<ConnectorError>,
@@ -172,6 +173,7 @@ impl<D> ObservingDriver<D> {
             tracker,
             phase1_delay: Duration::ZERO,
             phase2_delay: Duration::ZERO,
+            backfill_delay: Duration::ZERO,
             phase1_fault: None,
             mutation_faults: VecDeque::new(),
             push_faults: VecDeque::new(),
@@ -184,6 +186,11 @@ impl<D> ObservingDriver<D> {
     fn with_delays(mut self, phase1_delay: Duration, phase2_delay: Duration) -> Self {
         self.phase1_delay = phase1_delay;
         self.phase2_delay = phase2_delay;
+        self
+    }
+
+    fn with_backfill_delay(mut self, delay: Duration) -> Self {
+        self.backfill_delay = delay;
         self
     }
 
@@ -294,7 +301,16 @@ impl<D: AccountSyncDriver> AccountSyncDriver for ObservingDriver<D> {
         request: BackfillRequest,
     ) -> Result<BackfillOutcome, ConnectorError> {
         self.tracker.record_backfill(self.label);
-        self.inner.backfill_window(context, request).await
+        let active = self.tracker.active_phase2.fetch_add(1, Ordering::SeqCst) + 1;
+        self.tracker
+            .max_concurrent_phase2
+            .fetch_max(active, Ordering::SeqCst);
+        if !self.backfill_delay.is_zero() {
+            tokio::time::sleep(self.backfill_delay).await;
+        }
+        let res = self.inner.backfill_window(context, request).await;
+        self.tracker.active_phase2.fetch_sub(1, Ordering::SeqCst);
+        res
     }
 
     async fn hydrate_message(
@@ -3631,4 +3647,419 @@ async fn look_again_and_push_retry_bypass_long_poll_interval() {
 
     handle.shutdown().await.expect("shutdown push retry");
     join.await.expect("join push retry");
+}
+
+#[tokio::test]
+async fn frequent_power_focus_changes_do_not_postpone_periodic_polling() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server.deliver("INBOX", mail("focus-seed", "Focus Seed Inbox"));
+    let acc = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "focus@example.com");
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let cfg = CoordinatorConfig {
+        focused_poll_interval: Duration::from_millis(400),
+        background_ac_poll_interval: Duration::from_millis(400),
+        battery_poll_interval: Duration::from_millis(400),
+        focused_status_interval: Duration::from_millis(400),
+        background_ac_status_interval: Duration::from_millis(400),
+        battery_status_interval: Duration::from_millis(400),
+        ..quiet_config()
+    };
+    let (handle, join) = AccountCoordinator::spawn(
+        acc.id,
+        Box::new(ObservingDriver::new(
+            "focus",
+            ImapSmtpConnector::new(imap_config(&server), auth()),
+            Arc::clone(&tracker),
+        )),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        cfg,
+    );
+    handle.sync_now().await.expect("initial sync");
+    wait_for_all_idle(&dirty_rx, &[acc.id]).await;
+
+    let delivered_at = tokio::time::Instant::now();
+    server.deliver(
+        "INBOX",
+        mail("focus-during", "Focused Delivery During Toggles"),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let toggles = {
+        let stop = Arc::clone(&stop);
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let mut focused = true;
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                focused = !focused;
+                let state = if focused {
+                    PowerFocusState::Focused
+                } else {
+                    PowerFocusState::BackgroundAc
+                };
+                handle.set_power_focus(state).await.expect("toggle focus");
+            }
+        })
+    };
+    wait_until(
+        "periodic poll fires while focus toggles faster than the interval",
+        Duration::from_secs(1),
+        || {
+            let inbox = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("focus inbox")
+                .items;
+            inbox
+                .iter()
+                .any(|thread| thread.subject == "Focused Delivery During Toggles")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        delivered_at.elapsed() < Duration::from_secs(1),
+        "periodic poll under focus toggles took {:?}",
+        delivered_at.elapsed()
+    );
+    stop.store(true, Ordering::SeqCst);
+    toggles.await.expect("join focus toggles");
+
+    handle.shutdown().await.expect("shutdown focus account");
+    join.await.expect("join focus account");
+}
+
+#[tokio::test]
+async fn first_sync_keeps_phase2_queued_while_peer_holds_phase2_permit() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server_a = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_a.deliver("INBOX", mail("a-seed", "A Seed Inbox"));
+    let server_b = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_b.deliver("INBOX", mail("b-seed", "B Seed Inbox"));
+    server_b.deliver("Archive", mail("b-arch", "B First Archive"));
+    server_b.deliver("Sent", mail("b-sent", "B First Sent"));
+
+    let acc_a = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "a@example.com");
+    let acc_b = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "b@example.com");
+    let (dirty_tx, _dirty_rx) = async_channel::unbounded();
+
+    let (h_a, j_a) = AccountCoordinator::spawn(
+        acc_a.id,
+        Box::new(
+            ObservingDriver::new(
+                "a",
+                ImapSmtpConnector::new(imap_config(&server_a), auth()),
+                Arc::clone(&tracker),
+            )
+            .with_delays(Duration::ZERO, Duration::from_secs(2)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    h_a.sync_now().await.expect("sync A");
+    wait_until(
+        "Account A holds its slow Phase 2 permit",
+        Duration::from_secs(10),
+        || {
+            tracker
+                .snapshot()
+                .contains(&TracePhase::Phase2Start("a"))
+                .then_some(())
+        },
+    )
+    .await;
+
+    let (h_b, j_b) = AccountCoordinator::spawn_connection(
+        acc_b.id,
+        CoordinatorConnection {
+            driver: None,
+            calendar: None,
+            forgets_sync_cursor: false,
+        },
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        quiet_config(),
+    );
+    h_b.reconfigure(CoordinatorConnection {
+        driver: Some(Box::new(ObservingDriver::new(
+            "b",
+            ImapSmtpConnector::new(imap_config(&server_b), auth()),
+            Arc::clone(&tracker),
+        ))),
+        calendar: None,
+        forgets_sync_cursor: false,
+    })
+    .await
+    .expect("reconnect B");
+
+    wait_until(
+        "Account B loads its Inbox during A's Phase 2",
+        Duration::from_secs(1),
+        || {
+            let inbox = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_b.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("B inbox")
+                .items;
+            inbox
+                .iter()
+                .any(|thread| thread.subject == "B Seed Inbox")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        !tracker.snapshot().contains(&TracePhase::Phase2End("a")),
+        "Account A should still hold its slow Phase 2 while B loads Inbox"
+    );
+
+    wait_until(
+        "Account B completes its initial Phase 2 after A releases the permit",
+        Duration::from_secs(5),
+        || {
+            let archive = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_b.id),
+                    filter_mode: InboxFilterMode::DoneOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("B archive")
+                .items;
+            let sent = store
+                .list_folder_threads(
+                    FolderScope::Role(SystemRole::Sent),
+                    Some(acc_b.id),
+                    100,
+                    None,
+                )
+                .expect("B sent")
+                .items;
+            (archive
+                .iter()
+                .any(|thread| thread.subject == "B First Archive")
+                && sent.iter().any(|thread| thread.subject == "B First Sent"))
+            .then_some(())
+        },
+    )
+    .await;
+
+    h_a.shutdown().await.expect("shutdown A");
+    h_b.shutdown().await.expect("shutdown B");
+    j_a.await.expect("join A");
+    j_b.await.expect("join B");
+}
+
+#[tokio::test]
+async fn backfill_permit_does_not_drop_peer_phase2_and_stays_serialized() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server_a = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_a.deliver("INBOX", mail("a-in", "A Inbox"));
+    for index in 1..=6 {
+        server_a.deliver(
+            "Archive",
+            mail(&format!("a-arch-{index}"), &format!("A Archive {index:02}")),
+        );
+    }
+    let server_b = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_b.deliver("INBOX", mail("b-in", "B Inbox"));
+
+    let acc_a = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "a@example.com");
+    let acc_b = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "b@example.com");
+    let mut config_a = imap_config(&server_a);
+    config_a.eager_body_messages = 1;
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+
+    let cfg_a = CoordinatorConfig {
+        backfill_window_messages: 1,
+        backfill_pause: Duration::from_millis(1),
+        ..quiet_config()
+    };
+    let (h_a, j_a) = AccountCoordinator::spawn(
+        acc_a.id,
+        Box::new(
+            ObservingDriver::new(
+                "a",
+                ImapSmtpConnector::new(config_a, auth()),
+                Arc::clone(&tracker),
+            )
+            .with_backfill_delay(Duration::from_millis(400)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        cfg_a,
+    );
+    h_a.set_power_focus(PowerFocusState::BatteryLowPower)
+        .await
+        .expect("pause A backfill");
+    h_a.sync_now().await.expect("initial A sync");
+    wait_for_all_idle(&dirty_rx, &[acc_a.id]).await;
+    let paused_archive = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(acc_a.id),
+            filter_mode: InboxFilterMode::DoneOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("initial A archive")
+        .items;
+    assert!(
+        paused_archive.len() < 6,
+        "A initial sync should leave Archive backfill pending: {paused_archive:?}"
+    );
+
+    let cfg_b = CoordinatorConfig {
+        focused_poll_interval: Duration::from_millis(150),
+        ..quiet_config()
+    };
+    let (h_b, j_b) = AccountCoordinator::spawn(
+        acc_b.id,
+        Box::new(ObservingDriver::new(
+            "b",
+            ImapSmtpConnector::new(imap_config(&server_b), auth()),
+            Arc::clone(&tracker),
+        )),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        cfg_b,
+    );
+    h_b.sync_now().await.expect("initial B sync");
+    wait_for_all_idle(&dirty_rx, &[acc_b.id]).await;
+
+    server_b.deliver("Archive", mail("b-arch-new", "B Archive During A Backfill"));
+    server_b.deliver("Sent", mail("b-sent-new", "B Sent During A Backfill"));
+
+    tracker.clear();
+    let delivered_at = tokio::time::Instant::now();
+    h_a.set_power_focus(PowerFocusState::Focused)
+        .await
+        .expect("resume A backfill");
+
+    wait_until(
+        "Account B syncs new non-Inbox mail promptly during A backfill",
+        Duration::from_millis(1500),
+        || {
+            let archive = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_b.id),
+                    filter_mode: InboxFilterMode::DoneOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("B archive")
+                .items;
+            let sent = store
+                .list_folder_threads(
+                    FolderScope::Role(SystemRole::Sent),
+                    Some(acc_b.id),
+                    100,
+                    None,
+                )
+                .expect("B sent")
+                .items;
+            (archive
+                .iter()
+                .any(|thread| thread.subject == "B Archive During A Backfill")
+                && sent
+                    .iter()
+                    .any(|thread| thread.subject == "B Sent During A Backfill"))
+            .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        delivered_at.elapsed() < Duration::from_millis(1500),
+        "B non-Inbox sync during A backfill took {:?}",
+        delivered_at.elapsed()
+    );
+    let a_archive_mid = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(acc_a.id),
+            filter_mode: InboxFilterMode::DoneOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("A archive mid backfill")
+        .items;
+    assert!(
+        a_archive_mid.len() < 6,
+        "A should still be running multi-window backfill while B syncs: {}",
+        a_archive_mid.len()
+    );
+    assert_eq!(
+        tracker.max_concurrent_phase2.load(Ordering::SeqCst),
+        1,
+        "non-Inbox Phase 2 and backfill windows must never overlap"
+    );
+
+    wait_until(
+        "Account A finishes Archive backfill after B's Phase 2",
+        Duration::from_secs(10),
+        || {
+            let archive = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_a.id),
+                    filter_mode: InboxFilterMode::DoneOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("A archive")
+                .items;
+            (archive.len() == 6).then_some(())
+        },
+    )
+    .await;
+    assert!(
+        tracker.backfill_calls("a") >= 2,
+        "A should run multiple backfill windows"
+    );
+    assert_eq!(
+        tracker.max_concurrent_phase2.load(Ordering::SeqCst),
+        1,
+        "backfill and peer non-Inbox sync remained serialized"
+    );
+
+    h_a.shutdown().await.expect("shutdown A");
+    h_b.shutdown().await.expect("shutdown B");
+    j_a.await.expect("join A");
+    j_b.await.expect("join B");
 }

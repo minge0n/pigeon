@@ -188,10 +188,10 @@ fn a_read_conversation_that_comes_back_stays_announced(cx: &mut TestAppContext) 
         retracted.iter().filter(|id| **id == thread_id).count()
     };
     app.snooze("Contract", soon(), cx);
-    settle(cx);
-    let before = retractions();
     let delivered = app.desktop.wait_for(1, cx);
     assert_announced(&delivered, thread_id);
+    // The store tells of the change before the coordinator tells that the snooze ended.
+    let before = retractions();
     app.backend
         .set_thread_starred(thread_id, true)
         .expect("star");

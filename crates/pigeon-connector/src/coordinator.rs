@@ -149,6 +149,12 @@ struct RegistrationKey {
     account_id: AccountId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase2PermitKind {
+    Pull,
+    Backfill,
+}
+
 #[derive(Default)]
 struct SchedulerState {
     next_seq: u64,
@@ -161,7 +167,8 @@ struct SchedulerState {
     poll_invited: HashMap<RegistrationKey, u64>,
     phase2_pending: HashSet<RegistrationKey>,
     phase2_waiters: BTreeSet<RegistrationKey>,
-    phase2_active: Option<RegistrationKey>,
+    backfill_waiters: BTreeSet<RegistrationKey>,
+    phase2_active: Option<(RegistrationKey, Phase2PermitKind)>,
     account_cycle: HashMap<RegistrationKey, u64>,
     cycle_members: HashMap<u64, HashSet<RegistrationKey>>,
     cycle_done: HashSet<RegistrationKey>,
@@ -185,15 +192,16 @@ impl SchedulerState {
             || self.phase1_resuming.contains(&key)
     }
 
-    fn other_phase2_active(&self, key: RegistrationKey) -> bool {
-        self.phase2_active.is_some_and(|active| active != key)
+    fn other_pull_phase2_active(&self, key: RegistrationKey) -> bool {
+        self.phase2_active
+            .is_some_and(|(active, kind)| active != key && kind == Phase2PermitKind::Pull)
     }
 
     fn poll_wave_blocked(&self, key: RegistrationKey) -> bool {
         if self.account_has_pending_phase1(key) {
             return true;
         }
-        self.phase2_pending.contains(&key) && !self.other_phase2_active(key)
+        self.phase2_pending.contains(&key) && !self.other_pull_phase2_active(key)
     }
 
     fn on_activity_changed(&mut self) -> bool {
@@ -264,11 +272,14 @@ impl SchedulerState {
     }
 
     fn prune_stale_waiters(&mut self) {
-        while let Some(first) = self.phase2_waiters.first().copied() {
-            if self.is_current(first) {
-                break;
+        let registered = &self.registered;
+        for waiters in [&mut self.phase2_waiters, &mut self.backfill_waiters] {
+            while let Some(first) = waiters.first().copied() {
+                if registered.get(&first.account_id) == Some(&first.seq) {
+                    break;
+                }
+                waiters.remove(&first);
             }
-            self.phase2_waiters.remove(&first);
         }
     }
 
@@ -280,8 +291,9 @@ impl SchedulerState {
         self.poll_invited.remove(&key);
         self.phase2_pending.remove(&key);
         self.phase2_waiters.remove(&key);
+        self.backfill_waiters.remove(&key);
         self.leave_cycle(key);
-        if self.phase2_active == Some(key) {
+        if self.phase2_active.is_some_and(|(active, _)| active == key) {
             self.phase2_active = None;
         }
     }
@@ -470,7 +482,7 @@ impl MailboxSyncScheduler {
         if state.poll_wave_blocked(key) {
             return false;
         }
-        if state.other_phase2_active(key) {
+        if state.other_pull_phase2_active(key) {
             drop(state);
             return true;
         }
@@ -556,8 +568,8 @@ impl MailboxSyncScheduler {
         self.lock_state().has_pending_phase1()
     }
 
-    fn is_other_phase2_active(&self, key: RegistrationKey) -> bool {
-        self.lock_state().other_phase2_active(key)
+    fn is_other_pull_phase2_active(&self, key: RegistrationKey) -> bool {
+        self.lock_state().other_pull_phase2_active(key)
     }
 
     fn account_has_pending_pull(&self, key: RegistrationKey) -> bool {
@@ -565,17 +577,25 @@ impl MailboxSyncScheduler {
         state.account_has_pending_phase1(key) || state.poll_invited.contains_key(&key)
     }
 
-    async fn acquire_phase2_permit(&self, key: RegistrationKey) -> Phase2Permit {
+    async fn acquire_phase2_permit(
+        &self,
+        key: RegistrationKey,
+        kind: Phase2PermitKind,
+    ) -> Phase2Permit {
         let mut wait_guard = {
             let mut state = self.lock_state();
             state.prune_stale_waiters();
             let armed = state.is_current(key);
             if armed {
-                state.phase2_waiters.insert(key);
+                match kind {
+                    Phase2PermitKind::Pull => state.phase2_waiters.insert(key),
+                    Phase2PermitKind::Backfill => state.backfill_waiters.insert(key),
+                };
             }
             Phase2WaitGuard {
                 scheduler: self.clone(),
                 key,
+                kind,
                 armed,
             }
         };
@@ -588,13 +608,23 @@ impl MailboxSyncScheduler {
             let acquired = {
                 let mut state = self.lock_state();
                 state.prune_stale_waiters();
+                let ready = match kind {
+                    Phase2PermitKind::Pull => state.phase2_waiters.first().copied() == Some(key),
+                    Phase2PermitKind::Backfill => {
+                        state.phase2_pending.is_empty()
+                            && state.backfill_waiters.first().copied() == Some(key)
+                    }
+                };
                 if state.is_current(key)
                     && !state.has_pending_phase1()
                     && state.phase2_active.is_none()
-                    && state.phase2_waiters.first().copied() == Some(key)
+                    && ready
                 {
-                    state.phase2_waiters.remove(&key);
-                    state.phase2_active = Some(key);
+                    match kind {
+                        Phase2PermitKind::Pull => state.phase2_waiters.remove(&key),
+                        Phase2PermitKind::Backfill => state.backfill_waiters.remove(&key),
+                    };
+                    state.phase2_active = Some((key, kind));
                     true
                 } else {
                     false
@@ -606,6 +636,7 @@ impl MailboxSyncScheduler {
                 return Phase2Permit {
                     scheduler: self.clone(),
                     key,
+                    kind,
                 };
             }
             notified.await;
@@ -706,6 +737,7 @@ impl Drop for Phase1Guard {
 struct Phase2WaitGuard {
     scheduler: MailboxSyncScheduler,
     key: RegistrationKey,
+    kind: Phase2PermitKind,
     armed: bool,
 }
 
@@ -715,7 +747,10 @@ impl Drop for Phase2WaitGuard {
             return;
         }
         let mut state = self.scheduler.lock_state();
-        state.phase2_waiters.remove(&self.key);
+        match self.kind {
+            Phase2PermitKind::Pull => state.phase2_waiters.remove(&self.key),
+            Phase2PermitKind::Backfill => state.backfill_waiters.remove(&self.key),
+        };
         state.on_activity_changed();
         drop(state);
         self.scheduler.inner.notify.notify_waiters();
@@ -725,12 +760,13 @@ impl Drop for Phase2WaitGuard {
 struct Phase2Permit {
     scheduler: MailboxSyncScheduler,
     key: RegistrationKey,
+    kind: Phase2PermitKind,
 }
 
 impl Drop for Phase2Permit {
     fn drop(&mut self) {
         let mut state = self.scheduler.lock_state();
-        if state.phase2_active == Some(self.key) {
+        if state.phase2_active == Some((self.key, self.kind)) {
             state.phase2_active = None;
         }
         state.on_activity_changed();
@@ -1215,6 +1251,7 @@ pub struct AccountCoordinator {
     auth_paused: bool,
     backoff_seed: u64,
     next_poll_deadline: Option<Instant>,
+    last_poll_anchor: Instant,
     poll_deadline_explicit: bool,
     next_outbox_run: Option<Instant>,
     urgent_outbox_flush: bool,
@@ -1313,6 +1350,7 @@ impl AccountCoordinator {
             auth_paused: false,
             backoff_seed: 1,
             next_poll_deadline: Some(now + initial_interval),
+            last_poll_anchor: now,
             poll_deadline_explicit: false,
             next_outbox_run: None,
             urgent_outbox_flush: false,
@@ -1359,6 +1397,23 @@ impl AccountCoordinator {
                 .map_or(deadline, |existing| existing.min(deadline))
         } else {
             deadline
+        });
+    }
+
+    fn anchor_periodic_poll(&mut self) {
+        self.last_poll_anchor = Instant::now();
+        self.schedule_poll_after(self.poll_interval());
+    }
+
+    fn reschedule_periodic_poll(&mut self) {
+        let Some(current) = self.next_poll_deadline else {
+            return;
+        };
+        let periodic = (self.last_poll_anchor + self.poll_interval()).max(Instant::now());
+        self.next_poll_deadline = Some(if self.poll_deadline_explicit {
+            current.min(periodic)
+        } else {
+            periodic
         });
     }
 
@@ -1466,7 +1521,9 @@ impl AccountCoordinator {
             let scheduler = scheduler.clone();
             async move {
                 if pending_phase2.is_some() {
-                    scheduler.acquire_phase2_permit(key).await
+                    scheduler
+                        .acquire_phase2_permit(key, Phase2PermitKind::Pull)
+                        .await
                 } else {
                     std::future::pending().await
                 }
@@ -1477,7 +1534,9 @@ impl AccountCoordinator {
             let scheduler = scheduler.clone();
             async move {
                 tokio::time::sleep(backfill_pause).await;
-                scheduler.acquire_phase2_permit(key).await
+                scheduler
+                    .acquire_phase2_permit(key, Phase2PermitKind::Backfill)
+                    .await
             }
         };
         tokio::pin!(wait_backfill);
@@ -1651,7 +1710,7 @@ impl AccountCoordinator {
                     self.emit_sync_state(SyncState::Idle).await;
                 }
                 if self.sync_failures == 0 && !self.auth_paused {
-                    self.schedule_poll_after(self.poll_interval());
+                    self.reschedule_periodic_poll();
                 }
             }
             CoordinatorCommand::Backfill(request) => {
@@ -1926,7 +1985,7 @@ impl AccountCoordinator {
                     self.push_failures = self.push_failures.saturating_add(1);
                     self.push_resumes_at =
                         Some(Instant::now() + self.config.opportunistic_push_retry_cooldown);
-                    self.schedule_poll_after(self.poll_interval());
+                    self.anchor_periodic_poll();
                 }
                 Err(_) => {
                     self.push_mode.store(
@@ -1934,7 +1993,7 @@ impl AccountCoordinator {
                         Ordering::Relaxed,
                     );
                     self.is_push_refused = true;
-                    self.schedule_poll_after(self.poll_interval());
+                    self.anchor_periodic_poll();
                 }
             }
             return;
@@ -1996,7 +2055,7 @@ impl AccountCoordinator {
                 );
                 warn!(account_id = %self.account_id, error = %err, "the server does not push changes");
                 self.is_push_refused = true;
-                self.schedule_poll_after(self.poll_interval());
+                self.anchor_periodic_poll();
             }
         }
     }
@@ -2020,8 +2079,9 @@ impl AccountCoordinator {
         from_queued: bool,
     ) {
         let key = self.scheduler_key();
-        let background_inbox =
-            scope.is_inbox_only() && !from_queued && self.scheduler.is_other_phase2_active(key);
+        let background_inbox = scope.is_inbox_only()
+            && !from_queued
+            && self.scheduler.is_other_pull_phase2_active(key);
         let hold_barrier = !background_inbox && (from_queued || self.sync_failures == 0);
         let phase1_guard = self.scheduler.enter_phase1(key, from_queued, hold_barrier);
         let pull_interrupt = Arc::clone(&self.pull_interrupt);
@@ -2040,11 +2100,12 @@ impl AccountCoordinator {
 
         let next_pending = match &result {
             Ok(PullResult::Complete { deferred_phase2 }) => {
-                let requested = if background_inbox && self.pending_phase2.is_none() {
-                    *deferred_phase2
-                } else {
-                    merge_phase2(phase2_after, *deferred_phase2)
-                };
+                let requested =
+                    if background_inbox && self.has_synced && self.pending_phase2.is_none() {
+                        *deferred_phase2
+                    } else {
+                        merge_phase2(phase2_after, *deferred_phase2)
+                    };
                 let merged = merge_phase2(self.pending_phase2, requested);
                 self.set_pending_phase2(merged);
                 merged
@@ -2068,7 +2129,7 @@ impl AccountCoordinator {
         match result {
             Ok(PullResult::Complete { .. }) => {
                 if next_pending.is_some() || background_inbox {
-                    self.schedule_poll_after(self.poll_interval());
+                    self.anchor_periodic_poll();
                 }
                 if next_pending.is_none() {
                     self.scheduler.finish_cycle_without_phase2(key);
@@ -2121,7 +2182,7 @@ impl AccountCoordinator {
                 }
                 self.emit_sync_state(finished_state).await;
                 self.set_pending_phase2(None);
-                self.schedule_poll_after(self.poll_interval());
+                self.anchor_periodic_poll();
                 Ok(PullResult::Complete {
                     deferred_phase2: None,
                 })
@@ -2341,11 +2402,11 @@ impl AccountCoordinator {
                     .backfill_done_folders
                     .saturating_add(1)
                     .min(self.backfill_total_folders);
-                self.schedule_poll_after(self.poll_interval());
+                self.anchor_periodic_poll();
             }
         }
         if self.backfill_queue.is_empty() && self.sync_failures == 0 {
-            self.schedule_poll_after(self.poll_interval());
+            self.anchor_periodic_poll();
             if self.is_backfilling {
                 self.is_backfilling = false;
                 self.emit_sync_state(SyncState::Idle).await;
@@ -2827,7 +2888,7 @@ impl AccountCoordinator {
             return;
         }
 
-        self.schedule_poll_after(self.poll_interval());
+        self.anchor_periodic_poll();
         self.emit_sync_state(SyncState::Error {
             message: err.detail(),
         })

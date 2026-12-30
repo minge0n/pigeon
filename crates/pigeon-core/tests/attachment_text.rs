@@ -2060,9 +2060,10 @@ fn pdf_form_xobject_do_and_page_local_overrides_avoid_hashmap_cloning() {
 
     let mut inherited_fonts = String::new();
     for i in 1..=10_000u32 {
-        inherited_fonts.push_str(&format!("/F{i} 4 0 R "));
+        inherited_fonts.push_str(&format!("/F{i} 5 0 R "));
     }
-    let override_stream = zlib_compress(b"BT /FLocal 12 Tf (\\222) Tj /F9999 12 Tf (\\222) Tj ET");
+    let inherited_stream = zlib_compress(b"BT /F9999 12 Tf (\\222) Tj ET");
+    let local_stream = zlib_compress(b"BT /FLocal 12 Tf (\\222) Tj /F9999 12 Tf (\\222) Tj ET");
     let mut pdf_pages = b"%PDF-1.4\n".to_vec();
     pdf_pages.extend_from_slice(
         b"4 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
@@ -2079,42 +2080,53 @@ fn pdf_form_xobject_do_and_page_local_overrides_avoid_hashmap_cloning() {
     pdf_pages.extend_from_slice(
         format!(
             "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
-            override_stream.len()
+            inherited_stream.len()
         )
         .as_bytes(),
     );
-    pdf_pages.extend_from_slice(&override_stream);
+    pdf_pages.extend_from_slice(&inherited_stream);
+    pdf_pages.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf_pages.extend_from_slice(
+        format!(
+            "7 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            local_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf_pages.extend_from_slice(&local_stream);
     pdf_pages.extend_from_slice(b"\nendstream\nendobj\n");
     for page in 0..1_000u32 {
         let page_obj = 100 + page;
         pdf_pages.extend_from_slice(
-            format!(
-                "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /FLocal 5 0 R >> >> /Contents 6 0 R >>\nendobj\n"
-            )
-            .as_bytes(),
+            format!("{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n")
+                .as_bytes(),
         );
     }
-    pdf_pages.extend_from_slice(b"%%EOF\n");
+    pdf_pages.extend_from_slice(
+        b"1200 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /FLocal 4 0 R >> >> /Contents 7 0 R >>\nendobj\n%%EOF\n",
+    );
 
     let t1 = Instant::now();
-    let res_pages =
-        extract_attachment_text("page_local_override_1k.pdf", "application/pdf", &pdf_pages)
-            .expect(
-                "1,000 pages with local font override over 10k inherited fonts extract cleanly",
-            );
+    let res_pages = extract_attachment_text("page_inherited_1k.pdf", "application/pdf", &pdf_pages)
+        .expect("1,000 pages inheriting 10k /Pages fonts extract cleanly");
     let elapsed_pages = t1.elapsed();
     assert!(
         elapsed_pages < Duration::from_millis(150),
-        "1,000 pages overriding 1 local font over 10k inherited /Pages fonts took {elapsed_pages:?}"
+        "1,000 pages inheriting 10k /Pages fonts took {elapsed_pages:?}"
     );
     let pages_text = res_pages
         .text
         .as_deref()
-        .expect("expected 1,000-page override text");
-    assert_eq!(pages_text.lines().count(), 1_000);
+        .expect("expected 1,000-page inherited text");
+    let lines: Vec<&str> = pages_text.lines().collect();
+    assert_eq!(lines.len(), 1_001);
     assert!(
-        pages_text.lines().all(|line| line == "\u{00ED}\u{2019}"),
-        "pages should resolve local MacRoman override and inherited WinAnsi font"
+        lines[..1_000].iter().all(|&line| line == "\u{00ED}"),
+        "pages without own /Resources should inherit 10k /Pages MacRoman fonts"
+    );
+    assert_eq!(
+        lines[1_000], "\u{2019}\u{2019}",
+        "page with own /Resources replaces ancestor /Pages /Resources per ISO 32000-1"
     );
 }
 
@@ -2180,5 +2192,213 @@ fn pdf_form_xobject_draw_cap_truncates_with_diagnostic_note() {
     assert!(
         res.text.as_deref().is_some_and(|t| t.contains("First")),
         "expected earlier Form XObjects to still extract"
+    );
+}
+
+#[test]
+fn pdf_deep_pages_ancestors_inherit_root_tounicode_at_64_65_and_200_levels() {
+    let cmap = b"/CIDInit /ProcSet findresource begin\n\
+        1 beginbfchar\n\
+        <0001> <D55C>\n\
+        endbfchar\n\
+        end\n";
+    let content = zlib_compress(b"BT /F1 12 Tf <0001> Tj ET");
+
+    for depth in [64u32, 65, 200] {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.extend_from_slice(
+            format!("3 0 obj\n<< /Length {} >>\nstream\n", cmap.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(cmap);
+        pdf.extend_from_slice(b"endstream\nendobj\n");
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 3 0 R >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            format!(
+                "4 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                content.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            b"10 0 obj\n<< /Type /Pages /Resources << /Font << /F1 2 0 R >> >> >>\nendobj\n",
+        );
+        for level in 1..=depth {
+            let node_obj = 10 + level;
+            let parent_obj = node_obj - 1;
+            pdf.extend_from_slice(
+                format!("{node_obj} 0 obj\n<< /Type /Pages /Parent {parent_obj} 0 R >>\nendobj\n")
+                    .as_bytes(),
+            );
+        }
+        let deepest_parent = 10 + depth;
+        pdf.extend_from_slice(
+            format!(
+                "1000 0 obj\n<< /Type /Page /Parent {deepest_parent} 0 R /Contents 4 0 R >>\nendobj\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+
+        let res = extract_attachment_text("deep_ancestors.pdf", "application/pdf", &pdf)
+            .expect("deep /Pages chain should inherit root ToUnicode font");
+        assert_eq!(
+            res.text.as_deref(),
+            Some("한"),
+            "root ToUnicode font must still resolve at {depth} /Pages ancestors"
+        );
+    }
+}
+
+#[test]
+fn pdf_many_tj_operators_under_deep_pages_chain_run_in_constant_time_per_tj() {
+    use std::time::{Duration, Instant};
+
+    let mut stream_src = String::from("BT /MissingFont 12 Tf ");
+    for _ in 0..25_000 {
+        stream_src.push_str("() Tj ");
+    }
+    stream_src.push_str("/F1 12 Tf ");
+    for _ in 0..25_000 {
+        stream_src.push_str("() Tj ");
+    }
+    stream_src.push_str("(\\222) Tj ET");
+    let content = zlib_compress(stream_src.as_bytes());
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        b"10 0 obj\n<< /Type /Pages /Resources << /Font << /F1 2 0 R >> >> >>\nendobj\n",
+    );
+    for level in 1..=80u32 {
+        let node_obj = 10 + level;
+        let parent_obj = node_obj - 1;
+        pdf.extend_from_slice(
+            format!("{node_obj} 0 obj\n<< /Type /Pages /Parent {parent_obj} 0 R >>\nendobj\n")
+                .as_bytes(),
+        );
+    }
+    pdf.extend_from_slice(
+        b"500 0 obj\n<< /Type /Page /Parent 90 0 R /Contents 3 0 R >>\nendobj\n%%EOF\n",
+    );
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("deep_many_tj.pdf", "application/pdf", &pdf)
+        .expect("50k Tj operators under 80-level /Pages chain extract cleanly");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "50k Tj operators under 80-level /Pages chain took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref(), Some("\u{2019}"));
+}
+
+#[test]
+fn pdf_oversized_font_name_with_100k_tj_operators_is_bounded_and_fast() {
+    use std::time::{Duration, Instant};
+
+    let huge_name = "A".repeat(1024 * 1024);
+    let mut stream_src = format!("BT /F1 12 Tf (\\222) Tj /{huge_name} 12 Tf ");
+    for _ in 0..100_000 {
+        stream_src.push_str("() Tj ");
+    }
+    stream_src.push_str("(\\222) Tj (OK) Tj ET");
+    let content = zlib_compress(stream_src.as_bytes());
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /MacRomanEncoding >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Page /Resources << /Font << /F1 2 0 R >> >> /Contents 3 0 R >>\nendobj\n%%EOF\n",
+    );
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("huge_font_name_100k_tj.pdf", "application/pdf", &pdf)
+        .expect("1 MiB font name + 100k Tj operators extract cleanly");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "1 MiB font name + 100k Tj operators took {elapsed:?}"
+    );
+    assert_eq!(
+        res.text.as_deref(),
+        Some("\u{00ED}\u{2019}OK"),
+        "oversized Tf name should clear active font rather than retaining /F1"
+    );
+}
+
+#[test]
+fn pdf_q_tf_q_and_form_xobject_do_isolate_active_font_state() {
+    let form_stream = b"BT /FLocal 12 Tf (\\222) Tj ET";
+    let mut page_src = String::from("BT /FWin 12 Tf (\\222) Tj ");
+    page_src.push_str("q /FMac 12 Tf (\\222) Tj ");
+    for _ in 0..70 {
+        page_src.push_str("q ");
+    }
+    page_src.push_str("/FWin 12 Tf (\\222) Tj ");
+    for _ in 0..70 {
+        page_src.push_str("Q ");
+    }
+    page_src.push_str("(\\222) Tj Q ");
+    page_src.push_str("(\\222) Tj /Fm1 Do (\\222) Tj ET");
+    let page_stream = zlib_compress(page_src.as_bytes());
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /MacRomanEncoding >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /XObject /Subtype /Form /Resources << /Font << /FLocal 3 0 R >> >> /Length {} >>\nstream\n",
+            form_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(form_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            page_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&page_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Page /Resources << /Font << /FWin 2 0 R /FMac 3 0 R >> /XObject << /Fm1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n%%EOF\n",
+    );
+
+    let res = extract_attachment_text("q_tf_do_font_scoping.pdf", "application/pdf", &pdf)
+        .expect("q/Q and Form XObject Do should scope active font state");
+    assert_eq!(
+        res.text.as_deref(),
+        Some("\u{2019}\u{00ED}\u{2019}\u{00ED}\u{2019}\u{00ED}\n\u{2019}")
     );
 }

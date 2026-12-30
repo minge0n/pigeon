@@ -33,7 +33,8 @@ const MAX_PDF_CONTENT_SCAN_BYTES: usize = MAX_DECOMPRESSED_ARCHIVE_BYTES;
 const MAX_PDF_CMAP_SCAN_BYTES: usize = MAX_DECOMPRESSED_ARCHIVE_BYTES;
 const MAX_PDF_XOBJECT_DEPTH: usize = 8;
 const MAX_PDF_XOBJECT_DRAWS: usize = 65_536;
-const MAX_PDF_RESOURCE_SCOPE_LAYERS: usize = 64;
+const MAX_PDF_NAME_LOOKUP_LEN: usize = 256;
+const MAX_PDF_GRAPHICS_STATE_DEPTH: usize = 64;
 const TRUNCATED_OUTPUT_NOTE: &str = "Extracted text was truncated at the 256 KiB safety limit.";
 const OBJSTM_CAP_NOTE: &str =
     "PDF exceeded the 65,536 object safety cap; later pages may be omitted.";
@@ -1487,16 +1488,19 @@ struct PdfFontInfo {
     encoding: PdfFontEncoding,
 }
 
+type PdfFontMap = Arc<HashMap<Vec<u8>, PdfFontInfo>>;
+type PdfXObjectMap = Arc<HashMap<Vec<u8>, u32>>;
+
 #[derive(Clone, Default)]
 struct ResolvedPageResources {
-    fonts: Arc<HashMap<Vec<u8>, PdfFontInfo>>,
-    xobjects: Arc<HashMap<Vec<u8>, u32>>,
+    fonts: Option<PdfFontMap>,
+    xobjects: Option<PdfXObjectMap>,
 }
 
 #[derive(Clone, Default)]
 struct PdfResourceScope {
-    fonts: Vec<Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
-    xobjects: Vec<Arc<HashMap<Vec<u8>, u32>>>,
+    fonts: Vec<PdfFontMap>,
+    xobjects: Vec<PdfXObjectMap>,
 }
 
 impl PdfResourceScope {
@@ -1516,14 +1520,14 @@ impl PdfResourceScope {
     }
 
     fn push_overlay(&mut self, overlay: &ResolvedPageResources) -> (bool, bool) {
-        let pushed_fonts = if !overlay.fonts.is_empty() {
-            self.fonts.push(Arc::clone(&overlay.fonts));
+        let pushed_fonts = if let Some(fonts) = &overlay.fonts {
+            self.fonts.push(Arc::clone(fonts));
             true
         } else {
             false
         };
-        let pushed_xobjects = if !overlay.xobjects.is_empty() {
-            self.xobjects.push(Arc::clone(&overlay.xobjects));
+        let pushed_xobjects = if let Some(xobjects) = &overlay.xobjects {
+            self.xobjects.push(Arc::clone(xobjects));
             true
         } else {
             false
@@ -1537,21 +1541,6 @@ impl PdfResourceScope {
         }
         if pushed.1 {
             self.xobjects.pop();
-        }
-    }
-
-    fn push_inherited_overlay(&mut self, overlay: &ResolvedPageResources) {
-        if !overlay.fonts.is_empty() {
-            if self.fonts.len() >= MAX_PDF_RESOURCE_SCOPE_LAYERS {
-                self.fonts.remove(0);
-            }
-            self.fonts.push(Arc::clone(&overlay.fonts));
-        }
-        if !overlay.xobjects.is_empty() {
-            if self.xobjects.len() >= MAX_PDF_RESOURCE_SCOPE_LAYERS {
-                self.xobjects.remove(0);
-            }
-            self.xobjects.push(Arc::clone(&overlay.xobjects));
         }
     }
 }
@@ -1582,12 +1571,12 @@ struct PdfExtractionState {
     cmap_cache: HashMap<u32, Option<Arc<PdfCMap>>>,
     encoding_cache: HashMap<u32, CachedPdfEncoding>,
     font_info_cache: HashMap<u32, PdfFontInfo>,
-    font_dict_cache: HashMap<u32, Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
-    xobject_dict_cache: HashMap<u32, Arc<HashMap<Vec<u8>, u32>>>,
+    font_dict_cache: HashMap<u32, Option<PdfFontMap>>,
+    xobject_dict_cache: HashMap<u32, Option<PdfXObjectMap>>,
     xobject_meta_cache: HashMap<u32, CachedXObjectMeta>,
-    resource_font_cache: HashMap<u32, Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
-    resource_xobject_cache: HashMap<u32, Arc<HashMap<Vec<u8>, u32>>>,
-    parent_resources_cache: HashMap<u32, PdfResourceScope>,
+    resource_font_cache: HashMap<u32, Option<PdfFontMap>>,
+    resource_xobject_cache: HashMap<u32, Option<PdfXObjectMap>>,
+    parent_resources_cache: HashMap<u32, ResolvedPageResources>,
     indirect_contents_cache: HashMap<u32, Vec<u32>>,
 }
 
@@ -2442,17 +2431,18 @@ fn resolve_page_resources_cached(
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
 ) -> PdfResourceScope {
-    let mut scope = if let Some(parent_val) = pdf_dict_value_slice(page_dict, b"Parent")
+    // ISO 32000-1 §7.7.3.4: /Resources is inherited atomically; a node's own entry replaces ancestors.
+    let base = if let Some(res_val) = pdf_dict_value_slice(page_dict, b"Resources") {
+        resolve_resources_value(res_val, objects, by_num, state)
+    } else if let Some(parent_val) = pdf_dict_value_slice(page_dict, b"Parent")
         && let Some(parent_num) = parse_leading_indirect_ref(parent_val)
     {
         resolve_parent_resources_cached(parent_num, objects, by_num, state)
     } else {
-        PdfResourceScope::default()
+        ResolvedPageResources::default()
     };
-    if let Some(res_val) = pdf_dict_value_slice(page_dict, b"Resources") {
-        let local = resolve_resources_value(res_val, objects, by_num, state);
-        scope.push_overlay(&local);
-    }
+    let mut scope = PdfResourceScope::default();
+    scope.push_overlay(&base);
     scope
 }
 
@@ -2461,11 +2451,11 @@ fn resolve_parent_resources_cached(
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
-) -> PdfResourceScope {
-    let mut chain: Vec<(u32, Option<ResolvedPageResources>)> = Vec::new();
+) -> ResolvedPageResources {
+    let mut chain: Vec<u32> = Vec::new();
     let mut visited: HashSet<u32> = HashSet::new();
     let mut cur = start_parent_num;
-    let mut resolved = PdfResourceScope::default();
+    let mut resolved = ResolvedPageResources::default();
 
     loop {
         if let Some(cached) = state.parent_resources_cache.get(&cur) {
@@ -2479,9 +2469,11 @@ fn resolve_parent_resources_cached(
             break;
         };
         let parent_dict = objects[parent_idx].header_bytes;
-        let local = pdf_dict_value_slice(parent_dict, b"Resources")
-            .map(|res_val| resolve_resources_value(res_val, objects, by_num, state));
-        chain.push((cur, local));
+        chain.push(cur);
+        if let Some(res_val) = pdf_dict_value_slice(parent_dict, b"Resources") {
+            resolved = resolve_resources_value(res_val, objects, by_num, state);
+            break;
+        }
         if let Some(grandparent_val) = pdf_dict_value_slice(parent_dict, b"Parent")
             && let Some(grandparent_num) = parse_leading_indirect_ref(grandparent_val)
         {
@@ -2491,10 +2483,7 @@ fn resolve_parent_resources_cached(
         break;
     }
 
-    for (node_num, local) in chain.into_iter().rev() {
-        if let Some(res) = local {
-            resolved.push_inherited_overlay(&res);
-        }
+    for node_num in chain {
         state
             .parent_resources_cache
             .insert(node_num, resolved.clone());
@@ -2538,42 +2527,39 @@ fn build_resource_font_map_cached(
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
-) -> Arc<HashMap<Vec<u8>, PdfFontInfo>> {
+) -> Option<PdfFontMap> {
     if let Some(obj_num) = res_obj_num
         && let Some(cached) = state.resource_font_cache.get(&obj_num)
     {
-        return Arc::clone(cached);
+        return cached.clone();
     }
     let fonts = match pdf_dict_value_slice(resources_dict, b"Font") {
-        None => Arc::new(HashMap::new()),
+        None => None,
         Some(font_val) => {
             let trimmed = skip_pdf_ws(font_val);
             if !trimmed.starts_with(b"<<")
                 && let Some(font_dict_obj_num) = parse_leading_indirect_ref(trimmed)
             {
                 if let Some(cached) = state.font_dict_cache.get(&font_dict_obj_num) {
-                    Arc::clone(cached)
+                    cached.clone()
                 } else {
                     let font_dict = by_num
                         .get(&font_dict_obj_num)
                         .map_or(&b""[..], |&idx| objects[idx].header_bytes);
-                    let parsed =
-                        Arc::new(parse_font_dict_entries(font_dict, objects, by_num, state));
-                    state
-                        .font_dict_cache
-                        .insert(font_dict_obj_num, Arc::clone(&parsed));
-                    parsed
+                    let parsed = parse_font_dict_entries(font_dict, objects, by_num, state);
+                    let map = (!parsed.is_empty()).then(|| Arc::new(parsed));
+                    state.font_dict_cache.insert(font_dict_obj_num, map.clone());
+                    map
                 }
             } else {
                 let font_dict = extract_inline_pdf_dict(font_val);
-                Arc::new(parse_font_dict_entries(font_dict, objects, by_num, state))
+                let parsed = parse_font_dict_entries(font_dict, objects, by_num, state);
+                (!parsed.is_empty()).then(|| Arc::new(parsed))
             }
         }
     };
     if let Some(obj_num) = res_obj_num {
-        state
-            .resource_font_cache
-            .insert(obj_num, Arc::clone(&fonts));
+        state.resource_font_cache.insert(obj_num, fonts.clone());
     }
     fonts
 }
@@ -2586,12 +2572,15 @@ fn parse_font_dict_entries(
 ) -> HashMap<Vec<u8>, PdfFontInfo> {
     let mut fonts = HashMap::new();
     for (name, val) in parse_pdf_dict_entries(font_dict) {
+        if name.len() > MAX_PDF_NAME_LOOKUP_LEN {
+            continue;
+        }
         let trimmed = skip_pdf_ws(val);
         if !trimmed.starts_with(b"<<")
             && let Some(font_obj_num) = parse_leading_indirect_ref(trimmed)
         {
             if let Some(cached) = state.font_info_cache.get(&font_obj_num) {
-                fonts.insert(name, cached.clone());
+                fonts.insert(name.to_vec(), cached.clone());
                 continue;
             }
             let Some(&idx) = by_num.get(&font_obj_num) else {
@@ -2603,7 +2592,7 @@ fn parse_font_dict_entries(
             }
             let info = parse_pdf_font_info(resolved_font_dict, objects, by_num, state);
             state.font_info_cache.insert(font_obj_num, info.clone());
-            fonts.insert(name, info);
+            fonts.insert(name.to_vec(), info);
             continue;
         }
         let resolved_font_dict = extract_inline_pdf_dict(val);
@@ -2611,7 +2600,7 @@ fn parse_font_dict_entries(
             continue;
         }
         let info = parse_pdf_font_info(resolved_font_dict, objects, by_num, state);
-        fonts.insert(name, info);
+        fonts.insert(name.to_vec(), info);
     }
     fonts
 }
@@ -2622,41 +2611,43 @@ fn build_resource_xobject_map_cached(
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
     state: &mut PdfExtractionState,
-) -> Arc<HashMap<Vec<u8>, u32>> {
+) -> Option<PdfXObjectMap> {
     if let Some(obj_num) = res_obj_num
         && let Some(cached) = state.resource_xobject_cache.get(&obj_num)
     {
-        return Arc::clone(cached);
+        return cached.clone();
     }
     let xobjects = match pdf_dict_value_slice(resources_dict, b"XObject") {
-        None => Arc::new(HashMap::new()),
+        None => None,
         Some(xobj_val) => {
             let trimmed = skip_pdf_ws(xobj_val);
             if !trimmed.starts_with(b"<<")
                 && let Some(xobj_dict_obj_num) = parse_leading_indirect_ref(trimmed)
             {
                 if let Some(cached) = state.xobject_dict_cache.get(&xobj_dict_obj_num) {
-                    Arc::clone(cached)
+                    cached.clone()
                 } else {
                     let xobj_dict = by_num
                         .get(&xobj_dict_obj_num)
                         .map_or(&b""[..], |&idx| objects[idx].header_bytes);
-                    let parsed = Arc::new(parse_xobject_dict_entries(xobj_dict));
+                    let parsed = parse_xobject_dict_entries(xobj_dict);
+                    let map = (!parsed.is_empty()).then(|| Arc::new(parsed));
                     state
                         .xobject_dict_cache
-                        .insert(xobj_dict_obj_num, Arc::clone(&parsed));
-                    parsed
+                        .insert(xobj_dict_obj_num, map.clone());
+                    map
                 }
             } else {
                 let xobj_dict = extract_inline_pdf_dict(xobj_val);
-                Arc::new(parse_xobject_dict_entries(xobj_dict))
+                let parsed = parse_xobject_dict_entries(xobj_dict);
+                (!parsed.is_empty()).then(|| Arc::new(parsed))
             }
         }
     };
     if let Some(obj_num) = res_obj_num {
         state
             .resource_xobject_cache
-            .insert(obj_num, Arc::clone(&xobjects));
+            .insert(obj_num, xobjects.clone());
     }
     xobjects
 }
@@ -2664,8 +2655,11 @@ fn build_resource_xobject_map_cached(
 fn parse_xobject_dict_entries(xobj_dict: &[u8]) -> HashMap<Vec<u8>, u32> {
     let mut xobjects = HashMap::new();
     for (name, val) in parse_pdf_dict_entries(xobj_dict) {
+        if name.len() > MAX_PDF_NAME_LOOKUP_LEN {
+            continue;
+        }
         if let Some(obj_num) = parse_leading_indirect_ref(val) {
-            xobjects.insert(name, obj_num);
+            xobjects.insert(name.to_vec(), obj_num);
         }
     }
     xobjects
@@ -2871,7 +2865,7 @@ fn resolve_xobject_meta_cached(
         Some(xobj_stream) if pdf_dict_name_value(xobj_stream.dict, b"Subtype") == Some(b"Form") => {
             let resources = pdf_dict_value_slice(xobj_stream.dict, b"Resources")
                 .map(|val| resolve_resources_value(val, objects, by_num, state))
-                .filter(|res| !res.fonts.is_empty() || !res.xobjects.is_empty());
+                .filter(|res| res.fonts.is_some() || res.xobjects.is_some());
             CachedXObjectMeta::Form { resources }
         }
         _ => CachedXObjectMeta::NonForm,
@@ -3059,7 +3053,7 @@ fn has_pdf_name_token(bytes: &[u8], name: &[u8]) -> bool {
     false
 }
 
-fn parse_pdf_dict_entries(dict: &[u8]) -> Vec<(Vec<u8>, &[u8])> {
+fn parse_pdf_dict_entries(dict: &[u8]) -> Vec<(&[u8], &[u8])> {
     let inner = strip_outer_dict_delimiters(dict);
     let mut entries = Vec::new();
     let mut i = 0usize;
@@ -3076,7 +3070,7 @@ fn parse_pdf_dict_entries(dict: &[u8]) -> Vec<(Vec<u8>, &[u8])> {
         while name_end < inner.len() && !is_pdf_delimiter_or_space(inner[name_end]) {
             name_end += 1;
         }
-        let key = inner[name_start..name_end].to_vec();
+        let key = &inner[name_start..name_end];
         i = name_end;
         while i < inner.len() && inner[i].is_ascii_whitespace() {
             i += 1;
@@ -3518,6 +3512,14 @@ fn decode_utf16be_hex(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+#[derive(Clone)]
+enum ActivePdfFont {
+    Default,
+    Resolved(PdfFontInfo),
+    FallbackCmap,
+    UnmappedFallback,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_text_from_pdf_content_stream(
     stream: &[u8],
@@ -3531,9 +3533,16 @@ fn extract_text_from_pdf_content_stream(
     depth: usize,
 ) {
     let mut in_text_object = false;
-    let mut operands: Vec<PdfOperand> = Vec::new();
-    let mut current_font: Option<Vec<u8>> = None;
-    let mut distinct_fallback_fonts: HashSet<Vec<u8>> = HashSet::new();
+    let mut operands: Vec<PdfOperand<'_>> = Vec::new();
+    let mut active_font = if !resources.has_fonts() && single_fallback_cmap.is_some() {
+        ActivePdfFont::FallbackCmap
+    } else {
+        ActivePdfFont::Default
+    };
+    let mut graphics_state_stack: Vec<ActivePdfFont> = Vec::new();
+    let mut overflow_graphics_depth = 0usize;
+    let mut first_fallback_font: Option<&[u8]> = None;
+    let mut multiple_fallback_fonts = false;
     let mut i = 0usize;
 
     while i < stream.len() && !out.is_full() {
@@ -3580,7 +3589,12 @@ fn extract_text_from_pdf_content_stream(
             while i < stream.len() && !is_pdf_delimiter_or_space(stream[i]) {
                 i += 1;
             }
-            operands.push(PdfOperand::Name(stream[name_start..i].to_vec()));
+            let name_slice = &stream[name_start..i];
+            if name_slice.len() <= MAX_PDF_NAME_LOOKUP_LEN {
+                operands.push(PdfOperand::Name(name_slice));
+            } else {
+                operands.push(PdfOperand::OversizedName);
+            }
             continue;
         }
 
@@ -3610,15 +3624,58 @@ fn extract_text_from_pdf_content_stream(
                 }
                 in_text_object = false;
             }
+            b"q" => {
+                if graphics_state_stack.len() < MAX_PDF_GRAPHICS_STATE_DEPTH {
+                    graphics_state_stack.push(active_font.clone());
+                } else {
+                    overflow_graphics_depth += 1;
+                }
+            }
+            b"Q" => {
+                if overflow_graphics_depth > 0 {
+                    overflow_graphics_depth -= 1;
+                } else if let Some(saved_font) = graphics_state_stack.pop() {
+                    active_font = saved_font;
+                }
+            }
             b"Tf" => {
-                if let Some(name) = operands.iter().rev().find_map(|op| match op {
-                    PdfOperand::Name(n) => Some(n.clone()),
+                let font_operand = operands.iter().rev().find_map(|op| match op {
+                    PdfOperand::Name(n) => Some(Some(*n)),
+                    PdfOperand::OversizedName => Some(None),
                     _ => None,
-                }) {
-                    if !resources.has_fonts() && single_fallback_cmap.is_some() {
-                        distinct_fallback_fonts.insert(name.clone());
+                });
+                if let Some(maybe_name) = font_operand {
+                    if resources.has_fonts() {
+                        active_font = maybe_name
+                            .and_then(|name| resources.get_font(name))
+                            .cloned()
+                            .map_or(ActivePdfFont::Default, ActivePdfFont::Resolved);
+                    } else if single_fallback_cmap.is_some() {
+                        match maybe_name {
+                            None => {
+                                multiple_fallback_fonts = true;
+                                active_font = ActivePdfFont::UnmappedFallback;
+                            }
+                            Some(name) => {
+                                if !multiple_fallback_fonts {
+                                    match first_fallback_font {
+                                        None => first_fallback_font = Some(name),
+                                        Some(first) if first != name => {
+                                            multiple_fallback_fonts = true;
+                                        }
+                                        Some(_) => {}
+                                    }
+                                }
+                                active_font = if multiple_fallback_fonts {
+                                    ActivePdfFont::UnmappedFallback
+                                } else {
+                                    ActivePdfFont::FallbackCmap
+                                };
+                            }
+                        }
+                    } else {
+                        active_font = ActivePdfFont::Default;
                     }
-                    current_font = Some(name);
                 }
             }
             b"Do"
@@ -3666,54 +3723,45 @@ fn extract_text_from_pdf_content_stream(
                 }
             }
             b"Tj" if in_text_object => {
-                if let Some(PdfOperand::Bytes(raw)) = operands.last()
-                    && let Some((font_info, fallback_cmap)) = resolve_active_font(
-                        current_font.as_deref(),
-                        resources,
+                if let Some(PdfOperand::Bytes(raw)) = operands.last() {
+                    decode_with_active_font(
+                        raw,
+                        &active_font,
                         single_fallback_cmap,
-                        distinct_fallback_fonts.len(),
+                        multiple_fallback_fonts,
                         state,
-                    )
-                {
-                    decode_pdf_text_bytes_into(raw, font_info, fallback_cmap, state, out);
+                        out,
+                    );
                 }
             }
             b"'" | b"\"" if in_text_object => {
                 if !out.is_empty() && !out.ends_with('\n') && !out.push_char('\n') {
                     break;
                 }
-                if let Some(PdfOperand::Bytes(raw)) = operands.last()
-                    && let Some((font_info, fallback_cmap)) = resolve_active_font(
-                        current_font.as_deref(),
-                        resources,
+                if let Some(PdfOperand::Bytes(raw)) = operands.last() {
+                    decode_with_active_font(
+                        raw,
+                        &active_font,
                         single_fallback_cmap,
-                        distinct_fallback_fonts.len(),
+                        multiple_fallback_fonts,
                         state,
-                    )
-                {
-                    decode_pdf_text_bytes_into(raw, font_info, fallback_cmap, state, out);
+                        out,
+                    );
                 }
             }
             b"TJ" if in_text_object => {
-                if let Some(PdfOperand::Array(items)) = operands.last()
-                    && let Some((font_info, fallback_cmap)) = resolve_active_font(
-                        current_font.as_deref(),
-                        resources,
-                        single_fallback_cmap,
-                        distinct_fallback_fonts.len(),
-                        state,
-                    )
-                {
+                if let Some(PdfOperand::Array(items)) = operands.last() {
                     for item in items {
                         if out.is_full() {
                             break;
                         }
                         match item {
                             PdfOperand::Bytes(raw) => {
-                                decode_pdf_text_bytes_into(
+                                decode_with_active_font(
                                     raw,
-                                    font_info,
-                                    fallback_cmap,
+                                    &active_font,
+                                    single_fallback_cmap,
+                                    multiple_fallback_fonts,
                                     state,
                                     out,
                                 );
@@ -3748,31 +3796,36 @@ fn extract_text_from_pdf_content_stream(
     }
 }
 
-fn resolve_active_font<'a>(
-    current_font: Option<&[u8]>,
-    resources: &'a PdfResourceScope,
-    single_fallback_cmap: Option<&'a PdfCMap>,
-    distinct_fallback_font_count: usize,
+fn decode_with_active_font(
+    raw: &[u8],
+    active_font: &ActivePdfFont,
+    single_fallback_cmap: Option<&PdfCMap>,
+    multiple_fallback_fonts: bool,
     state: &mut PdfExtractionState,
-) -> Option<(Option<&'a PdfFontInfo>, Option<&'a PdfCMap>)> {
-    if resources.has_fonts() {
-        return Some((current_font.and_then(|name| resources.get_font(name)), None));
-    }
-    if let Some(cmap) = single_fallback_cmap {
-        if distinct_fallback_font_count <= 1 {
-            return Some((None, Some(cmap)));
+    out: &mut BoundedTextBuilder,
+) {
+    match active_font {
+        ActivePdfFont::Default => {
+            decode_pdf_text_bytes_into(raw, None, None, state, out);
         }
-        state.had_unmapped_cid = true;
-        return None;
+        ActivePdfFont::Resolved(font_info) => {
+            decode_pdf_text_bytes_into(raw, Some(font_info), None, state, out);
+        }
+        ActivePdfFont::FallbackCmap if !multiple_fallback_fonts => {
+            decode_pdf_text_bytes_into(raw, None, single_fallback_cmap, state, out);
+        }
+        ActivePdfFont::FallbackCmap | ActivePdfFont::UnmappedFallback => {
+            state.had_unmapped_cid = true;
+        }
     }
-    Some((None, None))
 }
 
-enum PdfOperand {
+enum PdfOperand<'a> {
     Bytes(Vec<u8>),
-    Name(Vec<u8>),
+    Name(&'a [u8]),
+    OversizedName,
     Number(f64),
-    Array(Vec<PdfOperand>),
+    Array(Vec<PdfOperand<'a>>),
 }
 
 fn is_pdf_delimiter_or_space(b: u8) -> bool {
@@ -3911,7 +3964,7 @@ fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn parse_pdf_array(stream: &[u8], start: usize) -> (Vec<PdfOperand>, usize) {
+fn parse_pdf_array<'a>(stream: &'a [u8], start: usize) -> (Vec<PdfOperand<'a>>, usize) {
     let mut items = Vec::new();
     let mut i = start + 1;
     while i < stream.len() {

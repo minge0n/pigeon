@@ -77,7 +77,10 @@ pub(crate) struct MentionPicker {
     choices: Vec<Mention>,
     highlighted: usize,
     scroll: ScrollHandle,
-    search: Task<()>,
+    /// While it runs, the choices are those of the text before.
+    search: Option<Task<()>>,
+    /// Return was pressed while the search still ran.
+    picks_first: bool,
     _typing: Subscription,
 }
 
@@ -100,7 +103,8 @@ impl MentionPicker {
             open_thread,
             highlighted: 0,
             scroll: ScrollHandle::new(),
-            search: Task::ready(()),
+            search: None,
+            picks_first: false,
             _typing: typing,
         };
         picker.find(String::new(), cx);
@@ -124,16 +128,21 @@ impl MentionPicker {
             let choices: Vec<Mention> = first.clone().into_iter().chain(rest).collect();
             choices.into_iter().take(MAX_CHOICES).collect()
         });
-        self.search = cx.spawn(async move |this, cx| {
+        self.picks_first = false;
+        self.search = Some(cx.spawn(async move |this, cx| {
             let choices = found.await;
             this.update(cx, |this, cx| {
+                this.search = None;
                 this.choices = choices;
                 this.highlighted = 0;
                 this.scroll.scroll_to_item(0);
+                if std::mem::take(&mut this.picks_first) {
+                    this.pick(0, cx);
+                }
                 cx.notify();
             })
             .ok();
-        });
+        }));
     }
 
     fn on_input_event(
@@ -145,6 +154,7 @@ impl MentionPicker {
     ) {
         match event {
             TextInputEvent::Changed(text) => self.find(text.to_string(), cx),
+            TextInputEvent::Submitted(_) if self.search.is_some() => self.picks_first = true,
             TextInputEvent::Submitted(_) => self.pick(self.highlighted, cx),
             TextInputEvent::Cancelled => cx.emit(MentionPickerEvent::Dismissed),
             TextInputEvent::TabPressed

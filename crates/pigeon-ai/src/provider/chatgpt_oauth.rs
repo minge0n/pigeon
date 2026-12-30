@@ -856,6 +856,11 @@ impl ChatGptOAuthProvider {
         payload: &serde_json::Value,
         timeout_ms: Option<u64>,
     ) -> Result<reqwest::Response, AiError> {
+        if self.model.trim().is_empty() {
+            return Err(AiError::InvalidRequest(
+                "ChatGPT OAuth model must not be empty".to_owned(),
+            ));
+        }
         let token = self.valid_access_token().await?;
         let mut response = self
             .client

@@ -20,7 +20,8 @@ use crate::provider::cli_common::{
     run_cli_complete, run_cli_output, run_cli_stream, user_home_dir,
 };
 use crate::settings::{
-    AgyEffort, AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS, split_agy_model_effort_suffix,
+    AgyEffort, AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS, known_agy_supported_efforts,
+    split_agy_model_effort_suffix,
 };
 use crate::types::{
     AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, ProviderToolTurnRequest,
@@ -41,11 +42,11 @@ pub const AGY_DENY_ALL_SETTINGS: &str = r#"{"permissions":{"deny":["read_file(*)
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgyModelCatalog {
-    efforts_by_model: Arc<RwLock<HashMap<String, Vec<AgyEffort>>>>,
+    efforts_by_model: Arc<RwLock<HashMap<String, Option<Vec<AgyEffort>>>>>,
 }
 
 impl AgyModelCatalog {
-    pub(crate) fn record(&self, discovered: HashMap<String, Vec<AgyEffort>>) {
+    pub(crate) fn record(&self, discovered: HashMap<String, Option<Vec<AgyEffort>>>) {
         let mut guard = self
             .efforts_by_model
             .write()
@@ -60,15 +61,23 @@ impl AgyModelCatalog {
             .contains_key(model_id)
     }
 
+    fn has_effort_variants(&self, base_model: &str) -> bool {
+        self.efforts_by_model
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(base_model)
+            .and_then(|v| v.as_ref())
+            .is_some_and(|levels| !levels.is_empty())
+    }
+
     fn supported_efforts(&self, base_model: &str) -> Option<Vec<AgyEffort>> {
-        if let Some(discovered) = self
+        if let Some(Some(discovered)) = self
             .efforts_by_model
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(base_model)
-            .cloned()
         {
-            return Some(discovered);
+            return Some(discovered.clone());
         }
         known_agy_supported_efforts(base_model).map(|slice| slice.to_vec())
     }
@@ -136,7 +145,13 @@ impl AgyCliProvider {
             (raw_model, self.effort)
         } else {
             let (base, suffix_effort) = split_agy_model_effort_suffix(raw_model);
-            (base, self.effort.or(suffix_effort))
+            let is_effort_family = self.model_catalog.has_effort_variants(base)
+                || known_agy_supported_efforts(base).is_some_and(|levels| !levels.is_empty());
+            if suffix_effort.is_some() && is_effort_family {
+                (base, self.effort.or(suffix_effort))
+            } else {
+                (raw_model, self.effort)
+            }
         };
 
         let resolved_effort = match (
@@ -944,24 +959,6 @@ fn standard_agy_dirs() -> Vec<PathBuf> {
     ]
 }
 
-fn known_agy_supported_efforts(base_model: &str) -> Option<&'static [AgyEffort]> {
-    const ALL_EFFORTS: &[AgyEffort] = &[
-        AgyEffort::Low,
-        AgyEffort::Medium,
-        AgyEffort::High,
-        AgyEffort::Xhigh,
-    ];
-    const UP_TO_HIGH: &[AgyEffort] = &[AgyEffort::Low, AgyEffort::Medium, AgyEffort::High];
-    const NO_EFFORT: &[AgyEffort] = &[];
-
-    match base_model {
-        "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" => Some(ALL_EFFORTS),
-        "gemini-4-carbon" | "claude-opus-5-5" | "claude-sonnet-5-5" => Some(UP_TO_HIGH),
-        "gemini-pro-orchestrator" | "gemini-pro-orchestrator-neon" => Some(NO_EFFORT),
-        _ => None,
-    }
-}
-
 fn clamp_agy_effort(requested: AgyEffort, supported: &[AgyEffort]) -> Option<AgyEffort> {
     if supported.is_empty() {
         return None;
@@ -1092,7 +1089,7 @@ fn split_extra_effort_suffix(id: &str) -> Option<&str> {
 
 fn parse_agy_models_output_with_catalog(
     stdout: &str,
-) -> (Vec<AiModelInfo>, HashMap<String, Vec<AgyEffort>>) {
+) -> (Vec<AiModelInfo>, HashMap<String, Option<Vec<AgyEffort>>>) {
     let raw_entries = parse_raw_agy_model_entries(stdout);
     let mut effort_family_counts: HashMap<String, usize> = HashMap::new();
     let mut bare_ids: HashMap<String, ()> = HashMap::new();
@@ -1107,7 +1104,8 @@ fn parse_agy_models_output_with_catalog(
     }
 
     let mut models: Vec<AiModelInfo> = Vec::new();
-    let mut catalog: HashMap<String, Vec<AgyEffort>> = HashMap::new();
+    let mut catalog: HashMap<String, Option<Vec<AgyEffort>>> = HashMap::new();
+    let mut saw_effort_enumeration = false;
 
     for entry in raw_entries {
         let (base, effort) = split_agy_model_effort_suffix(&entry.id);
@@ -1122,7 +1120,11 @@ fn parse_agy_models_output_with_catalog(
                 known_agy_supported_efforts(base).is_some_and(|levels| !levels.is_empty());
 
             if has_sibling || stripped_display.is_some() || is_known_effort_family {
-                let supported = catalog.entry(base.to_owned()).or_default();
+                saw_effort_enumeration = true;
+                let supported = catalog
+                    .entry(base.to_owned())
+                    .or_insert_with(|| Some(Vec::new()))
+                    .get_or_insert_with(Vec::new);
                 if !supported.contains(&effort) {
                     supported.push(effort);
                 }
@@ -1150,13 +1152,21 @@ fn parse_agy_models_output_with_catalog(
             continue;
         }
 
-        catalog.entry(entry.id.clone()).or_default();
+        catalog.entry(entry.id.clone()).or_insert(None);
         if !models.iter().any(|existing| existing.id == entry.id) {
             models.push(AiModelInfo {
                 id: entry.id,
                 display_name: entry.display_name,
                 owned_by: entry.owned_by,
             });
+        }
+    }
+
+    if saw_effort_enumeration {
+        for levels in catalog.values_mut() {
+            if levels.is_none() {
+                *levels = Some(Vec::new());
+            }
         }
     }
 

@@ -67,6 +67,24 @@ impl AgyEffort {
     }
 }
 
+pub fn known_agy_supported_efforts(base_model: &str) -> Option<&'static [AgyEffort]> {
+    const ALL_EFFORTS: &[AgyEffort] = &[
+        AgyEffort::Low,
+        AgyEffort::Medium,
+        AgyEffort::High,
+        AgyEffort::Xhigh,
+    ];
+    const UP_TO_HIGH: &[AgyEffort] = &[AgyEffort::Low, AgyEffort::Medium, AgyEffort::High];
+    const NO_EFFORT: &[AgyEffort] = &[];
+
+    match base_model {
+        "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" => Some(ALL_EFFORTS),
+        "gemini-4-carbon" | "claude-opus-5-5" | "claude-sonnet-5-5" => Some(UP_TO_HIGH),
+        "gemini-pro-orchestrator" | "gemini-pro-orchestrator-neon" => Some(NO_EFFORT),
+        _ => None,
+    }
+}
+
 pub fn split_agy_model_effort_suffix(model: &str) -> (&str, Option<AgyEffort>) {
     let trimmed = model.trim();
     let Some((base, suffix)) = trimmed.rsplit_once('-') else {
@@ -181,7 +199,7 @@ impl AiOutputLanguage {
                     .to_owned(),
             ),
             (AiCapability::ComposeAssist, Some(lang)) => Some(format!(
-                "Write the reply or rewritten text in {lang} unless the user's instruction explicitly requests translating or writing in another specific language. Keep all JSON keys untranslated."
+                "Write the email reply in {lang} unless the user's instruction explicitly requests writing in another specific language. Keep all JSON keys untranslated."
             )),
             (AiCapability::EventExtraction, None) => Some(
                 "Keep JSON keys, RFC 3339 timestamps, YYYY-MM-DD dates, IANA timezones, URLs, and email addresses strictly canonical and untranslated."
@@ -388,23 +406,37 @@ impl AiProviderConfig {
     }
 
     pub fn normalize(&mut self) {
-        if let Self::AgyCli { model, effort, .. } = self
-            && let Some(raw_model) = model.as_deref()
-        {
-            let trimmed = raw_model.trim();
-            if trimmed.is_empty() {
-                *model = None;
-                return;
-            }
-            let (base, suffix_effort) = split_agy_model_effort_suffix(trimmed);
-            if let Some(parsed_effort) = suffix_effort {
-                *model = Some(base.to_owned());
-                if effort.is_none() {
-                    *effort = Some(parsed_effort);
+        match self {
+            Self::AgyCli { model, effort, .. } => {
+                if let Some(raw_model) = model.as_deref() {
+                    let trimmed = raw_model.trim();
+                    if trimmed.is_empty() {
+                        *model = None;
+                        return;
+                    }
+                    let (base, suffix_effort) = split_agy_model_effort_suffix(trimmed);
+                    if let Some(parsed_effort) = suffix_effort
+                        && known_agy_supported_efforts(base)
+                            .is_some_and(|levels| !levels.is_empty())
+                    {
+                        *model = Some(base.to_owned());
+                        if effort.is_none() {
+                            *effort = Some(parsed_effort);
+                        }
+                    } else if trimmed.len() != raw_model.len() {
+                        *model = Some(trimmed.to_owned());
+                    }
                 }
-            } else if trimmed.len() != raw_model.len() {
-                *model = Some(trimmed.to_owned());
             }
+            Self::ChatGptOAuth { model, .. } => {
+                let trimmed = model.trim();
+                if trimmed.is_empty() {
+                    *model = default_chatgpt_model();
+                } else if trimmed.len() != model.len() {
+                    *model = trimmed.to_owned();
+                }
+            }
+            _ => {}
         }
     }
 }

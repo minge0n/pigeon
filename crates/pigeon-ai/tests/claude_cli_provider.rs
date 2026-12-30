@@ -588,4 +588,51 @@ exit 1
             ..
         }
     ));
+
+    let helper_pid_file = dir.path().join("claude_list_helper.pid");
+    let helper_script = write_mock_cli(
+        dir.path(),
+        "mock-claude-helper-list",
+        &format!(
+            r#"
+cat >/dev/null
+sleep 30 >/dev/null 2>&1 </dev/null &
+printf '%s\n' "$!" > "{pid}"
+printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","response":{{"models":[{{"value":"opus"}}]}}}}}}'
+"#,
+            pid = helper_pid_file.display()
+        ),
+    );
+    let helper_provider = ClaudeAgentCliProvider::new(Some(helper_script), None, 10);
+    assert_eq!(
+        helper_provider
+            .list_models()
+            .await
+            .expect("list with helper")
+            .len(),
+        1
+    );
+    let helper_pid = std::fs::read_to_string(&helper_pid_file)
+        .expect("helper pid")
+        .trim()
+        .to_owned();
+    let mut exited = false;
+    for _ in 0..40 {
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &helper_pid])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("kill -0")
+            .success();
+        if !alive {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        exited,
+        "list_models background helper {helper_pid} must be terminated on completion"
+    );
 }

@@ -792,3 +792,128 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"OK"}}'
         ]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_model_normalization_preserves_custom_suffix_and_bare_listing_effort() {
+    let dir = TempDir::new().expect("tempdir");
+    let custom_log = dir.path().join("custom.log");
+    let custom_script = write_mock_agy(
+        dir.path(),
+        "mock-agy-custom-low",
+        &format!(
+            r#"
+model=""
+effort=""
+is_models=0
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--model" ]; then model="$a"; fi
+    if [ "$prev" = "--effort" ]; then effort="$a"; fi
+    if [ "$a" = "models" ]; then is_models=1; fi
+    prev="$a"
+done
+if [ "$is_models" = "1" ]; then
+    printf 'custom-edge-low\tCustom Edge Low\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'model=%s effort=%s\n' "$model" "$effort" >> "{log}"
+printf '%s\n' '{{"type":"result","is_error":false,"result":"OK"}}'
+"#,
+            log = custom_log.display(),
+        ),
+    );
+
+    let req = AiRequest::new(AiCapability::ThreadSummary, vec![AiMessage::user("hi")]);
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: Some(custom_script.clone()),
+                model: None,
+                effort: None,
+                timeout_secs: 10,
+            },
+            ..Default::default()
+        },
+        Arc::new(NoCredentials),
+    );
+    let listed = runtime.list_models().await.expect("list custom");
+    assert_eq!(listed[0].id, "custom-edge-low");
+    runtime.update_settings(AiSettings {
+        enabled: true,
+        provider: AiProviderConfig::AgyCli {
+            binary_path: Some(custom_script),
+            model: Some(listed[0].id.clone()),
+            effort: None,
+            timeout_secs: 10,
+        },
+        ..Default::default()
+    });
+    runtime
+        .complete(&req)
+        .await
+        .expect("complete custom-edge-low");
+    assert_eq!(
+        std::fs::read_to_string(&custom_log).expect("read custom log"),
+        "model=custom-edge-low effort=\n"
+    );
+
+    let bare_log = dir.path().join("bare.log");
+    let bare_script = write_mock_agy(
+        dir.path(),
+        "mock-agy-bare-list",
+        &format!(
+            r#"
+model=""
+effort=""
+is_models=0
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "--model" ]; then model="$a"; fi
+    if [ "$prev" = "--effort" ]; then effort="$a"; fi
+    if [ "$a" = "models" ]; then is_models=1; fi
+    prev="$a"
+done
+if [ "$is_models" = "1" ]; then
+    printf 'Available models:\n- gemini-4-neon (default)\n'
+    exit 0
+fi
+cat >/dev/null
+printf 'model=%s effort=%s\n' "$model" "$effort" >> "{log}"
+printf '%s\n' '{{"type":"result","is_error":false,"result":"OK"}}'
+"#,
+            log = bare_log.display(),
+        ),
+    );
+    let bare_runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: Some(bare_script),
+                model: Some("gemini-4-neon".to_owned()),
+                effort: Some(AgyEffort::High),
+                timeout_secs: 10,
+            },
+            ..Default::default()
+        },
+        Arc::new(NoCredentials),
+    );
+    bare_runtime.complete(&req).await.expect("before list");
+    bare_runtime.list_models().await.expect("bare list");
+    bare_runtime.complete(&req).await.expect("after bare list");
+    assert_eq!(
+        std::fs::read_to_string(&bare_log).expect("read bare log"),
+        "model=gemini-4-neon effort=high\nmodel=gemini-4-neon effort=high\n"
+    );
+
+    let empty_chatgpt: AiSettings = serde_json::from_str(
+        r#"{"enabled":true,"provider":{"kind":"chat_gpt_o_auth","model":""}}"#,
+    )
+    .expect("deserialize empty chatgpt model");
+    let AiProviderConfig::ChatGptOAuth { model, .. } = empty_chatgpt.normalized().provider else {
+        panic!("expected ChatGptOAuth");
+    };
+    assert!(!model.is_empty());
+}

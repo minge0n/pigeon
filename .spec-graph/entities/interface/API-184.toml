@@ -1,0 +1,26 @@
+schema = 1
+id = "API-184"
+type = "interface"
+title = "Dynamic CLI/SIWC Model Discovery, Agy Effort Resolution, and AiOutputLanguage"
+description = "AgyCliProvider deduplicates agy models output and caches per-model supported efforts in DefaultProviderFactory with static capability fallback for execution-time clamping. ClaudeAgentCliProvider implements list_models via sandboxed stream-json control_request initialize. ChatGptOAuthProvider::list_models filters non-chat utility models and deduplicates live /v1/models results. AiOutputLanguage on AiSettings (default Auto) is persisted in PimStore and injected by AiRuntime across chat, summary, compose, and calendar extraction while skipping NaturalLanguageSearch."
+status = "active"
+created_at = 2026-12-30T17:30:00+09:00
+updated_at = 2026-12-30T17:35:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-ai/src/provider/agy_cli.rs",
+  "crates/pigeon-ai/src/provider/claude_cli.rs",
+  "crates/pigeon-ai/src/provider/chatgpt_oauth.rs",
+  "crates/pigeon-ai/src/provider/cli_common.rs",
+  "crates/pigeon-ai/src/settings.rs",
+  "crates/pigeon-ai/src/runtime.rs",
+  "crates/pigeon-ai/src/chat.rs",
+  "crates/pigeon-ai/src/lib.rs",
+  "crates/pigeon-store/src/ai_credentials.rs",
+  "crates/pigeon-store/src/ai_service.rs",
+]
+
+[[relations]]
+to = "REQ-184"
+type = "implements"

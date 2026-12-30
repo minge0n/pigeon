@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-184"
+type = "requirement"
+title = "Dynamic CLI/SIWC Model Discovery, Antigravity Effort Resolution, and Configurable AI Output Language"
+description = "Google Antigravity (agy CLI), Claude Code CLI, and Sign in with ChatGPT (SIWC) dynamically fetch available models without hardcoded static model lists. agy CLI collapses effort-suffixed variants into deduplicated base model IDs, resolves and clamps (model, effort) cleanly at execution time, and heals legacy suffixed saved settings. Claude Code CLI queries its installed binary via sandboxed stream-json control initialize without persisting sessions. ChatGPT OAuth fetches live chat/responses-capable models from GET /v1/models. AiSettings includes a backward-compatible output_language setting (defaulting to Auto) injected into chat, summary, compose, and calendar extraction prompts without translating JSON schemas, tool schemas, or natural-language search plans."
+status = "active"
+created_at = 2026-12-30T17:30:00+09:00
+updated_at = 2026-12-30T17:35:00+09:00
+
+[metadata]
+source = "Post-0.3.0 user bug reports and feature requests for Settings -> AI"
+
+[[relations]]
+to = "ACT-184"
+type = "has_criterion"

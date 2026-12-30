@@ -1,0 +1,30 @@
+schema = 1
+id = "TST-184"
+type = "test"
+title = "Dynamic CLI/SIWC Model Discovery, Agy Effort, and Output Language Tests"
+description = "Unit and integration tests in pigeon-ai and pigeon-store covering agy models deduplication, effort clamping/omission, legacy setting normalization, Claude CLI dynamic stream-json initialize model discovery, ChatGPT OAuth /v1/models chat-model filtering, AiOutputLanguage prompt injection across capabilities, and PimStore/PimAiService round-trip persistence."
+status = "active"
+created_at = 2026-12-30T17:30:00+09:00
+updated_at = 2026-12-30T17:35:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo test -p pigeon-ai -p pigeon-store --locked"
+paths = [
+  "crates/pigeon-ai/src/provider/agy_cli.rs",
+  "crates/pigeon-ai/src/provider/claude_cli.rs",
+  "crates/pigeon-ai/src/provider/chatgpt_oauth.rs",
+  "crates/pigeon-ai/src/settings.rs",
+  "crates/pigeon-ai/tests/agy_cli_provider.rs",
+  "crates/pigeon-ai/tests/claude_cli_provider.rs",
+  "crates/pigeon-ai/tests/chatgpt_oauth_provider.rs",
+  "crates/pigeon-ai/tests/tasks_contracts.rs",
+  "crates/pigeon-store/tests/ai_service_integration.rs",
+]
+
+[[relations]]
+to = "ACT-184"
+type = "verifies"
+
+[[relations]]
+to = "API-184"
+type = "verifies"

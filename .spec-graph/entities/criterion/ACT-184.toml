@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-184"
+type = "criterion"
+title = "Dynamic CLI/SIWC Models, Antigravity Effort Resolution, and AI Output Language — Acceptance"
+description = "Given agy CLI, Claude Code CLI, and ChatGPT OAuth providers plus AiSettings output_language configuration, when list_models runs on each provider, then each returns live discovered models with no hardcoded fallback (agy deduplicates effort suffixes in order, Claude queries stream-json initialize without session persistence, SIWC queries /v1/models filtering non-chat utility models); when AgyCliProvider executes or loads legacy suffixed settings, then base model and clamped/omitted effort resolve without CLI errors; and when output_language is Auto or an explicit language, then AiRuntime injects matching language directives for chat, summary, compose, and calendar extraction while leaving natural-language search plans and JSON/tool schemas untranslated."
+status = "active"
+created_at = 2026-12-30T17:30:00+09:00
+updated_at = 2026-12-30T17:35:00+09:00
+
+[metadata]
+given = "agy CLI, Claude Code CLI, ChatGPT OAuth (SIWC) providers, legacy suffixed AgyCli settings, and AiSettings output_language"
+when = "list_models, execution, settings load/save, and AI capability requests run"
+then = "all three providers return live discovered models with no static fallback, agy deduplicates effort suffixes and clamps/omits unsupported efforts and heals legacy settings, and AiRuntime applies output_language directives to prose capabilities without altering search plans or structured schemas"

@@ -1,0 +1,16 @@
+schema = 1
+id = "PHS-016"
+type = "phase"
+title = "Phase 16 — 0.3.x Post-Release Bugfixes & AI Provider Polish"
+description = "Targeted post-v0.3.0 backend and UI improvements: clean Antigravity (agy CLI) model deduplication and effort resolution, dynamic model discovery across agy CLI, Claude Code CLI, and Sign in with ChatGPT (SIWC) without hardcoded defaults, configurable AI output language, and duplicate legacy Google OAuth row cleanup."
+status = "active"
+created_at = 2026-12-30T17:30:00+09:00
+updated_at = 2026-12-30T17:35:00+09:00
+
+[metadata]
+goal = "CLI and SIWC AI providers fetch models dynamically with clean effort separation, AI output language is configurable across chat/summary/compose/calendar prompts without corrupting structured schemas or search queries, and Settings removes redundant legacy Google OAuth fields."
+order = 16.0
+
+[[relations]]
+to = "PLN-002"
+type = "belongs_to"

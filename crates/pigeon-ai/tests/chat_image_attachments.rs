@@ -7,16 +7,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::{MockHttpServer, MockResponse};
 #[cfg(unix)]
-use pigeon_ai::{AgyCliProvider, ClaudeAgentCliProvider};
+use pigeon_ai::{AgyCliProvider, AgyEffort, ClaudeAgentCliProvider};
 use pigeon_ai::{
-    AgyEffort, AiCapability, AiChatSession, AiError, AiProvider, AiProviderConfig, AiProviderKind,
-    AiRequest, AiResponse, AiRuntime, AiSettings, AiStream, AnthropicProvider,
-    ChatGptOAuthCredentials, ChatGptOAuthProvider, ChatImageAttachment, ChatTranscriptMessage,
-    GeminiProvider, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES_PER_TURN,
-    MAX_PROVIDER_IMAGE_BASE64_BYTES, NoCredentials, OpenAiCompatibleProvider, PersistedChatSession,
-    PigeonReadToolCall, PigeonToolExecutor, ProviderAvailability, ProviderFactory,
-    ProviderToolTurnRequest, ProviderToolTurnResponse, SecretString, StaticCredentialStore,
-    TokenUsage, validate_chat_images,
+    AiCapability, AiChatSession, AiError, AiProvider, AiProviderConfig, AiProviderKind, AiRequest,
+    AiResponse, AiRuntime, AiSettings, AiStream, AnthropicProvider, ChatGptOAuthCredentials,
+    ChatGptOAuthProvider, ChatImageAttachment, ChatTranscriptMessage, GeminiProvider,
+    MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES_PER_TURN, MAX_PROVIDER_IMAGE_BASE64_BYTES, NoCredentials,
+    OpenAiCompatibleProvider, PersistedChatSession, PigeonReadToolCall, PigeonToolExecutor,
+    ProviderAvailability, ProviderFactory, ProviderToolTurnRequest, ProviderToolTurnResponse,
+    SecretString, StaticCredentialStore, TokenUsage, validate_chat_images,
 };
 use serde_json::json;
 #[cfg(unix)]

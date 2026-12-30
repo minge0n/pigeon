@@ -274,9 +274,11 @@ pub struct MailState {
     pub(crate) width_change: ListWidthChange,
     pub(crate) resize: Option<ListResize>,
     pub threads: Vec<ThreadSummary>,
-    /// The messages of the conversations that are open in the list.
+    /// The messages of the conversation that is open in the list.
     pub(crate) expanded: HashMap<ThreadId, Vec<MessageSummary>>,
     pub selected: Option<ThreadId>,
+    /// The row of the click that may turn out to be the first of a double click.
+    pub(crate) clicked_row: Option<ThreadId>,
     pub selection: MultiSelection,
     pub detail: Option<ThreadDetail>,
     pub search_open: bool,
@@ -313,6 +315,7 @@ impl MailState {
             threads: Vec::new(),
             expanded: HashMap::new(),
             selected: None,
+            clicked_row: None,
             selection: MultiSelection::default(),
             detail: None,
             search_open: false,
@@ -421,6 +424,7 @@ impl PigeonWorkspace {
             .and_then(|id| self.backend.load_thread_detail(id));
         if previous != self.mail.selected {
             self.reader_thread_changed(cx);
+            self.close_left_thread(cx);
         }
         self.drop_stale_attachment_panel(previous != self.mail.selected, cx);
         self.load_reader_images(cx);
@@ -566,6 +570,7 @@ impl PigeonWorkspace {
         self.mail.account_filter = account;
         self.mail.filter_generation += 1;
         self.mail.selected = None;
+        self.mail.expanded.clear();
         self.mail.selection.clear();
         self.reload_threads(cx);
         self.mail.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -718,7 +723,10 @@ impl PigeonWorkspace {
             .relative()
             .size_full()
             .flex()
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.click_count == 1 {
+                    this.mail.clicked_row = None;
+                }
                 this.mail_focus.focus(window, cx);
                 cx.notify();
             }))
@@ -944,8 +952,12 @@ impl PigeonWorkspace {
         let row_count = self.list_rows(cx).len();
 
         div()
+            .id("thread-list-rows")
             .flex_1()
             .min_h_0()
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.double_click_row(event, window, cx)
+            }))
             .child(
                 uniform_list(
                     "thread-list",

@@ -218,6 +218,7 @@ impl PigeonWorkspace {
         if !self.mail.selected.is_some_and(leaves) {
             return;
         }
+        self.mail.expanded.retain(|id, _| !leaves(*id));
         let ids = self.selectable_ids();
         let first_leaving = ids.iter().position(|id| leaves(*id)).unwrap_or(0);
         let last_leaving = ids.iter().rposition(|id| leaves(*id)).unwrap_or(0);

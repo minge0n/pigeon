@@ -72,6 +72,35 @@ impl PigeonWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.click_count() == 2 {
+            return;
+        }
+        self.mail.clicked_row = Some(thread_id);
+        self.pick_row(thread_id, event, window, cx);
+    }
+
+    /// Runs the second click of a double click on the row that the first one hit. That click can
+    /// close a conversation above, and another row or none is under the pointer then.
+    pub(crate) fn double_click_row(
+        &mut self,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count() == 2
+            && let Some(thread_id) = self.mail.clicked_row.take()
+        {
+            self.pick_row(thread_id, event, window, cx);
+        }
+    }
+
+    fn pick_row(
+        &mut self,
+        thread_id: ThreadId,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reader.text.clear();
         let modifiers = event.modifiers();
         if modifiers.secondary(cx) {

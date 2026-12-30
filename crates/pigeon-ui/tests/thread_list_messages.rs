@@ -6,8 +6,8 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use gpui::{
-    Bounds, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
-    point, px, size,
+    Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, ScrollDelta,
+    ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
 };
 use pigeon_core::model::{MessageId, ThreadId};
 use pigeon_ui::webview::{WindowWebViewRegistry, supports_embedded_webview};
@@ -27,7 +27,19 @@ fn letter(from: &'static str, minutes_ago: i64) -> Letter<'static> {
 
 /// `count` messages, the newest `newest` minutes old and each a minute after the one before it.
 fn conversation(mailbox: &Mailbox, count: i64, newest: i64) -> (ThreadId, Vec<MessageId>) {
-    let letters = (0..count).rev().map(|index| letter("Bob", newest + index));
+    conversation_about("Plans", mailbox, count, newest)
+}
+
+fn conversation_about(
+    subject: &'static str,
+    mailbox: &Mailbox,
+    count: i64,
+    newest: i64,
+) -> (ThreadId, Vec<MessageId>) {
+    let letters = (0..count).rev().map(|index| Letter {
+        subject,
+        ..letter("Bob", newest + index)
+    });
     let thread_id = mailbox.deliver_conversation(letters.collect());
     let stored = mailbox.store.get_thread_detail(thread_id).expect("read");
     let messages = stored.expect("a thread").messages;
@@ -211,8 +223,10 @@ fn the_keyboard_opens_walks_and_closes_the_messages(cx: &mut TestAppContext) {
     }
     cx.simulate_keystrokes("down");
     assert!(is_on_thread(cx, below), "the next conversation comes next");
-    cx.simulate_keystrokes("up up");
-    assert_eq!(selected(&workspace, cx), Some(long));
+    assert_eq!(listed(cx, &messages), 0, "and closes the one before");
+    cx.simulate_keystrokes("up");
+    assert!(is_on_thread(cx, long));
+    cx.simulate_keystrokes("right right down");
     assert_eq!(highlighted(cx, &messages), [1]);
 
     cx.simulate_keystrokes("left");
@@ -234,6 +248,169 @@ fn the_keyboard_opens_walks_and_closes_the_messages(cx: &mut TestAppContext) {
     from_palette(cx);
     let toasts = workspace.read_with(cx, |it, _| it.toast_messages());
     assert_eq!(toasts, ["This conversation has only one message"]);
+}
+
+/// Two conversations of three messages each, and a single message above and below them.
+struct Four {
+    mailbox: Mailbox,
+    above: ThreadId,
+    first: (ThreadId, Vec<MessageId>),
+    second: (ThreadId, Vec<MessageId>),
+    below: ThreadId,
+}
+
+impl Four {
+    fn deliver() -> Self {
+        let mailbox = Mailbox::open();
+        Self {
+            above: mailbox.deliver(letter("Dana", 1)),
+            first: conversation(&mailbox, 3, 10),
+            second: conversation_about("Second", &mailbox, 3, 20),
+            below: mailbox.deliver(letter("Carol", 60)),
+            mailbox,
+        }
+    }
+}
+
+#[gpui::test]
+fn a_conversation_closes_when_the_user_goes_to_another(cx: &mut TestAppContext) {
+    let four = Four::deliver();
+    let (first, messages) = &four.first;
+    let (workspace, cx) = open(&four.mailbox, cx);
+    let open_first = |cx: &mut VisualTestContext| {
+        click(cx, &format!("thread-row-{first}"));
+        click(cx, &count_of(*first));
+        assert_eq!(listed(cx, messages), 3);
+    };
+    let by_click =
+        |id: ThreadId| move |cx: &mut VisualTestContext| click(cx, &format!("thread-row-{id}"));
+    let by_key =
+        |keys: &'static str| move |cx: &mut VisualTestContext| cx.simulate_keystrokes(keys);
+    type Leave<'a> = (&'a str, ThreadId, Box<dyn Fn(&mut VisualTestContext)>);
+    let ways: [Leave; 4] = [
+        ("a click below", four.below, Box::new(by_click(four.below))),
+        ("a click above", four.above, Box::new(by_click(four.above))),
+        (
+            "the keyboard down",
+            four.second.0,
+            Box::new(by_key("j j j j")),
+        ),
+        ("the keyboard up", four.above, Box::new(by_key("k"))),
+    ];
+    for (way, next, leave) in ways {
+        open_first(cx);
+        for message in messages {
+            click(cx, &format!("list-message-{message}"));
+            assert_eq!(listed(cx, messages), 3, "inside, it stays open");
+        }
+        click(cx, &format!("thread-row-{first}"));
+        leave(cx);
+        assert_eq!(selected(&workspace, cx), Some(next), "{way}");
+        assert_eq!(listed(cx, messages), 0, "{way}");
+    }
+}
+
+#[gpui::test]
+fn filing_a_conversation_leaves_none_open(cx: &mut TestAppContext) {
+    for file in ["e", "#"] {
+        let four = Four::deliver();
+        let (first, messages) = &four.first;
+        let (workspace, cx) = open(&four.mailbox, cx);
+        click(cx, &format!("thread-row-{first}"));
+        cx.simulate_keystrokes("right right");
+        assert_eq!(highlighted(cx, messages), [0]);
+        cx.simulate_keystrokes(file);
+        cx.executor().advance_clock(StdDuration::from_secs(1));
+        assert_eq!(selected(&workspace, cx), Some(four.second.0), "{file}");
+        assert_eq!(listed(cx, messages) + listed(cx, &four.second.1), 0);
+        cx.simulate_keystrokes("secondary-z");
+        assert!(shows(cx, &format!("thread-row-{first}")), "{file}");
+        assert_eq!(listed(cx, messages), 0, "it comes back closed");
+        cx.update(|window, _| window.remove_window());
+    }
+}
+
+#[gpui::test]
+fn only_one_conversation_is_open_at_a_time(cx: &mut TestAppContext) {
+    let four = Four::deliver();
+    let (workspace, cx) = open(&four.mailbox, cx);
+    click(cx, &count_of(four.first.0));
+    click(cx, &count_of(four.second.0));
+    assert_eq!(listed(cx, &four.first.1), 0);
+    assert_eq!(listed(cx, &four.second.1), 3);
+    assert_eq!(selected(&workspace, cx), Some(four.above));
+
+    click(cx, "folder-Starred");
+    click(cx, "folder-Inbox");
+    assert!(shows(cx, &format!("thread-row-{}", four.second.0)));
+    assert_eq!(
+        listed(cx, &four.second.1),
+        0,
+        "another folder starts afresh"
+    );
+}
+
+/// The rows move up under the pointer while the open conversation closes.
+#[gpui::test]
+fn a_double_click_opens_what_its_first_click_hit(cx: &mut TestAppContext) {
+    let four = Four::deliver();
+    let (first, messages) = &four.first;
+    let (workspace, cx) = open(&four.mailbox, cx);
+    click(cx, &format!("thread-row-{first}"));
+    click(cx, &count_of(*first));
+    let row = place(cx, format!("thread-row-{}", four.second.0)).expect("a row");
+    for click_count in 1..=2 {
+        let (button, position) = (MouseButton::Left, row.center());
+        let modifiers = Modifiers::none();
+        cx.simulate_event(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(&workspace, cx), Some(four.second.0));
+    }
+    assert_eq!(listed(cx, messages), 0);
+    let (_, mut viewer) = only_window::<ThreadViewerWindow>(cx);
+    let title = viewer.window_title().unwrap_or_default();
+    assert_eq!(title, "Second", "the conversation that was clicked");
+}
+
+/// Closing a long conversation above does not carry the clicked row away.
+#[gpui::test]
+fn a_clicked_row_stays_under_the_pointer(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let (long, messages) = conversation(&mailbox, 40, 1);
+    let older = (0..60).map(|index| letter("Mail", 100 + index));
+    let older = mailbox.deliver_all(mailbox.inbox, older.collect());
+    let (workspace, cx) = open(&mailbox, cx);
+    click(cx, &count_of(long));
+    let list = place(cx, "thread-list-pane".to_string()).expect("the list");
+    cx.simulate_event(ScrollEvent {
+        position: list.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-3600.0))),
+        ..ScrollEvent::default()
+    });
+    cx.run_until_parked();
+    let row_of = |id: &ThreadId| format!("thread-row-{id}");
+    let next = older
+        .iter()
+        .copied()
+        .find(|id| place(cx, row_of(id)).is_some_and(|row| row.top() > list.center().y))
+        .expect("a row in view");
+    let before = place(cx, row_of(&next)).expect("the row");
+    click(cx, &row_of(&next));
+    assert_eq!(selected(&workspace, cx), Some(next));
+    assert_eq!(listed(cx, &messages), 0);
+    assert_eq!(place(cx, row_of(&next)), Some(before));
 }
 
 #[gpui::test]

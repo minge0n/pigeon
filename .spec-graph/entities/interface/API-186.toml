@@ -1,0 +1,25 @@
+schema = 1
+id = "API-186"
+type = "interface"
+title = "Reader Close, Draft Actions, Quoted Headers and Read Notifications"
+description = "reader.rs draws the top bar for mail and for drafts, and thread_list.rs closes the open conversation. The composer writes the header of the quoted message. NotificationSink::retract takes the notifications of conversations away, notifications.rs calls it for mail that is no longer unread, and the pigeon binary carries it out on macOS and Linux."
+status = "active"
+created_at = 2026-12-30T21:30:00+09:00
+updated_at = 2026-12-30T21:30:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon/src/notifications.rs",
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/composer.rs",
+  "crates/pigeon-ui/src/notification_toast.rs",
+  "crates/pigeon-ui/src/notifications.rs",
+  "crates/pigeon-ui/src/palette.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/workspace.rs",
+]
+
+[[relations]]
+to = "REQ-186"
+type = "implements"

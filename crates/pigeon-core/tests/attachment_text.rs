@@ -1294,7 +1294,7 @@ fn pdf_deep_pages_hierarchy_does_not_poison_shallow_page_resources() {
         &build_pdf(75, false),
     )
     .expect("75-level shallow-first PDF extracts");
-    assert_eq!(cap_deep_first.text.as_deref(), Some("Z"));
+    assert_eq!(cap_deep_first.text.as_deref(), Some("Z\nZ"));
     assert_eq!(cap_deep_first.text, cap_shallow_first.text);
 }
 
@@ -1496,5 +1496,250 @@ fn pdf_repeated_contents_stream_refs_do_not_rescan_or_reinflate() {
             .is_some_and(|n| n.contains("65,536")),
         "expected content stream ref cap note, got {:?}",
         capped_res.note
+    );
+}
+
+#[test]
+fn pdf_shared_mapping_free_tounicode_cmap_is_cached_across_fonts() {
+    use std::time::{Duration, Instant};
+
+    let empty_cmap_raw = vec![b' '; 8 * 1024 * 1024];
+    let empty_cmap = zlib_compress(&empty_cmap_raw);
+    let content = zlib_compress(b"BT /F0 12 Tf (Shared Empty CMap OK) Tj ET");
+
+    let mut font_entries = String::from("/F0 3 0 R ");
+    for i in 1..=150u32 {
+        font_entries.push_str(&format!("/F{i} {} 0 R ", 100 + i));
+    }
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /Page /Contents 2 0 R /Resources << /Font << {font_entries}>> >> >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            empty_cmap.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&empty_cmap);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for i in 1..=150u32 {
+        let font_obj = 100 + i;
+        pdf.extend_from_slice(
+            format!(
+                "{font_obj} 0 obj\n<< /Type /Font /Subtype /Type1 /ToUnicode 4 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("shared_empty_cmap.pdf", "application/pdf", &pdf)
+        .expect("150 fonts sharing an 8 MiB mapping-free CMap extract linearly");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "150 fonts sharing an 8 MiB mapping-free CMap took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref(), Some("Shared Empty CMap OK"));
+}
+
+#[test]
+fn pdf_deep_pages_hierarchy_caches_ancestors_across_many_pages() {
+    use std::time::{Duration, Instant};
+
+    let cmap = zlib_compress(b"1 beginbfchar\n<0001> <005A>\nendbfchar\n");
+    let content = zlib_compress(b"BT /F1 12 Tf <0001> Tj ET");
+    let pad = "/Pad 1 ".repeat(1_000);
+
+    let build_pdf = |deep_first: bool| -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 3 0 R >>\nendobj\n",
+        );
+        for (num, data) in [(3u32, &cmap), (4, &content)] {
+            pdf.extend_from_slice(
+                format!(
+                    "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                    data.len()
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(data);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        pdf.extend_from_slice(
+            b"10 0 obj\n<< /Type /Pages /Resources << /Font << /F1 2 0 R >> >> >>\nendobj\n",
+        );
+        let deepest_parent = 85u32;
+        for level in 11..=deepest_parent {
+            let parent = level - 1;
+            pdf.extend_from_slice(
+                format!("{level} 0 obj\n<< /Type /Pages {pad}/Parent {parent} 0 R >>\nendobj\n")
+                    .as_bytes(),
+            );
+        }
+        let mut pages: Vec<String> = (0..1_000u32)
+            .map(|i| {
+                let page_obj = 200 + i;
+                let parent = if i == 0 { 11 } else { deepest_parent };
+                format!("{page_obj} 0 obj\n<< /Type /Page /Parent {parent} 0 R /Contents 4 0 R >>\nendobj\n")
+            })
+            .collect();
+        if deep_first {
+            pages.reverse();
+        }
+        for page in pages {
+            pdf.extend_from_slice(page.as_bytes());
+        }
+        pdf.extend_from_slice(b"%%EOF\n");
+        pdf
+    };
+
+    let t0 = Instant::now();
+    let deep_first = extract_attachment_text(
+        "deep_pages_1000_deep_first.pdf",
+        "application/pdf",
+        &build_pdf(true),
+    )
+    .expect("1000 pages under 75-level /Pages chain extract linearly");
+    let elapsed_deep = t0.elapsed();
+    assert!(
+        elapsed_deep < Duration::from_secs(2),
+        "1000 pages under 75-level /Pages chain (deep-first) took {elapsed_deep:?}"
+    );
+
+    let t1 = Instant::now();
+    let shallow_first = extract_attachment_text(
+        "deep_pages_1000_shallow_first.pdf",
+        "application/pdf",
+        &build_pdf(false),
+    )
+    .expect("1000 pages under 75-level /Pages chain (shallow-first) extract linearly");
+    let elapsed_shallow = t1.elapsed();
+    assert!(
+        elapsed_shallow < Duration::from_secs(2),
+        "1000 pages under 75-level /Pages chain (shallow-first) took {elapsed_shallow:?}"
+    );
+
+    assert_eq!(deep_first.text, shallow_first.text);
+    assert_eq!(
+        deep_first.text.as_deref().map(|t| t.lines().count()),
+        Some(1_000)
+    );
+    assert!(
+        deep_first
+            .text
+            .as_deref()
+            .is_some_and(|t| t.lines().all(|line| line == "Z"))
+    );
+}
+
+#[test]
+fn pdf_xobject_do_caches_subtype_and_resources_for_large_dicts() {
+    use std::time::{Duration, Instant};
+
+    let pad = "/Pad 1 ".repeat(100_000);
+    let page_stream = zlib_compress(b"/Im1 Do\n/Fm1 Do");
+    let form_stream = zlib_compress(b"BT /F1 12 Tf (X) Tj ET");
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+    pdf.extend_from_slice(b"3 0 obj\n<< /XObject << /Im1 4 0 R /Fm1 5 0 R >> >>\nendobj\n");
+    pdf.extend_from_slice(
+        format!("4 0 obj\n<< {pad}/Type /XObject /Subtype /Image /Length 0 >>\nstream\n\nendstream\nendobj\n")
+            .as_bytes(),
+    );
+    pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< {pad}/Type /XObject /Subtype /Form /Resources << /Font << /F1 2 0 R >> >> /Length {} /Filter /FlateDecode >>\nstream\n",
+            form_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&form_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "6 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            page_stream.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&page_stream);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for i in 0..1_000u32 {
+        let page_obj = 100 + i;
+        pdf.extend_from_slice(
+            format!(
+                "{page_obj} 0 obj\n<< /Type /Page /Contents 6 0 R /Resources 3 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let t0 = Instant::now();
+    let res = extract_attachment_text("large_xobj_dicts.pdf", "application/pdf", &pdf)
+        .expect("1000 pages invoking Do on large-dict Image and Form XObjects extract linearly");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "1000 pages invoking Do on large-dict XObjects took {elapsed:?}"
+    );
+    assert_eq!(res.text.as_deref().map(|t| t.lines().count()), Some(1_000));
+    assert!(
+        res.text
+            .as_deref()
+            .is_some_and(|t| t.lines().all(|line| line == "X"))
+    );
+}
+
+#[test]
+fn pdf_indirect_contents_array_extracts_all_streams() {
+    let part1 = zlib_compress(b"BT (Indirect Part One) Tj ET");
+    let part2 = zlib_compress(b"BT (Indirect Part Two) Tj ET");
+
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Page /Contents 5 0 R >>\nendobj\n");
+    pdf.extend_from_slice(b"5 0 obj\n[ 6 0 R 7 0 R ]\nendobj\n");
+    for (num, data) in [(6u32, &part1), (7, &part2)] {
+        pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let res = extract_attachment_text("indirect_contents_array.pdf", "application/pdf", &pdf)
+        .expect("indirect /Contents array extracts all referenced streams");
+    assert_eq!(
+        res.text.as_deref(),
+        Some("Indirect Part One\nIndirect Part Two")
     );
 }

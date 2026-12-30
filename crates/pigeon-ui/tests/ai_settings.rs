@@ -8,8 +8,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use pigeon_ai::{
-    AgyEffort, AiProviderConfig, AiProviderKind, AiSettings, DEFAULT_LM_STUDIO_BASE_URL,
-    DEFAULT_OLLAMA_BASE_URL,
+    AgyEffort, AiOutputLanguage, AiProviderConfig, AiProviderKind, AiSettings,
+    DEFAULT_LM_STUDIO_BASE_URL, DEFAULT_OLLAMA_BASE_URL,
 };
 use pigeon_store::{AI_SETTINGS_META_KEY, AiSessionStore, ai_credential_key};
 use pigeon_ui::select::Select;
@@ -179,6 +179,31 @@ fn each_feature_switch_is_saved(cx: &mut TestAppContext) {
         tab.click(switch);
         assert_eq!(tab.saved(), ai_on(), "{switch} changes nothing else");
     }
+}
+
+#[gpui::test]
+fn the_response_language_is_saved_and_leaves_with_ai(cx: &mut TestAppContext) {
+    let korean = AiSettings {
+        output_language: AiOutputLanguage::Korean,
+        ..ai_on()
+    };
+    let mut tab = Tab::open(korean.clone(), cx);
+    let picked = |tab: &Tab| {
+        let picker = tab
+            .settings
+            .read_with(&tab.cx, |it, _| it.ai_language_picker().clone());
+        picker.read_with(&tab.cx, |it, _| it.labels()[it.selected()].to_string())
+    };
+    assert!(tab.shows("ai-language"));
+    assert_eq!(picked(&tab), "Korean");
+    for language in AiOutputLanguage::ALL {
+        tab.pick(SettingsWindow::ai_language_picker, language.label());
+        assert_eq!(tab.saved().output_language, language);
+        assert_eq!(tab.saved().provider, korean.provider);
+    }
+
+    tab.click("ai-enable");
+    assert!(!tab.shows("ai-language"));
 }
 
 #[gpui::test]

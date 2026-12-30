@@ -5,14 +5,16 @@ use gpui::{
     Task, Window, div, prelude::*, px,
 };
 use noon::{Button, HelpText, NoonAppExt, SettingRow, Switch, TypeScale};
-use pigeon_ai::{AiProviderConfig, AiProviderKind, AiSettings, ProviderAvailability};
+use pigeon_ai::{
+    AiOutputLanguage, AiProviderConfig, AiProviderKind, AiSettings, ProviderAvailability,
+};
 use pigeon_store::ChatGptAccountStatus;
 
 use crate::account_card::render_question_text;
 use crate::ai::{self, AiProblem};
 use crate::ai_provider_settings::{PROVIDERS, provider_index};
 use crate::platform_text::host;
-use crate::select::{Select, SelectOption};
+use crate::select::{Select, SelectEvent, SelectOption};
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::text_input::{TextInput, TextInputEvent};
 
@@ -66,6 +68,7 @@ pub(crate) struct AiPanel {
     /// The provider that the fields show.
     pub(crate) shown: Option<AiProviderConfig>,
     pub(crate) problem: Option<SharedString>,
+    language: Entity<Select>,
     history: HistoryClearing,
     _events: Vec<Subscription>,
 }
@@ -104,6 +107,8 @@ impl AiPanel {
         let provider = select("ai-provider", "Provider", providers);
         let model = select("ai-model", "Model", Vec::new());
         let effort = select("ai-effort", "Effort", Vec::new());
+        let languages = AiOutputLanguage::ALL.map(|language| SelectOption::new(language.label()));
+        let language = select("ai-language", "Response language", languages.to_vec());
         let model_name = cx.new(|cx| TextInput::new("Model name", window, cx));
         let key = cx.new(|cx| TextInput::new_masked("Paste your key", window, cx));
         let address = cx.new(|cx| TextInput::new("http://127.0.0.1:8000/v1", window, cx));
@@ -112,6 +117,7 @@ impl AiPanel {
             cx.subscribe_in(&provider, window, SettingsWindow::on_ai_provider_picked),
             cx.subscribe_in(&model, window, SettingsWindow::on_ai_model_picked),
             cx.subscribe_in(&effort, window, SettingsWindow::on_ai_effort_picked),
+            cx.subscribe_in(&language, window, SettingsWindow::on_ai_language_picked),
             cx.subscribe_in(&key, window, |this, _, event, window, cx| match event {
                 TextInputEvent::Submitted(_) => this.save_ai_key(window, cx),
                 TextInputEvent::TabPressed => window.focus_next(cx),
@@ -158,6 +164,7 @@ impl AiPanel {
             left: HashMap::new(),
             shown: None,
             problem: None,
+            language,
             history: HistoryClearing::Idle,
             _events: events,
         }
@@ -258,6 +265,7 @@ impl SettingsWindow {
             self.ai.let_go();
             return;
         }
+        self.show_ai_language(settings.output_language, cx);
         let config = settings.provider;
         let previous = self.ai.shown.replace(config.clone());
         if previous.as_ref() == Some(&config) {
@@ -271,26 +279,63 @@ impl SettingsWindow {
         self.follow_provider(previous.as_ref(), &config, window, cx);
     }
 
+    fn show_ai_language(&self, language: AiOutputLanguage, cx: &mut Context<Self>) {
+        let mut languages = AiOutputLanguage::ALL.into_iter();
+        let picked = languages.position(|it| it == language).unwrap_or(0);
+        self.ai.language.update(cx, |select, cx| {
+            let options = AiOutputLanguage::ALL.map(|it| SelectOption::new(it.label()));
+            select.set_options(options.to_vec(), picked, cx);
+        });
+    }
+
+    fn on_ai_language_picked(
+        &mut self,
+        _: &Entity<Select>,
+        event: &SelectEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SelectEvent::Picked(index) = *event;
+        if let Some(language) = AiOutputLanguage::ALL.get(index).copied() {
+            self.change_ai(|settings| settings.output_language = language, cx);
+        }
+    }
+
+    pub fn ai_language_picker(&self) -> &Entity<Select> {
+        &self.ai.language
+    }
+
     fn render_feature_switches(&self, settings: &AiSettings, cx: &mut Context<Self>) -> AnyElement {
-        let rows = FEATURES
-            .into_iter()
-            .enumerate()
-            .map(|(index, (id, title, description, flip))| {
-                let is_on = *flip(&mut settings.clone());
-                let switch = Switch::new(id)
-                    .checked(is_on)
-                    .tab_stop(true)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.change_ai(|settings| *flip(settings) = !is_on, cx)
-                    }));
-                SettingRow::new(title)
-                    .description(description)
-                    .control(div().debug_selector(move || id.to_string()).child(switch))
-                    .hairline_top(index > 0)
-                    .into_any_element()
-            })
-            .collect();
-        self.render_card(rows, cx).into_any_element()
+        let rows =
+            FEATURES
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, title, description, flip))| {
+                    let is_on = *flip(&mut settings.clone());
+                    let switch =
+                        Switch::new(id)
+                            .checked(is_on)
+                            .tab_stop(true)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.change_ai(|settings| *flip(settings) = !is_on, cx)
+                            }));
+                    SettingRow::new(title)
+                        .description(description)
+                        .control(div().debug_selector(move || id.to_string()).child(switch))
+                        .hairline_top(index > 0)
+                        .into_any_element()
+                });
+        let language = SettingRow::new("Response language")
+            .description("For chats, summaries, and writing help")
+            .control(
+                div()
+                    .debug_selector(|| "ai-language".to_string())
+                    .child(self.ai.language.clone()),
+            )
+            .hairline_top(true)
+            .into_any_element();
+        self.render_card(rows.chain([language]).collect(), cx)
+            .into_any_element()
     }
 
     fn ask_to_clear_ai_history(&mut self, _: &mut Window, cx: &mut Context<Self>) {

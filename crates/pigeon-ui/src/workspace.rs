@@ -529,9 +529,7 @@ impl PigeonWorkspace {
         if !ai::offers(AiCapability::SidebarChat, cx) {
             self.drop_ai_chat(window, cx);
         }
-        if !ai::offers(AiCapability::ThreadSummary, cx) {
-            self.reader.summary = None;
-        }
+        self.drop_outdated_summary(cx);
         if !ai::offers(AiCapability::EventExtraction, cx) {
             self.reader.extraction = None;
         }

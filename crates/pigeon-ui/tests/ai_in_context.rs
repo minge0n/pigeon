@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use gpui::{Entity, Focusable, TestAppContext, VisualTestContext, px, size};
-use pigeon_ai::{AiProviderConfig, AiSettings};
+use pigeon_ai::{AiOutputLanguage, AiProviderConfig, AiSettings};
 use pigeon_core::model::{MessageId, ThreadId};
 use pigeon_store::ai_credential_key;
 use pigeon_ui::composer::Composer;
@@ -88,6 +88,14 @@ impl App {
         eventually(&mut self.cx, selector, |_| {
             shows(&mut window, selector).then_some(())
         });
+    }
+
+    fn set(&mut self, settings: AiSettings) {
+        let backend = self.backend.clone();
+        self.cx
+            .update(|_, cx| pigeon_ui::ai::change_settings(backend.as_ref(), settings, cx))
+            .expect("save");
+        self.cx.run_until_parked();
     }
 
     fn message_ids(&self) -> Vec<MessageId> {
@@ -198,6 +206,29 @@ fn another_conversation_ends_the_summary(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_new_language_ends_a_summary_in_the_old_one(cx: &mut TestAppContext) {
+    let mut app = App::open(cx);
+    app.ai.will([answers(app.brief())]);
+    app.click("summarize-conversation");
+    app.wait_to_see("summary-source-0");
+    app.set(AiSettings {
+        nl_search: false,
+        ..ai_on()
+    });
+    assert!(app.shows("summary-source-0"), "another choice keeps it");
+
+    app.set(AiSettings {
+        output_language: AiOutputLanguage::Korean,
+        ..ai_on()
+    });
+    assert!(!app.shows("conversation-summary"));
+    app.ai.will([answers(app.brief())]);
+    app.click("summarize-conversation");
+    app.wait_to_see("summary-source-0");
+    assert!(app.ai.last_system().contains("in Korean"));
+}
+
+#[gpui::test]
 fn a_failed_summary_can_be_tried_again(cx: &mut TestAppContext) {
     let mut app = App::open(cx);
     app.ai.will([says("I would rather not.")]);
@@ -290,10 +321,7 @@ fn a_locked_keychain_is_explained_in_plain_words(cx: &mut TestAppContext) {
         provider: AiProviderConfig::anthropic("claude"),
         ..ai_on()
     };
-    let backend = app.backend.clone();
-    app.cx
-        .update(|_, cx| pigeon_ui::ai::change_settings(backend.as_ref(), settings, cx))
-        .expect("save");
+    app.set(settings);
     let key = ai_credential_key("anthropic").expect("a name");
     let vault = app.mailbox.store.vault();
     vault.set_secret(&key, &[0xff]).expect("an unreadable key");

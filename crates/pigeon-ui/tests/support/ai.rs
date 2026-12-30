@@ -63,6 +63,7 @@ struct Recorded {
     configs: Vec<AiProviderConfig>,
     keys: Vec<Option<String>>,
     prompts: Vec<String>,
+    system_prompts: Vec<String>,
     /// The questions of the user in the latest request of a chat.
     questions: Vec<String>,
     tool_results: Vec<(String, Value)>,
@@ -132,6 +133,11 @@ impl FakeAi {
     pub fn last_prompt(&self) -> String {
         let state = self.0.lock().expect("fake AI");
         state.prompts.last().cloned().unwrap_or_default()
+    }
+
+    pub fn last_system(&self) -> String {
+        let state = self.0.lock().expect("fake AI");
+        state.system_prompts.last().cloned().unwrap_or_default()
     }
 
     pub fn questions(&self) -> Vec<String> {
@@ -236,6 +242,8 @@ impl AiProvider for FakeAi {
             let messages = request.messages.iter();
             let prompt: Vec<_> = messages.map(|it| it.content.clone()).collect();
             state.prompts.push(prompt.join("\n"));
+            let system = request.system_prompt.clone();
+            state.system_prompts.push(system.unwrap_or_default());
         }
         let Script::Says(text) = self.answer().await? else {
             panic!("only a chat can use tools");

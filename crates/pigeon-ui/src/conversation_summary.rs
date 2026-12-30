@@ -8,7 +8,7 @@ use noon::{
     NoonAppExt, Radius, SETTLE_RISE_PX, Skeleton, ToastTone, TypeScale, tooltip_view,
 };
 use pigeon_ai::tasks::{CitedBullet, ExtractedCalendarDraft, ThreadCatchUpBrief};
-use pigeon_ai::{AiCapability, AiError};
+use pigeon_ai::{AiCapability, AiError, AiOutputLanguage};
 use pigeon_core::ical::Tz;
 use pigeon_core::model::MessageId;
 
@@ -32,6 +32,8 @@ const SOURCE_HEIGHT: f32 = 20.0;
 #[derive(Debug)]
 pub(crate) struct ConversationSummary {
     state: SummaryState,
+    /// The choice in Settings that it was written with.
+    language: AiOutputLanguage,
     _request: Task<()>,
 }
 
@@ -115,10 +117,23 @@ impl PigeonWorkspace {
         });
         self.reader.summary = Some(ConversationSummary {
             state: SummaryState::Reading,
+            language: ai::settings(cx).output_language,
             _request: request,
         });
         self.reader.text.scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
+    }
+
+    /// Drops a summary that the settings no longer allow, or that is in another language than new
+    /// ones are.
+    pub(crate) fn drop_outdated_summary(&mut self, cx: &Context<Self>) {
+        let language = ai::settings(cx).output_language;
+        let is_current = |summary: &ConversationSummary| summary.language == language;
+        if !ai::offers(AiCapability::ThreadSummary, cx)
+            || !self.reader.summary.as_ref().is_some_and(is_current)
+        {
+            self.reader.summary = None;
+        }
     }
 
     fn is_reading_for_summary(&self) -> bool {

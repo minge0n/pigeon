@@ -182,8 +182,11 @@ impl MacOsNotificationSink {
     /// Keeps made-up demo mail out of Notification Center.
     pub fn badge_only() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            authorization_requested: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            shown: std::sync::Mutex::default(),
             is_badge_only: true,
-            ..Self::default()
         }
     }
 

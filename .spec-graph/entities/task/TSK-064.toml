@@ -5,7 +5,7 @@ title = "Two-phase Inbox-first cross-account mailbox sync ordering"
 description = "Order mailbox synchronization across active accounts so every account's Inbox syncs first in Phase 1 (committing and notifying ThreadsChanged immediately with per-account fault isolation), followed by strictly sequential syncing of remaining non-Inbox mailboxes in deterministic role order in Phase 2, preserving lossless cursors across IMAP, Microsoft Graph, and Gmail without touching UI crates."
 status = "active"
 created_at = 2026-12-31T01:00:00+09:00
-updated_at = 2026-12-31T01:00:00+09:00
+updated_at = 2026-12-31T02:00:00+09:00
 
 [metadata]
 acceptance = [
@@ -15,6 +15,12 @@ acceptance = [
   "A Phase 1 network or auth failure on one account records its error cleanly and never blocks other accounts' Phase 1 Inbox sync or Phase 2 remaining-mailbox sync.",
   "IMAP per-folder cursors, Microsoft Graph per-folder delta links, and Gmail historyId cursors remain lossless across initial sync, incremental sync, and interruption between Phase 1 and Phase 2.",
   "Single-account sync also runs Inbox first followed sequentially by remaining mailboxes in deterministic role order.",
+  "Scheduler state and holds are keyed by (AccountId, registration seq); stale coordinators cannot mutate scheduler state, and replacing a coordinator mid-sync purges all of its holds so every account keeps polling and syncing.",
+  "While an account waits for another account's Phase 2 permit, its outbox drains promptly, realtime push or Inbox polling stays active, and Inbox pushes preserve the queued Phase 2 without premature Idle states.",
+  "Inbox-only realtime pushes never count as completed full poll cycles and deferred Gmail non-Inbox history queues pending Phase 2 immediately instead of waiting for a periodic poll.",
+  "Gmail initial sync commits phase1_fetched_ids and full-body counts only after push_batch succeeds, so a transient store failure never drops Inbox or thread-sibling messages.",
+  "Periodic Inbox polling runs on idle due accounts even while another account holds the Phase 2 permit, queueing the polled account's Phase 2 behind the active permit.",
+  "Non-Inbox backfill windows acquire the Phase 2 sequential permit and yield between windows while Phase 1 is pending, so backfill never overlaps another account's Phase 1 or Phase 2.",
 ]
 instructions = [
   "Keep all implementation changes within backend/bootstrap crates (pigeon-store, pigeon-connector, pigeon/src/launch.rs) with zero edits to crates/pigeon-ui or crates/noon.",

@@ -5,6 +5,7 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -616,7 +617,10 @@ pub struct StoreDiagnosticsCounts {
     pub pending_outbox_mutations: usize,
 }
 
+static NEXT_STORE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct PimStoreInner {
+    instance_id: u64,
     db_path: PathBuf,
     writer: StoreWriter,
     read_pool: StoreReadPool,
@@ -637,6 +641,7 @@ impl PimStore {
         let read_pool = StoreReadPool::open(&config.db_path, config.read_pool_size)?;
         let store = Self {
             inner: Arc::new(PimStoreInner {
+                instance_id: NEXT_STORE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 db_path: config.db_path,
                 writer,
                 read_pool,
@@ -652,6 +657,10 @@ impl PimStore {
             warn!("startup inline-attachment repair skipped: {err}");
         }
         Ok(store)
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.inner.instance_id
     }
 
     pub fn get_meta(&self, key: &str) -> StoreResult<Option<String>> {

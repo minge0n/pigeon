@@ -1,0 +1,31 @@
+schema = 1
+id = "TST-188"
+type = "test"
+title = "AI Chat Attachments and Images — Tests"
+description = "Unit and integration tests of the extractor, the tools and each provider, a GPUI test that sends an image from AI Chat to a scripted provider, and tests of the backend that read an attachment through AccountCoordinator from a loopback IMAP server and refuse images while AI is off."
+status = "active"
+created_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-ai -p pigeon-core -p pigeon-store -p pigeon-ui --test attachment_text --test chat_image_attachments --test sidebar_chat_tools --test ai_service_integration --test ai_chat_question --test ai_kill_switch --test ai_chat_attachments --locked"
+paths = [
+  "crates/pigeon-ai/tests/chat_image_attachments.rs",
+  "crates/pigeon-ai/tests/chatgpt_oauth_provider.rs",
+  "crates/pigeon-ai/tests/http_providers.rs",
+  "crates/pigeon-ai/tests/sidebar_chat_tools.rs",
+  "crates/pigeon-core/tests/attachment_text.rs",
+  "crates/pigeon-store/tests/ai_service_integration.rs",
+  "crates/pigeon-ui/tests/ai_chat_question.rs",
+  "crates/pigeon-ui/tests/ai_kill_switch.rs",
+  "crates/pigeon-ui/tests/ai_chat_attachments.rs",
+  "crates/pigeon-ui/tests/support/ai.rs",
+]
+
+[[relations]]
+to = "ACT-188"
+type = "verifies"
+
+[[relations]]
+to = "API-188"
+type = "verifies"

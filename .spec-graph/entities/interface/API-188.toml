@@ -1,0 +1,36 @@
+schema = 1
+id = "API-188"
+type = "interface"
+title = "AI Chat Attachments and Images"
+description = "attachment_text.rs extracts bounded text from documents. ai_tools.rs runs read_attachment and asks an AttachmentByteLoader for bytes that are not stored. ChatImageAttachment checks an image, and every provider sends it in its own format. SqliteMailUiBackend::ask_ai turns PendingChatImage into ChatImageAttachment for run_sidebar_chat_turn_with_images, and its ServerAttachments loader downloads through CoordinatorHandle::fetch_attachment."
+status = "active"
+created_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-ai/src/chat.rs",
+  "crates/pigeon-ai/src/lib.rs",
+  "crates/pigeon-ai/src/provider/agy_cli.rs",
+  "crates/pigeon-ai/src/provider/anthropic.rs",
+  "crates/pigeon-ai/src/provider/chatgpt_oauth.rs",
+  "crates/pigeon-ai/src/provider/claude_cli.rs",
+  "crates/pigeon-ai/src/provider/cli_common.rs",
+  "crates/pigeon-ai/src/provider/gemini.rs",
+  "crates/pigeon-ai/src/provider/openai.rs",
+  "crates/pigeon-ai/src/runtime.rs",
+  "crates/pigeon-ai/src/tools.rs",
+  "crates/pigeon-ai/src/types.rs",
+  "crates/pigeon-core/src/attachment_text.rs",
+  "crates/pigeon-core/src/lib.rs",
+  "crates/pigeon-store/src/ai_service.rs",
+  "crates/pigeon-store/src/ai_sessions.rs",
+  "crates/pigeon-store/src/ai_tools.rs",
+  "crates/pigeon-store/src/lib.rs",
+  "crates/pigeon-ui/src/ai_chat_images.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+]
+
+[[relations]]
+to = "REQ-188"
+type = "implements"

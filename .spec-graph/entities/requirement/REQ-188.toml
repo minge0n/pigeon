@@ -1,0 +1,15 @@
+schema = 1
+id = "REQ-188"
+type = "requirement"
+title = "AI Chat Attachments and Images"
+description = "AI Chat must be able to read the attachments of a conversation, also when their bytes are still on the server, and must see the images that the user adds to a question. Text from attachments is untrusted mail data, and nothing is read, downloaded or sent while AI is off."
+status = "active"
+created_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
+
+[metadata]
+source = "User feedback of 2026-12-30 on 0.3.0"
+
+[[relations]]
+to = "ACT-188"
+type = "has_criterion"

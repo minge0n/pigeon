@@ -1,0 +1,23 @@
+schema = 1
+id = "TST-187"
+type = "test"
+title = "Customizable Keyboard Shortcuts — Tests"
+description = "GPUI tests record, replace, refuse and reset keys in the Settings window and press them in the main window, read the hints of the palette and of tooltips, and load saved and damaged preferences. Unit tests check the table for keys with two commands on every system."
+status = "active"
+created_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
+
+[metadata]
+command = "PIGEON_QA_BACKGROUND=1 cargo nextest run -p pigeon-ui --lib --test custom_shortcuts --locked"
+paths = [
+  "crates/pigeon-ui/src/shortcuts.rs",
+  "crates/pigeon-ui/tests/custom_shortcuts.rs",
+]
+
+[[relations]]
+to = "ACT-187"
+type = "verifies"
+
+[[relations]]
+to = "API-187"
+type = "verifies"

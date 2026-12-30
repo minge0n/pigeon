@@ -1,0 +1,42 @@
+schema = 1
+id = "API-187"
+type = "interface"
+title = "Customizable Keyboard Shortcuts"
+description = "shortcuts.rs has the one table of shortcuts that can change. It makes the key bindings, the rows of Settings and the hints, and it resolves the saved choices. shortcut_settings.rs records and resets keys in Settings. actions.rs binds the fixed keys and binds everything again after a change. shortcuts::hint gives a control the keys of its action."
+status = "active"
+created_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
+
+[metadata]
+paths = [
+  "crates/pigeon-ui/src/actions.rs",
+  "crates/pigeon-ui/src/calendar.rs",
+  "crates/pigeon-ui/src/calendar_editor.rs",
+  "crates/pigeon-ui/src/chrome.rs",
+  "crates/pigeon-ui/src/composer_assist.rs",
+  "crates/pigeon-ui/src/composer_view.rs",
+  "crates/pigeon-ui/src/event_popover.rs",
+  "crates/pigeon-ui/src/lib.rs",
+  "crates/pigeon-ui/src/my_day.rs",
+  "crates/pigeon-ui/src/onboarding.rs",
+  "crates/pigeon-ui/src/palette.rs",
+  "crates/pigeon-ui/src/preferences.rs",
+  "crates/pigeon-ui/src/reader.rs",
+  "crates/pigeon-ui/src/reader_menus.rs",
+  "crates/pigeon-ui/src/reader_original.rs",
+  "crates/pigeon-ui/src/reader_selection.rs",
+  "crates/pigeon-ui/src/right_rail.rs",
+  "crates/pigeon-ui/src/settings.rs",
+  "crates/pigeon-ui/src/shortcut_settings.rs",
+  "crates/pigeon-ui/src/shortcuts.rs",
+  "crates/pigeon-ui/src/sidebar.rs",
+  "crates/pigeon-ui/src/thread_list.rs",
+  "crates/pigeon-ui/src/thread_list_selection.rs",
+  "crates/pigeon-ui/src/thread_list_triage.rs",
+  "crates/pigeon-ui/src/workspace_menu.rs",
+  "crates/noon/src/components/tooltip.rs",
+]
+
+[[relations]]
+to = "REQ-187"
+type = "implements"

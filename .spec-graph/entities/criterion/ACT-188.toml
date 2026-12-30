@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-188"
+type = "criterion"
+title = "AI Chat Attachments and Images — Acceptance"
+description = "read_attachment returns text of documents in pages, marked as untrusted, and at most 25 MiB per file. Bytes come from the cached file, then from the stored message, then from the server of the account through its AccountCoordinator, and a downloaded file is kept so that the next page needs no server. Without a connection the model gets an error and the turn goes on. PNG, JPEG, WebP and GIF images of a question reach the provider with the message that they belong to. More than four images, more than 10 MiB each, or bytes that do not match their type are refused before a request. With AI or AI Chat off the answer is AiError::Disabled and no provider is built."
+status = "active"
+created_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
+
+[metadata]
+given = "An account that syncs through AccountCoordinator, a scripted AI provider, and AI on or off"
+when = "The user asks a question with images, or the model reads an attachment that is not on this computer"
+then = "The provider gets the images and the text of the attachment, the server is asked once, and nothing happens while AI is off"

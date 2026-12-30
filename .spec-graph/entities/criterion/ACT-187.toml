@@ -1,0 +1,13 @@
+schema = 1
+id = "ACT-187"
+type = "criterion"
+title = "Customizable Keyboard Shortcuts — Acceptance"
+description = "A click on a shortcut in Settings records the next key and uses it at once in every window. A key that another command has moves only after a yes. Keys for typing and for editing text, and the keys of Quit and Close, are refused with a reason. One shortcut or all of them can go back to the default. Choices survive a restart, and a damaged file falls back to the defaults. The command palette, menus, and the tooltips of buttons, with Search and Compact list among them, show the keys that work now."
+status = "active"
+created_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
+
+[metadata]
+given = "The main window and the Shortcuts tab of Settings"
+when = "The user records, replaces or resets a shortcut, or restarts Pigeon"
+then = "The new key runs the command, the old key does nothing, and every hint shows the new key"

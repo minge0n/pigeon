@@ -2,10 +2,10 @@ schema = 1
 id = "TSK-063"
 type = "task"
 title = "Dynamic AI model discovery, AI output language, and desktop UI refinements after 0.3.0"
-description = "Deduplicate agy models output and resolve/clamp (model, effort) cleanly with legacy setting normalization; implement dynamic Claude Code CLI model listing via stream-json initialize; filter ChatGPT OAuth /v1/models to chat/responses-capable models with zero static fallback; and add configurable AiOutputLanguage persisted in AiSettings and injected across AI prompts without corrupting structured schemas or search queries. Then bring it to the desktop: model menus that read themselves, a response language, one row for each Google client value, a list that closes the conversation the user left, a selectable AI summary, a resizable right rail, and an AI Chat with folded steps, linked conversations, images, and text that can be selected."
+description = "Deduplicate agy models output and resolve/clamp (model, effort) cleanly with legacy setting normalization; implement dynamic Claude Code CLI model listing via stream-json initialize; filter ChatGPT OAuth /v1/models to chat/responses-capable models with zero static fallback; and add configurable AiOutputLanguage persisted in AiSettings and injected across AI prompts without corrupting structured schemas or search queries. Then bring it to the desktop: model menus that read themselves, a response language, one row for each Google client value, a list that closes the conversation the user left, a selectable AI summary, a resizable right rail, and an AI Chat with folded steps, linked conversations, images, attachments that the assistant can read, and text that can be selected, and keyboard shortcuts that the user can change."
 status = "active"
 created_at = 2026-12-30T17:30:00+09:00
-updated_at = 2026-12-30T21:30:00+09:00
+updated_at = 2026-12-30T23:30:00+09:00
 
 [metadata]
 acceptance = [
@@ -26,6 +26,9 @@ acceptance = [
   "A pigeon://thread link in an answer opens the conversation without a question, web links still ask, and other schemes stay closed.",
   "Questions, answers and code in AI Chat can be selected and copied without taking clicks from links and buttons.",
   "AI Chat attaches, previews, removes and refuses images, and hands them to MailUiBackend::ask_ai.",
+  "SqliteMailUiBackend::ask_ai sends the images of a question to the provider through run_sidebar_chat_turn_with_images, and refuses bad images and everything while AI is off.",
+  "read_attachment gets bytes that are not on this computer through the AccountCoordinator of the account, and keeps them.",
+  "Settings changes, replaces and resets keyboard shortcuts, and the palette, menus and tooltips show the keys that work now.",
   "Close in the top bar and the command palette empties the reader and hides the web view.",
   "Drafts offer Edit Draft, Delete Draft and Close in the reader instead of replies and triage.",
   "A reply with the original message starts it with From, Date, To, Cc when present, and Subject.",
@@ -33,7 +36,7 @@ acceptance = [
   "AiRuntime injects output_language directives for SidebarChat, ThreadSummary, ComposeAssist, and EventExtraction while leaving NaturalLanguageSearch and JSON/tool schemas untranslated.",
 ]
 instructions = [
-  "Backend work stays within pigeon-ai, pigeon-core, and pigeon-store, and UI work within pigeon-ui and noon.",
+  "Backend work stays within pigeon-ai, pigeon-core, and pigeon-store, and UI work within pigeon-ui, noon, and pigeon.",
   "Follow TDD red-green-refactor and verify with PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null.",
 ]
 must_not = [
@@ -79,6 +82,18 @@ references = [
   "crates/pigeon-ui/src/notifications.rs",
   "crates/pigeon-ui/src/thread_list_triage.rs",
   "crates/pigeon/src/notifications.rs",
+  "crates/pigeon-ui/src/shortcuts.rs",
+  "crates/pigeon-ui/src/shortcut_settings.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-core/src/attachment_text.rs",
+  "crates/pigeon-core/src/markdown_mime.rs",
+  "crates/pigeon-ai/src/tools.rs",
+  "crates/pigeon-ai/src/types.rs",
+  "crates/pigeon-store/src/ai_tools.rs",
+  "crates/pigeon-ai/tests/chat_image_attachments.rs",
+  "crates/pigeon-core/tests/attachment_text.rs",
+  "crates/pigeon-ui/tests/custom_shortcuts.rs",
+  "crates/pigeon-ui/tests/ai_chat_attachments.rs",
 ]
 
 [[relations]]
@@ -179,4 +194,68 @@ type = "delivers"
 
 [[relations]]
 to = "TST-186"
+type = "delivers"
+
+[[relations]]
+to = "REQ-187"
+type = "covers"
+
+[[relations]]
+to = "ACT-187"
+type = "covers"
+
+[[relations]]
+to = "API-187"
+type = "covers"
+
+[[relations]]
+to = "TST-187"
+type = "covers"
+
+[[relations]]
+to = "REQ-187"
+type = "delivers"
+
+[[relations]]
+to = "ACT-187"
+type = "delivers"
+
+[[relations]]
+to = "API-187"
+type = "delivers"
+
+[[relations]]
+to = "TST-187"
+type = "delivers"
+
+[[relations]]
+to = "REQ-188"
+type = "covers"
+
+[[relations]]
+to = "ACT-188"
+type = "covers"
+
+[[relations]]
+to = "API-188"
+type = "covers"
+
+[[relations]]
+to = "TST-188"
+type = "covers"
+
+[[relations]]
+to = "REQ-188"
+type = "delivers"
+
+[[relations]]
+to = "ACT-188"
+type = "delivers"
+
+[[relations]]
+to = "API-188"
+type = "delivers"
+
+[[relations]]
+to = "TST-188"
 type = "delivers"

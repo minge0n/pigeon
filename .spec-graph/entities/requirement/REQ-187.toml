@@ -2,10 +2,10 @@ schema = 1
 id = "REQ-187"
 type = "requirement"
 title = "Customizable Keyboard Shortcuts"
-description = "The user must be able to change the keyboard shortcuts of Pigeon in Settings, and every place that names a shortcut must name the one that works now. No change may break typing, take a key from another command without a question, or give the macOS menu bar a bare key."
+description = "The user must be able to change the keyboard shortcuts of Pigeon in Settings, and every place that names a shortcut must name the one that works now. Commands whose feature is turned off stay out of the Shortcuts settings list. No change may break typing, take a key from another command without a question, or give the macOS menu bar a bare key."
 status = "active"
 created_at = 2026-12-30T23:30:00+09:00
-updated_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T20:20:00+09:00
 
 [metadata]
 source = "User feedback of 2026-12-30 on 0.3.0"

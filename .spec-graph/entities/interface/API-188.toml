@@ -2,14 +2,15 @@ schema = 1
 id = "API-188"
 type = "interface"
 title = "AI Chat Attachments and Images"
-description = "attachment_text.rs extracts bounded text from documents. ai_tools.rs runs read_attachment and asks an AttachmentByteLoader for bytes that are not stored. ChatImageAttachment checks an image, and every provider sends it in its own format. SqliteMailUiBackend::ask_ai turns PendingChatImage into ChatImageAttachment for run_sidebar_chat_turn_with_images, and its ServerAttachments loader downloads through CoordinatorHandle::fetch_attachment."
+description = "attachment_text.rs extracts bounded text from documents (with PDF font isolation and CP949 decoding). ai_tools.rs runs read_attachment on spawn_blocking and asks an AttachmentByteLoader for bytes that are not stored. ChatImageAttachment checks an image, image_prepare.rs normalizes oversized uploads and transcodes GIFs where needed, and every provider—including AgyCli via agy acp—sends images in its own format. SqliteMailUiBackend::ask_ai turns PendingChatImage into ChatImageAttachment for run_sidebar_chat_turn_with_images, and its ServerAttachments loader downloads through CoordinatorHandle::fetch_attachment."
 status = "active"
 created_at = 2026-12-30T23:30:00+09:00
-updated_at = 2026-12-30T23:30:00+09:00
+updated_at = 2026-12-30T20:20:00+09:00
 
 [metadata]
 paths = [
   "crates/pigeon-ai/src/chat.rs",
+  "crates/pigeon-ai/src/image_prepare.rs",
   "crates/pigeon-ai/src/lib.rs",
   "crates/pigeon-ai/src/provider/agy_cli.rs",
   "crates/pigeon-ai/src/provider/anthropic.rs",

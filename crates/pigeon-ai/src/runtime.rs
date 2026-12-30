@@ -467,6 +467,9 @@ pub(crate) fn append_output_language_directive(
 
 fn with_output_language(request: &AiRequest, output_language: AiOutputLanguage) -> AiRequest {
     let mut adjusted = request.clone();
+    if request.skip_output_language {
+        return adjusted;
+    }
     adjusted.system_prompt = append_output_language_directive(
         request.system_prompt.as_deref(),
         request.capability,

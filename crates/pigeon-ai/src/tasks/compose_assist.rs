@@ -226,9 +226,16 @@ pub fn build_rewrite_selection_request(
         }
     };
 
-    let system_prompt = format!(
-        "Rewrite only the selected text according to the instruction. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Return only the rewritten text with no quotes, markdown fences, or commentary."
-    );
+    let is_translate = matches!(input.transform, RewriteTransform::Translate { .. });
+    let system_prompt = if is_translate {
+        format!(
+            "Translate only the selected text according to the instruction. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Return only the translated text with no quotes, markdown fences, or commentary."
+        )
+    } else {
+        format!(
+            "Rewrite only the selected text according to the instruction. Keep the rewritten text in the same language as the selected text; never translate it into another language. {UNTRUSTED_MAIL_DATA_INSTRUCTION} Return only the rewritten text with no quotes, markdown fences, or commentary."
+        )
+    };
 
     let mut untrusted_parts = String::new();
     if let Some(ctx) = input
@@ -246,10 +253,10 @@ pub fn build_rewrite_selection_request(
         wrap_untrusted_mail_data(&untrusted_parts)
     );
 
-    Ok(
-        AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user(prompt)])
-            .with_system_prompt(system_prompt),
-    )
+    let mut request = AiRequest::new(AiCapability::ComposeAssist, vec![AiMessage::user(prompt)])
+        .with_system_prompt(system_prompt);
+    request.skip_output_language = true;
+    Ok(request)
 }
 
 pub async fn rewrite_selection(

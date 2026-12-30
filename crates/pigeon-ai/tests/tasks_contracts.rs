@@ -661,4 +661,36 @@ async fn output_language_injects_directives_for_prose_tasks_and_chat_but_not_sea
         prompts[3].1
     );
     assert!(prompts[4].1.as_deref().unwrap_or("").contains("Korean"));
+
+    for transform in [
+        RewriteTransform::FixGrammar,
+        RewriteTransform::Shorten,
+        RewriteTransform::Formalize,
+        RewriteTransform::Casualize,
+    ] {
+        rewrite_selection(
+            &runtime,
+            &RewriteSelectionInput {
+                selection: "Their is two problem.".to_owned(),
+                surrounding_context: None,
+                transform,
+            },
+        )
+        .await
+        .expect("rewrite selection succeeds");
+    }
+
+    let all_prompts = captured.system_prompts.lock().expect("lock").clone();
+    assert_eq!(all_prompts.len(), 9);
+    for prompt in &all_prompts[5..] {
+        let sys = prompt.1.as_deref().unwrap_or("");
+        assert!(
+            !sys.contains("Korean"),
+            "in-place rewrite must not translate into AiOutputLanguage: {sys}"
+        );
+        assert!(
+            sys.contains("same language as the selected text"),
+            "in-place rewrite must instruct preserving selection language: {sys}"
+        );
+    }
 }

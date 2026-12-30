@@ -200,6 +200,7 @@ pub struct AiRequest {
     pub temperature: Option<f32>,
     pub response_schema: Option<JsonSchemaSpec>,
     pub timeout_ms: Option<u64>,
+    pub(crate) skip_output_language: bool,
 }
 
 impl AiRequest {
@@ -212,6 +213,7 @@ impl AiRequest {
             temperature: None,
             response_schema: None,
             timeout_ms: None,
+            skip_output_language: false,
         }
     }
 

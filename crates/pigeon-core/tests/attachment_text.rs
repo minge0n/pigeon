@@ -592,3 +592,235 @@ fn decodes_korean_cp949_euc_kr_text_attachments() {
     assert_eq!(extracted.kind, AttachmentExtractionKind::PlainText);
     assert_eq!(extracted.text.as_deref(), Some("한글,1\n"));
 }
+
+#[test]
+fn xlsx_bounds_nested_and_total_shared_strings_and_nested_cells_linearly() {
+    let nested_si = format!(
+        "<sst>{}<t>{}</t>{}</sst>",
+        "<si>".repeat(5_000),
+        "A".repeat(262_144),
+        "</si>".repeat(5_000)
+    );
+    let nested_xlsx = build_zip(&[
+        ("xl/sharedStrings.xml", nested_si.as_bytes(), true),
+        (
+            "xl/worksheets/sheet1.xml",
+            b"<worksheet><sheetData><row><c t=\"s\"><v>0</v></c></row></sheetData></worksheet>",
+            true,
+        ),
+    ]);
+    let nested_res = extract_attachment_text("nested_si.xlsx", "", &nested_xlsx)
+        .expect("nested <si> must not amplify memory");
+    assert!(nested_res.text.is_none());
+
+    let mut huge_sst = String::from("<sst>");
+    let big_entry = "B".repeat(200_000);
+    for _ in 0..30 {
+        huge_sst.push_str("<si><t>");
+        huge_sst.push_str(&big_entry);
+        huge_sst.push_str("</t></si>");
+    }
+    huge_sst.push_str("</sst>");
+    let capped_xlsx = build_zip(&[
+        ("xl/sharedStrings.xml", huge_sst.as_bytes(), true),
+        (
+            "xl/worksheets/sheet1.xml",
+            b"<worksheet><sheetData><row><c t=\"s\"><v>29</v></c></row></sheetData></worksheet>",
+            true,
+        ),
+    ]);
+    let capped_res = extract_attachment_text("capped_sst.xlsx", "", &capped_xlsx)
+        .expect("total sharedStrings table cap succeeds cleanly");
+    assert!(capped_res.text.is_none());
+
+    let nested_cells = format!(
+        "<worksheet><sheetData>{}<is><t>ok</t></is>{}</sheetData></worksheet>",
+        "<row><c t=\"inlineStr\">".repeat(4_000),
+        "</c></row>".repeat(4_000)
+    );
+    let cell_xlsx = build_zip(&[("xl/worksheets/sheet1.xml", nested_cells.as_bytes(), true)]);
+    let cell_res = extract_attachment_text("nested_cells.xlsx", "", &cell_xlsx)
+        .expect("nested <row><c> completes linearly");
+    assert!(cell_res.text.is_none());
+}
+
+#[test]
+fn pdf_unpacks_objstm_deduplicates_incremental_pages_and_refuses_blind_cmap_guessing() {
+    let cmap_text = concat!(
+        "1 beginbfchar\n<01> <0049>\n<02> <004E>\n<03> <0056>\nendbfchar\n",
+        "1 beginbfrange\n<0B> <0D> <D835DEFC>\nendbfrange\n"
+    );
+    let cmap = zlib_compress(cmap_text.as_bytes());
+    let content = zlib_compress(b"BT /F1 12 Tf <010203> Tj <0B0C0D> Tj ET");
+
+    let obj2 = b"<< /Type /Page /Contents 5 0 R /Resources 3 0 R >>";
+    let obj3 = b"<< /Font << /F1 4 0 R >> >>";
+    let obj4 = b"<< /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >>";
+    let off2 = 0usize;
+    let off3 = obj2.len() + 1;
+    let off4 = off3 + obj3.len() + 1;
+    let header = format!("2 {off2} 3 {off3} 4 {off4}\n");
+    let first = header.len();
+    let mut objstm_plain = header.into_bytes();
+    objstm_plain.extend_from_slice(obj2);
+    objstm_plain.push(b'\n');
+    objstm_plain.extend_from_slice(obj3);
+    objstm_plain.push(b'\n');
+    objstm_plain.extend_from_slice(obj4);
+    let objstm_compressed = zlib_compress(&objstm_plain);
+
+    let mut objstm_pdf = b"%PDF-1.5\n".to_vec();
+    objstm_pdf.extend_from_slice(
+        format!(
+            "1 0 obj\n<< /Type /ObjStm /N 3 /First {first} /Length {} /Filter /FlateDecode >>\nstream\n",
+            objstm_compressed.len()
+        )
+        .as_bytes(),
+    );
+    objstm_pdf.extend_from_slice(&objstm_compressed);
+    objstm_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for (num, data) in [(5, &content), (6, &cmap)] {
+        objstm_pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        objstm_pdf.extend_from_slice(data);
+        objstm_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    objstm_pdf.extend_from_slice(b"%%EOF\n");
+
+    let objstm_res = extract_attachment_text("modern.pdf", "application/pdf", &objstm_pdf)
+        .expect("ObjStm PDF extracts cleanly");
+    assert_eq!(objstm_res.note, None);
+    assert_eq!(
+        objstm_res.text.as_deref(),
+        Some("INV\u{1D6FC}\u{1D6FD}\u{1D6FE}")
+    );
+
+    let v1_stream = zlib_compress(b"BT (Old Draft) Tj ET");
+    let v2_stream = zlib_compress(b"BT (Final Signed) Tj ET");
+    let mut inc_pdf = b"%PDF-1.4\n".to_vec();
+    inc_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n");
+    inc_pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            v1_stream.len()
+        )
+        .as_bytes(),
+    );
+    inc_pdf.extend_from_slice(&v1_stream);
+    inc_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    inc_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Page /Contents 3 0 R >>\nendobj\n");
+    inc_pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            v2_stream.len()
+        )
+        .as_bytes(),
+    );
+    inc_pdf.extend_from_slice(&v2_stream);
+    inc_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let inc_res = extract_attachment_text("incremental.pdf", "application/pdf", &inc_pdf)
+        .expect("incremental PDF extracts");
+    assert_eq!(inc_res.text.as_deref(), Some("Final Signed"));
+
+    let cmap_a = zlib_compress(b"1 beginbfchar\n<01> <0041>\nendbfchar\n");
+    let cmap_b = zlib_compress(b"1 beginbfchar\n<01> <2207>\nendbfchar\n");
+    let ambig_content = zlib_compress(b"BT /F2 12 Tf <01> Tj /F1 12 Tf <01> Tj ET");
+    let mut ambig_pdf = b"%PDF-1.4\n".to_vec();
+    for (num, data) in [(1, &cmap_a), (2, &cmap_b), (3, &ambig_content)] {
+        ambig_pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        ambig_pdf.extend_from_slice(data);
+        ambig_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    ambig_pdf.extend_from_slice(b"%%EOF\n");
+
+    let ambig_res = extract_attachment_text("ambig.pdf", "application/pdf", &ambig_pdf)
+        .expect("ambiguous multi-cmap fallback must not guess");
+    assert!(ambig_res.text.is_none());
+    assert!(
+        ambig_res
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("Unicode map"))
+    );
+}
+
+#[test]
+fn pdf_shares_cmaps_across_fonts_and_scans_many_non_stream_objects_linearly() {
+    let mut cmap_src = String::from("1000 beginbfchar\n");
+    for i in 0..1_000u32 {
+        cmap_src.push_str(&format!("<{i:04X}> <0041>\n"));
+    }
+    cmap_src.push_str("endbfchar\n");
+    let cmap = zlib_compress(cmap_src.as_bytes());
+    let content = zlib_compress(b"BT /F0 12 Tf <0001> Tj ET");
+
+    let fonts: String = (0..300).map(|i| format!("/F{i} 4 0 R ")).collect();
+    let mut shared_pdf = b"%PDF-1.4\n".to_vec();
+    shared_pdf.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >>\nendobj\n",
+    );
+    shared_pdf.extend_from_slice(format!("7 0 obj\n<< /Font << {fonts}>> >>\nendobj\n").as_bytes());
+    for (num, data) in [(5, &content), (6, &cmap)] {
+        shared_pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        shared_pdf.extend_from_slice(data);
+        shared_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    for i in 0..200 {
+        let obj_num = 100 + i;
+        shared_pdf.extend_from_slice(
+            format!(
+                "{obj_num} 0 obj\n<< /Type /Page /Contents 5 0 R /Resources 7 0 R >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+    }
+    shared_pdf.extend_from_slice(b"%%EOF\n");
+
+    let shared_res = extract_attachment_text("shared_cmap.pdf", "application/pdf", &shared_pdf)
+        .expect("shared cmap across 300 fonts and 200 pages succeeds");
+    assert!(
+        shared_res
+            .text
+            .as_deref()
+            .is_some_and(|t| t.starts_with('A'))
+    );
+
+    let mut many_pdf = b"%PDF-1.4\n".to_vec();
+    let tiny_content = zlib_compress(b"BT (Linear Scan OK) Tj ET");
+    many_pdf.extend_from_slice(b"1 0 obj\n<< /Type /Page /Contents 2 0 R >>\nendobj\n");
+    many_pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            tiny_content.len()
+        )
+        .as_bytes(),
+    );
+    many_pdf.extend_from_slice(&tiny_content);
+    many_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    for i in 10..50_010u32 {
+        many_pdf.extend_from_slice(format!("{i} 0 obj\nendobj\n").as_bytes());
+    }
+    many_pdf.extend_from_slice(b"%%EOF\n");
+
+    let many_res = extract_attachment_text("many_objs.pdf", "application/pdf", &many_pdf)
+        .expect("50k non-stream objects extract linearly");
+    assert_eq!(many_res.text.as_deref(), Some("Linear Scan OK"));
+}

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read;
+use std::sync::Arc;
 
 use encoding_rs::EUC_KR;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
@@ -19,7 +20,9 @@ pub const MAX_ATTACHMENT_PAGE_CHARS: usize = 24_000;
 
 const MAX_ZIP_ENTRIES: usize = 4_096;
 const MAX_SINGLE_ZIP_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_XLSX_SHARED_STRINGS_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SINGLE_PDF_STREAM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PDF_OBJSTM_OBJECTS: usize = 65_536;
 const MAX_HTML_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ICS_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CMAP_ENTRY_BYTES: usize = 1_024;
@@ -1069,7 +1072,7 @@ fn extract_xlsx_text(bytes: &[u8]) -> Result<(String, bool), String> {
     let entries = parse_zip_central_directory(bytes)?;
     let mut budget = MAX_DECOMPRESSED_ARCHIVE_BYTES;
 
-    let shared_strings = match entries
+    let (shared_strings, shared_strings_truncated) = match entries
         .iter()
         .find(|e| e.name.eq_ignore_ascii_case("xl/sharedStrings.xml"))
     {
@@ -1077,7 +1080,7 @@ fn extract_xlsx_text(bytes: &[u8]) -> Result<(String, bool), String> {
             let xml_bytes = read_zip_entry_bytes(bytes, entry, &mut budget)?;
             parse_xlsx_shared_strings(&String::from_utf8_lossy(&xml_bytes))?
         }
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
 
     let sheet_names = match entries
@@ -1119,108 +1122,214 @@ fn extract_xlsx_text(bytes: &[u8]) -> Result<(String, bool), String> {
             .cloned()
             .unwrap_or_else(|| format!("Sheet{sheet_num}"));
 
-        let mut wrote_sheet_header = false;
-        let mut wrote_any_row = false;
-
-        for row in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "row")
-        {
-            if out.is_full() {
-                out.mark_truncated();
-                break;
-            }
-            let mut wrote_cell_in_row = false;
-            for cell in row
-                .children()
-                .filter(|n| n.is_element() && n.tag_name().name() == "c")
-            {
-                if out.is_full() {
-                    out.mark_truncated();
-                    break;
-                }
-                let cell_type = cell.attribute("t").unwrap_or("");
-                let value: Option<std::borrow::Cow<'_, str>> = match cell_type {
-                    "s" => cell
-                        .children()
-                        .find(|n| n.is_element() && n.tag_name().name() == "v")
-                        .and_then(|n| n.text())
-                        .and_then(|raw| raw.trim().parse::<usize>().ok())
-                        .and_then(|idx| shared_strings.get(idx))
-                        .map(|s| std::borrow::Cow::Borrowed(s.as_str())),
-                    "inlineStr" => {
-                        let inline = collect_descendant_tag_text_bounded(
-                            cell,
-                            "t",
-                            out.remaining().saturating_add(1),
-                        );
-                        Some(std::borrow::Cow::Owned(inline))
-                    }
-                    "b" => {
-                        let raw = cell
-                            .children()
-                            .find(|n| n.is_element() && n.tag_name().name() == "v")
-                            .and_then(|n| n.text())
-                            .unwrap_or("");
-                        if raw.trim() == "1" {
-                            Some(std::borrow::Cow::Borrowed("TRUE"))
-                        } else {
-                            Some(std::borrow::Cow::Borrowed("FALSE"))
-                        }
-                    }
-                    _ => cell
-                        .children()
-                        .find(|n| n.is_element() && n.tag_name().name() == "v")
-                        .and_then(|n| n.text())
-                        .map(std::borrow::Cow::Borrowed),
-                };
-
-                let Some(val) = value.filter(|v| !v.is_empty()) else {
-                    continue;
-                };
-
-                if !wrote_sheet_header {
-                    if !out.is_empty() && !out.push_str("\n\n") {
-                        break;
-                    }
-                    if !out.push_fmt(format_args!("--- Sheet: {label} ---\n")) {
-                        break;
-                    }
-                    wrote_sheet_header = true;
-                }
-                if !wrote_cell_in_row {
-                    if wrote_any_row && !out.push_char('\n') {
-                        break;
-                    }
-                    wrote_cell_in_row = true;
-                    wrote_any_row = true;
-                } else if !out.push_char('\t') {
-                    break;
-                }
-                if !out.push_str(&val) {
-                    break;
-                }
-            }
-        }
+        extract_xlsx_sheet_rows(
+            doc.root(),
+            &label,
+            &shared_strings,
+            shared_strings_truncated,
+            &mut out,
+        );
     }
 
     Ok(out.finish())
 }
 
-fn parse_xlsx_shared_strings(xml: &str) -> Result<Vec<String>, String> {
+fn extract_xlsx_sheet_rows(
+    root: Node<'_, '_>,
+    label: &str,
+    shared_strings: &[String],
+    shared_strings_truncated: bool,
+    out: &mut BoundedTextBuilder,
+) {
+    let mut wrote_sheet_header = false;
+    let mut wrote_any_row = false;
+    let mut cursor = Some(root);
+    let mut descending = true;
+
+    while let Some(node) = cursor {
+        if out.is_full() {
+            out.mark_truncated();
+            break;
+        }
+
+        if descending {
+            if node.is_element() && node.tag_name().name() == "row" {
+                extract_xlsx_row_cells(
+                    node,
+                    label,
+                    shared_strings,
+                    shared_strings_truncated,
+                    &mut wrote_sheet_header,
+                    &mut wrote_any_row,
+                    out,
+                );
+                descending = false;
+                continue;
+            }
+            if let Some(child) = node.first_child() {
+                cursor = Some(child);
+                continue;
+            }
+            descending = false;
+        } else {
+            if node == root {
+                break;
+            }
+            if let Some(sibling) = node.next_sibling() {
+                cursor = Some(sibling);
+                descending = true;
+            } else {
+                cursor = node.parent();
+            }
+        }
+    }
+}
+
+fn extract_xlsx_row_cells(
+    row: Node<'_, '_>,
+    label: &str,
+    shared_strings: &[String],
+    shared_strings_truncated: bool,
+    wrote_sheet_header: &mut bool,
+    wrote_any_row: &mut bool,
+    out: &mut BoundedTextBuilder,
+) {
+    let mut wrote_cell_in_row = false;
+    for cell in row
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "c")
+    {
+        if out.is_full() {
+            out.mark_truncated();
+            break;
+        }
+        let cell_type = cell.attribute("t").unwrap_or("");
+        let value: Option<std::borrow::Cow<'_, str>> = match cell_type {
+            "s" => {
+                let idx = cell
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "v")
+                    .and_then(|n| n.text())
+                    .and_then(|raw| raw.trim().parse::<usize>().ok());
+                match idx {
+                    Some(i) => match shared_strings.get(i) {
+                        Some(s) => Some(std::borrow::Cow::Borrowed(s.as_str())),
+                        None => {
+                            if shared_strings_truncated {
+                                out.mark_truncated();
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            }
+            "inlineStr" => {
+                let inline = collect_tag_text_iterative(
+                    cell,
+                    "t",
+                    &["row", "c"],
+                    out.remaining().saturating_add(1),
+                );
+                Some(std::borrow::Cow::Owned(inline))
+            }
+            "b" => {
+                let raw = cell
+                    .children()
+                    .find(|n| n.is_element() && n.tag_name().name() == "v")
+                    .and_then(|n| n.text())
+                    .unwrap_or("");
+                if raw.trim() == "1" {
+                    Some(std::borrow::Cow::Borrowed("TRUE"))
+                } else {
+                    Some(std::borrow::Cow::Borrowed("FALSE"))
+                }
+            }
+            _ => cell
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "v")
+                .and_then(|n| n.text())
+                .map(std::borrow::Cow::Borrowed),
+        };
+
+        let Some(val) = value.filter(|v| !v.is_empty()) else {
+            continue;
+        };
+
+        if !*wrote_sheet_header {
+            if !out.is_empty() && !out.push_str("\n\n") {
+                break;
+            }
+            if !out.push_fmt(format_args!("--- Sheet: {label} ---\n")) {
+                break;
+            }
+            *wrote_sheet_header = true;
+        }
+        if !wrote_cell_in_row {
+            if *wrote_any_row && !out.push_char('\n') {
+                break;
+            }
+            wrote_cell_in_row = true;
+            *wrote_any_row = true;
+        } else if !out.push_char('\t') {
+            break;
+        }
+        if !out.push_str(&val) {
+            break;
+        }
+    }
+}
+
+fn parse_xlsx_shared_strings(xml: &str) -> Result<(Vec<String>, bool), String> {
     let doc = Document::parse(xml).map_err(|err| format!("invalid XLSX sharedStrings: {err}"))?;
     let mut strings = Vec::new();
-    for si in doc
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "si")
-    {
-        strings.push(collect_descendant_tag_text_bounded(
-            si,
-            "t",
-            MAX_OUTPUT_TEXT_BYTES.saturating_add(1),
-        ));
+    let mut remaining_bytes = MAX_XLSX_SHARED_STRINGS_TOTAL_BYTES;
+    let mut truncated = false;
+    let entry_overhead = std::mem::size_of::<String>();
+
+    let root = doc.root();
+    let mut cursor = Some(root);
+    let mut descending = true;
+
+    while let Some(node) = cursor {
+        if descending {
+            if node.is_element() && node.tag_name().name() == "si" {
+                if remaining_bytes < entry_overhead {
+                    truncated = true;
+                    break;
+                }
+                let entry_cap =
+                    (remaining_bytes - entry_overhead).min(MAX_OUTPUT_TEXT_BYTES.saturating_add(1));
+                let text = collect_tag_text_iterative(node, "t", &["si"], entry_cap);
+                let cost = entry_overhead.saturating_add(text.len());
+                remaining_bytes = remaining_bytes.saturating_sub(cost);
+                strings.push(text);
+                if remaining_bytes == 0 {
+                    truncated = true;
+                    break;
+                }
+                descending = false;
+                continue;
+            }
+            if let Some(child) = node.first_child() {
+                cursor = Some(child);
+                continue;
+            }
+            descending = false;
+        } else {
+            if node == root {
+                break;
+            }
+            if let Some(sibling) = node.next_sibling() {
+                cursor = Some(sibling);
+                descending = true;
+            } else {
+                cursor = node.parent();
+            }
+        }
     }
-    Ok(strings)
+
+    Ok((strings, truncated))
 }
 
 fn parse_xlsx_sheet_names(xml: &str) -> Vec<String> {
@@ -1266,17 +1375,53 @@ fn extract_pptx_text(bytes: &[u8]) -> Result<(String, bool), String> {
     Ok(out.finish())
 }
 
-fn collect_descendant_tag_text_bounded(node: Node<'_, '_>, tag: &str, max_bytes: usize) -> String {
+fn collect_tag_text_iterative(
+    root: Node<'_, '_>,
+    tag: &str,
+    skip_tags: &[&str],
+    max_bytes: usize,
+) -> String {
     let mut out = BoundedTextBuilder::new(max_bytes);
-    for desc in node.descendants() {
-        if desc.is_element()
-            && desc.tag_name().name() == tag
-            && let Some(chunk) = desc.text()
-            && !out.push_str(chunk)
-        {
+    let mut cursor = root.first_child();
+    let mut descending = true;
+
+    while let Some(node) = cursor {
+        if out.is_full() {
             break;
         }
+        if descending {
+            if node.is_element() {
+                let name = node.tag_name().name();
+                if skip_tags.contains(&name) {
+                    descending = false;
+                    continue;
+                }
+                if name == tag
+                    && let Some(chunk) = node.text()
+                    && !out.push_str(chunk)
+                {
+                    break;
+                }
+            }
+            if let Some(child) = node.first_child() {
+                cursor = Some(child);
+                continue;
+            }
+            descending = false;
+        } else {
+            if let Some(sibling) = node.next_sibling() {
+                cursor = Some(sibling);
+                descending = true;
+            } else {
+                let parent = node.parent();
+                if parent == Some(root) {
+                    break;
+                }
+                cursor = parent;
+            }
+        }
     }
+
     out.finish().0
 }
 
@@ -1288,8 +1433,14 @@ struct PdfStreamSlice<'a> {
 
 struct PdfIndirectObject<'a> {
     obj_num: u32,
+    gen_num: u16,
     header_bytes: &'a [u8],
     stream: Option<PdfStreamSlice<'a>>,
+}
+
+struct UnpackedObjStm {
+    buffer: Vec<u8>,
+    entries: Vec<(u32, usize, usize)>,
 }
 
 #[derive(Clone, Default)]
@@ -1309,7 +1460,7 @@ enum PdfFontEncoding {
 
 #[derive(Clone)]
 struct PdfFontInfo {
-    to_unicode: Option<PdfCMap>,
+    to_unicode: Option<Arc<PdfCMap>>,
     encoding: PdfFontEncoding,
 }
 
@@ -1317,7 +1468,9 @@ struct PdfExtractionState {
     remaining_budget: usize,
     saw_oversized_stream: bool,
     had_unmapped_cid: bool,
-    cmap_cache: HashMap<u32, PdfCMap>,
+    cmap_cache: HashMap<u32, Arc<PdfCMap>>,
+    font_info_cache: HashMap<u32, PdfFontInfo>,
+    resource_font_cache: HashMap<u32, Arc<HashMap<Vec<u8>, PdfFontInfo>>>,
 }
 
 enum PdfDecompressOutcome {
@@ -1327,10 +1480,37 @@ enum PdfDecompressOutcome {
 }
 
 fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
-    let objects = parse_pdf_indirect_objects(bytes);
-    let mut by_num: HashMap<u32, usize> = HashMap::with_capacity(objects.len());
-    for (idx, obj) in objects.iter().enumerate() {
-        by_num.insert(obj.obj_num, idx);
+    let raw_objects = parse_pdf_indirect_objects(bytes);
+    let mut state = PdfExtractionState {
+        remaining_budget: MAX_DECOMPRESSED_ARCHIVE_BYTES,
+        saw_oversized_stream: false,
+        had_unmapped_cid: false,
+        cmap_cache: HashMap::new(),
+        font_info_cache: HashMap::new(),
+        resource_font_cache: HashMap::new(),
+    };
+
+    let unpacked_objstms = unpack_pdf_object_streams(&raw_objects, &mut state);
+
+    let mut objects: Vec<PdfIndirectObject<'_>> = Vec::with_capacity(raw_objects.len());
+    let mut by_num: HashMap<u32, usize> = HashMap::with_capacity(raw_objects.len());
+
+    for (raw_idx, obj) in raw_objects.into_iter().enumerate() {
+        upsert_pdf_object(&mut objects, &mut by_num, obj);
+        if let Some(unpacked) = unpacked_objstms.get(&raw_idx) {
+            for &(obj_num, start, end) in &unpacked.entries {
+                upsert_pdf_object(
+                    &mut objects,
+                    &mut by_num,
+                    PdfIndirectObject {
+                        obj_num,
+                        gen_num: 0,
+                        header_bytes: &unpacked.buffer[start..end],
+                        stream: None,
+                    },
+                );
+            }
+        }
     }
 
     let page_indices: Vec<usize> = objects
@@ -1340,12 +1520,6 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
         .map(|(idx, _)| idx)
         .collect();
 
-    let mut state = PdfExtractionState {
-        remaining_budget: MAX_DECOMPRESSED_ARCHIVE_BYTES,
-        saw_oversized_stream: false,
-        had_unmapped_cid: false,
-        cmap_cache: HashMap::new(),
-    };
     let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
 
     if !page_indices.is_empty() {
@@ -1355,8 +1529,15 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
                 break;
             }
             let page_dict = objects[page_idx].header_bytes;
-            let resources = resolve_page_resources(page_dict, &objects, &by_num);
-            let font_map = build_resource_font_map(resources, &objects, &by_num, &mut state);
+            let (res_obj_num, resources) =
+                resolve_page_resources_with_ref(page_dict, &objects, &by_num);
+            let font_map = build_resource_font_map_cached(
+                res_obj_num,
+                resources,
+                &objects,
+                &by_num,
+                &mut state,
+            );
             let xobjects = build_resource_xobject_map(resources, &objects, &by_num);
             let content_refs = parse_pdf_contents_refs(page_dict);
 
@@ -1380,8 +1561,8 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
                 }
                 extract_text_from_pdf_content_stream(
                     &decoded,
-                    &font_map,
-                    &[],
+                    font_map.as_ref(),
+                    None,
                     &xobjects,
                     &objects,
                     &by_num,
@@ -1496,6 +1677,12 @@ fn extract_pdf_fallback_streams(
         cursor = data_end.saturating_add(9).min(bytes.len());
     }
 
+    if standalone_cmaps.len() > 1 {
+        state.had_unmapped_cid = true;
+        return;
+    }
+
+    let single_cmap = standalone_cmaps.first();
     let empty_fonts = HashMap::new();
     let empty_xobjs = HashMap::new();
     let empty_by_num = HashMap::new();
@@ -1511,7 +1698,7 @@ fn extract_pdf_fallback_streams(
         extract_text_from_pdf_content_stream(
             stream,
             &empty_fonts,
-            &standalone_cmaps,
+            single_cmap,
             &empty_xobjs,
             &[],
             &empty_by_num,
@@ -1523,11 +1710,125 @@ fn extract_pdf_fallback_streams(
     }
 }
 
+fn upsert_pdf_object<'a>(
+    objects: &mut Vec<PdfIndirectObject<'a>>,
+    by_num: &mut HashMap<u32, usize>,
+    obj: PdfIndirectObject<'a>,
+) {
+    if let Some(&existing_idx) = by_num.get(&obj.obj_num) {
+        if obj.gen_num >= objects[existing_idx].gen_num {
+            objects[existing_idx] = obj;
+        }
+    } else {
+        let idx = objects.len();
+        by_num.insert(obj.obj_num, idx);
+        objects.push(obj);
+    }
+}
+
+fn unpack_pdf_object_streams(
+    raw_objects: &[PdfIndirectObject<'_>],
+    state: &mut PdfExtractionState,
+) -> HashMap<usize, UnpackedObjStm> {
+    let mut unpacked = HashMap::new();
+    let mut total_unpacked = 0usize;
+
+    for (raw_idx, obj) in raw_objects.iter().enumerate() {
+        if total_unpacked >= MAX_PDF_OBJSTM_OBJECTS || state.remaining_budget == 0 {
+            break;
+        }
+        if pdf_dict_name_value(obj.header_bytes, b"Type") != Some(b"ObjStm") {
+            continue;
+        }
+        let Some(stream) = &obj.stream else {
+            continue;
+        };
+        let Some(count) = parse_direct_pdf_usize(stream.dict, b"N") else {
+            continue;
+        };
+        let Some(first) = parse_direct_pdf_usize(stream.dict, b"First") else {
+            continue;
+        };
+        if count == 0 {
+            continue;
+        }
+        let Some(decoded) = decode_pdf_stream_if_text(stream, state) else {
+            continue;
+        };
+        if first > decoded.len() {
+            continue;
+        }
+
+        let limit = count.min(MAX_PDF_OBJSTM_OBJECTS.saturating_sub(total_unpacked));
+        let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(limit.min(1_024));
+        let mut tokens = decoded[..first]
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|s| !s.is_empty());
+        while pairs.len() < limit {
+            let (Some(num_tok), Some(off_tok)) = (tokens.next(), tokens.next()) else {
+                break;
+            };
+            let (Ok(num_str), Ok(off_str)) =
+                (std::str::from_utf8(num_tok), std::str::from_utf8(off_tok))
+            else {
+                break;
+            };
+            let (Ok(obj_num), Ok(rel_offset)) = (num_str.parse::<u32>(), off_str.parse::<usize>())
+            else {
+                break;
+            };
+            pairs.push((obj_num, rel_offset));
+        }
+
+        if pairs.is_empty() {
+            continue;
+        }
+
+        let mut sorted_starts: Vec<usize> = pairs
+            .iter()
+            .filter_map(|&(_, rel)| first.checked_add(rel))
+            .filter(|&start| start < decoded.len())
+            .collect();
+        sorted_starts.sort_unstable();
+        sorted_starts.dedup();
+
+        let mut entries = Vec::with_capacity(pairs.len());
+        for (obj_num, rel_offset) in pairs {
+            let Some(start) = first.checked_add(rel_offset) else {
+                continue;
+            };
+            if start >= decoded.len() {
+                continue;
+            }
+            let end = match sorted_starts.binary_search(&start) {
+                Ok(pos) => sorted_starts.get(pos + 1).copied().unwrap_or(decoded.len()),
+                Err(_) => decoded.len(),
+            };
+            if start < end {
+                entries.push((obj_num, start, end));
+            }
+        }
+
+        if !entries.is_empty() {
+            total_unpacked = total_unpacked.saturating_add(entries.len());
+            unpacked.insert(
+                raw_idx,
+                UnpackedObjStm {
+                    buffer: decoded,
+                    entries,
+                },
+            );
+        }
+    }
+
+    unpacked
+}
+
 fn parse_pdf_indirect_objects(bytes: &[u8]) -> Vec<PdfIndirectObject<'_>> {
     let mut objects = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        let Some((obj_num, body_start)) = match_indirect_obj_header(bytes, i) else {
+        let Some((obj_num, gen_num, body_start)) = match_indirect_obj_header(bytes, i) else {
             if let Some(next_nl) = bytes[i..].iter().position(|&b| b == b'\n' || b == b'\r') {
                 i += next_nl + 1;
             } else {
@@ -1536,48 +1837,47 @@ fn parse_pdf_indirect_objects(bytes: &[u8]) -> Vec<PdfIndirectObject<'_>> {
             continue;
         };
 
-        let next_endobj = find_keyword_token(bytes, body_start, b"endobj");
-        let next_stream = find_keyword_token(bytes, body_start, b"stream");
-
-        let (header_bytes, stream, next_cursor) = if let Some(stream_kw) = next_stream
-            && next_endobj.is_none_or(|end_pos| stream_kw < end_pos)
-        {
-            let mut data_start = stream_kw + 6;
-            if bytes.get(data_start..data_start + 2) == Some(b"\r\n") {
-                data_start += 2;
-            } else if bytes.get(data_start) == Some(&b'\n') || bytes.get(data_start) == Some(&b'\r')
-            {
-                data_start += 1;
+        let val_start = skip_pdf_ws_and_comments(bytes, body_start);
+        let (header_bytes, stream, next_cursor) =
+            if bytes.get(val_start..val_start + 2) == Some(b"<<") {
+                let Some(dict_end) = find_balanced_pdf_dict_end(bytes, val_start) else {
+                    break;
+                };
+                let after_dict = skip_pdf_ws_and_comments(bytes, dict_end);
+                if bytes.get(after_dict..after_dict + 6) == Some(b"stream")
+                    && let Some(data_start) = stream_data_start(bytes, after_dict + 6)
+                {
+                    let dict_slice = &bytes[val_start..dict_end];
+                    let Some(data_end) = locate_endstream(bytes, data_start, dict_slice) else {
+                        break;
+                    };
+                    let after_endstream = data_end.saturating_add(9).min(bytes.len());
+                    let obj_end = find_keyword_token(bytes, after_endstream, b"endobj")
+                        .map_or(after_endstream, |p| p + 6);
+                    let is_flate = has_pdf_name_token(dict_slice, b"FlateDecode");
+                    (
+                        dict_slice,
+                        Some(PdfStreamSlice {
+                            dict: dict_slice,
+                            raw: &bytes[data_start..data_end],
+                            is_flate,
+                        }),
+                        obj_end,
+                    )
+                } else if let Some(end_pos) = find_keyword_token(bytes, dict_end, b"endobj") {
+                    (&bytes[val_start..end_pos], None, end_pos + 6)
+                } else {
+                    break;
+                }
+            } else if let Some(end_pos) = find_keyword_token(bytes, val_start, b"endobj") {
+                (&bytes[val_start..end_pos], None, end_pos + 6)
             } else {
-                i = stream_kw + 6;
-                continue;
-            }
-
-            let dict_slice = &bytes[body_start..stream_kw];
-            let Some(data_end) = locate_endstream(bytes, data_start, dict_slice) else {
                 break;
             };
-            let after_endstream = data_end.saturating_add(9).min(bytes.len());
-            let obj_end = find_keyword_token(bytes, after_endstream, b"endobj")
-                .map_or(after_endstream, |p| p + 6);
-            let is_flate = has_pdf_name_token(dict_slice, b"FlateDecode");
-            (
-                dict_slice,
-                Some(PdfStreamSlice {
-                    dict: dict_slice,
-                    raw: &bytes[data_start..data_end],
-                    is_flate,
-                }),
-                obj_end,
-            )
-        } else if let Some(end_pos) = next_endobj {
-            (&bytes[body_start..end_pos], None, end_pos + 6)
-        } else {
-            break;
-        };
 
         objects.push(PdfIndirectObject {
             obj_num,
+            gen_num,
             header_bytes,
             stream,
         });
@@ -1586,7 +1886,68 @@ fn parse_pdf_indirect_objects(bytes: &[u8]) -> Vec<PdfIndirectObject<'_>> {
     objects
 }
 
-fn match_indirect_obj_header(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+fn stream_data_start(bytes: &[u8], after_stream_kw: usize) -> Option<usize> {
+    if bytes.get(after_stream_kw..after_stream_kw + 2) == Some(b"\r\n") {
+        Some(after_stream_kw + 2)
+    } else if matches!(bytes.get(after_stream_kw), Some(b'\n' | b'\r')) {
+        Some(after_stream_kw + 1)
+    } else {
+        None
+    }
+}
+
+fn skip_pdf_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn find_balanced_pdf_dict_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start..start + 2) != Some(b"<<") {
+        return None;
+    }
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let (_, next_i) = parse_pdf_literal_string(bytes, i);
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"<<") {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b">>") {
+            depth = depth.saturating_sub(1);
+            i += 2;
+            if depth == 0 {
+                return Some(i);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_indirect_obj_header(bytes: &[u8], start: usize) -> Option<(u32, u16, usize)> {
     let mut i = start;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
@@ -1616,6 +1977,10 @@ fn match_indirect_obj_header(bytes: &[u8], start: usize) -> Option<(u32, usize)>
     if i == gen_start || i - gen_start > 6 {
         return None;
     }
+    let gen_num = std::str::from_utf8(&bytes[gen_start..i])
+        .ok()?
+        .parse::<u16>()
+        .ok()?;
     let ws2 = i;
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
         i += 1;
@@ -1632,7 +1997,7 @@ fn match_indirect_obj_header(bytes: &[u8], start: usize) -> Option<(u32, usize)>
     {
         return None;
     }
-    Some((obj_num, after))
+    Some((obj_num, gen_num, after))
 }
 
 fn find_keyword_token(haystack: &[u8], from: usize, keyword: &[u8]) -> Option<usize> {
@@ -1670,7 +2035,11 @@ fn locate_endstream(bytes: &[u8], data_start: usize, dict: &[u8]) -> Option<usiz
 }
 
 fn parse_direct_pdf_length(dict: &[u8]) -> Option<usize> {
-    let value = pdf_dict_value_slice(dict, b"Length")?;
+    parse_direct_pdf_usize(dict, b"Length")
+}
+
+fn parse_direct_pdf_usize(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let value = pdf_dict_value_slice(dict, key)?;
     let mut i = 0usize;
     while i < value.len() && value[i].is_ascii_whitespace() {
         i += 1;
@@ -1780,15 +2149,22 @@ fn is_pdf_page_dict(dict: &[u8]) -> bool {
     pdf_dict_name_value(dict, b"Type") == Some(b"Page")
 }
 
-fn resolve_page_resources<'a>(
+fn resolve_page_resources_with_ref<'a>(
     page_dict: &'a [u8],
     objects: &'a [PdfIndirectObject<'a>],
     by_num: &HashMap<u32, usize>,
-) -> &'a [u8] {
+) -> (Option<u32>, &'a [u8]) {
     let mut current = page_dict;
     for _ in 0..MAX_PDF_PARENT_DEPTH {
         if let Some(res_val) = pdf_dict_value_slice(current, b"Resources") {
-            return resolve_dict_or_ref(res_val, objects, by_num);
+            let trimmed = skip_pdf_ws(res_val);
+            if !trimmed.starts_with(b"<<")
+                && let Some(obj_num) = parse_leading_indirect_ref(trimmed)
+                && let Some(&idx) = by_num.get(&obj_num)
+            {
+                return (Some(obj_num), objects[idx].header_bytes);
+            }
+            return (None, resolve_dict_or_ref(res_val, objects, by_num));
         }
         let Some(parent_val) = pdf_dict_value_slice(current, b"Parent") else {
             break;
@@ -1801,7 +2177,7 @@ fn resolve_page_resources<'a>(
         };
         current = objects[parent_idx].header_bytes;
     }
-    b""
+    (None, b"")
 }
 
 fn resolve_dict_or_ref<'a>(
@@ -1821,6 +2197,32 @@ fn resolve_dict_or_ref<'a>(
     }
 }
 
+fn build_resource_font_map_cached(
+    res_obj_num: Option<u32>,
+    resources_dict: &[u8],
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+    state: &mut PdfExtractionState,
+) -> Arc<HashMap<Vec<u8>, PdfFontInfo>> {
+    if let Some(obj_num) = res_obj_num
+        && let Some(cached) = state.resource_font_cache.get(&obj_num)
+    {
+        return Arc::clone(cached);
+    }
+    let fonts = Arc::new(build_resource_font_map(
+        resources_dict,
+        objects,
+        by_num,
+        state,
+    ));
+    if let Some(obj_num) = res_obj_num {
+        state
+            .resource_font_cache
+            .insert(obj_num, Arc::clone(&fonts));
+    }
+    fonts
+}
+
 fn build_resource_font_map(
     resources_dict: &[u8],
     objects: &[PdfIndirectObject<'_>],
@@ -1833,6 +2235,26 @@ fn build_resource_font_map(
     };
     let font_dict = resolve_dict_or_ref(font_val, objects, by_num);
     for (name, val) in parse_pdf_dict_entries(font_dict) {
+        let trimmed = skip_pdf_ws(val);
+        if !trimmed.starts_with(b"<<")
+            && let Some(font_obj_num) = parse_leading_indirect_ref(trimmed)
+        {
+            if let Some(cached) = state.font_info_cache.get(&font_obj_num) {
+                fonts.insert(name, cached.clone());
+                continue;
+            }
+            let Some(&idx) = by_num.get(&font_obj_num) else {
+                continue;
+            };
+            let resolved_font_dict = objects[idx].header_bytes;
+            if resolved_font_dict.is_empty() {
+                continue;
+            }
+            let info = parse_pdf_font_info(resolved_font_dict, objects, by_num, state);
+            state.font_info_cache.insert(font_obj_num, info.clone());
+            fonts.insert(name, info);
+            continue;
+        }
         let resolved_font_dict = resolve_dict_or_ref(val, objects, by_num);
         if resolved_font_dict.is_empty() {
             continue;
@@ -1871,7 +2293,7 @@ fn parse_pdf_font_info(
         .and_then(parse_leading_indirect_ref)
         .and_then(|cmap_obj_num| {
             if let Some(cached) = state.cmap_cache.get(&cmap_obj_num) {
-                return Some(cached.clone());
+                return Some(Arc::clone(cached));
             }
             let &idx = by_num.get(&cmap_obj_num)?;
             let stream = objects[idx].stream.as_ref()?;
@@ -1881,8 +2303,9 @@ fn parse_pdf_font_info(
             if cmap.map.is_empty() {
                 return None;
             }
-            state.cmap_cache.insert(cmap_obj_num, cmap.clone());
-            Some(cmap)
+            let shared = Arc::new(cmap);
+            state.cmap_cache.insert(cmap_obj_num, Arc::clone(&shared));
+            Some(shared)
         });
 
     let subtype = pdf_dict_name_value(font_dict, b"Subtype");
@@ -2368,20 +2791,49 @@ fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
                     }
                     Some(CMapToken::Hex(dst_bytes)) => {
                         if end >= start && end - start <= 4_096 {
-                            let dst_start = bytes_to_u32(dst_bytes);
-                            for offset in 0..=(end - start) {
-                                let Some(code) = start.checked_add(offset) else {
-                                    break;
-                                };
-                                let Some(dst_code) = dst_start.checked_add(offset) else {
-                                    break;
-                                };
-                                if let Some(ch) = char::from_u32(dst_code) {
-                                    insert_cmap_entry(
-                                        cmap,
-                                        encode_cmap_key(code, key_len),
-                                        ch.to_string(),
-                                    );
+                            if dst_bytes.len() == 4 {
+                                let hi = u16::from_be_bytes([dst_bytes[0], dst_bytes[1]]);
+                                let lo = u16::from_be_bytes([dst_bytes[2], dst_bytes[3]]);
+                                if (0xD800..=0xDBFF).contains(&hi)
+                                    && (0xDC00..=0xDFFF).contains(&lo)
+                                {
+                                    for offset in 0..=(end - start) {
+                                        let Some(code) = start.checked_add(offset) else {
+                                            break;
+                                        };
+                                        let Some(new_lo) = lo.checked_add(offset as u16) else {
+                                            break;
+                                        };
+                                        if !(0xDC00..=0xDFFF).contains(&new_lo) {
+                                            break;
+                                        }
+                                        if let Some(Ok(ch)) =
+                                            char::decode_utf16([hi, new_lo]).next()
+                                        {
+                                            insert_cmap_entry(
+                                                cmap,
+                                                encode_cmap_key(code, key_len),
+                                                ch.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if dst_bytes.len() <= 2 {
+                                let dst_start = bytes_to_u32(dst_bytes);
+                                for offset in 0..=(end - start) {
+                                    let Some(code) = start.checked_add(offset) else {
+                                        break;
+                                    };
+                                    let Some(dst_code) = dst_start.checked_add(offset) else {
+                                        break;
+                                    };
+                                    if let Some(ch) = char::from_u32(dst_code) {
+                                        insert_cmap_entry(
+                                            cmap,
+                                            encode_cmap_key(code, key_len),
+                                            ch.to_string(),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2432,7 +2884,7 @@ fn decode_utf16be_hex(bytes: &[u8]) -> Option<String> {
 fn extract_text_from_pdf_content_stream(
     stream: &[u8],
     font_map: &HashMap<Vec<u8>, PdfFontInfo>,
-    fallback_cmaps: &[PdfCMap],
+    single_fallback_cmap: Option<&PdfCMap>,
     xobjects: &HashMap<Vec<u8>, u32>,
     objects: &[PdfIndirectObject<'_>],
     by_num: &HashMap<u32, usize>,
@@ -2444,7 +2896,7 @@ fn extract_text_from_pdf_content_stream(
     let mut in_text_object = false;
     let mut operands: Vec<PdfOperand> = Vec::new();
     let mut current_font: Option<Vec<u8>> = None;
-    let mut fallback_font_order: Vec<Vec<u8>> = Vec::new();
+    let mut distinct_fallback_fonts: HashSet<Vec<u8>> = HashSet::new();
     let mut i = 0usize;
 
     while i < stream.len() && !out.is_full() {
@@ -2526,11 +2978,8 @@ fn extract_text_from_pdf_content_stream(
                     PdfOperand::Name(n) => Some(n.clone()),
                     _ => None,
                 }) {
-                    if font_map.is_empty()
-                        && fallback_cmaps.len() > 1
-                        && !fallback_font_order.contains(&name)
-                    {
-                        fallback_font_order.push(name.clone());
+                    if font_map.is_empty() && single_fallback_cmap.is_some() {
+                        distinct_fallback_fonts.insert(name.clone());
                     }
                     current_font = Some(name);
                 }
@@ -2547,42 +2996,50 @@ fn extract_text_from_pdf_content_stream(
                     let form_res = pdf_dict_value_slice(xobj_stream.dict, b"Resources")
                         .map(|val| resolve_dict_or_ref(val, objects, by_num))
                         .unwrap_or(b"");
-                    let form_fonts = if form_res.is_empty() {
-                        font_map.clone()
+                    if form_res.is_empty() {
+                        extract_text_from_pdf_content_stream(
+                            &decoded,
+                            font_map,
+                            single_fallback_cmap,
+                            xobjects,
+                            objects,
+                            by_num,
+                            state,
+                            out,
+                            visited_xobjs,
+                            depth + 1,
+                        );
                     } else {
-                        let mut merged = font_map.clone();
-                        merged.extend(build_resource_font_map(form_res, objects, by_num, state));
-                        merged
-                    };
-                    let form_xobjs = if form_res.is_empty() {
-                        xobjects.clone()
-                    } else {
-                        let mut merged = xobjects.clone();
-                        merged.extend(build_resource_xobject_map(form_res, objects, by_num));
-                        merged
-                    };
-                    extract_text_from_pdf_content_stream(
-                        &decoded,
-                        &form_fonts,
-                        fallback_cmaps,
-                        &form_xobjs,
-                        objects,
-                        by_num,
-                        state,
-                        out,
-                        visited_xobjs,
-                        depth + 1,
-                    );
+                        let mut merged_fonts = font_map.clone();
+                        merged_fonts
+                            .extend(build_resource_font_map(form_res, objects, by_num, state));
+                        let mut merged_xobjs = xobjects.clone();
+                        merged_xobjs.extend(build_resource_xobject_map(form_res, objects, by_num));
+                        extract_text_from_pdf_content_stream(
+                            &decoded,
+                            &merged_fonts,
+                            single_fallback_cmap,
+                            &merged_xobjs,
+                            objects,
+                            by_num,
+                            state,
+                            out,
+                            visited_xobjs,
+                            depth + 1,
+                        );
+                    }
                 }
             }
             b"Tj" if in_text_object => {
-                if let Some(PdfOperand::Bytes(raw)) = operands.last() {
-                    let (font_info, fallback_cmap) = resolve_active_font(
+                if let Some(PdfOperand::Bytes(raw)) = operands.last()
+                    && let Some((font_info, fallback_cmap)) = resolve_active_font(
                         current_font.as_deref(),
                         font_map,
-                        fallback_cmaps,
-                        &fallback_font_order,
-                    );
+                        single_fallback_cmap,
+                        distinct_fallback_fonts.len(),
+                        state,
+                    )
+                {
                     decode_pdf_text_bytes_into(raw, font_info, fallback_cmap, state, out);
                 }
             }
@@ -2590,24 +3047,28 @@ fn extract_text_from_pdf_content_stream(
                 if !out.is_empty() && !out.ends_with('\n') && !out.push_char('\n') {
                     break;
                 }
-                if let Some(PdfOperand::Bytes(raw)) = operands.last() {
-                    let (font_info, fallback_cmap) = resolve_active_font(
+                if let Some(PdfOperand::Bytes(raw)) = operands.last()
+                    && let Some((font_info, fallback_cmap)) = resolve_active_font(
                         current_font.as_deref(),
                         font_map,
-                        fallback_cmaps,
-                        &fallback_font_order,
-                    );
+                        single_fallback_cmap,
+                        distinct_fallback_fonts.len(),
+                        state,
+                    )
+                {
                     decode_pdf_text_bytes_into(raw, font_info, fallback_cmap, state, out);
                 }
             }
             b"TJ" if in_text_object => {
-                if let Some(PdfOperand::Array(items)) = operands.last() {
-                    let (font_info, fallback_cmap) = resolve_active_font(
+                if let Some(PdfOperand::Array(items)) = operands.last()
+                    && let Some((font_info, fallback_cmap)) = resolve_active_font(
                         current_font.as_deref(),
                         font_map,
-                        fallback_cmaps,
-                        &fallback_font_order,
-                    );
+                        single_fallback_cmap,
+                        distinct_fallback_fonts.len(),
+                        state,
+                    )
+                {
                     for item in items {
                         if out.is_full() {
                             break;
@@ -2655,24 +3116,21 @@ fn extract_text_from_pdf_content_stream(
 fn resolve_active_font<'a>(
     current_font: Option<&[u8]>,
     font_map: &'a HashMap<Vec<u8>, PdfFontInfo>,
-    fallback_cmaps: &'a [PdfCMap],
-    fallback_font_order: &[Vec<u8>],
-) -> (Option<&'a PdfFontInfo>, Option<&'a PdfCMap>) {
+    single_fallback_cmap: Option<&'a PdfCMap>,
+    distinct_fallback_font_count: usize,
+    state: &mut PdfExtractionState,
+) -> Option<(Option<&'a PdfFontInfo>, Option<&'a PdfCMap>)> {
     if !font_map.is_empty() {
-        return (current_font.and_then(|name| font_map.get(name)), None);
+        return Some((current_font.and_then(|name| font_map.get(name)), None));
     }
-    if fallback_cmaps.len() == 1 {
-        return (None, Some(&fallback_cmaps[0]));
+    if let Some(cmap) = single_fallback_cmap {
+        if distinct_fallback_font_count <= 1 {
+            return Some((None, Some(cmap)));
+        }
+        state.had_unmapped_cid = true;
+        return None;
     }
-    if fallback_cmaps.len() > 1
-        && let Some(name) = current_font
-        && let Some(pos) = fallback_font_order
-            .iter()
-            .position(|f| f.as_slice() == name)
-    {
-        return (None, fallback_cmaps.get(pos));
-    }
-    (None, None)
+    Some((None, None))
 }
 
 enum PdfOperand {
@@ -2882,7 +3340,7 @@ fn decode_pdf_text_bytes_into(
     }
 
     let active_cmap = font_info
-        .and_then(|f| f.to_unicode.as_ref())
+        .and_then(|f| f.to_unicode.as_deref())
         .or(fallback_cmap);
 
     if let Some(cmap) = active_cmap {

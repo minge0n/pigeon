@@ -490,6 +490,7 @@ pub struct DesktopRecorder {
     badge: Mutex<Option<String>>,
     delivered: Mutex<Vec<DesktopNotification>>,
     with_sound: Mutex<Vec<bool>>,
+    retracted: Mutex<Vec<ThreadId>>,
 }
 
 impl DesktopRecorder {
@@ -499,6 +500,11 @@ impl DesktopRecorder {
 
     pub fn take_delivered(&self) -> Vec<DesktopNotification> {
         std::mem::take(&mut *self.delivered.lock().expect("delivered"))
+    }
+
+    /// The conversations whose notifications the app took back.
+    pub fn retracted(&self) -> Vec<ThreadId> {
+        self.retracted.lock().expect("retracted").clone()
     }
 
     pub fn take_titles(&self) -> Vec<String> {
@@ -543,6 +549,10 @@ impl NotificationSink for DesktopRecorder {
             .expect("delivered")
             .push(notification.clone());
         Ok(())
+    }
+
+    fn retract(&self, threads: &[ThreadId]) {
+        self.retracted.lock().expect("retracted").extend(threads);
     }
 
     fn set_dock_badge(&self, label: Option<&str>) {

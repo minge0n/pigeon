@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gpui::{Entity, TestAppContext, VisualTestContext, WindowHandle, px};
-use pigeon_core::model::ThreadId;
+use pigeon_core::model::{SystemRole, ThreadId};
 use pigeon_ui::notifications::{DesktopNotification, NotificationHost, NotificationSink};
 use pigeon_ui::{
-    BackgroundQa, EventViewerWindow, InMemoryDemoBackend, LaunchOptions, NotificationClick,
-    NotificationStyle, NotificationToast, PigeonWorkspace, SqliteMailUiBackend, ThreadViewerWindow,
-    WorkspaceMode, open_launch_window,
+    BackgroundQa, EventViewerWindow, InMemoryDemoBackend, LaunchOptions, MailUiBackend, MarkAsRead,
+    NotificationClick, NotificationStyle, NotificationToast, PigeonWorkspace, SqliteMailUiBackend,
+    ThreadViewerWindow, WorkspaceMode, open_launch_window,
 };
 use support::{
     DesktopRecorder, Letter, Mailbox, click, eventually, ics_time, only_window, open_demo, prefer,
@@ -23,7 +23,7 @@ use support::{
 struct App {
     mailbox: Mailbox,
     desktop: Arc<DesktopRecorder>,
-    _backend: Arc<SqliteMailUiBackend>,
+    backend: Arc<SqliteMailUiBackend>,
 }
 
 /// The app in a background check, with toasts.
@@ -38,7 +38,7 @@ fn start(mailbox: Mailbox, cx: &mut TestAppContext) -> App {
     App {
         mailbox,
         desktop,
-        _backend: backend,
+        backend,
     }
 }
 
@@ -210,6 +210,106 @@ fn the_style_decides_who_shows_a_notification(cx: &mut TestAppContext) {
                 .expect("close the toast");
         }
     }
+}
+
+fn shown_subjects(cx: &mut TestAppContext) -> Vec<String> {
+    let toasts = windows_of::<NotificationToast>(cx).into_iter();
+    let mut subjects: Vec<String> = toasts
+        .filter_map(|toast| {
+            let read = toast.read_with(cx, |it, _| it.notification().subtitle().to_string());
+            read.ok()
+        })
+        .collect();
+    subjects.sort();
+    subjects
+}
+
+/// Whatever the user does with the mail, there is nothing left to tell about it.
+#[gpui::test]
+fn mail_that_was_seen_to_takes_its_notification_away(cx: &mut TestAppContext) {
+    type Handle = fn(&SqliteMailUiBackend, ThreadId);
+    let ways: [(&str, Handle); 5] = [
+        ("read", |backend, thread| {
+            backend.set_thread_unread(thread, false).expect("read");
+        }),
+        ("done", |backend, thread| {
+            backend.set_thread_done(thread, true).expect("file");
+        }),
+        ("trashed", |backend, thread| {
+            backend.trash_thread(thread).expect("trash");
+        }),
+        ("snoozed", |backend, thread| {
+            let later = Utc::now() + chrono::Duration::days(1);
+            backend.snooze_thread(thread, later).expect("snooze");
+        }),
+        ("deleted", |backend, thread| {
+            backend.trash_thread(thread).expect("trash");
+            backend.delete_thread_forever(thread).expect("delete");
+        }),
+    ];
+    let mailbox = Mailbox::open();
+    mailbox.folder(&["Trash"], Some(SystemRole::Trash));
+    mailbox.folder(&["Archive"], Some(SystemRole::Archive));
+    let app = start(mailbox, cx);
+    prefer(cx, |it| it.notification_style = NotificationStyle::Both);
+    let other = app.receive("Other");
+    for (way, handle) in ways {
+        let thread = app.receive(way);
+        let expected = ["Other".to_string(), way.to_string()];
+        eventually(cx, "both toasts", |cx| {
+            let mut shown = shown_subjects(cx);
+            shown.sort();
+            let mut expected = expected.to_vec();
+            expected.sort();
+            (shown == expected).then_some(())
+        });
+        app.backend
+            .set_thread_starred(thread, true)
+            .expect("a change that says nothing");
+        handle(&app.backend, thread);
+        eventually(cx, way, |_| {
+            app.desktop.retracted().contains(&thread).then_some(())
+        });
+        assert_eq!(shown_subjects(cx), ["Other"], "{way}");
+        assert!(!app.desktop.retracted().contains(&other), "{way}");
+    }
+}
+
+#[gpui::test]
+fn opening_mail_takes_its_notification_away(cx: &mut TestAppContext) {
+    let app = start(Mailbox::open(), cx);
+    prefer(cx, |it| it.mark_as_read = MarkAsRead::WhenOpened);
+    let mails = ["First", "Second"].map(|subject| (subject, app.receive(subject)));
+    eventually(cx, "both toasts", |cx| {
+        (shown_subjects(cx) == ["First", "Second"]).then_some(())
+    });
+    let (workspace, mut window) = only_window::<PigeonWorkspace>(cx);
+    window.run_until_parked();
+    let open = workspace.read_with(cx, |it, _| it.selected_thread_id());
+    let closed = mails.iter().position(|(_, id)| Some(*id) != open);
+    let closed = closed.expect("one that is not open");
+    click(&mut window, &format!("thread-row-{}", mails[closed].1));
+    eventually(cx, "its toast to go", |cx| {
+        (shown_subjects(cx) == [mails[1 - closed].0]).then_some(())
+    });
+    assert!(app.desktop.retracted().contains(&mails[closed].1));
+}
+
+/// Notification Center still has what an earlier launch put there.
+#[gpui::test]
+fn mail_of_an_earlier_launch_is_taken_back_too(cx: &mut TestAppContext) {
+    let mailbox = Mailbox::open();
+    let old = mailbox.deliver(Letter {
+        subject: "Old",
+        is_unread: true,
+        ..Letter::default()
+    });
+    let app = start(mailbox, cx);
+    assert!(app.desktop.retracted().is_empty(), "it is still unread");
+    app.backend.set_thread_unread(old, false).expect("read");
+    eventually(cx, "the retraction", |_| {
+        app.desktop.retracted().contains(&old).then_some(())
+    });
 }
 
 /// Stands in for a Linux desktop without `notify-send`.

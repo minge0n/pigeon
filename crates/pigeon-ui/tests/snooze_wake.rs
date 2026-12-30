@@ -175,6 +175,61 @@ fn a_snooze_that_ended_while_pigeon_was_closed_is_announced_at_launch(cx: &mut T
     drop(backend);
 }
 
+/// Mail that was read before its snooze has nothing new to read, so only filing it counts.
+#[gpui::test]
+fn a_read_conversation_that_comes_back_stays_announced(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let thread_id = app.thread("Contract");
+    app.backend
+        .set_thread_unread(thread_id, false)
+        .expect("read");
+    let retractions = || {
+        let retracted = app.desktop.retracted();
+        retracted.iter().filter(|id| **id == thread_id).count()
+    };
+    app.snooze("Contract", soon(), cx);
+    settle(cx);
+    let before = retractions();
+    let delivered = app.desktop.wait_for(1, cx);
+    assert_announced(&delivered, thread_id);
+    app.backend
+        .set_thread_starred(thread_id, true)
+        .expect("star");
+    settle(cx);
+    assert_eq!(retractions(), before);
+
+    app.backend.set_thread_done(thread_id, true).expect("file");
+    wait_until(cx, "the retraction", || retractions() > before);
+}
+
+/// The phone was faster.
+#[gpui::test]
+fn mail_read_on_another_device_takes_its_notification_away(cx: &mut TestAppContext) {
+    let app = App::start(cx);
+    let mut uids = Vec::new();
+    for (id, subject) in [("news", "News"), ("more", "More")] {
+        let mail = Mail {
+            id,
+            subject,
+            from: "carol@example.com",
+            sent_at: Utc::now() + Duration::seconds(5),
+            ..Mail::default()
+        };
+        uids.push(app.server.deliver("INBOX", mail.build()));
+    }
+    app.backend.trigger_sync(None).expect("sync");
+    app.desktop.wait_for(2, cx);
+    let (read, unread) = (app.thread("News"), app.thread("More"));
+    assert!(!app.desktop.retracted().contains(&read));
+
+    app.server.set_flag("INBOX", uids[0], "\\Seen", true);
+    app.backend.trigger_sync(None).expect("sync");
+    wait_until(cx, "the retraction", || {
+        app.desktop.retracted().contains(&read)
+    });
+    assert!(!app.desktop.retracted().contains(&unread));
+}
+
 #[gpui::test]
 fn reopening_muting_and_the_switch_keep_a_snooze_quiet(cx: &mut TestAppContext) {
     let app = App::start(cx);

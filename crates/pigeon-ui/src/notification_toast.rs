@@ -14,6 +14,8 @@ use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::NSWindow;
 
+use pigeon_core::model::ThreadId;
+
 use crate::notifications::{DesktopNotification, NotificationTarget};
 use crate::theme::follow_system_appearance;
 use crate::windows::{is_background_qa, show_notification_target};
@@ -149,6 +151,26 @@ pub(crate) fn show_notification_toast(notification: DesktopNotification, cx: &mu
             place -= 1;
         }
         add_toast(place, notification, cx);
+        settle_toasts(cx);
+    });
+}
+
+/// Closes the toasts about these conversations, and forgets those that wait.
+pub(crate) fn retract_toasts(threads: &[ThreadId], cx: &mut App) {
+    let threads = threads.to_vec();
+    cx.defer(move |cx| {
+        let is_settled = |notification: &DesktopNotification| {
+            let thread_id = notification.thread_id();
+            thread_id.is_some_and(|id| threads.contains(&id))
+        };
+        let stack = cx.default_global::<ToastStack>();
+        stack.waiting.retain(|it| !is_settled(it));
+        for toast in stack.open_toasts() {
+            if is_settled(&toast.read(cx).notification) {
+                let id = toast.entity_id();
+                cx.default_global::<ToastStack>().remove(id);
+            }
+        }
         settle_toasts(cx);
     });
 }
@@ -515,7 +537,7 @@ mod tests {
     use std::cmp::Reverse;
 
     use gpui::{Modifiers, MouseButton, MouseExitEvent, TestAppContext, VisualTestContext};
-    use pigeon_core::model::{MessageId, ThreadId};
+    use pigeon_core::model::MessageId;
 
     use super::*;
     use crate::windows::BackgroundQa;
@@ -740,6 +762,30 @@ mod tests {
         notify(&["Fourth"], cx);
         close("First", cx);
         assert_eq!(stacked(cx), ["Second", "Third", "Fourth"]);
+        cx.executor().advance_clock(LIFETIME);
+        assert!(stacked(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn settled_mail_leaves_the_screen_and_the_queue(cx: &mut TestAppContext) {
+        start(cx);
+        let mails = ["First", "Second", "Third", "Fourth", "Fifth"].map(|it| mail(it, it));
+        let threads = mails.clone().map(|it| it.thread_id().expect("mail"));
+        let show = |mails: &[DesktopNotification], cx: &mut TestAppContext| {
+            for mail in mails.iter().cloned() {
+                cx.update(|cx| show_notification_toast(mail, cx));
+            }
+            cx.run_until_parked();
+        };
+        show(&mails[..3], cx);
+        enter("Second", cx);
+        show(&mails[3..], cx);
+        cx.update(|cx| retract_toasts(&[threads[1], threads[3]], cx));
+        assert_eq!(
+            stacked(cx),
+            ["First", "Third", "Fifth"],
+            "the stack goes on although the pointer was on a toast that left"
+        );
         cx.executor().advance_clock(LIFETIME);
         assert!(stacked(cx).is_empty());
     }

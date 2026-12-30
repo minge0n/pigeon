@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use pigeon_core::model::ThreadId;
+#[cfg(target_os = "macos")]
+use pigeon_ui::notifications::mail_thread_identifier;
 use pigeon_ui::notifications::{DesktopNotification, NotificationSink};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,80 @@ fn desktop_notification_summary_and_body(notification: &DesktopNotification) -> 
 #[cfg(target_os = "linux")]
 const NOTIFY_SEND_PATIENCE: Duration = Duration::from_secs(5);
 
+/// The conversations whose notifications the desktop still shows, by the numbers it gave them.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default)]
+struct ShownNotifications(std::collections::HashMap<ThreadId, Vec<u32>>);
+
+#[cfg(any(target_os = "linux", test))]
+impl ShownNotifications {
+    /// `printed` is what `notify-send --print-id` wrote.
+    fn note(&mut self, thread_id: ThreadId, printed: &str) {
+        if let Ok(id) = printed.trim().parse() {
+            self.0.entry(thread_id).or_default().push(id);
+        }
+    }
+
+    fn take(&mut self, threads: &[ThreadId]) -> Vec<u32> {
+        let shown = threads.iter().filter_map(|id| self.0.remove(id));
+        shown.flatten().collect()
+    }
+}
+
+/// Runs `notify-send` and returns what it printed. Versions before 0.8 do not know `--print-id`,
+/// and end before they show anything.
+#[cfg(target_os = "linux")]
+fn notify_send(summary: &str, body: &str, prints_id: bool) -> Result<String, String> {
+    use std::io::Read;
+
+    let mut child = Command::new("notify-send")
+        .args(prints_id.then_some("--print-id"))
+        .args([
+            "--app-name=Pigeon",
+            "--hint=string:desktop-entry:pigeon",
+            "--",
+        ])
+        .arg(summary)
+        .arg(body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let output = child.stdout.take();
+    wait_for_success(child, NOTIFY_SEND_PATIENCE)?;
+    let mut printed = String::new();
+    if let Some(mut output) = output {
+        output
+            .read_to_string(&mut printed)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(printed)
+}
+
+/// Not every desktop can do this, and then the notification stays until the user closes it.
+#[cfg(target_os = "linux")]
+fn close_notification(id: u32) {
+    let closed = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest=org.freedesktop.Notifications",
+            "--object-path=/org/freedesktop/Notifications",
+            "--method=org.freedesktop.Notifications.CloseNotification",
+        ])
+        .arg(id.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())
+        .and_then(|child| wait_for_success(child, NOTIFY_SEND_PATIENCE));
+    if let Err(err) = closed {
+        tracing::debug!(error = %err, "a notification was not taken back");
+    }
+}
+
 /// Waits for a command that reports only at its end whether it worked. `notify-send` also starts
 /// where nothing shows notifications.
 #[cfg(any(target_os = "linux", all(test, unix)))]
@@ -92,6 +169,8 @@ pub fn has_macos_bundle_identifier() -> bool {
 pub struct MacOsNotificationSink {
     #[cfg(target_os = "macos")]
     authorization_requested: AtomicBool,
+    #[cfg(target_os = "linux")]
+    shown: std::sync::Mutex<ShownNotifications>,
     is_badge_only: bool,
 }
 
@@ -103,9 +182,8 @@ impl MacOsNotificationSink {
     /// Keeps made-up demo mail out of Notification Center.
     pub fn badge_only() -> Self {
         Self {
-            #[cfg(target_os = "macos")]
-            authorization_requested: AtomicBool::new(false),
             is_badge_only: true,
+            ..Self::default()
         }
     }
 
@@ -147,22 +225,17 @@ impl MacOsNotificationSink {
                 return Ok(NotificationDeliveryOutcome::DelegatedToToast);
             }
             let (summary, body) = desktop_notification_summary_and_body(notification);
-            let delivered = Command::new("notify-send")
-                .args([
-                    "--app-name=Pigeon",
-                    "--hint=string:desktop-entry:pigeon",
-                    "--",
-                ])
-                .arg(&summary)
-                .arg(&body)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|err| err.to_string())
-                .and_then(|child| wait_for_success(child, NOTIFY_SEND_PATIENCE));
+            let delivered =
+                notify_send(&summary, &body, true).or_else(|_| notify_send(&summary, &body, false));
             match delivered {
-                Ok(()) => Ok(NotificationDeliveryOutcome::DeliveredNative),
+                Ok(printed) => {
+                    if let (Some(thread_id), Ok(mut shown)) =
+                        (notification.thread_id(), self.shown.lock())
+                    {
+                        shown.note(thread_id, &printed);
+                    }
+                    Ok(NotificationDeliveryOutcome::DeliveredNative)
+                }
                 Err(err) => {
                     tracing::debug!(
                         error = %err,
@@ -193,6 +266,24 @@ impl NotificationSink for MacOsNotificationSink {
             NotificationDeliveryOutcome::DeliveredNative
             | NotificationDeliveryOutcome::SkippedUnbundled => Ok(()),
         }
+    }
+
+    fn retract(&self, threads: &[ThreadId]) {
+        #[cfg(target_os = "macos")]
+        if !self.is_badge_only && has_macos_bundle_identifier() {
+            let groups = threads.iter().copied().map(mail_thread_identifier);
+            macos_un::retract(groups.collect());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let shown = self.shown.lock().map(|mut shown| shown.take(threads));
+            shown
+                .unwrap_or_default()
+                .into_iter()
+                .for_each(close_notification);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = threads;
     }
 
     fn request_permission(&self) {
@@ -226,15 +317,59 @@ impl NotificationSink for MacOsNotificationSink {
 
 #[cfg(target_os = "macos")]
 mod macos_un {
+    use std::collections::HashSet;
+    use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use block2::RcBlock;
+    use objc2::rc::Retained;
     use objc2::runtime::Bool;
-    use objc2_foundation::{NSError, NSString};
+    use objc2_foundation::{NSArray, NSError, NSString};
     use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
-        UNNotificationSound, UNUserNotificationCenter,
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification,
+        UNNotificationRequest, UNNotificationSound, UNUserNotificationCenter,
     };
+
+    /// The names of the notifications that belong to one of `groups`.
+    fn identifiers_in(
+        groups: &HashSet<String>,
+        requests: impl Iterator<Item = Retained<UNNotificationRequest>>,
+    ) -> Option<Retained<NSArray<NSString>>> {
+        let identifiers: Vec<Retained<NSString>> = requests
+            .filter(|request| {
+                let group = request.content().threadIdentifier().to_string();
+                groups.contains(&group)
+            })
+            .map(|request| request.identifier())
+            .collect();
+        (!identifiers.is_empty()).then(|| NSArray::from_retained_slice(&identifiers))
+    }
+
+    /// Takes back all notifications of `groups`, also those of an earlier launch.
+    #[allow(unsafe_code)]
+    pub fn retract(groups: HashSet<String>) {
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let waiting_groups = groups.clone();
+        let waiting = RcBlock::new(move |requests: NonNull<NSArray<UNNotificationRequest>>| {
+            // SAFETY: the system passes an array that lives until this block returns.
+            let requests = unsafe { requests.as_ref() };
+            if let Some(names) = identifiers_in(&waiting_groups, requests.iter()) {
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .removePendingNotificationRequestsWithIdentifiers(&names);
+            }
+        });
+        center.getPendingNotificationRequestsWithCompletionHandler(&waiting);
+        let delivered = RcBlock::new(move |shown: NonNull<NSArray<UNNotification>>| {
+            // SAFETY: the system passes an array that lives until this block returns.
+            let shown = unsafe { shown.as_ref() };
+            let requests = shown.iter().map(|notification| notification.request());
+            if let Some(names) = identifiers_in(&groups, requests) {
+                UNUserNotificationCenter::currentNotificationCenter()
+                    .removeDeliveredNotificationsWithIdentifiers(&names);
+            }
+        });
+        center.getDeliveredNotificationsWithCompletionHandler(&delivered);
+    }
 
     pub fn request_authorization(authorization_requested: &AtomicBool) {
         if authorization_requested.swap(true, Ordering::AcqRel) {
@@ -323,6 +458,19 @@ mod tests {
         let started = Instant::now();
         assert!(run("exec sleep 30", Duration::from_millis(50)).is_err());
         assert!(started.elapsed() < Duration::from_secs(20), "it was ended");
+    }
+
+    #[test]
+    fn only_notifications_of_settled_mail_are_taken_back() {
+        let [first, second] = [ThreadId::new_v7(), ThreadId::new_v7()];
+        let mut shown = super::ShownNotifications::default();
+        shown.note(first, "7\n");
+        shown.note(first, "9\n");
+        shown.note(second, "8\n");
+        shown.note(second, "");
+        assert_eq!(shown.take(&[first, ThreadId::new_v7()]), [7, 9]);
+        assert_eq!(shown.take(&[first]), [0_u32; 0], "each one once");
+        assert_eq!(shown.take(&[second]), [8], "older versions print nothing");
     }
 
     #[test]

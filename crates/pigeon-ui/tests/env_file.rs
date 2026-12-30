@@ -501,6 +501,11 @@ fn a_save_never_takes_a_client_apart() {
             .expect("save");
         assert_eq!(google_client(&env), before);
         assert_eq!(before.1.as_deref(), Some("old-secret"));
+        let secret = ManagedEnvKey::GoogleClientSecret;
+        assert_eq!(env.effective_value(secret), before.1);
+        let mut entries = env.managed_entries().into_iter();
+        let shown = entries.find(|entry| entry.key == secret).expect("an entry");
+        assert_eq!(shown.managed_file_value, before.1);
     }
 }
 

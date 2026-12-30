@@ -125,6 +125,20 @@ impl ManagedEnvKey {
         }
     }
 
+    /// The names of this key, from the one that counts most. A legacy Google client ID signs in
+    /// with the legacy secret, so that secret comes first until there is a current ID.
+    fn names(self, is_set: impl Fn(&str) -> bool) -> Vec<&'static str> {
+        let mut names = vec![self.env_name()];
+        names.extend(self.legacy_env_names());
+        let client = Self::GoogleClientId;
+        let has_legacy_client =
+            !is_set(client.env_name()) && client.legacy_env_names().iter().any(|name| is_set(name));
+        if self == Self::GoogleClientSecret && has_legacy_client {
+            names.reverse();
+        }
+        names
+    }
+
     pub const fn kind(self) -> ManagedEnvValueKind {
         match self {
             Self::DataDir => ManagedEnvValueKind::Path,
@@ -546,21 +560,10 @@ impl PigeonEnv {
     }
 
     pub fn source_of(&self, key: ManagedEnvKey) -> EnvValueSource {
-        if self.get(key.env_name()).is_some() {
-            return self
-                .sources
-                .get(key.env_name())
-                .copied()
-                .unwrap_or(EnvValueSource::ProcessEnv);
-        }
-        for legacy in key.legacy_env_names() {
-            if self.get(legacy).is_some() {
-                return self
-                    .sources
-                    .get(*legacy)
-                    .copied()
-                    .unwrap_or(EnvValueSource::ProcessEnv);
-            }
+        let mut names = self.names_of(key).into_iter();
+        if let Some(name) = names.find(|name| self.is_set(name)) {
+            let source = self.sources.get(name).copied();
+            return source.unwrap_or(EnvValueSource::ProcessEnv);
         }
         if key.compiled_default().is_some() {
             EnvValueSource::CompiledDefault
@@ -570,10 +573,23 @@ impl PigeonEnv {
     }
 
     pub fn effective_value(&self, key: ManagedEnvKey) -> Option<String> {
-        self.get(key.env_name())
-            .or_else(|| self.first_of(key.legacy_env_names()))
+        self.first_of(&self.names_of(key))
             .map(str::to_owned)
             .or_else(|| key.compiled_default().map(str::to_owned))
+    }
+
+    fn is_set(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    fn names_of(&self, key: ManagedEnvKey) -> Vec<&'static str> {
+        key.names(|name| self.is_set(name))
+    }
+
+    /// The value of `key` in one file, under the name that counts for all of them together.
+    fn value_in(&self, file: &HashMap<String, String>, key: ManagedEnvKey) -> Option<String> {
+        let mut names = self.names_of(key).into_iter();
+        names.find_map(|name| file.get(name).cloned())
     }
 
     fn first_of(&self, keys: &[&str]) -> Option<&str> {
@@ -731,10 +747,10 @@ impl PigeonEnv {
                     active_path.clone()
                 };
                 let managed_file_value = if key.is_bootstrap_only() {
-                    lookup_in_dotenv_map(&bootstrap_map, key)
+                    self.value_in(&bootstrap_map, key)
                 } else {
-                    lookup_in_dotenv_map(&active_map, key).or_else(|| {
-                        let inherited = lookup_in_dotenv_map(&bootstrap_map, key);
+                    self.value_in(&active_map, key).or_else(|| {
+                        let inherited = self.value_in(&bootstrap_map, key);
                         inherited.filter(|_| self.reads_bootstrap_env())
                     })
                 };
@@ -776,7 +792,7 @@ impl PigeonEnv {
                 .into_iter()
                 .partition(|(key, _)| key.is_bootstrap_only());
             let cleared = active_updates.iter().filter(|(key, value)| {
-                value.is_none() && lookup_in_dotenv_map(&inherited, *key).is_some()
+                value.is_none() && self.value_in(&inherited, *key).is_some()
             });
             bootstrap_updates.extend(cleared.cloned());
             // The bootstrap file goes last: it points to the other one.
@@ -972,12 +988,4 @@ fn read_dotenv_map(path: &Path) -> HashMap<String, String> {
         }
     }
     map
-}
-
-fn lookup_in_dotenv_map(map: &HashMap<String, String>, key: ManagedEnvKey) -> Option<String> {
-    map.get(key.env_name()).cloned().or_else(|| {
-        key.legacy_env_names()
-            .iter()
-            .find_map(|legacy| map.get(*legacy).cloned())
-    })
 }

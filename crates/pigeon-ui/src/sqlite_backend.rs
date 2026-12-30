@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::future::BoxFuture;
 use gpui::SharedString;
@@ -66,10 +67,10 @@ use pigeon_core::model::{
 };
 use pigeon_core::recurrence::{EventSeries, NewEventIds, SeriesError};
 use pigeon_store::{
-    AiWorkspaceContext, CalDavOAuthCredentials, CalendarRangeQuery, CalendarRsvpRequest,
-    CalendarSeriesKey, ChatGptAccountStatus, ChatTurnStream, ConflictQuery, DraftSaveRequest,
-    FolderScope, InviteKey, MailboxFolderCounts, OutboxPause, ParsedSearchQuery, PimAiService,
-    PimStore, SearchFolder, SendHoldRequest, StoreError, ThreadListPage,
+    AiWorkspaceContext, AttachmentByteLoader, CalDavOAuthCredentials, CalendarRangeQuery,
+    CalendarRsvpRequest, CalendarSeriesKey, ChatGptAccountStatus, ChatTurnStream, ConflictQuery,
+    DraftSaveRequest, FolderScope, InviteKey, MailboxFolderCounts, OutboxPause, ParsedSearchQuery,
+    PimAiService, PimStore, SearchFolder, SendHoldRequest, StoreError, ThreadListPage,
     ThreadListQuery as StoreThreadListQuery, ThreadPageCursor, caldav_password_key, get_vault_json,
     imap_password_key, microsoft_oauth_key, parse_search_query, set_vault_json, smtp_password_key,
 };
@@ -118,6 +119,8 @@ const REMOTE_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_milli
 const REMOTE_SEARCH_RESULTS: usize = 100;
 const REMEMBERED_SEARCHES: usize = 32;
 const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const NOT_CONNECTED: &str = "This account isn't connected";
+const NO_ANSWER: &str = "The server didn't answer in time";
 const ACCOUNT_ACCENT_PALETTE: [u32; 4] = [0x3b82f6, 0x10b981, 0xf59e0b, 0x8b5cf6];
 const CHATGPT_SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const SIGNATURE_TEMPLATES_FILE_NAME: &str = "signature_templates.json";
@@ -387,13 +390,77 @@ struct SavedAccountConnection {
     calendar: Option<SavedCalendarConnection>,
 }
 
+type Coordinators = Arc<RwLock<HashMap<AccountId, CoordinatorHandle>>>;
+
+/// Writes out an attachment and remembers its file. Returns where it is.
+fn keep_attachment(
+    store: &PimStore,
+    account_id: AccountId,
+    attachment_id: AttachmentId,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<String, StoreError> {
+    let file = store
+        .blobs()
+        .write_attachment(account_id, filename, bytes)?;
+    store.record_attachment_file(attachment_id, &file.relpath)?;
+    Ok(file.relpath)
+}
+
+/// Downloads the attachments that the assistant reads and that are not on this computer.
+struct ServerAttachments {
+    store: PimStore,
+    coordinators: Coordinators,
+}
+
+#[async_trait]
+impl AttachmentByteLoader for ServerAttachments {
+    async fn load_attachment_bytes(
+        &self,
+        account_id: AccountId,
+        attachment: &AttachmentMeta,
+    ) -> Result<Vec<u8>, String> {
+        let handle = {
+            let coordinators = self.coordinators.read();
+            let coordinators = coordinators.unwrap_or_else(PoisonError::into_inner);
+            coordinators.get(&account_id).cloned()
+        };
+        let handle = handle.ok_or(NOT_CONNECTED)?;
+        let filename = normalize_filename_nfc(&attachment.filename);
+        let part = RemoteAttachmentRef {
+            part_id: attachment.remote_part_id.clone(),
+            filename: filename.clone(),
+        };
+        let download = handle.fetch_attachment(attachment.message_id, part);
+        let bytes = tokio::time::timeout(DOWNLOAD_TIMEOUT, download)
+            .await
+            .map_err(|_| NO_ANSWER)?
+            .map_err(|err| err.detail())?;
+        // Long documents are read in pages, and each page would download the file again.
+        if let Err(err) = keep_attachment(&self.store, account_id, attachment.id, &filename, &bytes)
+        {
+            tracing::warn!(error = %err, "could not keep a downloaded attachment");
+        }
+        Ok(bytes)
+    }
+}
+
 /// AI stays off when its settings cannot be read, and the next choice replaces them.
-fn ai_service(store: &PimStore, providers: Arc<dyn ProviderFactory>) -> PimAiService {
+fn ai_service(
+    store: &PimStore,
+    providers: Arc<dyn ProviderFactory>,
+    coordinators: &Coordinators,
+) -> PimAiService {
     let settings = store.get_ai_settings().unwrap_or_else(|err| {
         tracing::error!(error = %err, "could not read the AI settings");
         AiSettings::default()
     });
+    let attachments = ServerAttachments {
+        store: store.clone(),
+        coordinators: Arc::clone(coordinators),
+    };
     PimAiService::with_providers(store.clone(), store.vault().clone(), settings, providers)
+        .with_attachment_loader(Arc::new(attachments))
 }
 
 /// Runs an AI request until it is done or the answer is dropped.
@@ -411,7 +478,7 @@ pub struct SqliteMailUiBackend {
     ai: PimAiService,
     tokio_handle: tokio::runtime::Handle,
     image_proxy: Option<RemoteImageProxy>,
-    coordinators: Arc<RwLock<HashMap<AccountId, CoordinatorHandle>>>,
+    coordinators: Coordinators,
     coordinator_joins: Arc<Mutex<HashMap<AccountId, tokio::task::JoinHandle<()>>>>,
     sync_states: Arc<RwLock<HashMap<AccountId, SyncState>>>,
     last_synced_at: Arc<RwLock<HashMap<AccountId, DateTime<Utc>>>>,
@@ -486,9 +553,11 @@ impl SqliteMailUiBackend {
         let image_proxy = RemoteImageProxy::new(ImageProxyConfig::default()).ok();
 
         let harnesses = pigeon_store::AiSessionStore::for_store(&store).harnesses_dir();
+        let coordinators = Coordinators::default();
         let ai = ai_service(
             &store,
             Arc::new(DefaultProviderFactory::with_harness_root(harnesses)),
+            &coordinators,
         );
         let old_files = ai.clone();
         tokio_handle.spawn_blocking(move || old_files.prune_harness_files());
@@ -508,7 +577,7 @@ impl SqliteMailUiBackend {
             microsoft: Arc::new(RwLock::new(MicrosoftServices::live())),
             tokio_handle,
             image_proxy,
-            coordinators: Arc::new(RwLock::new(HashMap::new())),
+            coordinators,
             coordinator_joins: Arc::new(Mutex::new(HashMap::new())),
             sync_states,
             last_synced_at,
@@ -589,7 +658,7 @@ impl SqliteMailUiBackend {
     }
 
     pub fn with_ai_providers(mut self, providers: Arc<dyn ProviderFactory>) -> Self {
-        self.ai = ai_service(&self.store, providers);
+        self.ai = ai_service(&self.store, providers, &self.coordinators);
         self
     }
 
@@ -1878,7 +1947,7 @@ impl SqliteMailUiBackend {
         let handle = self
             .coordinator_handles(Some(account_id))
             .pop()
-            .ok_or_else(|| BackendError::Failed("This account isn't connected".to_string()))?;
+            .ok_or_else(|| BackendError::Failed(NOT_CONNECTED.to_string()))?;
         let request = request(handle);
         let (answer_tx, answer_rx) = std::sync::mpsc::channel();
         self.tokio_handle.spawn(async move {
@@ -1886,7 +1955,7 @@ impl SqliteMailUiBackend {
         });
         answer_rx
             .recv_timeout(DOWNLOAD_TIMEOUT)
-            .map_err(|_| BackendError::Failed("The server didn't answer in time".to_string()))?
+            .map_err(|_| BackendError::Failed(NO_ANSWER.to_string()))?
             .map_err(|err| BackendError::Failed(err.detail()))
     }
 
@@ -4525,18 +4594,18 @@ impl MailUiBackend for SqliteMailUiBackend {
                 })?
             }
         };
-        let file = self
-            .store
-            .blobs()
-            .write_attachment(account_id, &nfc_filename, &bytes)
-            .map_err(map_store_err)?;
-        self.store
-            .record_attachment_file(attachment_id, &file.relpath)
-            .map_err(map_store_err)?;
+        let relpath = keep_attachment(
+            &self.store,
+            account_id,
+            attachment_id,
+            &nfc_filename,
+            &bytes,
+        )
+        .map_err(map_store_err)?;
         let path = self
             .store
             .blobs()
-            .resolve_path(&file.relpath)
+            .resolve_path(&relpath)
             .map_err(map_store_err)?;
         Ok(preview(path))
     }

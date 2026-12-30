@@ -9,10 +9,10 @@ use noon::{
     SettingRow, Spinner, TypeScale,
 };
 use pigeon_ai::{
-    AgyEffort, AiError, AiProviderConfig, AiProviderKind, DEFAULT_AGY_MODEL,
-    DEFAULT_ANTHROPIC_MODEL, DEFAULT_CHATGPT_MODEL, DEFAULT_GEMINI_MODEL,
-    DEFAULT_LM_STUDIO_BASE_URL, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL,
-    DEFAULT_OPENAI_MODEL, ProviderAvailability, SecretString,
+    AgyEffort, AiError, AiProviderConfig, AiProviderKind, DEFAULT_ANTHROPIC_MODEL,
+    DEFAULT_CHATGPT_MODEL, DEFAULT_GEMINI_MODEL, DEFAULT_LM_STUDIO_BASE_URL,
+    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL, ProviderAvailability,
+    SecretString, split_agy_model_effort_suffix,
 };
 use pigeon_store::AI_CUSTOM_SERVER_SLOT;
 use url::{Host, Url};
@@ -65,7 +65,8 @@ fn first_config(kind: AiProviderKind) -> AiProviderConfig {
     }
 }
 
-/// The models to offer before the provider was asked for its list.
+/// The models to offer before the provider was asked for its list. Tools and ChatGPT are asked as
+/// soon as they are ready, so nothing is made up for them.
 fn known_models(config: &AiProviderConfig) -> &'static [&'static str] {
     const CLAUDE: [&str; 3] = [
         DEFAULT_ANTHROPIC_MODEL,
@@ -73,9 +74,9 @@ fn known_models(config: &AiProviderConfig) -> &'static [&'static str] {
         "claude-sonnet-4-6",
     ];
     match config {
-        AiProviderConfig::ChatGptOAuth { .. } => &[DEFAULT_CHATGPT_MODEL, "gpt-5.1"],
-        AiProviderConfig::ClaudeAgentCli { .. } => &CLAUDE,
-        AiProviderConfig::AgyCli { .. } => &[DEFAULT_AGY_MODEL, "gemini-4-carbon", "gemini-helium"],
+        AiProviderConfig::ChatGptOAuth { .. }
+        | AiProviderConfig::ClaudeAgentCli { .. }
+        | AiProviderConfig::AgyCli { .. } => &[],
         AiProviderConfig::Anthropic { .. } => &CLAUDE,
         AiProviderConfig::OpenAiCompatible { base_url, .. }
             if base_url == DEFAULT_OPENAI_BASE_URL =>
@@ -125,6 +126,28 @@ fn binary_of(config: &AiProviderConfig) -> Option<&PathBuf> {
         | AiProviderConfig::AgyCli { binary_path, .. } => binary_path.as_ref(),
         _ => None,
     }
+}
+
+/// Takes a typed name. Antigravity lists some models once for each effort, and the effort has a
+/// menu of its own.
+fn name_model(config: &mut AiProviderConfig, name: String) {
+    if let AiProviderConfig::AgyCli { model, effort, .. } = config
+        && let (base, Some(typed)) = split_agy_model_effort_suffix(&name)
+    {
+        *model = Some(base.to_string());
+        *effort = Some(typed);
+        return;
+    }
+    set_model(config, Some(name));
+}
+
+/// Who asks for the list of models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelListing {
+    /// The user pressed the button and wants to know what came of it.
+    ByUser,
+    /// The tab fills its menu. When that fails, the menu stays as it is.
+    Automatic,
 }
 
 /// The servers that speak the protocol of OpenAI.
@@ -239,7 +262,9 @@ impl SettingsWindow {
         let place = |config: &AiProviderConfig| {
             let address = match config {
                 AiProviderConfig::OpenAiCompatible { base_url, .. } => base_url.clone(),
-                _ => String::new(),
+                _ => binary_of(config)
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
             };
             let key = config.credential_key().map(str::to_string);
             (config.kind(), key, address)
@@ -253,6 +278,7 @@ impl SettingsWindow {
             self.ai.listed_models.clear();
             self.ai.names_model = model_of(config).is_none() && !is_command_line(config);
             self.read_ai_credential(config, cx);
+            self.fill_model_menu(cx);
         }
         if let AiProviderConfig::OpenAiCompatible { base_url, .. } = config {
             show_text(&self.ai.address, base_url, window, cx);
@@ -280,19 +306,17 @@ impl SettingsWindow {
 
     fn refresh_model_choices(&mut self, config: &AiProviderConfig, cx: &mut Context<Self>) {
         let current = model_of(config).map(str::to_string);
-        let mut choices: Vec<Option<String>> = Vec::new();
-        if is_command_line(config) {
-            choices.push(None);
-        }
         let known = known_models(config).iter().map(ToString::to_string);
         let offered = match self.ai.listed_models.is_empty() {
             true => known.collect(),
             false => self.ai.listed_models.clone(),
         };
-        choices.extend(offered.into_iter().map(Some));
-        if current.is_some() && !choices.contains(&current) {
-            choices.insert(0, current.clone());
-        }
+        let unlisted = current.clone().filter(|current| !offered.contains(current));
+        let choices: Vec<Option<String>> = is_command_line(config)
+            .then_some(None)
+            .into_iter()
+            .chain(unlisted.into_iter().chain(offered).map(Some))
+            .collect();
         let picked = choices.iter().position(|it| *it == current).unwrap_or(0);
         let options = choices
             .iter()
@@ -326,7 +350,10 @@ impl SettingsWindow {
             let credential = reading.await;
             this.update(cx, |this, cx| {
                 match credential {
-                    Some(credential) => this.ai.credential = credential,
+                    Some(credential) => {
+                        this.ai.credential = credential;
+                        this.fill_model_menu(cx);
+                    }
                     None => {
                         this.ai.credential = Credential::Missing;
                         this.ai.problem = Some(
@@ -419,7 +446,7 @@ impl SettingsWindow {
         let has_choice = model_of(&config).is_some() || is_command_line(&config);
         self.ai.names_model = name.is_empty() && !has_choice;
         if !name.is_empty() {
-            self.change_provider(|config| set_model(config, Some(name)), cx);
+            self.change_provider(|config| name_model(config, name), cx);
         }
         self.refresh_model_choices(&ai::settings(cx).provider, cx);
         if !self.ai.names_model && self.ai.model_name.focus_handle(cx).is_focused(window) {
@@ -548,6 +575,7 @@ impl SettingsWindow {
                     Ok(account) => {
                         this.ai.reading_credential = Task::ready(());
                         this.ai.credential = Credential::from(account);
+                        this.fill_model_menu(cx);
                     }
                     Err(AiError::Timeout { .. }) => {
                         this.ai.problem = Some("The sign-in took too long. Start it again.".into());
@@ -577,8 +605,10 @@ impl SettingsWindow {
             Ok(()) => {
                 self.ai.credential = Credential::Missing;
                 self.ai.check = ConnectionCheck::Idle;
+                self.ai.listing = None;
                 self.ai.listed_models.clear();
                 self.ai.problem = None;
+                self.refresh_model_choices(&ai::settings(cx).provider, cx);
             }
             Err(err) => {
                 tracing::warn!(error = %err, "could not sign out of ChatGPT");
@@ -612,25 +642,49 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn list_ai_models(&mut self, cx: &mut Context<Self>) {
+    /// Asks a tool, or the account that is signed in, for its models unless they are known.
+    fn fill_model_menu(&mut self, cx: &mut Context<Self>) {
+        let is_ready = match self.ai.shown.as_ref().map(AiProviderConfig::kind) {
+            Some(AiProviderKind::AgyCli | AiProviderKind::ClaudeAgentCli) => true,
+            Some(AiProviderKind::ChatGptOAuth) => {
+                matches!(self.ai.credential, Credential::ChatGpt(_))
+            }
+            _ => false,
+        };
+        if is_ready && self.ai.listed_models.is_empty() && self.ai.listing.is_none() {
+            self.list_ai_models(ModelListing::Automatic, cx);
+        }
+    }
+
+    fn list_ai_models(&mut self, listing: ModelListing, cx: &mut Context<Self>) {
         let request = self.backend.list_ai_models();
-        self.ai.problem = None;
+        if listing == ModelListing::ByUser {
+            self.ai.problem = None;
+        }
         self.ai.listing = Some(cx.spawn(async move |this, cx| {
             let models = request.await;
             this.update(cx, |this, cx| {
                 this.ai.listing = None;
-                match models {
-                    Ok(models) if models.is_empty() => {
+                match (models, listing) {
+                    (Ok(models), _) if !models.is_empty() => {
+                        this.ai.listed_models = models.into_iter().map(|it| it.id).collect();
+                        if listing == ModelListing::ByUser {
+                            this.ai.names_model = false;
+                        }
+                        this.refresh_model_choices(&ai::settings(cx).provider, cx);
+                    }
+                    (Ok(_), ModelListing::ByUser) => {
                         this.ai.problem =
                             Some("This provider lists no models. Type the name of one.".into());
                         this.ai.names_model = true;
                     }
-                    Ok(models) => {
-                        this.ai.listed_models = models.into_iter().map(|it| it.id).collect();
-                        this.ai.names_model = false;
-                        this.refresh_model_choices(&ai::settings(cx).provider, cx);
+                    (Err(err), ModelListing::ByUser) => {
+                        this.ai.problem = Some(ai::problem(&err, cx).message)
                     }
-                    Err(err) => this.ai.problem = Some(ai::problem(&err, cx).message),
+                    (Ok(_), ModelListing::Automatic) => {}
+                    (Err(err), ModelListing::Automatic) => {
+                        tracing::warn!(error = %err, "the models of the AI provider were not read")
+                    }
                 }
                 cx.notify();
             })
@@ -744,21 +798,17 @@ impl SettingsWindow {
         }
     }
 
-    fn render_model_row(&self, config: &AiProviderConfig, cx: &mut Context<Self>) -> SettingRow {
+    fn render_model_row(&self, cx: &mut Context<Self>) -> SettingRow {
         let choice = match self.ai.names_model {
             true => field("ai-model-name", &self.ai.model_name).into_any_element(),
             false => self.ai.model.clone().into_any_element(),
         };
-        // The Claude Code CLI cannot tell which models it has.
-        let has_list = config.kind() != AiProviderKind::ClaudeAgentCli;
-        let list = has_list.then(|| {
-            self.panel_button(
-                "ai-list-models",
-                Button::outline("ai-list-models", "List Models"),
-                |this, _, cx| this.list_ai_models(cx),
-                cx,
-            )
-        });
+        let list = self.panel_button(
+            "ai-list-models",
+            Button::outline("ai-list-models", "List Models"),
+            |this, _, cx| this.list_ai_models(ModelListing::ByUser, cx),
+            cx,
+        );
         SettingRow::new("Model").control(
             div()
                 .flex()
@@ -766,7 +816,7 @@ impl SettingsWindow {
                 .gap(px(8.0))
                 .children(self.ai.listing.is_some().then(|| Spinner::new().size(14.0)))
                 .child(choice)
-                .children(list),
+                .child(list),
         )
     }
 
@@ -882,7 +932,7 @@ impl SettingsWindow {
             AiProviderConfig::ClaudeAgentCli { .. } => rows.push(self.render_binary_row("claude")),
             AiProviderConfig::AgyCli { .. } => rows.push(self.render_binary_row("agy")),
         }
-        rows.push(self.render_model_row(config, cx));
+        rows.push(self.render_model_row(cx));
         if matches!(config, AiProviderConfig::AgyCli { .. }) {
             rows.push(SettingRow::new("Effort").control(self.ai.effort.clone()));
         }

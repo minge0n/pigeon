@@ -37,8 +37,17 @@ fn with(provider: AiProviderConfig) -> AiSettings {
 
 impl Tab {
     fn open(settings: AiSettings, cx: &mut TestAppContext) -> Self {
+        Self::open_with_models(settings, &[], cx)
+    }
+
+    fn open_with_models(
+        settings: AiSettings,
+        models: &[&'static str],
+        cx: &mut TestAppContext,
+    ) -> Self {
         let mailbox = Mailbox::open();
         let ai = FakeAi::default();
+        ai.offers_models(models.iter().copied());
         let backend = ai.backend(&mailbox, settings, cx);
         let (settings, cx) = open_settings(backend.clone(), SettingsTab::Ai, cx);
         Self {
@@ -92,6 +101,29 @@ impl Tab {
         self.cx.simulate_keystrokes("secondary-a backspace");
         self.cx.simulate_input(text);
         self.cx.run_until_parked();
+    }
+
+    fn models(&self) -> Vec<String> {
+        let picker = self
+            .settings
+            .read_with(&self.cx, |it, _| it.ai_model_picker().clone());
+        let labels = picker.read_with(&self.cx, |picker, _| picker.labels());
+        labels.iter().map(ToString::to_string).collect()
+    }
+
+    fn wait_for_models(&mut self, expected: &[&str]) {
+        let picker = self
+            .settings
+            .read_with(&self.cx, |it, _| it.ai_model_picker().clone());
+        eventually(&mut self.cx, &format!("{expected:?}"), |cx| {
+            let labels = picker.read_with(cx, |picker, _| picker.labels());
+            (labels == expected).then_some(())
+        });
+    }
+
+    fn problem(&self) -> Option<String> {
+        self.settings
+            .read_with(&self.cx, |it, _| it.ai_problem().map(ToString::to_string))
     }
 
     fn wait_for_status(&mut self) -> String {
@@ -236,14 +268,10 @@ fn a_custom_server_has_a_key_of_its_own(cx: &mut TestAppContext) {
     tab.click("ai-server-Custom");
     tab.type_into("ai-address", "llm.example.com");
     tab.cx.simulate_keystrokes("enter");
-    let problem = |tab: &Tab| {
-        tab.settings
-            .read_with(&tab.cx, |it, _| it.ai_problem().cloned())
-    };
-    assert!(problem(&tab).is_some(), "this is no address");
+    assert!(tab.problem().is_some(), "this is no address");
     tab.type_into("ai-address", "https://llm.example.com/v1");
     tab.cx.simulate_keystrokes("enter");
-    assert_eq!(problem(&tab), None);
+    assert_eq!(tab.problem(), None);
 
     tab.wait_to_see("ai-key-save");
     tab.click("ai-check");
@@ -260,7 +288,9 @@ fn a_custom_server_has_a_key_of_its_own(cx: &mut TestAppContext) {
 fn a_command_line_tool_says_whether_it_is_ready(cx: &mut TestAppContext) {
     let mut tab = Tab::open(with(AiProviderConfig::anthropic("claude")), cx);
     tab.ai.is_available(true, true);
+    tab.ai.offers_models(["claude-sonnet-4-6"]);
     tab.pick_provider("Claude (Claude Code CLI)");
+    tab.wait_for_models(&["Default", "claude-sonnet-4-6", "Other…"]);
     assert_eq!(tab.wait_for_status(), "Ready");
 
     for (available, authenticated, expected) in [
@@ -293,45 +323,97 @@ fn a_command_line_tool_says_whether_it_is_ready(cx: &mut TestAppContext) {
     assert_eq!(binary_path, Some("/opt/tools/claude".into()));
 }
 
+/// Only providers that need a key first have names to start with. What a tool or an account really
+/// has is not known before it says so.
 #[gpui::test]
-fn every_provider_offers_models_that_it_still_has(cx: &mut TestAppContext) {
-    let mut tab = Tab::open(with(AiProviderConfig::chatgpt_oauth("gpt-5.2")), cx);
-    let claude = ["claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-4-6"];
-    let gpt = ["gpt-5.2", "gpt-5.1"];
-    let models = |tab: &Tab| {
-        let picker = tab
-            .settings
-            .read_with(&tab.cx, |it, _| it.ai_model_picker().clone());
-        let labels = picker.read_with(&tab.cx, |picker, _| picker.labels());
-        let labels = labels.into_iter().map(|it| it.to_string());
-        labels
-            .filter(|it| it != "Default" && it != "Other…")
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(models(&tab), gpt);
+fn no_model_is_made_up_before_the_provider_answers(cx: &mut TestAppContext) {
+    let mut tab = Tab::open(with(AiProviderConfig::chatgpt_oauth("gpt-saved")), cx);
+    assert_eq!(tab.models(), ["gpt-saved", "Other…"]);
     for (provider, expected) in [
-        ("Claude (Claude Code CLI)", claude.as_slice()),
-        ("Anthropic (API Key)", &claude),
+        ("Claude (Claude Code CLI)", vec!["Default", "Other…"]),
+        ("Google Antigravity (agy CLI)", vec!["Default", "Other…"]),
         (
-            "Google Antigravity (agy CLI)",
-            &["gemini-4-neon", "gemini-4-carbon", "gemini-helium"],
+            "Anthropic (API Key)",
+            vec![
+                "claude-sonnet-5-6",
+                "claude-opus-5-6",
+                "claude-sonnet-4-6",
+                "Other…",
+            ],
         ),
-        ("OpenAI / Compatible (API Key)", &gpt),
+        (
+            "OpenAI / Compatible (API Key)",
+            vec!["gpt-5.2", "gpt-5.1", "Other…"],
+        ),
         (
             "Google Gemini (API Key)",
-            &["gemini-3-flash-preview", "gemini-3.1-pro-preview"],
+            vec!["gemini-3-flash-preview", "gemini-3.1-pro-preview", "Other…"],
         ),
     ] {
-        tab.ai.is_available(true, true);
         tab.pick_provider(provider);
-        assert_eq!(models(&tab), expected, "{provider}");
+        assert_eq!(tab.models(), expected, "{provider}");
     }
 }
 
 #[gpui::test]
-fn antigravity_has_models_and_an_effort(cx: &mut TestAppContext) {
+fn a_command_line_tool_is_asked_for_its_models_without_a_click(cx: &mut TestAppContext) {
+    let mut saved = AiProviderConfig::agy_cli();
+    if let AiProviderConfig::AgyCli { model, .. } = &mut saved {
+        *model = Some("my-model".to_string());
+    }
+    let mut tab = Tab::open_with_models(with(saved), &["gemini-4-neon", "gemini-helium"], cx);
+    tab.wait_for_models(&[
+        "Default",
+        "my-model",
+        "gemini-4-neon",
+        "gemini-helium",
+        "Other…",
+    ]);
+
+    tab.ai.offers_models(["opus", "sonnet"]);
+    tab.pick_provider("Claude (Claude Code CLI)");
+    tab.wait_for_models(&["Default", "opus", "sonnet", "Other…"]);
+    tab.pick(SettingsWindow::ai_model_picker, "opus");
+    tab.wait_for_status();
+    let calls = tab.ai.calls();
+    tab.pick(SettingsWindow::ai_model_picker, "sonnet");
+    tab.wait_for_status();
+    assert_eq!(tab.ai.calls(), calls + 1, "only the status is asked again");
+
+    tab.ai.offers_models(["opus", "haiku"]);
+    tab.click("ai-list-models");
+    tab.wait_for_models(&["Default", "sonnet", "opus", "haiku", "Other…"]);
+}
+
+/// The tool was missing, and the user told where it is.
+#[gpui::test]
+fn a_new_path_brings_the_models_of_the_tool(cx: &mut TestAppContext) {
+    let mut tab = Tab::open(with(AiProviderConfig::claude_agent_cli()), cx);
+    tab.wait_for_status();
+    tab.cx.run_until_parked();
+    assert_eq!(tab.models(), ["Default", "Other…"]);
+    assert_eq!(tab.problem(), None, "nobody asked for a list");
+
+    tab.ai.offers_models(["opus"]);
+    tab.type_into("ai-binary", "/opt/tools/claude");
+    tab.cx.simulate_keystrokes("enter");
+    tab.wait_for_models(&["Default", "opus", "Other…"]);
+}
+
+#[gpui::test]
+fn a_list_that_the_user_asked_for_says_when_it_is_empty(cx: &mut TestAppContext) {
     let mut tab = Tab::open(with(AiProviderConfig::agy_cli()), cx);
     tab.wait_for_status();
+    assert!(!tab.shows("ai-model-name"));
+    tab.click("ai-list-models");
+    tab.wait_to_see("ai-model-name");
+    assert!(tab.problem().is_some());
+}
+
+#[gpui::test]
+fn antigravity_has_models_and_an_effort(cx: &mut TestAppContext) {
+    let mut tab = Tab::open_with_models(with(AiProviderConfig::agy_cli()), &["gemini-4-neon"], cx);
+    tab.wait_for_models(&["Default", "gemini-4-neon", "Other…"]);
     tab.pick(SettingsWindow::ai_model_picker, "gemini-4-neon");
     tab.pick(SettingsWindow::ai_effort_picker, "Extra High");
     let AiProviderConfig::AgyCli { model, effort, .. } = tab.saved().provider else {
@@ -341,19 +423,38 @@ fn antigravity_has_models_and_an_effort(cx: &mut TestAppContext) {
     assert_eq!(effort, Some(AgyEffort::Xhigh));
 }
 
+/// `agy models` prints names like this, so people type them.
+#[gpui::test]
+fn an_effort_in_the_name_of_a_model_goes_to_its_own_menu(cx: &mut TestAppContext) {
+    let mut tab = Tab::open(with(AiProviderConfig::agy_cli()), cx);
+    tab.wait_for_status();
+    let picked = |tab: &Tab, picker: fn(&SettingsWindow) -> &Entity<Select>| {
+        let picker = tab.settings.read_with(&tab.cx, |it, _| picker(it).clone());
+        picker.read_with(&tab.cx, |it, _| it.labels()[it.selected()].to_string())
+    };
+    for (typed, effort) in [
+        ("gemini-4-neon-xhigh", "Extra High"),
+        ("gemini-4-neon-low", "Low"),
+    ] {
+        tab.pick(SettingsWindow::ai_model_picker, "Other…");
+        tab.cx.simulate_keystrokes("secondary-a");
+        tab.cx.simulate_input(typed);
+        tab.cx.simulate_keystrokes("enter");
+        assert_eq!(
+            picked(&tab, SettingsWindow::ai_model_picker),
+            "gemini-4-neon"
+        );
+        assert_eq!(picked(&tab, SettingsWindow::ai_effort_picker), effort);
+    }
+}
+
 #[gpui::test]
 fn models_come_from_the_provider_or_the_keyboard(cx: &mut TestAppContext) {
     let mut tab = Tab::open(with(AiProviderConfig::ollama("old")), cx);
     tab.ai.offers_models(["llama3.2", "qwen3"]);
     assert_eq!(tab.ai.calls(), 0, "the list waits until it is asked for");
     tab.click("ai-list-models");
-    let picker = tab
-        .settings
-        .read_with(&tab.cx, |it, _| it.ai_model_picker().clone());
-    eventually(&mut tab.cx, "the models", |cx| {
-        let labels = picker.read_with(cx, |picker, _| picker.labels());
-        (labels == ["old", "llama3.2", "qwen3", "Other…"]).then_some(())
-    });
+    tab.wait_for_models(&["old", "llama3.2", "qwen3", "Other…"]);
     tab.pick(SettingsWindow::ai_model_picker, "qwen3");
     assert_eq!(tab.saved().provider, AiProviderConfig::ollama("qwen3"));
 
@@ -385,7 +486,9 @@ fn chatgpt_at(server: &MockServer) -> AiProviderConfig {
 fn signing_in_with_chatgpt_goes_through_the_browser(cx: &mut TestAppContext) {
     let server = start_chatgpt(cx);
     let mut tab = Tab::open(with(chatgpt_at(&server)), cx);
+    tab.ai.offers_models(["gpt-live"]);
     tab.wait_to_see("ai-sign-in");
+    assert_eq!(tab.ai.calls(), 0, "nobody is signed in");
 
     tab.click("ai-sign-in");
     assert!(tab.shows("ai-sign-in-waiting"));
@@ -402,9 +505,16 @@ fn signing_in_with_chatgpt_goes_through_the_browser(cx: &mut TestAppContext) {
     tab.wait_to_see("ai-sign-out");
     let account = tab.backend.chatgpt_account().expect("read");
     assert_eq!(account.account_email.as_deref(), Some("me@chatgpt.test"));
+    tab.wait_for_models(&["gpt-5.2", "gpt-live", "Other…"]);
+
+    tab.click("tab-General");
+    tab.ai.offers_models(["gpt-newer"]);
+    tab.click("tab-AI");
+    tab.wait_for_models(&["gpt-5.2", "gpt-newer", "Other…"]);
 
     tab.click("ai-sign-out");
     assert!(tab.shows("ai-sign-in"));
+    assert_eq!(tab.models(), ["gpt-5.2", "Other…"], "they went with it");
     assert_eq!(tab.secret("chatgpt_oauth"), None);
 }
 

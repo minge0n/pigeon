@@ -255,6 +255,13 @@ fn explain_refusal(detail: &str) -> (&'static str, bool) {
     if detail.contains("not found: ") || detail.contains("has no messages") {
         return ("This conversation is no longer in Pigeon.", false);
     }
+    if detail.to_ascii_lowercase().contains("image") {
+        return (
+            "An image in this chat can't be used. AI Chat takes up to 4 PNG, JPEG, WebP, or GIF \
+             images of up to 10 MB each.",
+            false,
+        );
+    }
     ("Pigeon couldn't prepare the request. Try again.", false)
 }
 
@@ -326,6 +333,9 @@ mod tests {
                 assert!(!text.contains(word), "{word} in {text}");
             }
         }
+        let too_large = "image attachment exceeds the 10 MiB limit or is empty".to_string();
+        let text = message(AiError::InvalidRequest(too_large), &claude);
+        assert!(text.contains("image") && text.contains("10 MB"), "{text}");
         let crash = AiError::Subprocess {
             detail: "failed to spawn claude: No such file or directory (os error 2)".to_string(),
         };

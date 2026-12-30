@@ -1,8 +1,11 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use gpui::{ClipboardEntry, ClipboardItem, RenderImage, SharedString};
 use image::ImageFormat;
+use pigeon_ai::ChatImageAttachment;
 
 use crate::attachment_files::filename_label;
 use crate::reader_image_decode::preview_image;
@@ -22,10 +25,43 @@ pub struct PendingChatImage {
 #[derive(Debug, Clone)]
 pub(crate) struct ChatImage {
     pub(crate) image: PendingChatImage,
-    pub(crate) preview: Arc<RenderImage>,
+    preview: Arc<OnceLock<Arc<RenderImage>>>,
 }
 
 impl ChatImage {
+    /// An image of a saved question. It has no preview before [`Self::draw_preview`].
+    pub(crate) fn saved(image: &ChatImageAttachment) -> Option<Self> {
+        let bytes = match STANDARD.decode(&image.data_base64) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "an image of the saved AI chat was not read");
+                return None;
+            }
+        };
+        Some(Self {
+            image: PendingChatImage {
+                filename: image.filename.clone(),
+                media_type: image.media_type.clone(),
+                bytes: bytes.into(),
+            },
+            preview: Arc::default(),
+        })
+    }
+
+    /// Takes too long for the thread that draws the window.
+    pub(crate) fn draw_preview(&self) {
+        match preview_image(&self.image.media_type, &self.image.bytes) {
+            Ok(preview) => {
+                self.preview.get_or_init(|| preview);
+            }
+            Err(err) => tracing::warn!(error = %err, "an image of the AI chat has no preview"),
+        }
+    }
+
+    pub(crate) fn preview(&self) -> Option<&Arc<RenderImage>> {
+        self.preview.get()
+    }
+
     pub(crate) fn label(&self) -> SharedString {
         match &self.image.filename {
             Some(name) => filename_label(name).into(),
@@ -98,7 +134,7 @@ pub(crate) fn read_image(source: ImageSource) -> Result<ChatImage, String> {
             media_type: media_type.to_string(),
             bytes: bytes.into(),
         },
-        preview,
+        preview: Arc::new(OnceLock::from(preview)),
     })
 }
 

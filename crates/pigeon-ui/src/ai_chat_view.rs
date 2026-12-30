@@ -104,12 +104,26 @@ fn mention_label(mention: &Mention) -> gpui::Div {
         .child(format!("@ {}", mention.subject))
 }
 
-fn preview(image: &ChatImage) -> impl IntoElement + use<> {
-    img(image.preview.clone())
+fn preview(image: &ChatImage, cx: &App) -> gpui::Div {
+    let frame = div()
         .flex_shrink_0()
         .size(px(CHIP_HEIGHT - 6.0))
-        .object_fit(ObjectFit::Cover)
-        .rounded(px(Radius::XS))
+        .flex()
+        .items_center()
+        .justify_center();
+    match image.preview() {
+        Some(preview) => frame.child(
+            img(preview.clone())
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .rounded(px(Radius::XS)),
+        ),
+        None => frame.child(
+            Icon::new(IconName::Image)
+                .size(12.0)
+                .color(cx.noon().colors.text_3),
+        ),
+    }
 }
 
 impl PigeonWorkspace {
@@ -1016,7 +1030,7 @@ impl AiChat {
             chip(cx)
                 .debug_selector(move || selector)
                 .bg(colors.card_bg)
-                .child(preview(image))
+                .child(preview(image, cx))
                 .child(div().min_w_0().truncate().child(image.label()))
                 .into_any_element()
         });
@@ -1035,7 +1049,8 @@ impl AiChat {
 
     /// What goes with the next question, each with a button that takes it out again.
     fn render_draft_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.mentions.is_empty() && self.images.is_empty() {
+        let is_reading = self.is_reading_images();
+        if self.mentions.is_empty() && self.images.is_empty() && !is_reading {
             return None;
         }
         let remove = |id: String,
@@ -1079,7 +1094,7 @@ impl AiChat {
                 chip(cx)
                     .debug_selector(move || selector)
                     .pr(px(2.0))
-                    .child(preview(image))
+                    .child(preview(image, cx))
                     .child(div().min_w_0().truncate().child(image.label()))
                     .child(remove(
                         id,
@@ -1088,6 +1103,17 @@ impl AiChat {
                         index,
                         cx,
                     ))
+                    .into_any_element(),
+            );
+        }
+        if is_reading {
+            chips.push(
+                chip(cx)
+                    .id("ai-chat-reading-image")
+                    .debug_selector(|| "ai-chat-reading-image".to_string())
+                    .role(Role::Status)
+                    .child(Spinner::new().size(12.0))
+                    .child("Adding image…")
                     .into_any_element(),
             );
         }
@@ -1133,7 +1159,7 @@ impl AiChat {
         let image = tool("ai-chat-attach-image", IconName::Image, "Attach images").on_click(
             cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.focus_input(window, cx);
-                this.prompt_for_images(cx);
+                this.prompt_for_images(window, cx);
             }),
         );
         div()

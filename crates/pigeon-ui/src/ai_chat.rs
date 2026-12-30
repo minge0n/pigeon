@@ -294,6 +294,11 @@ pub struct AiChat {
     /// What the user attached to the next question.
     pub(crate) images: Vec<ChatImage>,
     image_problem: Option<SharedString>,
+    /// Images on their way into the next question, one batch after the other.
+    reading_images: Option<Task<()>>,
+    image_batches: usize,
+    /// Return was pressed while an image was still on its way.
+    sends_after_images: bool,
     /// The answer on its way. Dropping it stops the assistant.
     running: Option<Task<()>>,
     pub(crate) text: ReaderText,
@@ -328,6 +333,7 @@ impl AiChat {
             MultilineInputEvent::BackTabPressed => window.focus_prev(cx),
             MultilineInputEvent::Changed => {
                 this.text.clear();
+                this.sends_after_images = false;
                 this.follow_typing(window, cx);
                 cx.notify();
             }
@@ -337,7 +343,7 @@ impl AiChat {
                 }
             }
             MultilineInputEvent::PastedFiles(item) => {
-                this.add_images(pasted_images(item.clone()), cx)
+                this.add_images(pasted_images(item.clone()), window, cx)
             }
         });
         let input_focus = input.focus_handle(cx);
@@ -367,6 +373,9 @@ impl AiChat {
             typed_len: 0,
             images: Vec::new(),
             image_problem: None,
+            reading_images: None,
+            image_batches: 0,
+            sends_after_images: false,
             running: None,
             text: ReaderText::default(),
             open_quotes: HashSet::new(),
@@ -389,16 +398,20 @@ impl AiChat {
         self.stored = Some(Arc::new(StoredChat::restored(self.backend.clone(), &saved)));
         self.session = AiChatSession::from_persisted(saved.clone());
         let mut waiting = saved.pending_actions;
-        for message in saved.messages {
+        let mut sent_images: Vec<ChatImage> = Vec::new();
+        for (index, message) in saved.messages.into_iter().enumerate() {
             match message {
                 ChatTranscriptMessage::User { content } => {
                     let (text, threads) = without_links(&content);
                     let threads = threads.into_iter();
                     let threads = threads.filter_map(|id| self.backend.thread_summary(id));
+                    let images = saved.message_images.get(&index).into_iter().flatten();
+                    let images: Vec<ChatImage> = images.filter_map(ChatImage::saved).collect();
+                    sent_images.extend(images.iter().cloned());
                     let question = Question {
                         text: text.to_string().into(),
                         mentions: threads.map(|thread| Mention::of(&thread)).collect(),
-                        images: Vec::new(),
+                        images,
                     };
                     self.exchanges.push(Exchange {
                         ending: Ending::Answered,
@@ -432,6 +445,16 @@ impl AiChat {
                     self.finish_step(&result.call_id, result.is_error)
                 }
             }
+        }
+        if !sent_images.is_empty() {
+            let drawing = cx.background_executor().spawn(async move {
+                sent_images.iter().for_each(ChatImage::draw_preview);
+            });
+            cx.spawn(async move |this, cx| {
+                drawing.await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
         }
     }
 
@@ -558,14 +581,14 @@ impl AiChat {
         cx.notify();
     }
 
-    pub(crate) fn prompt_for_images(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn prompt_for_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Attach".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let paths = match selection.await {
                 Ok(Ok(Some(paths))) => paths,
                 Ok(Err(err)) => {
@@ -575,22 +598,34 @@ impl AiChat {
                 _ => return,
             };
             let images = paths.into_iter().map(ImageSource::File).collect();
-            this.update(cx, |this, cx| this.add_images(images, cx)).ok();
+            this.update_in(cx, |this, window, cx| this.add_images(images, window, cx))
+                .ok();
         })
         .detach();
     }
 
     /// Reads images away from the window, and adds those that the chat can take.
-    fn add_images(&mut self, mut images: Vec<ImageSource>, cx: &mut Context<Self>) {
+    fn add_images(
+        &mut self,
+        mut images: Vec<ImageSource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // One too many is enough to know that they are too many.
         images.truncate(MAX_IMAGES + 1);
         let reading = cx.background_executor().spawn(async move {
             let images = images.into_iter().map(read_image);
             images.collect::<Vec<_>>()
         });
-        cx.spawn(async move |this, cx| {
+        let earlier = self.reading_images.take();
+        self.image_batches += 1;
+        self.reading_images = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Some(earlier) = earlier {
+                earlier.await;
+            }
             let images = reading.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
+                this.image_batches -= 1;
                 this.image_problem = None;
                 for image in images {
                     match image {
@@ -602,11 +637,21 @@ impl AiChat {
                         Err(reason) => this.image_problem = Some(reason.into()),
                     }
                 }
+                if this.image_problem.is_some() {
+                    this.sends_after_images = false;
+                }
+                if !this.is_reading_images() && std::mem::take(&mut this.sends_after_images) {
+                    this.send(window, cx);
+                }
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn is_reading_images(&self) -> bool {
+        self.image_batches > 0
     }
 
     pub(crate) fn remove_image(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -641,6 +686,10 @@ impl AiChat {
         if question.is_empty() || self.is_answering() {
             return;
         }
+        if self.is_reading_images() {
+            self.sends_after_images = true;
+            return;
+        }
         self.input
             .update(cx, |input, cx| input.set_text("", window, cx));
         self.typed_len = 0;
@@ -649,7 +698,7 @@ impl AiChat {
 
     /// Asks with everything that the user put beside the field, which is empty after that.
     pub(crate) fn ask_with_links(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.is_answering() {
+        if self.is_answering() || self.is_reading_images() {
             return;
         }
         let question = Question {
@@ -829,6 +878,9 @@ impl AiChat {
         self.picker = None;
         self.images.clear();
         self.image_problem = None;
+        self.reading_images = None;
+        self.image_batches = 0;
+        self.sends_after_images = false;
         self.detached = None;
         if let Some(stored) = self.stored.take()
             && let Err(err) = stored.delete()

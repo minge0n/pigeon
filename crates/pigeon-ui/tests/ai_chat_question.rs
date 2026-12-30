@@ -6,8 +6,12 @@ use std::path::PathBuf;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use gpui::{ClipboardItem, Image, ImageFormat, TestAppContext};
+use gpui::{
+    ClipboardItem, Image, ImageFormat, InputEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, TestAppContext, point, px,
+};
 use pigeon_core::model::ThreadId;
+use pigeon_store::AiSessionStore;
 use serde_json::json;
 use support::ai::{says, uses};
 use support::chat::Chat;
@@ -295,4 +299,128 @@ fn sent_images_stay_with_their_question(cx: &mut TestAppContext) {
     assert_eq!(image.filename.as_deref(), Some("cat.png"));
     assert_eq!(image.media_type, "image/png");
     assert_eq!(STANDARD.decode(&image.data_base64).expect("base64"), bytes);
+}
+
+fn copy_image(chat: &Chat) {
+    let image = Image::from_bytes(ImageFormat::Png, encoded(image::ImageFormat::Png));
+    chat.cx.write_to_clipboard(ClipboardItem::new_image(&image));
+}
+
+/// Both keys arrive before anything that runs in the background is done.
+fn press_at_once(chat: &mut Chat, keys: &[&str]) {
+    chat.cx.update(|window, cx| {
+        let os = cx.platform_info().os;
+        for key in keys {
+            let key = Keystroke::parse_with_os(key, os).expect("a key");
+            window.dispatch_keystroke(key.with_simulated_ime(), cx);
+        }
+    });
+}
+
+#[gpui::test]
+fn sent_images_are_shown_after_a_restart(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let files = Files::new();
+    let cat = files.save("cat.png", &encoded(image::ImageFormat::Png));
+    chat.ask("Hi", [says("Hello.")]);
+    attach(&mut chat, vec![cat]);
+    chat.ask("What is this?", [says("A cat.")]);
+    let store = AiSessionStore::for_store(&chat.mailbox.store);
+    eventually(&mut chat.cx, "the saved image", |_| {
+        let saved = store.load_latest_session().expect("read")?;
+        (!saved.message_images.is_empty()).then_some(())
+    });
+
+    chat.restart();
+    assert!(chat.shows("ai-chat-question-image-1-0 cat.png"));
+    assert!(!chat.shows("ai-chat-question-image-0-0 cat.png"));
+}
+
+#[gpui::test]
+fn return_right_after_a_paste_takes_the_image_along(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    copy_image(&chat);
+    chat.cx.simulate_input("What is this?");
+    chat.ai.will([says("A cat.")]);
+    press_at_once(&mut chat, &["secondary-v", "enter"]);
+    eventually(&mut chat.cx, "the question", |_| {
+        (chat.ai.calls() == 1).then_some(())
+    });
+    chat.wait_for_answer();
+    assert_eq!(chat.ai.images().len(), 1);
+    assert_eq!(chat.field_text(), "");
+}
+
+#[gpui::test]
+fn an_image_that_still_loads_stays_out_of_a_new_chat(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask("Hi", [says("Hello.")]);
+    copy_image(&chat);
+    let new_chat = chat.cx.debug_bounds("ai-chat-new").expect("a button");
+    press_at_once(&mut chat, &["secondary-v"]);
+    // A simulated click would first wait until the image is read.
+    chat.cx.update(|window, cx| {
+        let (button, position) = (MouseButton::Left, new_chat.center());
+        let press = MouseDownEvent {
+            button,
+            position,
+            click_count: 1,
+            ..MouseDownEvent::default()
+        };
+        window.dispatch_event(press.to_platform_input(), cx);
+        let release = MouseUpEvent {
+            button,
+            position,
+            click_count: 1,
+            ..MouseUpEvent::default()
+        };
+        window.dispatch_event(release.to_platform_input(), cx);
+    });
+    settle(&mut chat.cx);
+    assert!(!chat.shows("ai-chat-question-0"), "the new chat is empty");
+    assert!(!chat.shows("ai-chat-image-0 Image"));
+}
+
+#[gpui::test]
+fn return_before_the_search_is_done_links_what_was_typed(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.cx.simulate_input("@");
+    settle(&mut chat.cx);
+    press_at_once(&mut chat, &["i", "n", "v", "o", "i", "c", "e", "enter"]);
+    wait_to_see(&mut chat, "ai-chat-mentioned-0 Invoice 7");
+    assert!(!chat.shows("ai-chat-mentioned-0 Kickoff"));
+}
+
+fn select_first_words_of_the_answer(chat: &mut Chat) {
+    let text = chat.cx.debug_bounds("body-text-0").expect("an answer");
+    let start = text.origin + point(px(1.0), px(8.0));
+    let end = text.origin + point(px(30.0), px(8.0));
+    let (left, none) = (MouseButton::Left, Modifiers::none());
+    chat.cx.simulate_mouse_down(start, left, none);
+    chat.cx.simulate_mouse_move(end, left, none);
+    chat.cx.simulate_mouse_up(end, left, none);
+}
+
+fn copied(chat: &mut Chat, keys: &str) -> Option<String> {
+    let nothing = ClipboardItem::new_string("nothing".to_string());
+    chat.cx.write_to_clipboard(nothing);
+    chat.cx.simulate_keystrokes(keys);
+    chat.cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+#[gpui::test]
+fn a_selection_in_the_chat_ends_when_the_user_goes_on_elsewhere(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask("What is open?", [says("One invoice here.")]);
+    chat.cx.simulate_input("mine");
+    select_first_words_of_the_answer(&mut chat);
+    let words = copied(&mut chat, "secondary-c").expect("text");
+    assert!("One invoice here.".starts_with(&words), "{words}");
+
+    let from_field = copied(&mut chat, "shift-left shift-left secondary-c");
+    assert_eq!(from_field.as_deref(), Some("ne"));
+
+    select_first_words_of_the_answer(&mut chat);
+    let after_leaving = copied(&mut chat, "secondary-j secondary-j right secondary-c");
+    assert_eq!(after_leaving.as_deref(), Some("nothing"));
 }

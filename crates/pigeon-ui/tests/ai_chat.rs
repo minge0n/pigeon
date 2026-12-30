@@ -39,6 +39,7 @@ fn an_answer_comes_with_the_steps_that_led_to_it(cx: &mut TestAppContext) {
         [
             uses("search_mail", json!({ "query": "invoice" })),
             uses("read_thread", json!({ "thread_id": "gone" })),
+            uses("read_attachment", json!({ "attachment_id": "gone" })),
             says("One: **Invoice 7**."),
         ],
     );
@@ -48,7 +49,8 @@ fn an_answer_comes_with_the_steps_that_led_to_it(cx: &mut TestAppContext) {
         chat.steps(),
         [
             "Searched mail for “invoice”",
-            "Couldn't read the conversation"
+            "Couldn't read the conversation",
+            "Couldn't read the attachment"
         ]
     );
     let found = chat

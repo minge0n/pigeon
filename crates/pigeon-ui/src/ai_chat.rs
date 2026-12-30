@@ -88,6 +88,7 @@ pub(crate) enum StepState {
 pub(crate) struct ToolStep {
     call_id: String,
     tool: Option<PigeonToolId>,
+    name: String,
     /// What was searched for.
     subject: Option<String>,
     pub(crate) state: StepState,
@@ -166,6 +167,11 @@ impl ToolStep {
                 "Preparing a change…",
                 "Prepared a change",
                 "Couldn't prepare the change",
+            ),
+            None if self.name == "read_attachment" => words(
+                "Reading an attachment…",
+                "Read an attachment",
+                "Couldn't read the attachment",
             ),
             None => words("Working…", "Done", "That didn't work"),
         };
@@ -695,6 +701,7 @@ impl AiChat {
                 exchange.steps.push(ToolStep {
                     call_id,
                     tool: PigeonToolId::from_name(&tool_name),
+                    name: tool_name,
                     subject: subject
                         .map(str::trim)
                         .filter(|subject| !subject.is_empty())

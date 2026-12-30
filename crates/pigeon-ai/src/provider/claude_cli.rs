@@ -6,12 +6,14 @@ use tempfile::TempDir;
 use tokio::process::Command;
 
 use crate::error::AiError;
+use crate::image_prepare::prepare_request_images_for_provider;
 use crate::provider::AiProvider;
 use crate::provider::cli_common::{
-    CliOutputResult, CliRunSpec, apply_sanitized_cli_env, build_cli_react_request,
-    classify_cli_error, complete_cli_react_tool_turn, format_stdin_prompt, looks_like_auth_failure,
-    non_empty_detail, parse_cli_react_response, prepare_sandboxed_command, resolve_binary,
-    run_cli_complete, run_cli_output, run_cli_output_with_stdin, run_cli_stream, user_home_dir,
+    CliOutputResult, CliReactContentBlock, CliRunSpec, apply_sanitized_cli_env,
+    build_cli_react_prompt_blocks, classify_cli_error, complete_cli_react_tool_turn,
+    format_stdin_prompt, looks_like_auth_failure, non_empty_detail, parse_cli_react_response,
+    prepare_sandboxed_command, resolve_binary, run_cli_complete, run_cli_output,
+    run_cli_output_with_stdin, run_cli_stream, user_home_dir,
 };
 use crate::settings::{AiProviderKind, DEFAULT_CLAUDE_CLI_TIMEOUT_SECS};
 use crate::types::{
@@ -291,7 +293,9 @@ impl AiProvider for ClaudeAgentCliProvider {
             return complete_cli_react_tool_turn(self, request).await;
         }
 
-        let ai_req = build_cli_react_request(request)?;
+        let prepared =
+            prepare_request_images_for_provider(AiProviderKind::ClaudeAgentCli, request).await?;
+        let (ai_req, prompt_blocks) = build_cli_react_prompt_blocks(prepared.as_ref(), false)?;
         let binary = self.resolve_binary()?;
         let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
             detail: format!("failed to create sandbox temp dir: {err}"),
@@ -301,23 +305,23 @@ impl AiProvider for ClaudeAgentCliProvider {
         let mut cmd = self.build_command(&binary, sandbox_dir.path(), &ai_req, true)?;
         cmd.arg("--input-format").arg("stream-json");
 
-        let prompt_text = format_stdin_prompt(&ai_req);
-        let mut content_blocks = vec![serde_json::json!({
-            "type": "text",
-            "text": prompt_text,
-        })];
-        for images in request.message_images.values() {
-            for img in images {
-                content_blocks.push(serde_json::json!({
+        let content_blocks: Vec<serde_json::Value> = prompt_blocks
+            .into_iter()
+            .map(|block| match block {
+                CliReactContentBlock::Text(text) => serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                }),
+                CliReactContentBlock::Image(img) => serde_json::json!({
                     "type": "image",
                     "source": {
                         "type": "base64",
                         "media_type": img.media_type,
                         "data": img.data_base64,
                     }
-                }));
-            }
-        }
+                }),
+            })
+            .collect();
         let mut stdin_line = serde_json::to_string(&serde_json::json!({
             "type": "user",
             "message": {

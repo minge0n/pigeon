@@ -205,6 +205,19 @@ pub enum AiProviderKind {
     AgyCli,
 }
 
+impl AiProviderKind {
+    pub const fn supports_images(self) -> bool {
+        match self {
+            Self::Anthropic
+            | Self::OpenAiCompatible
+            | Self::Gemini
+            | Self::ChatGptOAuth
+            | Self::ClaudeAgentCli
+            | Self::AgyCli => true,
+        }
+    }
+}
+
 impl fmt::Display for AiProviderKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

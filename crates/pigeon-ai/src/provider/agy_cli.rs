@@ -6,13 +6,17 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::error::AiError;
+use crate::image_prepare::prepare_request_images_for_provider;
 use crate::provider::AiProvider;
 use crate::provider::cli_common::{
-    CliOutputResult, CliRunSpec, apply_sanitized_cli_env, complete_cli_react_tool_turn,
-    format_stdin_prompt, non_empty_detail, prepare_sandboxed_command, resolve_binary,
+    BoundedReadError, ChildTreeGuard, CliOutputResult, CliReactContentBlock, CliRunSpec,
+    MAX_CLI_OUTPUT_BYTES, apply_sanitized_cli_env, build_cli_react_prompt_blocks,
+    classify_cli_error, complete_cli_react_tool_turn, format_stdin_prompt, non_empty_detail,
+    parse_cli_react_response, prepare_sandboxed_command, read_bounded, resolve_binary,
     run_cli_complete, run_cli_output, run_cli_stream, user_home_dir,
 };
 use crate::settings::{
@@ -20,7 +24,7 @@ use crate::settings::{
 };
 use crate::types::{
     AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, ProviderToolTurnRequest,
-    ProviderToolTurnResponse,
+    ProviderToolTurnResponse, TokenUsage,
 };
 
 pub const AGY_APP_DATA_DIR_NAME: &str = "pigeon-agy";
@@ -398,13 +402,455 @@ impl AiProvider for AgyCliProvider {
         &self,
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
-        if request.has_images() {
-            return Err(AiError::InvalidRequest(
-                "agy CLI text mode does not support image attachments yet; switch to Claude CLI, Anthropic, OpenAI, Gemini, or ChatGPT to send images."
-                    .to_owned(),
-            ));
+        if !request.has_images() {
+            return complete_cli_react_tool_turn(self, request).await;
         }
-        complete_cli_react_tool_turn(self, request).await
+        self.complete_acp_multimodal_tool_turn(request).await
+    }
+}
+
+enum AcpStepError {
+    Rpc(String),
+    Io(String),
+    Eof,
+    OutputLimit,
+}
+
+impl AgyCliProvider {
+    async fn complete_acp_multimodal_tool_turn(
+        &self,
+        request: &ProviderToolTurnRequest,
+    ) -> Result<ProviderToolTurnResponse, AiError> {
+        let prepared = prepare_request_images_for_provider(AiProviderKind::AgyCli, request).await?;
+        let (ai_req, prompt_blocks) = build_cli_react_prompt_blocks(prepared.as_ref(), true)?;
+        let binary = self.resolve_binary()?;
+        let sandbox_dir = TempDir::new().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to create sandbox temp dir: {err}"),
+        })?;
+        let (state_dir, _state_guard) = self.prepare_isolated_state_dir()?;
+        let timeout = self.request_timeout(&ai_req);
+
+        let mut cmd = prepare_sandboxed_command(&binary, sandbox_dir.path());
+        cmd.arg("acp")
+            .arg("--gemini_dir")
+            .arg(&state_dir)
+            .arg("--app_data_dir")
+            .arg(AGY_APP_DATA_DIR_NAME)
+            .arg("--sandbox")
+            .arg("--include-default-customizations=false")
+            .arg("--disable-telemetry");
+
+        let mut child = cmd.spawn().map_err(|err| AiError::Subprocess {
+            detail: format!("failed to spawn agy acp: {err}"),
+        })?;
+        let mut tree_guard = ChildTreeGuard::new(&child);
+
+        let mut stdin = child.stdin.take().ok_or_else(|| AiError::Subprocess {
+            detail: "agy acp stdin unavailable".to_owned(),
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| AiError::Subprocess {
+            detail: "agy acp stdout unavailable".to_owned(),
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| AiError::Subprocess {
+            detail: "agy acp stderr unavailable".to_owned(),
+        })?;
+
+        let stderr_task =
+            tokio::spawn(async move { read_bounded(stderr, MAX_CLI_OUTPUT_BYTES).await });
+
+        let (resolved_model, resolved_effort) = self.resolve_model_and_effort();
+        let cwd_str = sandbox_dir.path().to_string_lossy().into_owned();
+        let acp_blocks: Vec<serde_json::Value> = prompt_blocks
+            .into_iter()
+            .map(|block| match block {
+                CliReactContentBlock::Text(text) => serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                }),
+                CliReactContentBlock::Image(img) => serde_json::json!({
+                    "type": "image",
+                    "data": img.data_base64,
+                    "mimeType": img.media_type,
+                }),
+            })
+            .collect();
+
+        let protocol_fut = async {
+            let mut reader = BufReader::new(stdout);
+            let mut total_stdout_bytes = 0usize;
+            let mut ignored_text = String::new();
+
+            send_acp_json(
+                &mut stdin,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 1,
+                        "clientCapabilities": {}
+                    }
+                }),
+            )
+            .await?;
+            let _ = read_acp_response(
+                &mut reader,
+                &mut stdin,
+                1,
+                &mut total_stdout_bytes,
+                &mut ignored_text,
+            )
+            .await?;
+
+            send_acp_json(
+                &mut stdin,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": cwd_str,
+                        "mcpServers": []
+                    }
+                }),
+            )
+            .await?;
+            let new_res = read_acp_response(
+                &mut reader,
+                &mut stdin,
+                2,
+                &mut total_stdout_bytes,
+                &mut ignored_text,
+            )
+            .await?;
+
+            let session_id = new_res
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AcpStepError::Io("agy acp session/new omitted sessionId".to_owned())
+                })?
+                .to_owned();
+
+            let (available_models, current_model_id) = extract_acp_models(&new_res);
+            let chosen_model_id = resolve_acp_model_id(
+                resolved_model.as_deref(),
+                resolved_effort,
+                &available_models,
+                current_model_id.as_deref(),
+            );
+            if let Some(model_id) = &chosen_model_id {
+                send_acp_json(
+                    &mut stdin,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "session/set_model",
+                        "params": {
+                            "sessionId": session_id,
+                            "modelId": model_id,
+                        }
+                    }),
+                )
+                .await?;
+                let _ = read_acp_response(
+                    &mut reader,
+                    &mut stdin,
+                    3,
+                    &mut total_stdout_bytes,
+                    &mut ignored_text,
+                )
+                .await?;
+            }
+
+            let mut accumulated_text = String::new();
+            send_acp_json(
+                &mut stdin,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": session_id,
+                        "prompt": acp_blocks,
+                    }
+                }),
+            )
+            .await?;
+            let prompt_res = read_acp_response(
+                &mut reader,
+                &mut stdin,
+                4,
+                &mut total_stdout_bytes,
+                &mut accumulated_text,
+            )
+            .await?;
+
+            if accumulated_text.trim().is_empty()
+                && let Some(fallback) = prompt_res
+                    .get("text")
+                    .or_else(|| prompt_res.pointer("/content/text"))
+                    .and_then(|v| v.as_str())
+            {
+                accumulated_text.push_str(fallback);
+            }
+
+            let usage = extract_acp_usage(&prompt_res);
+            let model_label = chosen_model_id
+                .or(current_model_id)
+                .or(resolved_model)
+                .unwrap_or_else(|| "agy-cli".to_owned());
+
+            Ok::<(String, String, TokenUsage), AcpStepError>((accumulated_text, model_label, usage))
+        };
+
+        let outcome = tokio::time::timeout(timeout, protocol_fut).await;
+        drop(stdin);
+        tree_guard.terminate_and_reap(&mut child).await;
+
+        let stderr_text = match tokio::time::timeout(Duration::from_millis(500), stderr_task).await
+        {
+            Ok(Ok(Ok(bytes))) => String::from_utf8_lossy(&bytes).into_owned(),
+            Ok(Ok(Err(BoundedReadError::LimitExceeded))) => {
+                "agy acp stderr exceeded output limit".to_owned()
+            }
+            _ => String::new(),
+        };
+
+        let (accumulated_text, model_label, usage) = match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(AcpStepError::Rpc(detail))) => {
+                return Err(classify_cli_error(AiProviderKind::AgyCli, detail));
+            }
+            Ok(Err(AcpStepError::OutputLimit)) => {
+                return Err(AiError::Subprocess {
+                    detail: format!("agy acp stdout exceeded {MAX_CLI_OUTPUT_BYTES} bytes limit"),
+                });
+            }
+            Ok(Err(AcpStepError::Eof)) => {
+                let detail = non_empty_detail(&stderr_text, "", None, "agy acp");
+                return Err(classify_cli_error(AiProviderKind::AgyCli, detail));
+            }
+            Ok(Err(AcpStepError::Io(detail))) => {
+                let combined = if stderr_text.trim().is_empty() {
+                    detail
+                } else {
+                    format!("{detail}: {}", stderr_text.trim())
+                };
+                return Err(classify_cli_error(AiProviderKind::AgyCli, combined));
+            }
+            Err(_) => {
+                return Err(AiError::Timeout {
+                    provider: AiProviderKind::AgyCli,
+                });
+            }
+        };
+
+        let raw = AiResponse {
+            text: accumulated_text.clone(),
+            model: model_label.clone(),
+            usage,
+            finish_reason: Some("stop".to_owned()),
+        };
+
+        match parse_cli_react_response(raw) {
+            Ok(parsed) => Ok(parsed),
+            Err(AiError::StructuredOutputInvalid { .. }) => {
+                let trimmed = accumulated_text.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.contains("\"call_tools\"")
+                    && !trimmed.contains("\"tool_calls\"")
+                {
+                    Ok(ProviderToolTurnResponse {
+                        text: trimmed.to_owned(),
+                        tool_calls: Vec::new(),
+                        model: model_label,
+                        usage,
+                        finish_reason: Some("stop".to_owned()),
+                    })
+                } else {
+                    Err(AiError::StructuredOutputInvalid {
+                        detail: "agy acp returned invalid tool-turn JSON".to_owned(),
+                        raw_output: accumulated_text,
+                    })
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+async fn send_acp_json(
+    stdin: &mut tokio::process::ChildStdin,
+    payload: &serde_json::Value,
+) -> Result<(), AcpStepError> {
+    let mut line = serde_json::to_string(payload)
+        .map_err(|err| AcpStepError::Io(format!("failed to serialize agy acp request: {err}")))?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|err| AcpStepError::Io(format!("failed writing to agy acp stdin: {err}")))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|err| AcpStepError::Io(format!("failed flushing agy acp stdin: {err}")))
+}
+
+async fn read_acp_response(
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+    stdin: &mut tokio::process::ChildStdin,
+    expected_id: u64,
+    total_stdout_bytes: &mut usize,
+    accumulated_text: &mut String,
+) -> Result<serde_json::Value, AcpStepError> {
+    let mut line_buf = Vec::new();
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .await
+            .map_err(|err| AcpStepError::Io(format!("failed reading agy acp stdout: {err}")))?;
+        if n == 0 {
+            return Err(AcpStepError::Eof);
+        }
+        *total_stdout_bytes = total_stdout_bytes.saturating_add(n);
+        if *total_stdout_bytes > MAX_CLI_OUTPUT_BYTES {
+            return Err(AcpStepError::OutputLimit);
+        }
+
+        let line = String::from_utf8_lossy(&line_buf);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+
+        let method = val.get("method").and_then(|v| v.as_str());
+        let id = val.get("id").filter(|v| !v.is_null());
+
+        if method.is_some()
+            && let Some(req_id) = id
+        {
+            send_acp_json(
+                stdin,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "outcome": {
+                            "outcome": "cancelled"
+                        }
+                    }
+                }),
+            )
+            .await?;
+            continue;
+        }
+
+        if method == Some("session/update") {
+            if let Some(update) = val.pointer("/params/update")
+                && update.get("sessionUpdate").and_then(|v| v.as_str())
+                    == Some("agent_message_chunk")
+                && update.pointer("/content/type").and_then(|v| v.as_str()) == Some("text")
+                && let Some(chunk) = update.pointer("/content/text").and_then(|v| v.as_str())
+            {
+                accumulated_text.push_str(chunk);
+            }
+            continue;
+        }
+
+        if method.is_none() && id.and_then(|v| v.as_u64()) == Some(expected_id) {
+            if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+                let detail = err
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| err.to_string());
+                return Err(AcpStepError::Rpc(detail));
+            }
+            return Ok(val
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null));
+        }
+    }
+}
+
+fn extract_acp_models(session_new_result: &serde_json::Value) -> (Vec<String>, Option<String>) {
+    let available = session_new_result
+        .pointer("/models/availableModels")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("modelId").and_then(|v| v.as_str()))
+                        .or_else(|| item.get("id").and_then(|v| v.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let current = session_new_result
+        .pointer("/models/currentModelId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (available, current)
+}
+
+fn resolve_acp_model_id(
+    resolved_model: Option<&str>,
+    resolved_effort: Option<AgyEffort>,
+    available_models: &[String],
+    current_model_id: Option<&str>,
+) -> Option<String> {
+    match (resolved_model, resolved_effort) {
+        (Some(base), Some(effort)) => {
+            let slug = format!("{base}-{}", effort.as_str());
+            if available_models.is_empty() || available_models.iter().any(|m| m == &slug) {
+                Some(slug)
+            } else {
+                Some(base.to_owned())
+            }
+        }
+        (Some(base), None) => Some(base.to_owned()),
+        (None, Some(effort)) => {
+            let current = current_model_id?;
+            let (base, _) = split_agy_model_effort_suffix(current);
+            let slug = format!("{base}-{}", effort.as_str());
+            if available_models.iter().any(|m| m == &slug) {
+                Some(slug)
+            } else {
+                None
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+fn extract_acp_usage(prompt_result: &serde_json::Value) -> TokenUsage {
+    let usage = prompt_result.get("usage");
+    TokenUsage {
+        input_tokens: usage.and_then(|u| {
+            u.get("inputTokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|v| v.as_u64())
+        }),
+        output_tokens: usage.and_then(|u| {
+            u.get("outputTokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|v| v.as_u64())
+        }),
     }
 }
 

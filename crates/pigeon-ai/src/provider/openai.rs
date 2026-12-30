@@ -6,6 +6,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::error::AiError;
+use crate::image_prepare::prepare_request_images_for_provider;
 use crate::provider::AiProvider;
 use crate::provider::http_common::{
     build_http_client, map_http_error, map_reqwest_error, normalize_base_url,
@@ -381,7 +382,9 @@ impl AiProvider for OpenAiCompatibleProvider {
         &self,
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
-        let payload = self.build_tool_turn_payload(request);
+        let prepared =
+            prepare_request_images_for_provider(AiProviderKind::OpenAiCompatible, request).await?;
+        let payload = self.build_tool_turn_payload(prepared.as_ref());
         let req_builder = self
             .apply_auth(self.client.post(self.completions_url()))
             .timeout(request_timeout(request.timeout_ms))

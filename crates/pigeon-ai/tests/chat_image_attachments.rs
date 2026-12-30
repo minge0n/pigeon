@@ -9,12 +9,14 @@ use common::{MockHttpServer, MockResponse};
 #[cfg(unix)]
 use pigeon_ai::{AgyCliProvider, ClaudeAgentCliProvider};
 use pigeon_ai::{
-    AiCapability, AiChatSession, AiError, AiProvider, AiProviderConfig, AiRuntime, AiSettings,
-    AnthropicProvider, ChatGptOAuthCredentials, ChatGptOAuthProvider, ChatImageAttachment,
-    ChatTranscriptMessage, GeminiProvider, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES_PER_TURN,
-    NoCredentials, OpenAiCompatibleProvider, PersistedChatSession, PigeonReadToolCall,
-    PigeonToolExecutor, ProviderToolTurnRequest, SecretString, StaticCredentialStore,
-    validate_chat_images,
+    AgyEffort, AiCapability, AiChatSession, AiError, AiProvider, AiProviderConfig, AiProviderKind,
+    AiRequest, AiResponse, AiRuntime, AiSettings, AiStream, AnthropicProvider,
+    ChatGptOAuthCredentials, ChatGptOAuthProvider, ChatImageAttachment, ChatTranscriptMessage,
+    GeminiProvider, MAX_CHAT_IMAGE_BYTES, MAX_CHAT_IMAGES_PER_TURN,
+    MAX_PROVIDER_IMAGE_BASE64_BYTES, NoCredentials, OpenAiCompatibleProvider, PersistedChatSession,
+    PigeonReadToolCall, PigeonToolExecutor, ProviderAvailability, ProviderFactory,
+    ProviderToolTurnRequest, ProviderToolTurnResponse, SecretString, StaticCredentialStore,
+    TokenUsage, validate_chat_images,
 };
 use serde_json::json;
 #[cfg(unix)]
@@ -27,7 +29,11 @@ const SAMPLE_PNG: &[u8] = &[
 const SAMPLE_JPEG: &[u8] = &[
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00,
 ];
-const SAMPLE_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00";
+const SAMPLE_GIF: &[u8] = &[
+    b'G', b'I', b'F', b'8', b'9', b'a', 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0xFF, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44,
+    0x01, 0x00, 0x3B,
+];
 const SAMPLE_WEBP: &[u8] = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00";
 
 struct NoopExecutor;
@@ -362,13 +368,17 @@ async fn gemini_provider_emits_inline_data_parts_alongside_text() {
         .as_array()
         .expect("parts array");
     assert_eq!(parts[0]["text"], json!("Check gif"));
-    assert_eq!(parts[1]["inlineData"]["mimeType"], json!("image/gif"));
-    assert_eq!(parts[1]["inlineData"]["data"], json!(img.data_base64));
+    assert_eq!(parts[1]["inlineData"]["mimeType"], json!("image/png"));
+    let png_b64 = parts[1]["inlineData"]["data"]
+        .as_str()
+        .expect("transcoded png base64");
+    assert!(!png_b64.is_empty());
+    assert!(png_b64.starts_with("iVBORw0KGgo"));
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn claude_cli_uses_stream_json_for_images_and_agy_cli_returns_clear_error() {
+async fn claude_cli_interleaves_images_per_turn_and_agy_cli_uses_acp_multimodal() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().expect("tempdir");
@@ -386,18 +396,31 @@ async fn claude_cli_uses_stream_json_for_images_and_agy_cli_returns_clear_error(
     std::fs::set_permissions(&script_path, perms).expect("chmod");
 
     let claude = ClaudeAgentCliProvider::new(Some(script_path), Some("sonnet".to_owned()), 15);
-    let img =
-        ChatImageAttachment::from_bytes(Some("slide.png".to_owned()), "image/png", SAMPLE_PNG)
-            .expect("png");
+    let img1 =
+        ChatImageAttachment::from_bytes(Some("slide1.png".to_owned()), "image/png", SAMPLE_PNG)
+            .expect("png 1");
+    let img2 =
+        ChatImageAttachment::from_bytes(Some("slide2.png".to_owned()), "image/png", SAMPLE_PNG)
+            .expect("png 2");
     let mut images = BTreeMap::new();
-    images.insert(0, vec![img.clone()]);
+    images.insert(0, vec![img1.clone()]);
+    images.insert(2, vec![img2.clone()]);
 
     let turn_req = ProviderToolTurnRequest {
         capability: AiCapability::SidebarChat,
         system_prompt: Some("Assist".to_owned()),
-        messages: vec![ChatTranscriptMessage::User {
-            content: "Summarize screenshot".to_owned(),
-        }],
+        messages: vec![
+            ChatTranscriptMessage::User {
+                content: "FIRST question".to_owned(),
+            },
+            ChatTranscriptMessage::Assistant {
+                text: "First answer".to_owned(),
+                tool_calls: vec![],
+            },
+            ChatTranscriptMessage::User {
+                content: "SECOND question".to_owned(),
+            },
+        ],
         message_images: images,
         tools: vec![],
         max_tokens: None,
@@ -422,19 +445,396 @@ async fn claude_cli_uses_stream_json_for_images_and_agy_cli_returns_clear_error(
     let blocks = payload["message"]["content"]
         .as_array()
         .expect("stream-json content blocks");
-    assert!(blocks.iter().any(|b| {
-        b["type"] == "image"
-            && b["source"]["type"] == "base64"
-            && b["source"]["media_type"] == "image/png"
-            && b["source"]["data"] == img.data_base64
-    }));
+    let kinds: Vec<&str> = blocks
+        .iter()
+        .map(|b| b["type"].as_str().expect("block type"))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["text", "text", "image", "text", "text", "image"]
+    );
+    assert!(
+        blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("FIRST question")
+    );
+    assert_eq!(blocks[2]["source"]["data"], json!(img1.data_base64));
+    assert!(
+        blocks[4]["text"]
+            .as_str()
+            .unwrap()
+            .contains("SECOND question")
+    );
+    assert_eq!(blocks[5]["source"]["data"], json!(img2.data_base64));
 
-    let agy = AgyCliProvider::new(None, Some("gemini-4-neon".to_owned()), None, 15);
-    let agy_err = agy
-        .complete_tool_turn(&turn_req)
+    let acp_args_log = dir.path().join("agy-acp-args.txt");
+    let acp_req_log = dir.path().join("agy-acp-reqs.ndjson");
+    let agy_script = dir.path().join("mock-agy");
+    let agy_body = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{args}"
+if [ "${{1:-}}" = "acp" ]; then
+    while IFS= read -r line; do
+        printf '%s\n' "$line" >> "{reqs}"
+        case "$line" in
+            *'"method":"initialize"'*)
+                printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"promptCapabilities":{{"image":true}}}}}}}}'
+                ;;
+            *'"method":"session/new"'*)
+                printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-42","models":{{"currentModelId":"gemini-4-neon-high","availableModels":[{{"modelId":"gemini-4-neon-medium"}},{{"modelId":"gemini-4-neon-high"}}]}}}}}}'
+                ;;
+            *'"method":"session/set_model"'*)
+                printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
+                ;;
+            *'"method":"session/prompt"'*)
+                printf '%s\n' '{{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{{"tool":"command"}}}}'
+                IFS= read -r perm_reply
+                printf '%s\n' "$perm_reply" >> "{reqs}"
+                printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-42","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\"step_type\":\"respond\","}}}}}}}}'
+                printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-42","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"\"assistant_text\":\"Saw both images via ACP\",\"tool_calls\":[]}}"}}}}}}}}'
+                printf '%s\n' '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":120,"outputTokens":18}}}}}}'
+                ;;
+        esac
+    done
+    exit 0
+fi
+cat >/dev/null
+printf '%s\n' '{{"type":"result","is_error":false,"structured_output":{{"step_type":"respond","assistant_text":"Text turn OK","tool_calls":[]}}}}'
+"#,
+        args = acp_args_log.display(),
+        reqs = acp_req_log.display(),
+    );
+    std::fs::write(&agy_script, agy_body).expect("write mock agy");
+    let mut agy_perms = std::fs::metadata(&agy_script).expect("meta").permissions();
+    agy_perms.set_mode(0o755);
+    std::fs::set_permissions(&agy_script, agy_perms).expect("chmod");
+
+    let gif_img =
+        ChatImageAttachment::from_bytes(Some("anim.gif".to_owned()), "image/gif", SAMPLE_GIF)
+            .expect("gif");
+    let mut agy_images = BTreeMap::new();
+    agy_images.insert(0, vec![img1.clone(), gif_img]);
+    let agy_req = ProviderToolTurnRequest {
+        capability: AiCapability::SidebarChat,
+        system_prompt: Some("Assist".to_owned()),
+        messages: vec![ChatTranscriptMessage::User {
+            content: "Describe both images".to_owned(),
+        }],
+        message_images: agy_images,
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        timeout_ms: Some(10_000),
+    };
+
+    let agy = AgyCliProvider::new(
+        Some(agy_script.clone()),
+        Some("gemini-4-neon".to_owned()),
+        Some(AgyEffort::Medium),
+        15,
+    );
+    let agy_resp = agy
+        .complete_tool_turn(&agy_req)
         .await
-        .expect_err("agy cli must reject image attachments with a clear error");
-    assert!(matches!(agy_err, AiError::InvalidRequest(ref msg) if msg.contains("image")));
+        .expect("agy acp multimodal turn succeeds");
+    assert_eq!(agy_resp.text, "Saw both images via ACP");
+    assert_eq!(agy_resp.usage.input_tokens, Some(120));
+    assert_eq!(agy_resp.usage.output_tokens, Some(18));
+
+    let acp_args = std::fs::read_to_string(&acp_args_log).expect("read agy acp args");
+    assert!(acp_args.contains("acp"));
+    assert!(acp_args.contains("--sandbox"));
+    assert!(acp_args.contains("--include-default-customizations=false"));
+
+    let acp_reqs = std::fs::read_to_string(&acp_req_log).expect("read agy acp reqs");
+    let parsed_lines: Vec<serde_json::Value> = acp_reqs
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("jsonrpc line"))
+        .collect();
+    assert!(parsed_lines.iter().any(|v| {
+        v["method"] == "session/set_model" && v["params"]["modelId"] == "gemini-4-neon-medium"
+    }));
+    assert!(
+        parsed_lines
+            .iter()
+            .any(|v| { v["id"] == 99 && v["result"]["outcome"]["outcome"] == "cancelled" })
+    );
+    let prompt_req = parsed_lines
+        .iter()
+        .find(|v| v["method"] == "session/prompt")
+        .expect("session/prompt sent");
+    let acp_prompt_blocks = prompt_req["params"]["prompt"]
+        .as_array()
+        .expect("prompt blocks");
+    let acp_images: Vec<&serde_json::Value> = acp_prompt_blocks
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .collect();
+    assert_eq!(acp_images.len(), 2);
+    assert_eq!(acp_images[0]["mimeType"], json!("image/png"));
+    assert_eq!(acp_images[0]["data"], json!(img1.data_base64));
+    assert_eq!(
+        acp_images[1]["mimeType"],
+        json!("image/png"),
+        "GIF must be transcoded to PNG for agy acp"
+    );
+
+    let mut session = AiChatSession::new();
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: Some(agy_script),
+                model: Some("gemini-4-neon".to_owned()),
+                effort: Some(AgyEffort::Medium),
+                timeout_secs: 15,
+            },
+            ..Default::default()
+        },
+        Arc::new(NoCredentials),
+    );
+    let outcome = runtime
+        .run_chat_turn_with_images(
+            &mut session,
+            "Look at this",
+            vec![img1],
+            Arc::new(NoopExecutor),
+            None,
+        )
+        .await
+        .expect("runtime agy image turn succeeds");
+    assert_eq!(outcome.assistant_text, "Saw both images via ACP");
+    let follow_up = runtime
+        .run_chat_turn(&mut session, "Follow-up text", Arc::new(NoopExecutor), None)
+        .await
+        .expect("follow-up turn after image succeeds on agy");
+    assert_eq!(follow_up.assistant_text, "Saw both images via ACP");
+}
+
+#[tokio::test]
+async fn oversized_image_is_downscaled_within_provider_base64_limit() {
+    let mut img = image::RgbaImage::new(1_800, 1_200);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let r = ((x.wrapping_mul(37) ^ y.wrapping_mul(17)) & 0xFF) as u8;
+        let g = ((x.wrapping_mul(13).wrapping_add(y.wrapping_mul(53))) & 0xFF) as u8;
+        let b = ((x ^ y.wrapping_mul(29)) & 0xFF) as u8;
+        *pixel = image::Rgba([r, g, b, 255]);
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode noisy png");
+    let attachment =
+        ChatImageAttachment::from_bytes(Some("retina.png".to_owned()), "image/png", &png_bytes)
+            .expect("valid large png");
+    assert!(
+        attachment.data_base64.len() > MAX_PROVIDER_IMAGE_BASE64_BYTES,
+        "fixture must exceed 4.5 MB base64 cap (got {})",
+        attachment.data_base64.len()
+    );
+
+    let server = MockHttpServer::start(vec![MockResponse::Json {
+        status: 200,
+        headers: vec![],
+        body: json!({
+            "model": "claude-sonnet-5-6",
+            "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": "Compressed cleanly." }]
+        })
+        .to_string(),
+    }])
+    .await;
+    let provider = AnthropicProvider::new(
+        server.base_url.clone(),
+        "claude-sonnet-5-6",
+        SecretString::new("sk-ant-test"),
+    )
+    .expect("anthropic");
+    let mut images = BTreeMap::new();
+    images.insert(0, vec![attachment]);
+
+    let resp = provider
+        .complete_tool_turn(&ProviderToolTurnRequest {
+            capability: AiCapability::SidebarChat,
+            system_prompt: None,
+            messages: vec![ChatTranscriptMessage::User {
+                content: "Read screenshot".to_owned(),
+            }],
+            message_images: images,
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+            timeout_ms: None,
+        })
+        .await
+        .expect("anthropic handles normalized image");
+    assert_eq!(resp.text, "Compressed cleanly.");
+
+    let sent: serde_json::Value = serde_json::from_str(&server.requests()[0].body).expect("json");
+    let data = sent["messages"][0]["content"][0]["source"]["data"]
+        .as_str()
+        .expect("base64 data");
+    assert!(
+        data.len() <= MAX_PROVIDER_IMAGE_BASE64_BYTES,
+        "sent base64 {} exceeded provider cap {}",
+        data.len(),
+        MAX_PROVIDER_IMAGE_BASE64_BYTES
+    );
+}
+
+#[tokio::test]
+async fn history_pruning_enforces_real_image_byte_budget_and_non_image_provider_strips_history() {
+    let ok_resp = || {
+        MockResponse::Json {
+        status: 200,
+        headers: vec![],
+        body: json!({
+            "model": "gpt-4.1-mini",
+            "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }]
+        })
+        .to_string(),
+    }
+    };
+    let server = MockHttpServer::start(vec![ok_resp(), ok_resp(), ok_resp(), ok_resp()]).await;
+    let runtime = AiRuntime::new(
+        AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::OpenAiCompatible {
+                base_url: format!("{}/v1", server.base_url),
+                model: "gpt-4.1-mini".to_owned(),
+                credential_key: None,
+                requires_api_key: false,
+            },
+            ..Default::default()
+        },
+        Arc::new(NoCredentials),
+    );
+    let make_3mb_png = |tag: u8| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(3 * 1024 * 1024, tag);
+        ChatImageAttachment::from_bytes(Some(format!("{tag}.png")), "image/png", &bytes)
+            .expect("3mb png")
+    };
+
+    let mut session = AiChatSession::new();
+    for turn in 0..3u8 {
+        let imgs = vec![make_3mb_png(turn * 2), make_3mb_png(turn * 2 + 1)];
+        runtime
+            .run_chat_turn_with_images(
+                &mut session,
+                format!("Turn {turn}"),
+                imgs,
+                Arc::new(NoopExecutor),
+                None,
+            )
+            .await
+            .expect("image turn");
+    }
+    runtime
+        .run_chat_turn(&mut session, "text only", Arc::new(NoopExecutor), None)
+        .await
+        .expect("text follow-up");
+
+    let reqs = server.requests();
+    assert!(
+        reqs[3].body.len() < 20_000_000,
+        "text-only request size was {} bytes",
+        reqs[3].body.len()
+    );
+    assert!(reqs[3].body.contains("[earlier image attachment omitted]"));
+
+    for kind in [
+        AiProviderKind::Anthropic,
+        AiProviderKind::OpenAiCompatible,
+        AiProviderKind::Gemini,
+        AiProviderKind::ChatGptOAuth,
+        AiProviderKind::ClaudeAgentCli,
+        AiProviderKind::AgyCli,
+    ] {
+        assert!(kind.supports_images());
+    }
+
+    struct TextOnlyProvider;
+    #[async_trait]
+    impl AiProvider for TextOnlyProvider {
+        fn kind(&self) -> AiProviderKind {
+            AiProviderKind::OpenAiCompatible
+        }
+        fn supports_images(&self) -> bool {
+            false
+        }
+        async fn complete(&self, _req: &AiRequest) -> Result<AiResponse, AiError> {
+            unreachable!()
+        }
+        async fn stream(&self, _req: &AiRequest) -> Result<AiStream, AiError> {
+            unreachable!()
+        }
+        async fn probe(&self) -> Result<ProviderAvailability, AiError> {
+            unreachable!()
+        }
+        async fn complete_tool_turn(
+            &self,
+            request: &ProviderToolTurnRequest,
+        ) -> Result<ProviderToolTurnResponse, AiError> {
+            assert!(!request.has_images(), "historical images must be stripped");
+            let first_user = match &request.messages[0] {
+                ChatTranscriptMessage::User { content } => content.as_str(),
+                _ => "",
+            };
+            assert!(first_user.contains("[image omitted]"));
+            Ok(ProviderToolTurnResponse {
+                text: "text-only ok".to_owned(),
+                tool_calls: vec![],
+                model: "text-only".to_owned(),
+                usage: TokenUsage::default(),
+                finish_reason: Some("stop".to_owned()),
+            })
+        }
+    }
+    struct TextOnlyFactory;
+    impl ProviderFactory for TextOnlyFactory {
+        fn build(
+            &self,
+            _config: &AiProviderConfig,
+            _api_key: Option<SecretString>,
+        ) -> Result<Arc<dyn AiProvider>, AiError> {
+            Ok(Arc::new(TextOnlyProvider))
+        }
+    }
+
+    let text_only_runtime = AiRuntime::with_factory(
+        AiSettings {
+            enabled: true,
+            sidebar_chat: true,
+            provider: AiProviderConfig::ollama("text-only"),
+            ..Default::default()
+        },
+        Arc::new(NoCredentials),
+        Arc::new(TextOnlyFactory),
+    );
+    let img_err = text_only_runtime
+        .run_chat_turn_with_images(
+            &mut session,
+            "with image",
+            vec![ChatImageAttachment::from_bytes(None, "image/png", SAMPLE_PNG).unwrap()],
+            Arc::new(NoopExecutor),
+            None,
+        )
+        .await
+        .expect_err("current turn image must be rejected on non-image provider");
+    assert!(matches!(img_err, AiError::InvalidRequest(_)));
+
+    let ok = text_only_runtime
+        .run_chat_turn(&mut session, "follow-up text", Arc::new(NoopExecutor), None)
+        .await
+        .expect("text-only follow-up succeeds after stripping historical images");
+    assert_eq!(ok.assistant_text, "text-only ok");
 }
 
 #[tokio::test]

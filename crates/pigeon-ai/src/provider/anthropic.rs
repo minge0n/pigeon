@@ -6,6 +6,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::error::AiError;
+use crate::image_prepare::prepare_request_images_for_provider;
 use crate::provider::AiProvider;
 use crate::provider::http_common::{
     anthropic_model_rejects_temperature, build_http_client, map_http_error, map_reqwest_error,
@@ -395,7 +396,9 @@ impl AiProvider for AnthropicProvider {
         &self,
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
-        let payload = self.build_tool_turn_payload(request);
+        let prepared =
+            prepare_request_images_for_provider(AiProviderKind::Anthropic, request).await?;
+        let payload = self.build_tool_turn_payload(prepared.as_ref());
         let response = self
             .client
             .post(self.messages_url())

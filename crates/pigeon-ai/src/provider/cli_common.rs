@@ -18,8 +18,9 @@ use crate::prompt_safety::{UNTRUSTED_MAIL_DATA_INSTRUCTION, wrap_untrusted_mail_
 use crate::provider::AiProvider;
 use crate::settings::AiProviderKind;
 use crate::types::{
-    AiMessage, AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ChatTranscriptMessage,
-    JsonSchemaSpec, ProviderToolTurnRequest, ProviderToolTurnResponse, TokenUsage, ToolCallRequest,
+    AiMessage, AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent, ChatImageAttachment,
+    ChatTranscriptMessage, JsonSchemaSpec, ProviderToolTurnRequest, ProviderToolTurnResponse,
+    TokenUsage, ToolCallRequest,
 };
 
 pub fn resolve_binary(
@@ -236,20 +237,26 @@ fn kill_process_tree_sync(pid: u32) {
     }
 }
 
-struct ChildTreeGuard {
+pub(crate) struct ChildTreeGuard {
     pid: Option<u32>,
 }
 
 impl ChildTreeGuard {
-    fn new(child: &tokio::process::Child) -> Self {
+    pub(crate) fn new(child: &tokio::process::Child) -> Self {
         Self { pid: child.id() }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.pid = None;
     }
 
-    async fn terminate_and_reap(&mut self, child: &mut tokio::process::Child) {
+    pub(crate) fn terminate_group_after_exit(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_process_tree_sync(pid);
+        }
+    }
+
+    pub(crate) async fn terminate_and_reap(&mut self, child: &mut tokio::process::Child) {
         if let Some(pid) = self.pid.take() {
             kill_process_tree_sync(pid);
         }
@@ -273,12 +280,12 @@ pub struct CliRunSpec {
     pub expects_structured: bool,
 }
 
-enum BoundedReadError {
+pub(crate) enum BoundedReadError {
     Io(std::io::Error),
     LimitExceeded,
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(
+pub(crate) async fn read_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
 ) -> Result<Vec<u8>, BoundedReadError> {
@@ -415,7 +422,7 @@ async fn run_cli_output_inner(
 
     match tokio::time::timeout(timeout, collect).await {
         Ok(Ok(output)) => {
-            tree_guard.disarm();
+            tree_guard.terminate_group_after_exit();
             CliOutputResult::Completed(output)
         }
         Ok(Err(err)) => {
@@ -504,7 +511,7 @@ pub async fn run_cli_complete(
     let (status, stdout_bytes, stderr_bytes) =
         match tokio::time::timeout(timeout, io_and_wait).await {
             Ok(Ok(result)) => {
-                tree_guard.disarm();
+                tree_guard.terminate_group_after_exit();
                 result
             }
             Ok(Err(err)) => {
@@ -1005,6 +1012,75 @@ struct CliResultEnvelope {
 struct CliUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+}
+
+pub(crate) enum CliReactContentBlock {
+    Text(String),
+    Image(ChatImageAttachment),
+}
+
+pub(crate) fn build_cli_react_prompt_blocks(
+    request: &ProviderToolTurnRequest,
+    include_json_format_example: bool,
+) -> Result<(AiRequest, Vec<CliReactContentBlock>), AiError> {
+    let ai_req = build_cli_react_request(request)?;
+    let mut blocks = Vec::new();
+    if let Some(sys) = &ai_req.system_prompt
+        && !sys.trim().is_empty()
+    {
+        let mut sys_text = format!("[System instructions]\n{}", sys.trim());
+        if include_json_format_example {
+            sys_text.push_str(
+                "\n\nRespond strictly with a single JSON object matching this exact schema (no markdown fences): {\"step_type\":\"call_tools\"|\"respond\",\"assistant_text\":\"...\",\"tool_calls\":[{\"call_id\":\"...\",\"name\":\"...\",\"arguments\":{}}]}",
+            );
+        }
+        blocks.push(CliReactContentBlock::Text(sys_text));
+    }
+
+    for (idx, msg) in request.messages.iter().enumerate() {
+        match msg {
+            ChatTranscriptMessage::User { content } => {
+                let images = request.images_for_message(idx);
+                let header = if content.is_empty() {
+                    "[User]".to_owned()
+                } else {
+                    format!("[User]\n{content}")
+                };
+                blocks.push(CliReactContentBlock::Text(header));
+                for img in images {
+                    blocks.push(CliReactContentBlock::Image(img.clone()));
+                }
+            }
+            ChatTranscriptMessage::Assistant { text, tool_calls } => {
+                let body = if tool_calls.is_empty() {
+                    text.clone()
+                } else {
+                    serde_json::to_string(&serde_json::json!({
+                        "step_type": "call_tools",
+                        "assistant_text": text,
+                        "tool_calls": tool_calls,
+                    }))
+                    .unwrap_or_default()
+                };
+                blocks.push(CliReactContentBlock::Text(format!("[Assistant]\n{body}")));
+            }
+            ChatTranscriptMessage::ToolResult(res) => {
+                let payload = serde_json::to_string(&serde_json::json!({
+                    "call_id": res.call_id,
+                    "tool_name": res.tool_name,
+                    "is_error": res.is_error,
+                    "content": res.content,
+                }))
+                .unwrap_or_default();
+                let wrapped = wrap_untrusted_mail_data(&payload);
+                blocks.push(CliReactContentBlock::Text(format!(
+                    "[User]\n[Tool Result]\n{wrapped}"
+                )));
+            }
+        }
+    }
+
+    Ok((ai_req, blocks))
 }
 
 pub fn build_cli_react_request(request: &ProviderToolTurnRequest) -> Result<AiRequest, AiError> {

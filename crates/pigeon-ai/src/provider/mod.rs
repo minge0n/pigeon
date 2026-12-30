@@ -21,6 +21,10 @@ use crate::types::{
 pub trait AiProvider: Send + Sync {
     fn kind(&self) -> AiProviderKind;
 
+    fn supports_images(&self) -> bool {
+        self.kind().supports_images()
+    }
+
     async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError>;
 
     async fn stream(&self, request: &AiRequest) -> Result<AiStream, AiError>;

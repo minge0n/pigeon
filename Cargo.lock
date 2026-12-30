@@ -5111,6 +5111,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures",
+ "image",
  "reqwest",
  "serde",
  "serde_json",

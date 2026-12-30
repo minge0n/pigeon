@@ -2,6 +2,7 @@
 
 mod chat;
 mod error;
+mod image_prepare;
 mod json_extract;
 mod prompt_safety;
 mod provider;
@@ -14,10 +15,11 @@ mod types;
 
 pub use chat::{
     AiChatSession, ChatTurnConfig, ChatTurnEvent, ChatTurnOutcome, DEFAULT_MAX_TOOL_ROUNDS,
-    DEFAULT_SIDEBAR_CHAT_SYSTEM_PROMPT, MAX_CHAT_HISTORY_CHARS, MAX_PENDING_ACTIONS_PER_TURN,
-    MAX_TOOL_CALLS_PER_STEP, PersistedChatSession,
+    DEFAULT_SIDEBAR_CHAT_SYSTEM_PROMPT, MAX_CHAT_HISTORY_CHARS, MAX_CHAT_HISTORY_IMAGE_BYTES,
+    MAX_PENDING_ACTIONS_PER_TURN, MAX_TOOL_CALLS_PER_STEP, PersistedChatSession,
 };
 pub use error::AiError;
+pub use image_prepare::MAX_PROVIDER_IMAGE_BASE64_BYTES;
 pub use json_extract::parse_structured_json;
 pub use prompt_safety::{UNTRUSTED_MAIL_DATA_INSTRUCTION, wrap_untrusted_mail_data};
 pub use provider::AiProvider;

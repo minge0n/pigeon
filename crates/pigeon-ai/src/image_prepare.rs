@@ -1,0 +1,204 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::io::Cursor;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageEncoder, ImageFormat, ImageReader, Limits};
+
+use crate::error::AiError;
+use crate::settings::AiProviderKind;
+use crate::types::{ChatImageAttachment, ProviderToolTurnRequest};
+
+pub const MAX_PROVIDER_IMAGE_BASE64_BYTES: usize = 4_500_000;
+
+const MAX_PROVIDER_IMAGE_RAW_BYTES: usize = (MAX_PROVIDER_IMAGE_BASE64_BYTES / 4) * 3;
+const MAX_PROVIDER_IMAGE_EDGE_PX: u32 = 2_048;
+const MAX_DECODE_DIMENSION_PX: u32 = 16_384;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(crate) fn provider_requires_gif_transcode(kind: AiProviderKind) -> bool {
+    matches!(kind, AiProviderKind::Gemini | AiProviderKind::AgyCli)
+}
+
+pub(crate) fn image_needs_preparation(kind: AiProviderKind, image: &ChatImageAttachment) -> bool {
+    image.data_base64.len() > MAX_PROVIDER_IMAGE_BASE64_BYTES
+        || (provider_requires_gif_transcode(kind) && image.media_type == "image/gif")
+}
+
+pub(crate) async fn prepare_request_images_for_provider(
+    kind: AiProviderKind,
+    request: &ProviderToolTurnRequest,
+) -> Result<Cow<'_, ProviderToolTurnRequest>, AiError> {
+    let needs_any = request
+        .message_images
+        .values()
+        .flatten()
+        .any(|img| image_needs_preparation(kind, img));
+    if !needs_any {
+        return Ok(Cow::Borrowed(request));
+    }
+
+    let images = request.message_images.clone();
+    let prepared = tokio::task::spawn_blocking(move || prepare_image_map_sync(kind, images))
+        .await
+        .map_err(|err| {
+            AiError::InvalidRequest(format!("image preparation task failed: {err}"))
+        })??;
+
+    let mut updated = request.clone();
+    updated.message_images = prepared;
+    Ok(Cow::Owned(updated))
+}
+
+fn prepare_image_map_sync(
+    kind: AiProviderKind,
+    images: BTreeMap<usize, Vec<ChatImageAttachment>>,
+) -> Result<BTreeMap<usize, Vec<ChatImageAttachment>>, AiError> {
+    let mut out = BTreeMap::new();
+    for (idx, list) in images {
+        let mut prepared_list = Vec::with_capacity(list.len());
+        for img in list {
+            if image_needs_preparation(kind, &img) {
+                prepared_list.push(prepare_single_image_sync(kind, &img)?);
+            } else {
+                prepared_list.push(img);
+            }
+        }
+        out.insert(idx, prepared_list);
+    }
+    Ok(out)
+}
+
+fn prepare_single_image_sync(
+    kind: AiProviderKind,
+    image: &ChatImageAttachment,
+) -> Result<ChatImageAttachment, AiError> {
+    let raw_bytes = BASE64_STANDARD
+        .decode(image.data_base64.as_bytes())
+        .map_err(|err| {
+            AiError::InvalidRequest(format!("invalid base64 image attachment: {err}"))
+        })?;
+
+    let decoded = decode_bounded_image(&raw_bytes, &image.media_type)?;
+    let (width, height) = (decoded.width(), decoded.height());
+    let mut current = if width > MAX_PROVIDER_IMAGE_EDGE_PX || height > MAX_PROVIDER_IMAGE_EDGE_PX {
+        decoded.resize(
+            MAX_PROVIDER_IMAGE_EDGE_PX,
+            MAX_PROVIDER_IMAGE_EDGE_PX,
+            FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+
+    let prefer_png = (provider_requires_gif_transcode(kind) && image.media_type == "image/gif")
+        || image.media_type == "image/png"
+        || current.color().has_alpha();
+
+    if prefer_png
+        && let Ok(png_bytes) = encode_png(&current)
+        && png_bytes.len() <= MAX_PROVIDER_IMAGE_RAW_BYTES
+    {
+        return Ok(ChatImageAttachment {
+            filename: image.filename.clone(),
+            media_type: "image/png".to_owned(),
+            data_base64: BASE64_STANDARD.encode(&png_bytes),
+        });
+    }
+
+    for quality in [85u8, 75, 60] {
+        if let Ok(jpeg_bytes) = encode_jpeg(&current, quality)
+            && jpeg_bytes.len() <= MAX_PROVIDER_IMAGE_RAW_BYTES
+        {
+            return Ok(ChatImageAttachment {
+                filename: image.filename.clone(),
+                media_type: "image/jpeg".to_owned(),
+                data_base64: BASE64_STANDARD.encode(&jpeg_bytes),
+            });
+        }
+    }
+
+    for edge in [1_536u32, 1_024, 768, 512] {
+        if current.width() > edge || current.height() > edge {
+            current = current.resize(edge, edge, FilterType::Triangle);
+        }
+        for quality in [75u8, 60] {
+            if let Ok(jpeg_bytes) = encode_jpeg(&current, quality)
+                && jpeg_bytes.len() <= MAX_PROVIDER_IMAGE_RAW_BYTES
+            {
+                return Ok(ChatImageAttachment {
+                    filename: image.filename.clone(),
+                    media_type: "image/jpeg".to_owned(),
+                    data_base64: BASE64_STANDARD.encode(&jpeg_bytes),
+                });
+            }
+        }
+    }
+
+    Err(AiError::InvalidRequest(
+        "image attachment could not be compressed within the provider size limit".to_owned(),
+    ))
+}
+
+fn decode_bounded_image(raw_bytes: &[u8], media_type: &str) -> Result<DynamicImage, AiError> {
+    let format = match media_type {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/gif" => Some(ImageFormat::Gif),
+        "image/webp" => Some(ImageFormat::WebP),
+        _ => None,
+    };
+
+    let mut reader = match format {
+        Some(fmt) => ImageReader::with_format(Cursor::new(raw_bytes), fmt),
+        None => ImageReader::new(Cursor::new(raw_bytes))
+            .with_guessed_format()
+            .map_err(|err| {
+                AiError::InvalidRequest(format!("failed to sniff image format: {err}"))
+            })?,
+    };
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION_PX);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION_PX);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    reader
+        .decode()
+        .map_err(|err| AiError::InvalidRequest(format!("failed to decode image attachment: {err}")))
+}
+
+fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, AiError> {
+    let mut out = Vec::new();
+    let rgba = image.to_rgba8();
+    let encoder = PngEncoder::new(&mut out);
+    encoder
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|err| AiError::InvalidRequest(format!("failed to encode PNG image: {err}")))?;
+    Ok(out)
+}
+
+fn encode_jpeg(image: &DynamicImage, quality: u8) -> Result<Vec<u8>, AiError> {
+    let mut out = Vec::new();
+    let rgb = image.to_rgb8();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|err| AiError::InvalidRequest(format!("failed to encode JPEG image: {err}")))?;
+    Ok(out)
+}

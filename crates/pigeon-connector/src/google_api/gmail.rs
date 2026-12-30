@@ -41,6 +41,7 @@ pub const GMAIL_ALL_MAIL_REMOTE_ID: &str = "ALL_MAIL";
 const DEFAULT_INITIAL_SYNC_PAGE_SIZE: u32 = 100;
 const DEFAULT_MAX_CONCURRENT_FETCHES: usize = 10;
 const DELTA_FLUSH_BATCH_SIZE: usize = 20;
+const PHASE1_THREAD_EXPAND_BATCH_SIZE: usize = 20;
 const GMAIL_BATCH_MODIFY_MAX_IDS: usize = 1000;
 const GMAIL_INLINE_PART_ATTACHMENT_ID: &str = "__inline_part__";
 const GMAIL_METADATA_HEADERS: [&str; 9] = [
@@ -1267,40 +1268,50 @@ impl GmailApiDriver {
             }
         }
 
-        if !self.phase1_active_threads.is_empty() && !context.should_yield() {
-            let thread_ids = self.phase1_active_threads.clone();
-            let expanded_threads = self.fetch_threads_metadata_bounded(&thread_ids).await?;
-            let mut sibling_items: Vec<(String, SyncDeltaItem)> = Vec::new();
-            let mut staged_ids: HashSet<String> = HashSet::new();
-            for thread in expanded_threads {
-                self.expanded_thread_ids.insert(thread.id.clone());
-                for mut msg in thread.messages {
-                    let msg_id = msg.id.clone();
-                    if self.phase1_fetched_ids.contains(&msg_id)
-                        || !staged_ids.insert(msg_id.clone())
-                    {
-                        continue;
-                    }
-                    if msg
-                        .thread_id
-                        .as_deref()
-                        .map(str::trim)
-                        .is_none_or(str::is_empty)
-                    {
-                        msg.thread_id = Some(thread.id.clone());
-                    }
-                    sibling_items.push((
-                        msg_id,
-                        SyncDeltaItem::MessageUpserted(self.metadata_message_to_payload(msg)),
-                    ));
+        if !self.phase1_active_threads.is_empty() {
+            let mut processed = 0usize;
+            while processed < self.phase1_active_threads.len() {
+                if context.should_yield() {
+                    self.phase1_active_threads.drain(..processed);
+                    return Ok(false);
                 }
-            }
-            for chunk in sibling_items.chunks(DELTA_FLUSH_BATCH_SIZE) {
-                let chunk_ids: Vec<String> = chunk.iter().map(|(id, _)| id.clone()).collect();
-                let chunk_items: Vec<SyncDeltaItem> =
-                    chunk.iter().map(|(_, item)| item.clone()).collect();
-                context.sink.push_batch(chunk_items).await?;
-                self.phase1_fetched_ids.extend(chunk_ids);
+                let end = (processed + PHASE1_THREAD_EXPAND_BATCH_SIZE)
+                    .min(self.phase1_active_threads.len());
+                let thread_chunk: Vec<String> = self.phase1_active_threads[processed..end].to_vec();
+                let expanded_threads = self.fetch_threads_metadata_bounded(&thread_chunk).await?;
+                let mut sibling_items: Vec<(String, SyncDeltaItem)> = Vec::new();
+                let mut staged_ids: HashSet<String> = HashSet::new();
+                for thread in expanded_threads {
+                    self.expanded_thread_ids.insert(thread.id.clone());
+                    for mut msg in thread.messages {
+                        let msg_id = msg.id.clone();
+                        if self.phase1_fetched_ids.contains(&msg_id)
+                            || !staged_ids.insert(msg_id.clone())
+                        {
+                            continue;
+                        }
+                        if msg
+                            .thread_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            msg.thread_id = Some(thread.id.clone());
+                        }
+                        sibling_items.push((
+                            msg_id,
+                            SyncDeltaItem::MessageUpserted(self.metadata_message_to_payload(msg)),
+                        ));
+                    }
+                }
+                for chunk in sibling_items.chunks(DELTA_FLUSH_BATCH_SIZE) {
+                    let chunk_ids: Vec<String> = chunk.iter().map(|(id, _)| id.clone()).collect();
+                    let chunk_items: Vec<SyncDeltaItem> =
+                        chunk.iter().map(|(_, item)| item.clone()).collect();
+                    context.sink.push_batch(chunk_items).await?;
+                    self.phase1_fetched_ids.extend(chunk_ids);
+                }
+                processed = end;
             }
             self.phase1_active_threads.clear();
         }

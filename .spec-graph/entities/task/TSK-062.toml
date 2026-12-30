@@ -3,9 +3,9 @@ id = "TSK-062"
 type = "task"
 title = "0.3.x Security Wave S2: Untrusted Content in the UI"
 description = "Close the UI findings of the Pre-Release Security Audit (P1-8, P1-9, P2-14, P2-15, P2-17, P2-18, P2-21, P2-22, P2-23) and of the Final Pre-Release Gate (P0-1, P2-8, P2-10, and two P3) on macOS, Windows, and Linux."
-status = "active"
+status = "resolved"
 created_at = 2026-12-30T04:22:53+09:00
-updated_at = 2026-12-30T06:49:00+09:00
+updated_at = 2026-12-30T09:25:00+09:00
 
 [metadata]
 acceptance = [
@@ -33,8 +33,8 @@ must_not = [
 ]
 order = 3.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = "", expected = "The full macOS gate passes."},
-  {command = "cargo clippy --workspace --all-targets --locked -- -D warnings (Linux and x86_64-pc-windows-msvc)", evidence = "", expected = "No warning on either system."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./.githooks/pre-push < /dev/null", evidence = ".spec-graph/evidence/TSK-062.md", expected = "The full macOS gate passes."},
+  {command = "cargo clippy --workspace --all-targets --locked -- -D warnings (Linux and x86_64-pc-windows-msvc)", evidence = ".spec-graph/evidence/TSK-062.md", expected = "No warning on either system."},
 ]
 references = [
   "clippy.toml",

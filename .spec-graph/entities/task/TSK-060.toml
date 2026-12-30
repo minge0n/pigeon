@@ -3,9 +3,9 @@ id = "TSK-060"
 type = "task"
 title = "0.3.x Multi-Platform Track 2A: Windows & Linux Core, Vaults, Updater, and Binary Adapters"
 description = "Make pigeon-core, pigeon-store, pigeon-updater, pigeon, env_file, and workspace Cargo.toml OS-clean for macOS, Windows, and Linux without touching UI view files reserved for Track 2B."
-status = "active"
+status = "resolved"
 created_at = 2026-12-29T19:35:00+09:00
-updated_at = 2026-12-30T02:45:00+09:00
+updated_at = 2026-12-30T09:25:00+09:00
 
 [metadata]
 acceptance = [
@@ -30,8 +30,8 @@ must_not = [
 ]
 order = 1.0
 qa = [
-  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh --pre-commit", evidence = "", expected = "Formatting, clippy, house-rules lint, commit lint, and spec-graph pass."},
-  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = "", expected = "Full workspace verification gate, nextest, harnesses, and public_repo_hygiene pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh --pre-commit", evidence = ".spec-graph/evidence/TSK-060.md", expected = "Formatting, clippy, house-rules lint, commit lint, and spec-graph pass."},
+  {command = "PIGEON_QA_BACKGROUND=1 ./scripts/check.sh", evidence = ".spec-graph/evidence/TSK-060.md", expected = "Full workspace verification gate, nextest, harnesses, and public_repo_hygiene pass."},
 ]
 references = [
   "Cargo.toml",

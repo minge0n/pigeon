@@ -1,6 +1,6 @@
 mod support;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,10 +10,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use pigeon_connector::PimStoreMailAdapter;
-use pigeon_connector::coordinator::{AccountCoordinator, CoordinatorConfig, sync_all_accounts};
+use pigeon_connector::coordinator::{
+    AccountCoordinator, CoordinatorConfig, PowerFocusState, sync_all_accounts,
+};
 use pigeon_connector::driver::{
-    AccountSyncDriver, ConnectorError, MailStorePort, PullOutcome, PullScope, RealtimeWakeReason,
-    RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation, RemoteSearchQuery, SyncContext,
+    AccountSyncDriver, ConnectorError, DeltaApplyReport, MailStorePort, PortError, PullOutcome,
+    PullScope, RealtimeWakeReason, RemoteAttachmentPayload, RemoteAttachmentRef, RemoteMutation,
+    RemoteSearchQuery, SyncContext,
 };
 use pigeon_connector::google_api::{GmailApiConfig, GmailApiDriver, GoogleHttpConfig};
 use pigeon_connector::google_cal_oauth::BearerTokenProvider;
@@ -21,11 +24,13 @@ use pigeon_connector::imap_smtp::ImapSmtpConnector;
 use pigeon_connector::microsoft_graph::{MicrosoftGraphMailConfig, MicrosoftGraphMailDriver};
 use pigeon_core::model::{
     Account, AccountId, AccountIdentity, AccountSettings, BackfillOutcome, BackfillRequest,
-    CalendarCapabilities, DirtyEvent, HydratedPayload, HydrationMode, InboxFilterMode, MutationId,
-    MutationReceipt, ProviderCapabilities, ProviderKind, RemoteCollection, RemoteMessageRef,
-    SyncCursor, SyncState, SystemRole,
+    CalendarCapabilities, Collection, DirtyEvent, HydratedPayload, HydrationMode, InboxFilterMode,
+    MessageId, MutationId, MutationReceipt, OutboxMutation, ProviderCapabilities, ProviderKind,
+    RemoteCollection, RemoteMessageRef, SyncCursor, SyncDeltaItem, SyncState, SystemRole, ThreadId,
 };
-use pigeon_store::{FolderScope, PimStore, ThreadListQuery};
+use pigeon_store::{
+    CopyFlags, FolderScope, MessageIdentity, MutationTargetMessage, PimStore, ThreadListQuery,
+};
 use serde_json::json;
 use support::imap_server::{MailServer, ServerOptions, SyncSupport};
 use support::{Client, auth, eventually, imap_config, mail, open_store_in, quiet_config};
@@ -60,6 +65,7 @@ enum TracePhase {
 
 struct SyncTracker {
     events: Mutex<Vec<TracePhase>>,
+    backfill_calls: Mutex<BTreeMap<&'static str, usize>>,
     active_phase2: AtomicUsize,
     max_concurrent_phase2: AtomicUsize,
     phase2_gate_armed: AtomicBool,
@@ -71,6 +77,7 @@ impl SyncTracker {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             events: Mutex::new(Vec::new()),
+            backfill_calls: Mutex::new(BTreeMap::new()),
             active_phase2: AtomicUsize::new(0),
             max_concurrent_phase2: AtomicUsize::new(0),
             phase2_gate_armed: AtomicBool::new(false),
@@ -83,14 +90,57 @@ impl SyncTracker {
         self.events.lock().expect("trace lock").push(event);
     }
 
+    fn record_backfill(&self, label: &'static str) {
+        let mut calls = self.backfill_calls.lock().expect("backfill lock");
+        *calls.entry(label).or_insert(0) += 1;
+    }
+
+    fn backfill_calls(&self, label: &str) -> usize {
+        self.backfill_calls
+            .lock()
+            .expect("backfill lock")
+            .get(label)
+            .copied()
+            .unwrap_or(0)
+    }
+
     fn snapshot(&self) -> Vec<TracePhase> {
         self.events.lock().expect("trace lock").clone()
     }
 
     fn clear(&self) {
         self.events.lock().expect("trace lock").clear();
+        self.backfill_calls.lock().expect("backfill lock").clear();
         self.active_phase2.store(0, Ordering::SeqCst);
         self.max_concurrent_phase2.store(0, Ordering::SeqCst);
+    }
+}
+
+struct ManualPush {
+    notify: Notify,
+    listening: AtomicBool,
+}
+
+impl ManualPush {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            notify: Notify::new(),
+            listening: AtomicBool::new(false),
+        })
+    }
+
+    fn trigger(&self) {
+        self.notify.notify_one();
+    }
+
+    async fn wait_until_listening(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.listening.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("driver should start listening for pushed changes");
     }
 }
 
@@ -101,10 +151,16 @@ struct ObservingDriver<D> {
     phase1_delay: Duration,
     phase2_delay: Duration,
     phase1_fault: Option<ConnectorError>,
+    manual_push: Option<Arc<ManualPush>>,
+    capabilities: ProviderCapabilities,
 }
 
 impl<D> ObservingDriver<D> {
-    fn new(label: &'static str, inner: D, tracker: Arc<SyncTracker>) -> Self {
+    fn new(label: &'static str, inner: D, tracker: Arc<SyncTracker>) -> Self
+    where
+        D: AccountSyncDriver,
+    {
+        let capabilities = inner.capabilities().clone();
         Self {
             label,
             inner,
@@ -112,6 +168,8 @@ impl<D> ObservingDriver<D> {
             phase1_delay: Duration::ZERO,
             phase2_delay: Duration::ZERO,
             phase1_fault: None,
+            manual_push: None,
+            capabilities,
         }
     }
 
@@ -123,6 +181,12 @@ impl<D> ObservingDriver<D> {
 
     fn with_persistent_phase1_fault(mut self, err: ConnectorError) -> Self {
         self.phase1_fault = Some(err);
+        self
+    }
+
+    fn with_manual_push(mut self, push: Arc<ManualPush>) -> Self {
+        self.capabilities.supports_push_idle = true;
+        self.manual_push = Some(push);
         self
     }
 
@@ -141,7 +205,7 @@ impl<D> ObservingDriver<D> {
 #[async_trait]
 impl<D: AccountSyncDriver> AccountSyncDriver for ObservingDriver<D> {
     fn capabilities(&self) -> &ProviderCapabilities {
-        self.inner.capabilities()
+        &self.capabilities
     }
 
     async fn verify_identity(&mut self) -> Result<AccountIdentity, ConnectorError> {
@@ -205,6 +269,7 @@ impl<D: AccountSyncDriver> AccountSyncDriver for ObservingDriver<D> {
         context: &mut SyncContext<'_>,
         request: BackfillRequest,
     ) -> Result<BackfillOutcome, ConnectorError> {
+        self.tracker.record_backfill(self.label);
         self.inner.backfill_window(context, request).await
     }
 
@@ -257,6 +322,15 @@ impl<D: AccountSyncDriver> AccountSyncDriver for ObservingDriver<D> {
         &mut self,
         cancel: CancellationToken,
     ) -> Result<RealtimeWakeReason, ConnectorError> {
+        if let Some(push) = &self.manual_push {
+            push.listening.store(true, Ordering::SeqCst);
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => Ok(RealtimeWakeReason::Cancelled),
+                _ = push.notify.notified() => Ok(RealtimeWakeReason::RemoteChangeDetected),
+            };
+            push.listening.store(false, Ordering::SeqCst);
+            return outcome;
+        }
         self.inner.wait_for_realtime_wake(cancel).await
     }
 
@@ -265,7 +339,295 @@ impl<D: AccountSyncDriver> AccountSyncDriver for ObservingDriver<D> {
     }
 
     fn is_opportunistic_push(&self) -> bool {
-        self.inner.is_opportunistic_push()
+        if self.manual_push.is_some() {
+            false
+        } else {
+            self.inner.is_opportunistic_push()
+        }
+    }
+}
+
+struct FaultyStore {
+    inner: Arc<dyn MailStorePort>,
+    fail_next_batch: AtomicBool,
+    failed_batches: AtomicUsize,
+}
+
+impl FaultyStore {
+    fn new(inner: Arc<dyn MailStorePort>) -> Self {
+        Self {
+            inner,
+            fail_next_batch: AtomicBool::new(true),
+            failed_batches: AtomicUsize::new(0),
+        }
+    }
+
+    fn failed_batches(&self) -> usize {
+        self.failed_batches.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MailStorePort for FaultyStore {
+    fn sync_scheduler_group_id(&self) -> Option<u64> {
+        self.inner.sync_scheduler_group_id()
+    }
+
+    async fn get_sync_cursor(&self, account_id: AccountId) -> Result<SyncCursor, PortError> {
+        self.inner.get_sync_cursor(account_id).await
+    }
+
+    async fn save_sync_cursor(
+        &self,
+        account_id: AccountId,
+        cursor: &SyncCursor,
+    ) -> Result<(), PortError> {
+        self.inner.save_sync_cursor(account_id, cursor).await
+    }
+
+    async fn upsert_collections(
+        &self,
+        account_id: AccountId,
+        collections: Vec<RemoteCollection>,
+    ) -> Result<Vec<Collection>, PortError> {
+        self.inner.upsert_collections(account_id, collections).await
+    }
+
+    async fn known_copies(
+        &self,
+        account_id: AccountId,
+        collection_remote_id: &str,
+        uid_validity: u32,
+    ) -> Result<BTreeMap<u32, CopyFlags>, PortError> {
+        self.inner
+            .known_copies(account_id, collection_remote_id, uid_validity)
+            .await
+    }
+
+    async fn find_messages_by_identity(
+        &self,
+        account_id: AccountId,
+        identities: Vec<MessageIdentity>,
+    ) -> Result<Vec<Option<MessageId>>, PortError> {
+        self.inner
+            .find_messages_by_identity(account_id, identities)
+            .await
+    }
+
+    async fn undownloaded_message(
+        &self,
+        message_id: MessageId,
+    ) -> Result<Option<RemoteMessageRef>, PortError> {
+        self.inner.undownloaded_message(message_id).await
+    }
+
+    async fn remote_message_ref(
+        &self,
+        message_id: MessageId,
+    ) -> Result<Option<RemoteMessageRef>, PortError> {
+        self.inner.remote_message_ref(message_id).await
+    }
+
+    async fn messages_missing_calendar_invites(
+        &self,
+        account_id: AccountId,
+        limit: usize,
+    ) -> Result<Vec<MessageId>, PortError> {
+        self.inner
+            .messages_missing_calendar_invites(account_id, limit)
+            .await
+    }
+
+    async fn threads_of_messages(
+        &self,
+        account_id: AccountId,
+        remote_message_ids: Vec<String>,
+    ) -> Result<Vec<ThreadId>, PortError> {
+        self.inner
+            .threads_of_messages(account_id, remote_message_ids)
+            .await
+    }
+
+    async fn known_remote_message_ids(
+        &self,
+        account_id: AccountId,
+        remote_ids: Vec<String>,
+    ) -> Result<HashSet<String>, PortError> {
+        self.inner
+            .known_remote_message_ids(account_id, remote_ids)
+            .await
+    }
+
+    async fn forget_server_copies(&self, account_id: AccountId) -> Result<(), PortError> {
+        self.inner.forget_server_copies(account_id).await
+    }
+
+    async fn purge_expired_orphans(&self, now: chrono::DateTime<Utc>) -> Result<usize, PortError> {
+        self.inner.purge_expired_orphans(now).await
+    }
+
+    async fn apply_delta_batch(
+        &self,
+        account_id: AccountId,
+        items: Vec<SyncDeltaItem>,
+    ) -> Result<DeltaApplyReport, PortError> {
+        if self.fail_next_batch.swap(false, Ordering::SeqCst) {
+            self.failed_batches.fetch_add(1, Ordering::SeqCst);
+            return Err(PortError::Storage(
+                "simulated transient sqlite store write failure".to_string(),
+            ));
+        }
+        self.inner.apply_delta_batch(account_id, items).await
+    }
+
+    async fn store_raw_eml(
+        &self,
+        account_id: AccountId,
+        remote_message_id: &str,
+        raw_eml: &[u8],
+    ) -> Result<String, PortError> {
+        self.inner
+            .store_raw_eml(account_id, remote_message_id, raw_eml)
+            .await
+    }
+
+    async fn read_raw_eml(&self, relpath: &str) -> Result<Vec<u8>, PortError> {
+        self.inner.read_raw_eml(relpath).await
+    }
+
+    async fn store_attachment_blob(
+        &self,
+        account_id: AccountId,
+        remote_message_id: &str,
+        remote_attachment_id: &str,
+        bytes: &[u8],
+    ) -> Result<String, PortError> {
+        self.inner
+            .store_attachment_blob(account_id, remote_message_id, remote_attachment_id, bytes)
+            .await
+    }
+
+    async fn list_due_outbox_mutations(
+        &self,
+        account_id: AccountId,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Vec<OutboxMutation>, PortError> {
+        self.inner.list_due_outbox_mutations(account_id, now).await
+    }
+
+    async fn resolve_remote_mutation(
+        &self,
+        mutation: &OutboxMutation,
+    ) -> Result<RemoteMutation, PortError> {
+        self.inner.resolve_remote_mutation(mutation).await
+    }
+
+    async fn mutation_message_remote_ids(
+        &self,
+        mutation_id: MutationId,
+    ) -> Result<Vec<String>, PortError> {
+        self.inner.mutation_message_remote_ids(mutation_id).await
+    }
+
+    async fn mutation_target_messages(
+        &self,
+        mutation_id: MutationId,
+    ) -> Result<Vec<MutationTargetMessage>, PortError> {
+        self.inner.mutation_target_messages(mutation_id).await
+    }
+
+    async fn mutation_account_and_created_at(
+        &self,
+        mutation_id: MutationId,
+    ) -> Result<Option<(AccountId, chrono::DateTime<Utc>)>, PortError> {
+        self.inner
+            .mutation_account_and_created_at(mutation_id)
+            .await
+    }
+
+    async fn mark_mutation_in_flight(&self, mutation_id: MutationId) -> Result<(), PortError> {
+        self.inner.mark_mutation_in_flight(mutation_id).await
+    }
+
+    async fn mark_send_smtp_transmitted(&self, mutation_id: MutationId) -> Result<(), PortError> {
+        self.inner.mark_send_smtp_transmitted(mutation_id).await
+    }
+
+    async fn complete_mutation(
+        &self,
+        mutation_id: MutationId,
+        receipt: &MutationReceipt,
+    ) -> Result<Vec<ThreadId>, PortError> {
+        self.inner.complete_mutation(mutation_id, receipt).await
+    }
+
+    async fn schedule_mutation_retry(
+        &self,
+        mutation_id: MutationId,
+        attempts: u32,
+        next_retry_at: chrono::DateTime<Utc>,
+        error: &str,
+    ) -> Result<(), PortError> {
+        self.inner
+            .schedule_mutation_retry(mutation_id, attempts, next_retry_at, error)
+            .await
+    }
+
+    async fn pause_mutation(
+        &self,
+        mutation_id: MutationId,
+        retry_at: chrono::DateTime<Utc>,
+        reason: &str,
+    ) -> Result<(), PortError> {
+        self.inner
+            .pause_mutation(mutation_id, retry_at, reason)
+            .await
+    }
+
+    async fn fail_and_rollback_mutation(
+        &self,
+        mutation_id: MutationId,
+        error: &str,
+    ) -> Result<Vec<ThreadId>, PortError> {
+        self.inner
+            .fail_and_rollback_mutation(mutation_id, error)
+            .await
+    }
+
+    async fn coalesce_pending_mutations(&self, account_id: AccountId) -> Result<usize, PortError> {
+        self.inner.coalesce_pending_mutations(account_id).await
+    }
+
+    async fn promote_due_holds(
+        &self,
+        account_id: AccountId,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Vec<MutationId>, PortError> {
+        self.inner.promote_due_holds(account_id, now).await
+    }
+
+    async fn flush_all_holds_now(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Vec<MutationId>, PortError> {
+        self.inner.flush_all_holds_now(account_id).await
+    }
+
+    async fn wake_due_snoozes(
+        &self,
+        account_id: AccountId,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Vec<ThreadId>, PortError> {
+        self.inner.wake_due_snoozes(account_id, now).await
+    }
+
+    async fn next_scheduled_outbox_or_snooze_wake(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Option<chrono::DateTime<Utc>>, PortError> {
+        self.inner
+            .next_scheduled_outbox_or_snooze_wake(account_id)
+            .await
     }
 }
 
@@ -324,6 +686,20 @@ async fn wait_for_all_idle(rx: &async_channel::Receiver<DirtyEvent>, accounts: &
         {
             *slot = true;
         }
+    }
+}
+
+async fn wait_until<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -1793,4 +2169,873 @@ async fn periodic_poll_wave_and_single_account_sync_preserve_inbox_first_and_out
     );
 
     client.quit().await;
+}
+
+#[tokio::test]
+async fn replacing_coordinator_mid_sync_clears_stale_holds_and_keeps_all_accounts_polling() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+    let poll_cfg = CoordinatorConfig {
+        focused_poll_interval: Duration::from_millis(60),
+        ..quiet_config()
+    };
+
+    let server_b = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_b.deliver("INBOX", mail("b-seed", "B Seed Inbox"));
+    let acc_a = upsert_account(&store, ProviderKind::GoogleApi, "a@gmail.test");
+    let acc_b = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "b@example.com");
+
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let (h_b, j_b) = AccountCoordinator::spawn(
+        acc_b.id,
+        Box::new(ObservingDriver::new(
+            "b",
+            ImapSmtpConnector::new(imap_config(&server_b), auth()),
+            Arc::clone(&tracker),
+        )),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        poll_cfg.clone(),
+    );
+    h_b.sync_now().await.expect("sync B");
+    wait_for_all_idle(&dirty_rx, &[acc_b.id]).await;
+
+    let gmail_server = MockServer::start().await;
+    let mut old_messages = Vec::new();
+    for i in 0..25 {
+        old_messages.push(GmailMockMessage {
+            id: Box::leak(format!("gm-old-{i}").into_boxed_str()),
+            thread_id: Box::leak(format!("gm-old-t-{i}").into_boxed_str()),
+            labels: vec!["INBOX", "UNREAD"],
+            subject: "Old Gmail Inbox",
+        });
+    }
+    let gmail_state = Arc::new(Mutex::new(GmailMockState {
+        history_id: "100".to_string(),
+        messages: old_messages,
+        history_response: json!({ "history": [], "historyId": "100" }),
+    }));
+    mount_gmail_server(
+        &gmail_server,
+        Arc::clone(&gmail_state),
+        Arc::clone(&tracker),
+    )
+    .await;
+
+    let (h_a_old, j_a_old) = AccountCoordinator::spawn(
+        acc_a.id,
+        Box::new(
+            ObservingDriver::new(
+                "old_a",
+                GmailApiDriver::new(
+                    Arc::new(StaticToken("gm-tok".to_string())),
+                    GmailApiConfig::default()
+                        .with_base_url(gmail_server.uri())
+                        .with_http_config(fast_google_http_config()),
+                )
+                .expect("old Gmail driver"),
+                Arc::clone(&tracker),
+            )
+            .with_delays(Duration::from_millis(250), Duration::ZERO),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    h_a_old.sync_now().await.expect("start old A sync");
+    eventually("old A enters Phase 1", || {
+        tracker
+            .snapshot()
+            .iter()
+            .any(|event| matches!(event, TracePhase::Phase1Start("old_a")))
+            .then_some(())
+    })
+    .await;
+
+    let server_a = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_a.deliver("INBOX", mail("a-seed", "A Seed Inbox"));
+    let (h_a_new, j_a_new) = AccountCoordinator::spawn(
+        acc_a.id,
+        Box::new(ObservingDriver::new(
+            "new_a",
+            ImapSmtpConnector::new(imap_config(&server_a), auth()),
+            Arc::clone(&tracker),
+        )),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        poll_cfg.clone(),
+    );
+    h_a_old.shutdown().await.expect("shutdown old A");
+    j_a_old.await.expect("join old A");
+
+    h_a_new.sync_now().await.expect("sync replacement A");
+    wait_for_all_idle(&dirty_rx, &[acc_a.id]).await;
+
+    server_b.deliver("INBOX", mail("b-fresh-in", "B Fresh Inbox"));
+    server_b.deliver("Archive", mail("b-fresh-arch", "B Fresh Archive"));
+    server_a.deliver("INBOX", mail("a-fresh-in", "A Fresh Inbox"));
+    server_a.deliver("Archive", mail("a-fresh-arch", "A Fresh Archive"));
+
+    let started = tokio::time::Instant::now();
+    wait_until(
+        "both accounts keep polling and sync fresh Inbox and Archive mail",
+        Duration::from_secs(1),
+        || {
+            let inbox_b = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_b.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("B inbox")
+                .items;
+            let inbox_a = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_a.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("A inbox")
+                .items;
+            let done_b = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_b.id),
+                    filter_mode: InboxFilterMode::DoneOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("B done")
+                .items;
+            let done_a = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_a.id),
+                    filter_mode: InboxFilterMode::DoneOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("A done")
+                .items;
+            let ready = inbox_b.iter().any(|t| t.subject == "B Fresh Inbox")
+                && inbox_a.iter().any(|t| t.subject == "A Fresh Inbox")
+                && done_b.iter().any(|t| t.subject == "B Fresh Archive")
+                && done_a.iter().any(|t| t.subject == "A Fresh Archive");
+            ready.then_some(())
+        },
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "replacement sync took {:?}",
+        started.elapsed()
+    );
+
+    h_a_new.shutdown().await.expect("shutdown new A");
+    h_b.shutdown().await.expect("shutdown B");
+    j_a_new.await.expect("join new A");
+    j_b.await.expect("join B");
+}
+
+#[tokio::test]
+async fn blocked_phase2_keeps_other_accounts_outbox_and_inbox_push_active() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server_a = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_a.deliver("INBOX", mail("a-in", "Account A Inbox"));
+    let server_b = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_b.deliver("INBOX", mail("b-seed", "Account B Seed"));
+
+    let acc_a = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "a@example.com");
+    let acc_b = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "b@example.com");
+
+    let push = ManualPush::new();
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let (h_a, j_a) = AccountCoordinator::spawn(
+        acc_a.id,
+        Box::new(ObservingDriver::new(
+            "a",
+            ImapSmtpConnector::new(imap_config(&server_a), auth()),
+            Arc::clone(&tracker),
+        )),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    let (h_b, j_b) = AccountCoordinator::spawn(
+        acc_b.id,
+        Box::new(
+            ObservingDriver::new(
+                "b",
+                ImapSmtpConnector::new(imap_config(&server_b), auth()),
+                Arc::clone(&tracker),
+            )
+            .with_manual_push(Arc::clone(&push)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+
+    tracker.phase2_gate_armed.store(true, Ordering::SeqCst);
+    let phase2_entered = tracker.phase2_entered.notified();
+    tokio::pin!(phase2_entered);
+    phase2_entered.as_mut().enable();
+
+    sync_all_accounts(&[h_a.clone(), h_b.clone()]).await;
+    tokio::time::timeout(Duration::from_secs(10), &mut phase2_entered)
+        .await
+        .expect("Account A enters Phase 2");
+    push.wait_until_listening().await;
+
+    let seed_thread = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(acc_b.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("B seed inbox")
+        .items
+        .into_iter()
+        .find(|thread| thread.subject == "Account B Seed")
+        .expect("B seed thread");
+    store
+        .mark_done_archive(acc_b.id, seed_thread.id)
+        .expect("archive B seed locally");
+    h_b.flush_outbox().await.expect("flush B outbox");
+    wait_until(
+        "outgoing archive reaches Account B's server while A holds Phase 2",
+        Duration::from_secs(1),
+        || (server_b.live_count("Archive") == 1).then_some(()),
+    )
+    .await;
+
+    push.wait_until_listening().await;
+    let pushed_at = tokio::time::Instant::now();
+    server_b.deliver(
+        "INBOX",
+        mail("b-pushed", "Pushed While Waiting For Phase 2"),
+    );
+    push.trigger();
+    wait_until(
+        "pushed Inbox mail commits while A still holds Phase 2",
+        Duration::from_secs(1),
+        || {
+            let threads = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_b.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("B inbox")
+                .items;
+            threads
+                .iter()
+                .any(|thread| thread.subject == "Pushed While Waiting For Phase 2")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        pushed_at.elapsed() < Duration::from_secs(1),
+        "push took {:?}",
+        pushed_at.elapsed()
+    );
+    assert!(
+        tracker.phase2_gate_armed.load(Ordering::SeqCst),
+        "Account A must still be blocked inside Phase 2"
+    );
+
+    tracker.phase2_gate_armed.store(false, Ordering::SeqCst);
+    tracker.phase2_release.notify_waiters();
+    wait_for_all_idle(&dirty_rx, &[acc_a.id, acc_b.id]).await;
+
+    h_a.shutdown().await.expect("shutdown A");
+    h_b.shutdown().await.expect("shutdown B");
+    j_a.await.expect("join A");
+    j_b.await.expect("join B");
+}
+
+#[tokio::test]
+async fn inbox_pushes_never_starve_non_inbox_phase2_poll_or_gmail_deferred_history() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server.deliver("INBOX", mail("seed-in", "Seed Inbox"));
+    let acc = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "storm@example.com");
+    let push = ManualPush::new();
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let storm_cfg = CoordinatorConfig {
+        focused_poll_interval: Duration::from_millis(400),
+        focused_status_interval: Duration::from_millis(400),
+        ..quiet_config()
+    };
+    let (h, j) = AccountCoordinator::spawn(
+        acc.id,
+        Box::new(
+            ObservingDriver::new(
+                "storm",
+                ImapSmtpConnector::new(imap_config(&server), auth()),
+                Arc::clone(&tracker),
+            )
+            .with_manual_push(Arc::clone(&push)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        storm_cfg,
+    );
+    h.sync_now().await.expect("initial storm sync");
+    wait_for_all_idle(&dirty_rx, &[acc.id]).await;
+    push.wait_until_listening().await;
+
+    server.deliver("Archive", mail("arch-storm", "Archive Storm Mail"));
+    let pushes = async {
+        for i in 0..10 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            server.deliver(
+                "INBOX",
+                mail(&format!("storm-{i}"), &format!("Storm Inbox {i}")),
+            );
+            push.trigger();
+        }
+    };
+    let archive_ready = async {
+        wait_until(
+            "Archive syncs on schedule during continuous Inbox pushes",
+            Duration::from_secs(1),
+            || {
+                let threads = store
+                    .list_threads(&ThreadListQuery {
+                        account_id: Some(acc.id),
+                        filter_mode: InboxFilterMode::DoneOnly,
+                        limit: 100,
+                        cursor: None,
+                    })
+                    .expect("archive threads")
+                    .items;
+                threads
+                    .iter()
+                    .any(|thread| thread.subject == "Archive Storm Mail")
+                    .then_some(())
+            },
+        )
+        .await;
+    };
+    let ((), ()) = tokio::join!(pushes, archive_ready);
+    h.shutdown().await.expect("shutdown storm account");
+    j.await.expect("join storm account");
+
+    let dir_g = TempDir::new().expect("tempdir");
+    let store_g = open_store_in(&dir_g);
+    let gmail_server = MockServer::start().await;
+    let gmail_state = Arc::new(Mutex::new(GmailMockState {
+        history_id: "100".to_string(),
+        messages: vec![
+            GmailMockMessage {
+                id: "gm-seed-in",
+                thread_id: "gm-t-seed-in",
+                labels: vec!["INBOX", "UNREAD"],
+                subject: "Gmail Seed Inbox",
+            },
+            GmailMockMessage {
+                id: "gm-seed-sent",
+                thread_id: "gm-t-seed-sent",
+                labels: vec!["SENT"],
+                subject: "Gmail Seed Sent",
+            },
+        ],
+        history_response: json!({ "history": [], "historyId": "100" }),
+    }));
+    mount_gmail_server(
+        &gmail_server,
+        Arc::clone(&gmail_state),
+        Arc::clone(&tracker),
+    )
+    .await;
+    let acc_g = upsert_account(&store_g, ProviderKind::GoogleApi, "deferred@gmail.test");
+    let push_g = ManualPush::new();
+    let (dirty_tx_g, dirty_rx_g) = async_channel::unbounded();
+    let (h_g, j_g) = AccountCoordinator::spawn(
+        acc_g.id,
+        Box::new(
+            ObservingDriver::new(
+                "gmail_deferred",
+                GmailApiDriver::new(
+                    Arc::new(StaticToken("gm-tok".to_string())),
+                    GmailApiConfig::default()
+                        .with_base_url(gmail_server.uri())
+                        .with_http_config(fast_google_http_config()),
+                )
+                .expect("Gmail deferred driver"),
+                Arc::clone(&tracker),
+            )
+            .with_manual_push(Arc::clone(&push_g)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store_g.clone())),
+        dirty_tx_g,
+        quiet_config(),
+    );
+    h_g.sync_now().await.expect("initial Gmail sync");
+    wait_for_all_idle(&dirty_rx_g, &[acc_g.id]).await;
+    push_g.wait_until_listening().await;
+
+    {
+        let mut gm = gmail_state.lock().expect("gmail state");
+        gm.history_id = "110".to_string();
+        gm.messages.push(GmailMockMessage {
+            id: "gm-push-in",
+            thread_id: "gm-t-push-in",
+            labels: vec!["INBOX", "UNREAD"],
+            subject: "Gmail Push Inbox",
+        });
+        gm.messages.push(GmailMockMessage {
+            id: "gm-push-sent",
+            thread_id: "gm-t-push-sent",
+            labels: vec!["SENT"],
+            subject: "Gmail Push Sent",
+        });
+        gm.history_response = json!({
+            "history": [{
+                "id": "110",
+                "messagesAdded": [
+                    {
+                        "message": {
+                            "id": "gm-push-in",
+                            "threadId": "gm-t-push-in",
+                            "labelIds": ["INBOX", "UNREAD"]
+                        }
+                    },
+                    {
+                        "message": {
+                            "id": "gm-push-sent",
+                            "threadId": "gm-t-push-sent",
+                            "labelIds": ["SENT"]
+                        }
+                    }
+                ]
+            }],
+            "historyId": "110"
+        });
+    }
+
+    let pushed_at = tokio::time::Instant::now();
+    push_g.trigger();
+    wait_until(
+        "Gmail deferred non-Inbox history drains right after an Inbox push",
+        Duration::from_secs(1),
+        || {
+            let sent = store_g
+                .list_folder_threads(
+                    FolderScope::Role(SystemRole::Sent),
+                    Some(acc_g.id),
+                    100,
+                    None,
+                )
+                .expect("Gmail sent")
+                .items;
+            let inbox = store_g
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_g.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("Gmail inbox")
+                .items;
+            (sent.iter().any(|t| t.subject == "Gmail Push Sent")
+                && inbox.iter().any(|t| t.subject == "Gmail Push Inbox"))
+            .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        pushed_at.elapsed() < Duration::from_secs(1),
+        "Gmail deferred history took {:?}",
+        pushed_at.elapsed()
+    );
+    assert_eq!(
+        store_g
+            .get_account(acc_g.id)
+            .expect("read gmail account")
+            .expect("gmail account exists")
+            .mail_sync_cursor,
+        SyncCursor::Gmail {
+            history_id: Some("110".to_string()),
+            backfill_page_token: None,
+        }
+    );
+
+    h_g.shutdown().await.expect("shutdown Gmail account");
+    j_g.await.expect("join Gmail account");
+}
+
+#[tokio::test]
+async fn gmail_initial_sync_retries_after_transient_batch_store_error_without_losing_inbox() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let gmail_server = MockServer::start().await;
+    let gmail_state = Arc::new(Mutex::new(GmailMockState {
+        history_id: "500".to_string(),
+        messages: vec![
+            GmailMockMessage {
+                id: "in1",
+                thread_id: "t-in1",
+                labels: vec!["INBOX", "UNREAD"],
+                subject: "Retry Inbox 1",
+            },
+            GmailMockMessage {
+                id: "in2",
+                thread_id: "t-in2",
+                labels: vec!["INBOX", "UNREAD"],
+                subject: "Retry Inbox 2",
+            },
+            GmailMockMessage {
+                id: "sent1",
+                thread_id: "t-sent1",
+                labels: vec!["SENT"],
+                subject: "Retry Sent 1",
+            },
+        ],
+        history_response: json!({ "history": [], "historyId": "500" }),
+    }));
+    mount_gmail_server(
+        &gmail_server,
+        Arc::clone(&gmail_state),
+        Arc::clone(&tracker),
+    )
+    .await;
+    let acc = upsert_account(&store, ProviderKind::GoogleApi, "retry@gmail.test");
+
+    let inner: Arc<dyn MailStorePort> = Arc::new(PimStoreMailAdapter::new(store.clone()));
+    let faulty = Arc::new(FaultyStore::new(inner));
+    let store_port: Arc<dyn MailStorePort> = faulty.clone();
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let (h, j) = AccountCoordinator::spawn(
+        acc.id,
+        Box::new(
+            GmailApiDriver::new(
+                Arc::new(StaticToken("gm-tok".to_string())),
+                GmailApiConfig::default()
+                    .with_base_url(gmail_server.uri())
+                    .with_http_config(fast_google_http_config()),
+            )
+            .expect("Gmail retry driver"),
+        ),
+        store_port,
+        dirty_tx,
+        quiet_config(),
+    );
+
+    h.sync_now().await.expect("first Gmail sync");
+    let first_outcome = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = dirty_rx.recv().await.expect("dirty channel open");
+            if let DirtyEvent::SyncStatusChanged { account_id, state } = event
+                && account_id == acc.id
+                && !state.is_syncing()
+            {
+                return state;
+            }
+        }
+    })
+    .await
+    .expect("first sync reports an outcome");
+    assert!(
+        matches!(first_outcome, SyncState::Error { .. }),
+        "first sync should fail at the store: {first_outcome:?}"
+    );
+    assert_eq!(faulty.failed_batches(), 1);
+
+    h.sync_now().await.expect("retry Gmail sync");
+    wait_for_all_idle(&dirty_rx, &[acc.id]).await;
+
+    let inbox = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(acc.id),
+            filter_mode: InboxFilterMode::ActiveOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("Retry inbox")
+        .items;
+    let sent = store
+        .list_folder_threads(FolderScope::Role(SystemRole::Sent), Some(acc.id), 100, None)
+        .expect("Retry sent")
+        .items;
+    assert!(inbox.iter().any(|t| t.subject == "Retry Inbox 1"));
+    assert!(inbox.iter().any(|t| t.subject == "Retry Inbox 2"));
+    assert!(sent.iter().any(|t| t.subject == "Retry Sent 1"));
+    assert_eq!(
+        store
+            .get_account(acc.id)
+            .expect("read account")
+            .expect("account exists")
+            .mail_sync_cursor,
+        SyncCursor::Gmail {
+            history_id: Some("500".to_string()),
+            backfill_page_token: None,
+        }
+    );
+
+    h.shutdown().await.expect("shutdown retry coordinator");
+    j.await.expect("join retry coordinator");
+}
+
+#[tokio::test]
+async fn idle_polling_account_syncs_inbox_while_another_holds_phase2_permit() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server_a = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_a.deliver("INBOX", mail("a-seed", "A Seed Inbox"));
+    let server_b = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_b.deliver("INBOX", mail("b-seed", "B Seed Inbox"));
+
+    let acc_a = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "a@example.com");
+    let acc_b = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "b@example.com");
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let b_cfg = CoordinatorConfig {
+        focused_poll_interval: Duration::from_millis(100),
+        ..quiet_config()
+    };
+
+    let (h_b, j_b) = AccountCoordinator::spawn(
+        acc_b.id,
+        Box::new(ObservingDriver::new(
+            "b",
+            ImapSmtpConnector::new(imap_config(&server_b), auth()),
+            Arc::clone(&tracker),
+        )),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        b_cfg,
+    );
+    h_b.sync_now().await.expect("sync B");
+    wait_for_all_idle(&dirty_rx, &[acc_b.id]).await;
+
+    let (h_a, j_a) = AccountCoordinator::spawn(
+        acc_a.id,
+        Box::new(
+            ObservingDriver::new(
+                "a",
+                ImapSmtpConnector::new(imap_config(&server_a), auth()),
+                Arc::clone(&tracker),
+            )
+            .with_delays(Duration::ZERO, Duration::from_secs(2)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    h_a.sync_now().await.expect("sync A");
+    wait_until(
+        "Account A enters its slow Phase 2",
+        Duration::from_secs(10),
+        || {
+            tracker
+                .snapshot()
+                .contains(&TracePhase::Phase2Start("a"))
+                .then_some(())
+        },
+    )
+    .await;
+
+    let delivered_at = tokio::time::Instant::now();
+    server_b.deliver("INBOX", mail("b-during", "B Arrived During A Phase 2"));
+    wait_until(
+        "polling account B commits Inbox mail while A holds Phase 2",
+        Duration::from_secs(1),
+        || {
+            let threads = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_b.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("B inbox")
+                .items;
+            threads
+                .iter()
+                .any(|thread| thread.subject == "B Arrived During A Phase 2")
+                .then_some(())
+        },
+    )
+    .await;
+    assert!(
+        delivered_at.elapsed() < Duration::from_secs(1),
+        "B inbox poll took {:?}",
+        delivered_at.elapsed()
+    );
+    assert!(
+        !tracker.snapshot().contains(&TracePhase::Phase2End("a")),
+        "Account A should still be inside its slow Phase 2"
+    );
+
+    h_a.shutdown().await.expect("shutdown A");
+    h_b.shutdown().await.expect("shutdown B");
+    j_a.await.expect("join A");
+    j_b.await.expect("join B");
+}
+
+#[tokio::test]
+async fn backfill_windows_wait_for_phase2_permit_and_run_sequentially() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server_a = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_a.deliver("INBOX", mail("a-in", "A Inbox"));
+    server_a.deliver("Archive", mail("arch-old-1", "Older Archive 1"));
+    server_a.deliver("Archive", mail("arch-old-2", "Older Archive 2"));
+    let server_b = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server_b.deliver("INBOX", mail("b-in", "B Inbox"));
+
+    let acc_a = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "a@example.com");
+    let acc_b = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "b@example.com");
+    let mut config_a = imap_config(&server_a);
+    config_a.eager_body_messages = 1;
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+
+    let (h_a, j_a) = AccountCoordinator::spawn(
+        acc_a.id,
+        Box::new(ObservingDriver::new(
+            "a",
+            ImapSmtpConnector::new(config_a, auth()),
+            Arc::clone(&tracker),
+        )),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    h_a.set_power_focus(PowerFocusState::BatteryLowPower)
+        .await
+        .expect("pause A backfill");
+    h_a.sync_now().await.expect("initial A sync");
+    wait_for_all_idle(&dirty_rx, &[acc_a.id]).await;
+    let initial_archive = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(acc_a.id),
+            filter_mode: InboxFilterMode::DoneOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("initial A archive")
+        .items;
+    assert_eq!(
+        initial_archive.len(),
+        1,
+        "A initial window should leave Archive backfill pending: {initial_archive:?}"
+    );
+
+    let (h_b, j_b) = AccountCoordinator::spawn(
+        acc_b.id,
+        Box::new(
+            ObservingDriver::new(
+                "b",
+                ImapSmtpConnector::new(imap_config(&server_b), auth()),
+                Arc::clone(&tracker),
+            )
+            .with_delays(Duration::ZERO, Duration::from_secs(1)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx.clone(),
+        quiet_config(),
+    );
+    tracker.clear();
+    h_b.sync_now().await.expect("sync B");
+    wait_until(
+        "Account B holds the Phase 2 permit",
+        Duration::from_secs(10),
+        || {
+            tracker
+                .snapshot()
+                .contains(&TracePhase::Phase2Start("b"))
+                .then_some(())
+        },
+    )
+    .await;
+
+    h_a.set_power_focus(PowerFocusState::Focused)
+        .await
+        .expect("resume A backfill");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        tracker.backfill_calls("a"),
+        0,
+        "A backfill must not run while B holds the Phase 2 permit"
+    );
+
+    wait_until(
+        "A Archive backfill runs after B releases the Phase 2 permit",
+        Duration::from_secs(4),
+        || {
+            let archive = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc_a.id),
+                    filter_mode: InboxFilterMode::DoneOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("A archive after backfill")
+                .items;
+            (tracker.backfill_calls("a") > 0
+                && archive
+                    .iter()
+                    .any(|thread| thread.subject == "Older Archive 1"))
+            .then_some(())
+        },
+    )
+    .await;
+
+    h_a.shutdown().await.expect("shutdown A");
+    h_b.shutdown().await.expect("shutdown B");
+    j_a.await.expect("join A");
+    j_b.await.expect("join B");
 }

@@ -51,6 +51,7 @@ pub fn change_settings(
     settings: AiSettings,
     cx: &mut App,
 ) -> Result<(), BackendError> {
+    let settings = settings.normalized();
     let saved = backend.save_ai_settings(&settings);
     if saved.is_ok() || !settings.enabled {
         adopt(settings, cx);

@@ -75,6 +75,10 @@ references = [
   "crates/pigeon-ui/src/reader_selection.rs",
   "crates/pigeon-ui/src/right_rail.rs",
   "crates/pigeon-ui/src/thread_list_messages.rs",
+  "crates/pigeon-ui/src/composer_draft.rs",
+  "crates/pigeon-ui/src/notifications.rs",
+  "crates/pigeon-ui/src/thread_list_triage.rs",
+  "crates/pigeon/src/notifications.rs",
 ]
 
 [[relations]]

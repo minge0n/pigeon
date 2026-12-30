@@ -3,8 +3,8 @@ use std::io::Write;
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use pigeon_core::attachment_text::{
-    AttachmentExtractionKind, ImageDimensions, MAX_ATTACHMENT_RAW_BYTES, extract_attachment_text,
-    paginate_extracted_text,
+    AttachmentExtractionKind, ImageDimensions, MAX_ATTACHMENT_RAW_BYTES, MAX_OUTPUT_TEXT_BYTES,
+    extract_attachment_text, paginate_extracted_text,
 };
 
 fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
@@ -344,4 +344,251 @@ fn paginates_multibyte_cjk_and_emoji_text_on_char_boundaries() {
     assert_eq!(past_end.slice, "");
     assert!(!past_end.has_more);
     assert_eq!(past_end.next_offset_chars, None);
+}
+
+#[test]
+fn bounds_output_text_for_xlsx_shared_string_bomb_and_plain_text() {
+    let shared = format!("<sst><si><t>{}</t></si></sst>", "A".repeat(1_000_000));
+    let mut sheet = String::from("<worksheet><sheetData>");
+    for _ in 0..1_000 {
+        sheet.push_str("<row><c t=\"s\"><v>0</v></c></row>");
+    }
+    sheet.push_str("</sheetData></worksheet>");
+    let xlsx_bomb = build_zip(&[
+        ("xl/sharedStrings.xml", shared.as_bytes(), true),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes(), true),
+    ]);
+    assert!(xlsx_bomb.len() < 32 * 1024);
+
+    let extracted = extract_attachment_text(
+        "bomb.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        &xlsx_bomb,
+    )
+    .expect("xlsx bomb returns bounded output");
+    assert!(extracted.truncated);
+    assert!(extracted.note.is_some());
+    let text = extracted.text.expect("non-empty bounded text");
+    assert!(text.len() <= MAX_OUTPUT_TEXT_BYTES);
+    assert!(text.contains("AAAA"));
+
+    let big_txt = vec![b'x'; MAX_OUTPUT_TEXT_BYTES * 4];
+    let plain = extract_attachment_text("big.txt", "text/plain", &big_txt).expect("big txt");
+    assert!(plain.truncated);
+    assert_eq!(
+        plain.text.as_deref().map(str::len),
+        Some(MAX_OUTPUT_TEXT_BYTES)
+    );
+}
+
+#[test]
+fn traverses_deeply_nested_docx_paragraphs_linearly_and_bounds_output() {
+    let mut xml = String::from("<w:document xmlns:w=\"w\"><w:body>");
+    for _ in 0..200 {
+        xml.push_str("<w:p>");
+    }
+    xml.push_str("<w:t>UniqueToken</w:t>");
+    for _ in 0..200 {
+        xml.push_str("</w:p>");
+    }
+    xml.push_str("</w:body></w:document>");
+    let docx = build_zip(&[("word/document.xml", xml.as_bytes(), true)]);
+
+    let extracted = extract_attachment_text(
+        "nested.docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        &docx,
+    )
+    .expect("nested docx");
+    assert!(!extracted.truncated);
+    assert_eq!(extracted.text.as_deref(), Some("UniqueToken"));
+
+    let mut deep_xml = String::from("<w:document xmlns:w=\"w\"><w:body>");
+    for _ in 0..15_000 {
+        deep_xml.push_str("<w:p>");
+    }
+    deep_xml.push_str("<w:t>DeepLeaf</w:t>");
+    for _ in 0..15_000 {
+        deep_xml.push_str("</w:p>");
+    }
+    deep_xml.push_str("</w:body></w:document>");
+    let deep_docx = build_zip(&[("word/document.xml", deep_xml.as_bytes(), true)]);
+    let deep_res = extract_attachment_text("deep.docx", "", &deep_docx).expect("deep docx");
+    assert_eq!(deep_res.text.as_deref(), Some("DeepLeaf"));
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).expect("zlib write");
+    encoder.finish().expect("zlib finish")
+}
+
+#[test]
+fn pdf_isolates_per_font_tounicode_maps_and_skips_oversized_images() {
+    let cmap1 = zlib_compress(b"1 beginbfchar\n<01> <0041>\nendbfchar\n");
+    let cmap2 = zlib_compress(b"1 beginbfchar\n<01> <0042>\nendbfchar\n");
+    let content =
+        zlib_compress(b"BT /F1 12 Tf <01> Tj /F2 12 Tf <01> Tj /F3 12 Tf (!\" hello) Tj ET");
+    let huge_image = zlib_compress(&vec![0x5Au8; 16 * 1024 * 1024]);
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Page /Resources 2 0 R /Contents 3 0 R >>\nendobj\n");
+    pdf.extend_from_slice(
+        b"2 0 obj\n<< /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R >> /XObject << /Im1 9 0 R >> >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            content.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&content);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        b"4 0 obj\n<< /Type /Font /Subtype /TrueType /ToUnicode 7 0 R >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        b"5 0 obj\n<< /Type /Font /Subtype /TrueType /ToUnicode 8 0 R >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        b"6 0 obj\n<< /Type /Font /Subtype /TrueType /Encoding /MacRomanEncoding >>\nendobj\n",
+    );
+    pdf.extend_from_slice(
+        format!(
+            "7 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            cmap1.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&cmap1);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "8 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            cmap2.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&cmap2);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(
+        format!(
+            "9 0 obj\n<< /Type /XObject /Subtype /Image /Width 2880 /Height 1800 /Length {} /Filter /FlateDecode >>\nstream\n",
+            huge_image.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&huge_image);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+    let extracted = extract_attachment_text("multi.pdf", "application/pdf", &pdf)
+        .expect("multi-font pdf with huge image succeeds");
+    assert_eq!(extracted.text.as_deref(), Some("AB!\" hello"));
+    assert!(!extracted.truncated);
+}
+
+#[test]
+fn pdf_handles_bfrange_arrays_overflow_cmap_amplification_and_unmapped_cid() {
+    let array_cmap =
+        zlib_compress(b"1 beginbfrange\n<01> <03> [<0043> <0041> <0054>]\nendbfrange\n");
+    let array_content = zlib_compress(b"BT /F1 12 Tf <010203> Tj ET");
+    let mut array_pdf = b"%PDF-1.4\n".to_vec();
+    for (num, data) in [(1, &array_cmap), (2, &array_content)] {
+        array_pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        array_pdf.extend_from_slice(data);
+        array_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    array_pdf.extend_from_slice(b"%%EOF\n");
+    let array_res =
+        extract_attachment_text("array.pdf", "application/pdf", &array_pdf).expect("array bfrange");
+    assert_eq!(array_res.text.as_deref(), Some("CAT"));
+
+    let overflow_cmap = zlib_compress(b"1 beginbfrange\n<01> <05> <FFFFFFFF>\nendbfrange\n");
+    let ok_content = zlib_compress(b"BT (Safe) Tj ET");
+    let mut overflow_pdf = b"%PDF-1.4\n".to_vec();
+    for (num, data) in [(1, &overflow_cmap), (2, &ok_content)] {
+        overflow_pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        overflow_pdf.extend_from_slice(data);
+        overflow_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    overflow_pdf.extend_from_slice(b"%%EOF\n");
+    let overflow_res = extract_attachment_text("overflow.pdf", "application/pdf", &overflow_pdf)
+        .expect("overflow cmap must not panic");
+    assert_eq!(overflow_res.text.as_deref(), Some("Safe"));
+
+    let amp_cmap = zlib_compress(
+        format!(
+            "1 beginbfchar\n<01> <{}>\nendbfchar\n",
+            "0041".repeat(50_000)
+        )
+        .as_bytes(),
+    );
+    let amp_content = zlib_compress(format!("BT <{}> Tj ET", "01".repeat(10_000)).as_bytes());
+    let mut amp_pdf = b"%PDF-1.4\n".to_vec();
+    for (num, data) in [(1, &amp_cmap), (2, &amp_content)] {
+        amp_pdf.extend_from_slice(
+            format!(
+                "{num} 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+                data.len()
+            )
+            .as_bytes(),
+        );
+        amp_pdf.extend_from_slice(data);
+        amp_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    amp_pdf.extend_from_slice(b"%%EOF\n");
+    let amp_res = extract_attachment_text("amp.pdf", "application/pdf", &amp_pdf)
+        .expect("cmap amplification bounded");
+    assert!(amp_res.truncated);
+    assert!(amp_res.text.expect("bounded").len() <= MAX_OUTPUT_TEXT_BYTES);
+
+    let cid_content = zlib_compress(b"BT /C1 12 Tf <048504d805e4> Tj ET");
+    let mut cid_pdf = Vec::new();
+    cid_pdf.extend_from_slice(b"%PDF-1.4\n");
+    cid_pdf.extend_from_slice(
+        b"1 0 obj\n<< /Type /Page /Resources << /Font << /C1 2 0 R >> >> /Contents 3 0 R >>\nendobj\n",
+    );
+    cid_pdf.extend_from_slice(
+        b"2 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>\nendobj\n",
+    );
+    cid_pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            cid_content.len()
+        )
+        .as_bytes(),
+    );
+    cid_pdf.extend_from_slice(&cid_content);
+    cid_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+    let cid_res =
+        extract_attachment_text("cid.pdf", "application/pdf", &cid_pdf).expect("unmapped cid");
+    assert!(cid_res.text.is_none());
+    assert!(
+        cid_res
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("no extractable text"))
+    );
+}
+
+#[test]
+fn decodes_korean_cp949_euc_kr_text_attachments() {
+    let cp949_csv: &[u8] = &[0xc7, 0xd1, 0xb1, 0xdb, 0x2c, 0x31, 0x0a];
+    let extracted = extract_attachment_text("korean.csv", "text/csv", cp949_csv).expect("cp949");
+    assert_eq!(extracted.kind, AttachmentExtractionKind::PlainText);
+    assert_eq!(extracted.text.as_deref(), Some("한글,1\n"));
 }

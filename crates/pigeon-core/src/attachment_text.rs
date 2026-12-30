@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read;
 
+use encoding_rs::EUC_KR;
 use flate2::read::{DeflateDecoder, ZlibDecoder};
-use roxmltree::Document;
+use roxmltree::{Document, Node};
 
 use crate::email_ast::html_to_plain_text;
 use crate::ical::parse_icalendar;
@@ -12,12 +13,20 @@ use crate::model::EmailAddress;
 
 pub const MAX_ATTACHMENT_RAW_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_DECOMPRESSED_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_OUTPUT_TEXT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_ATTACHMENT_MAX_CHARS: usize = 16_000;
 pub const MAX_ATTACHMENT_PAGE_CHARS: usize = 24_000;
 
 const MAX_ZIP_ENTRIES: usize = 4_096;
 const MAX_SINGLE_ZIP_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SINGLE_PDF_STREAM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTML_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ICS_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CMAP_ENTRY_BYTES: usize = 1_024;
+const MAX_CMAP_ENTRIES: usize = 65_536;
+const MAX_PDF_XOBJECT_DEPTH: usize = 8;
+const MAX_PDF_PARENT_DEPTH: usize = 8;
+const TRUNCATED_OUTPUT_NOTE: &str = "Extracted text was truncated at the 256 KiB safety limit.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentExtractionKind {
@@ -62,6 +71,7 @@ pub struct ExtractedAttachmentText {
     pub text: Option<String>,
     pub image_dimensions: Option<ImageDimensions>,
     pub note: Option<String>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +82,96 @@ pub struct PaginatedText {
     pub total_chars: usize,
     pub has_more: bool,
     pub next_offset_chars: Option<usize>,
+}
+
+struct BoundedTextBuilder {
+    buf: String,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedTextBuilder {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: String::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.truncated
+    }
+
+    fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.buf.len())
+    }
+
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    fn ends_with(&self, ch: char) -> bool {
+        self.buf.ends_with(ch)
+    }
+
+    fn ends_with_space_or_newline(&self) -> bool {
+        self.buf.ends_with([' ', '\n'])
+    }
+
+    fn push_str(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return !self.is_full();
+        }
+        if self.buf.len() >= self.limit {
+            self.truncated = true;
+            return false;
+        }
+        let remaining = self.limit - self.buf.len();
+        if s.len() <= remaining {
+            self.buf.push_str(s);
+            true
+        } else {
+            let cut = floor_char_boundary(s, remaining);
+            self.buf.push_str(&s[..cut]);
+            self.truncated = true;
+            false
+        }
+    }
+
+    fn push_char(&mut self, ch: char) -> bool {
+        if self.buf.len().saturating_add(ch.len_utf8()) > self.limit {
+            self.truncated = true;
+            return false;
+        }
+        self.buf.push(ch);
+        true
+    }
+
+    fn push_fmt(&mut self, args: std::fmt::Arguments<'_>) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        let mut temp = String::new();
+        let _ = temp.write_fmt(args);
+        self.push_str(&temp)
+    }
+
+    fn finish(self) -> (String, bool) {
+        (self.buf, self.truncated)
+    }
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 pub fn extract_attachment_text(
@@ -89,68 +189,40 @@ pub fn extract_attachment_text(
     let kind = classify_attachment(filename, mime_type);
     match kind {
         AttachmentExtractionKind::PlainText => {
-            let text = decode_text_bytes(bytes);
-            Ok(ExtractedAttachmentText {
-                kind,
-                text: Some(text),
-                image_dimensions: None,
-                note: None,
-            })
+            let (text, truncated) = decode_text_bytes_bounded(bytes, MAX_OUTPUT_TEXT_BYTES);
+            Ok(build_text_result(kind, Some(text), truncated))
         }
         AttachmentExtractionKind::Html => {
-            let raw_html = decode_text_bytes(bytes);
+            let (raw_html, input_truncated) =
+                decode_text_bytes_bounded(bytes, MAX_HTML_INPUT_BYTES);
             let plain = html_to_plain_text(&raw_html);
-            Ok(ExtractedAttachmentText {
-                kind,
-                text: Some(plain),
-                image_dimensions: None,
-                note: None,
-            })
+            let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
+            out.push_str(&plain);
+            if input_truncated {
+                out.mark_truncated();
+            }
+            let (text, truncated) = out.finish();
+            Ok(build_text_result(kind, Some(text), truncated))
         }
         AttachmentExtractionKind::Calendar => {
-            let text = extract_ics_text(bytes);
-            Ok(ExtractedAttachmentText {
-                kind,
-                text: Some(text),
-                image_dimensions: None,
-                note: None,
-            })
+            let (text, truncated) = extract_ics_text(bytes);
+            Ok(build_text_result(kind, Some(text), truncated))
         }
         AttachmentExtractionKind::Email => {
-            let text = extract_eml_text(bytes)?;
-            Ok(ExtractedAttachmentText {
-                kind,
-                text: Some(text),
-                image_dimensions: None,
-                note: None,
-            })
+            let (text, truncated) = extract_eml_text(bytes)?;
+            Ok(build_text_result(kind, Some(text), truncated))
         }
         AttachmentExtractionKind::Docx => {
-            let text = extract_docx_text(bytes)?;
-            Ok(ExtractedAttachmentText {
-                kind,
-                text: non_empty_text(text),
-                image_dimensions: None,
-                note: None,
-            })
+            let (text, truncated) = extract_docx_text(bytes)?;
+            Ok(build_text_result(kind, non_empty_text(text), truncated))
         }
         AttachmentExtractionKind::Xlsx => {
-            let text = extract_xlsx_text(bytes)?;
-            Ok(ExtractedAttachmentText {
-                kind,
-                text: non_empty_text(text),
-                image_dimensions: None,
-                note: None,
-            })
+            let (text, truncated) = extract_xlsx_text(bytes)?;
+            Ok(build_text_result(kind, non_empty_text(text), truncated))
         }
         AttachmentExtractionKind::Pptx => {
-            let text = extract_pptx_text(bytes)?;
-            Ok(ExtractedAttachmentText {
-                kind,
-                text: non_empty_text(text),
-                image_dimensions: None,
-                note: None,
-            })
+            let (text, truncated) = extract_pptx_text(bytes)?;
+            Ok(build_text_result(kind, non_empty_text(text), truncated))
         }
         AttachmentExtractionKind::Pdf => extract_pdf_text(bytes),
         AttachmentExtractionKind::Image => {
@@ -169,6 +241,7 @@ pub fn extract_attachment_text(
                 text: None,
                 image_dimensions: dims,
                 note: Some(note),
+                truncated: false,
             })
         }
         AttachmentExtractionKind::UnsupportedBinary => Ok(ExtractedAttachmentText {
@@ -178,7 +251,23 @@ pub fn extract_attachment_text(
             note: Some(format!(
                 "Binary attachment ({mime_type}) is not text-extractable."
             )),
+            truncated: false,
         }),
+    }
+}
+
+fn build_text_result(
+    kind: AttachmentExtractionKind,
+    text: Option<String>,
+    truncated: bool,
+) -> ExtractedAttachmentText {
+    let note = truncated.then(|| TRUNCATED_OUTPUT_NOTE.to_owned());
+    ExtractedAttachmentText {
+        kind,
+        text,
+        image_dimensions: None,
+        note,
+        truncated,
     }
 }
 
@@ -374,61 +463,236 @@ fn classify_attachment(filename: &str, mime_type: &str) -> AttachmentExtractionK
     AttachmentExtractionKind::UnsupportedBinary
 }
 
-fn decode_text_bytes(bytes: &[u8]) -> String {
+fn decode_text_bytes_bounded(bytes: &[u8], limit: usize) -> (String, bool) {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
+        return decode_utf8_lossy_bounded(rest, limit);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair))
-            .collect();
-        return String::from_utf16_lossy(&units);
+        return decode_utf16_bounded(rest, true, limit);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_be_bytes(pair))
-            .collect();
-        return String::from_utf16_lossy(&units);
+        return decode_utf16_bounded(rest, false, limit);
     }
-    String::from_utf8_lossy(bytes).into_owned()
+
+    if is_valid_utf8_prefix(bytes, limit) {
+        return decode_utf8_lossy_bounded(bytes, limit);
+    }
+
+    if looks_like_euc_kr(bytes) {
+        return decode_euc_kr_bounded(bytes, limit);
+    }
+
+    decode_utf8_lossy_bounded(bytes, limit)
 }
 
-fn extract_ics_text(bytes: &[u8]) -> String {
-    let raw = decode_text_bytes(bytes);
+fn is_valid_utf8_prefix(bytes: &[u8], limit: usize) -> bool {
+    let prefix_len = bytes.len().min(limit);
+    let prefix = &bytes[..prefix_len];
+    match std::str::from_utf8(prefix) {
+        Ok(_) => true,
+        Err(err) => err.error_len().is_none() && prefix_len < bytes.len(),
+    }
+}
+
+fn decode_utf8_lossy_bounded(bytes: &[u8], limit: usize) -> (String, bool) {
+    let mut out = BoundedTextBuilder::new(limit);
+    let mut cursor = 0usize;
+    while cursor < bytes.len() && !out.is_full() {
+        let remaining_input = &bytes[cursor..];
+        let chunk_len = remaining_input.len().min(out.remaining().clamp(64, 4096));
+        let slice = &remaining_input[..chunk_len];
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                cursor += valid.len();
+                if !out.push_str(valid) {
+                    break;
+                }
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let valid = &slice[..valid_up_to];
+                    if let Ok(text) = std::str::from_utf8(valid) {
+                        cursor += valid_up_to;
+                        if !out.push_str(text) {
+                            break;
+                        }
+                    }
+                }
+                match err.error_len() {
+                    Some(bad_len) => {
+                        cursor += bad_len;
+                        if !out.push_char(char::REPLACEMENT_CHARACTER) {
+                            break;
+                        }
+                    }
+                    None => {
+                        let extended_end = (cursor + 4).min(bytes.len());
+                        match std::str::from_utf8(&bytes[cursor..extended_end]) {
+                            Ok(valid) => {
+                                cursor = extended_end;
+                                if !out.push_str(valid) {
+                                    break;
+                                }
+                            }
+                            Err(ext_err) if ext_err.valid_up_to() > 0 => {
+                                let len = ext_err.valid_up_to();
+                                if let Ok(text) = std::str::from_utf8(&bytes[cursor..cursor + len])
+                                {
+                                    cursor += len;
+                                    if !out.push_str(text) {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(ext_err) => {
+                                let step = ext_err
+                                    .error_len()
+                                    .unwrap_or_else(|| bytes.len().saturating_sub(cursor).max(1));
+                                cursor = (cursor + step).min(bytes.len());
+                                if !out.push_char(char::REPLACEMENT_CHARACTER) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cursor < bytes.len() {
+        out.mark_truncated();
+    }
+    out.finish()
+}
+
+fn decode_utf16_bounded(rest: &[u8], little_endian: bool, limit: usize) -> (String, bool) {
+    let mut out = BoundedTextBuilder::new(limit);
+    let pairs = rest.as_chunks::<2>().0;
+    let iter = pairs.iter().map(|&pair| {
+        if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    for decoded in char::decode_utf16(iter) {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if !out.push_char(ch) {
+            break;
+        }
+    }
+    out.finish()
+}
+
+fn looks_like_euc_kr(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(64 * 1024);
+    let sample = &bytes[..sample_len];
+    if !sample.iter().any(|&b| b >= 0x80) {
+        return false;
+    }
+    let mut decoder = EUC_KR.new_decoder_without_bom_handling();
+    let mut decoded = String::with_capacity(sample_len.min(8 * 1024));
+    let mut offset = 0usize;
+    let mut chunk_buf = String::with_capacity(4 * 1024);
+    let is_complete = sample_len == bytes.len();
+    while offset < sample.len() {
+        let end = (offset + 2048).min(sample.len());
+        let last = is_complete && end == sample.len();
+        chunk_buf.clear();
+        let (_res, read, had_errors) =
+            decoder.decode_to_string(&sample[offset..end], &mut chunk_buf, last);
+        if had_errors {
+            return false;
+        }
+        if decoded.len() < 4096 {
+            decoded.push_str(&chunk_buf);
+        }
+        if read == 0 {
+            break;
+        }
+        offset += read;
+    }
+    decoded
+        .chars()
+        .any(|ch| matches!(ch as u32, 0xAC00..=0xD7A3 | 0x3131..=0x318E | 0x4E00..=0x9FFF))
+}
+
+fn decode_euc_kr_bounded(bytes: &[u8], limit: usize) -> (String, bool) {
+    let mut out = BoundedTextBuilder::new(limit);
+    let mut decoder = EUC_KR.new_decoder_without_bom_handling();
+    let mut chunk_buf = String::with_capacity(8 * 1024);
+    let mut offset = 0usize;
+    while offset < bytes.len() && !out.is_full() {
+        let end = (offset + 4096).min(bytes.len());
+        let last = end == bytes.len();
+        chunk_buf.clear();
+        let (_res, read, _) = decoder.decode_to_string(&bytes[offset..end], &mut chunk_buf, last);
+        offset += read;
+        if !out.push_str(&chunk_buf) {
+            break;
+        }
+        if read == 0 {
+            break;
+        }
+    }
+    if offset < bytes.len() {
+        out.mark_truncated();
+    }
+    out.finish()
+}
+
+fn extract_ics_text(bytes: &[u8]) -> (String, bool) {
+    let (raw, input_truncated) = decode_text_bytes_bounded(bytes, MAX_ICS_INPUT_BYTES);
     let Ok(parsed) = parse_icalendar(&raw) else {
-        return raw;
+        let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
+        out.push_str(&raw);
+        if input_truncated {
+            out.mark_truncated();
+        }
+        return out.finish();
     };
 
-    let mut out = String::new();
+    let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
     if let Some(method) = parsed.method {
-        let _ = writeln!(&mut out, "Calendar Method: {method:?}");
+        let _ = out.push_fmt(format_args!("Calendar Method: {method:?}\n"));
     }
     for (idx, event) in parsed.events.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
+        if out.is_full() {
+            out.mark_truncated();
+            break;
         }
-        let _ = writeln!(&mut out, "Event: {}", event.summary);
-        let _ = writeln!(&mut out, "Start: {}", event.start_utc.to_rfc3339());
-        let _ = writeln!(&mut out, "End: {}", event.end_utc.to_rfc3339());
-        if event.is_all_day {
-            out.push_str("All-day: true\n");
+        if idx > 0 && !out.push_char('\n') {
+            break;
+        }
+        if !out.push_fmt(format_args!("Event: {}\n", event.summary)) {
+            break;
+        }
+        if !out.push_fmt(format_args!("Start: {}\n", event.start_utc.to_rfc3339())) {
+            break;
+        }
+        if !out.push_fmt(format_args!("End: {}\n", event.end_utc.to_rfc3339())) {
+            break;
+        }
+        if event.is_all_day && !out.push_str("All-day: true\n") {
+            break;
         }
         if let Some(location) = event
             .location
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && !out.push_fmt(format_args!("Location: {location}\n"))
         {
-            let _ = writeln!(&mut out, "Location: {location}");
+            break;
         }
-        if let Some(organizer) = &event.organizer {
-            let _ = writeln!(&mut out, "Organizer: {}", format_email_address(organizer));
+        if let Some(organizer) = &event.organizer
+            && !out.push_fmt(format_args!(
+                "Organizer: {}\n",
+                format_email_address(organizer)
+            ))
+        {
+            break;
         }
         if !event.attendees.is_empty() {
             let names: Vec<String> = event
@@ -439,39 +703,49 @@ fn extract_ics_text(bytes: &[u8]) -> String {
                     _ => att.email.clone(),
                 })
                 .collect();
-            let _ = writeln!(&mut out, "Attendees: {}", names.join(", "));
+            if !out.push_fmt(format_args!("Attendees: {}\n", names.join(", "))) {
+                break;
+            }
         }
         if let Some(rrule) = event
             .rrule
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && !out.push_fmt(format_args!("Recurrence: {rrule}\n"))
         {
-            let _ = writeln!(&mut out, "Recurrence: {rrule}");
+            break;
         }
         let desc = event.description.trim();
-        if !desc.is_empty() {
-            let _ = writeln!(&mut out, "Description:\n{desc}");
+        if !desc.is_empty() && !out.push_fmt(format_args!("Description:\n{desc}\n")) {
+            break;
         }
     }
-    out.trim().to_owned()
+    if input_truncated {
+        out.mark_truncated();
+    }
+    let (text, truncated) = out.finish();
+    (text.trim().to_owned(), truncated)
 }
 
-fn extract_eml_text(bytes: &[u8]) -> Result<String, String> {
+fn extract_eml_text(bytes: &[u8]) -> Result<(String, bool), String> {
     let parsed = parse_mime_message(bytes).map_err(|err| format!("failed to parse .eml: {err}"))?;
-    let mut out = String::new();
-    let _ = writeln!(&mut out, "Subject: {}", parsed.subject);
+    let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
+    let _ = out.push_fmt(format_args!("Subject: {}\n", parsed.subject));
     if !parsed.from.is_empty() {
-        let _ = writeln!(&mut out, "From: {}", format_email_addresses(&parsed.from));
+        let _ = out.push_fmt(format_args!(
+            "From: {}\n",
+            format_email_addresses(&parsed.from)
+        ));
     }
     if !parsed.to.is_empty() {
-        let _ = writeln!(&mut out, "To: {}", format_email_addresses(&parsed.to));
+        let _ = out.push_fmt(format_args!("To: {}\n", format_email_addresses(&parsed.to)));
     }
     if !parsed.cc.is_empty() {
-        let _ = writeln!(&mut out, "Cc: {}", format_email_addresses(&parsed.cc));
+        let _ = out.push_fmt(format_args!("Cc: {}\n", format_email_addresses(&parsed.cc)));
     }
     if let Some(sent_at) = parsed.sent_at {
-        let _ = writeln!(&mut out, "Date: {}", sent_at.to_rfc3339());
+        let _ = out.push_fmt(format_args!("Date: {}\n", sent_at.to_rfc3339()));
     }
 
     let body = parsed
@@ -489,10 +763,8 @@ fn extract_eml_text(bytes: &[u8]) -> Result<String, String> {
         })
         .unwrap_or_default();
 
-    if !body.is_empty() {
-        out.push('\n');
-        out.push_str(&body);
-        out.push('\n');
+    if !body.is_empty() && out.push_char('\n') && out.push_str(&body) {
+        let _ = out.push_char('\n');
     }
 
     let non_inline: Vec<&str> = parsed
@@ -501,11 +773,15 @@ fn extract_eml_text(bytes: &[u8]) -> Result<String, String> {
         .filter(|a| !a.is_inline)
         .map(|a| a.filename.as_str())
         .collect();
-    if !non_inline.is_empty() {
-        let _ = writeln!(&mut out, "\nNested attachments: {}", non_inline.join(", "));
+    if !non_inline.is_empty() && !out.is_full() {
+        let _ = out.push_fmt(format_args!(
+            "\nNested attachments: {}\n",
+            non_inline.join(", ")
+        ));
     }
 
-    Ok(out.trim().to_owned())
+    let (text, truncated) = out.finish();
+    Ok((text.trim().to_owned(), truncated))
 }
 
 fn format_email_address(addr: &EmailAddress) -> String {
@@ -678,7 +954,101 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
+fn walk_ooxml_paragraphs(root: Node<'_, '_>, out: &mut BoundedTextBuilder, header: Option<&str>) {
+    let mut p_depth = 0usize;
+    let mut line_has_text = false;
+    let mut pending_newline = false;
+    let mut wrote_header = header.is_none();
+
+    let mut cursor = Some(root);
+    let mut descending = true;
+
+    while let Some(node) = cursor {
+        if out.is_full() {
+            break;
+        }
+
+        if descending {
+            if node.is_element() {
+                match node.tag_name().name() {
+                    "p" => {
+                        if line_has_text {
+                            pending_newline = true;
+                            line_has_text = false;
+                        }
+                        p_depth += 1;
+                    }
+                    "t" if p_depth > 0 => {
+                        if let Some(text) = node.text()
+                            && !text.is_empty()
+                        {
+                            if !wrote_header {
+                                if let Some(h) = header {
+                                    if !out.is_empty() && !out.push_str("\n\n") {
+                                        break;
+                                    }
+                                    if !out.push_str(h) || !out.push_char('\n') {
+                                        break;
+                                    }
+                                }
+                                wrote_header = true;
+                            }
+                            if pending_newline {
+                                if !out.push_char('\n') {
+                                    break;
+                                }
+                                pending_newline = false;
+                            }
+                            if !out.push_str(text) {
+                                break;
+                            }
+                            line_has_text = true;
+                        }
+                    }
+                    "tab" if p_depth > 0 => {
+                        if line_has_text && !out.push_char('\t') {
+                            break;
+                        }
+                    }
+                    "br" | "cr" if p_depth > 0 && line_has_text => {
+                        if !out.push_char('\n') {
+                            break;
+                        }
+                        line_has_text = false;
+                        pending_newline = false;
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(child) = node.first_child() {
+                cursor = Some(child);
+                continue;
+            }
+            descending = false;
+        } else {
+            if node.is_element() && node.tag_name().name() == "p" {
+                p_depth = p_depth.saturating_sub(1);
+                if line_has_text {
+                    pending_newline = true;
+                    line_has_text = false;
+                }
+            }
+
+            if node == root {
+                break;
+            }
+            if let Some(sibling) = node.next_sibling() {
+                cursor = Some(sibling);
+                descending = true;
+            } else {
+                cursor = node.parent();
+            }
+        }
+    }
+}
+
+fn extract_docx_text(bytes: &[u8]) -> Result<(String, bool), String> {
     let entries = parse_zip_central_directory(bytes)?;
     let mut budget = MAX_DECOMPRESSED_ARCHIVE_BYTES;
     let doc_entry = entries
@@ -690,41 +1060,12 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
     let xml = String::from_utf8_lossy(&xml_bytes);
     let doc = Document::parse(&xml).map_err(|err| format!("invalid DOCX XML: {err}"))?;
 
-    let mut out = String::new();
-    for node in doc.descendants() {
-        if !node.is_element() {
-            continue;
-        }
-        if node.tag_name().name() == "p" {
-            let mut para = String::new();
-            for desc in node.descendants() {
-                if !desc.is_element() {
-                    continue;
-                }
-                match desc.tag_name().name() {
-                    "t" => {
-                        if let Some(text) = desc.text() {
-                            para.push_str(text);
-                        }
-                    }
-                    "tab" => para.push('\t'),
-                    "br" | "cr" => para.push('\n'),
-                    _ => {}
-                }
-            }
-            let trimmed = para.trim_end();
-            if !trimmed.is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(trimmed);
-            }
-        }
-    }
-    Ok(out)
+    let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
+    walk_ooxml_paragraphs(doc.root(), &mut out, None);
+    Ok(out.finish())
 }
 
-fn extract_xlsx_text(bytes: &[u8]) -> Result<String, String> {
+fn extract_xlsx_text(bytes: &[u8]) -> Result<(String, bool), String> {
     let entries = parse_zip_central_directory(bytes)?;
     let mut budget = MAX_DECOMPRESSED_ARCHIVE_BYTES;
 
@@ -763,8 +1104,12 @@ fn extract_xlsx_text(bytes: &[u8]) -> Result<String, String> {
         .collect();
     sheets.sort_by_key(|(idx, _)| *idx);
 
-    let mut out = String::new();
+    let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
     for (sheet_pos, (sheet_num, entry)) in sheets.into_iter().enumerate() {
+        if out.is_full() {
+            out.mark_truncated();
+            break;
+        }
         let xml_bytes = read_zip_entry_bytes(bytes, entry, &mut budget)?;
         let xml = String::from_utf8_lossy(&xml_bytes);
         let doc = Document::parse(&xml).map_err(|err| format!("invalid XLSX sheet XML: {err}"))?;
@@ -774,27 +1119,43 @@ fn extract_xlsx_text(bytes: &[u8]) -> Result<String, String> {
             .cloned()
             .unwrap_or_else(|| format!("Sheet{sheet_num}"));
 
-        let mut rows_text = Vec::new();
+        let mut wrote_sheet_header = false;
+        let mut wrote_any_row = false;
+
         for row in doc
             .descendants()
             .filter(|n| n.is_element() && n.tag_name().name() == "row")
         {
-            let mut cells = Vec::new();
+            if out.is_full() {
+                out.mark_truncated();
+                break;
+            }
+            let mut wrote_cell_in_row = false;
             for cell in row
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name() == "c")
             {
+                if out.is_full() {
+                    out.mark_truncated();
+                    break;
+                }
                 let cell_type = cell.attribute("t").unwrap_or("");
-                let value = match cell_type {
+                let value: Option<std::borrow::Cow<'_, str>> = match cell_type {
                     "s" => cell
                         .children()
                         .find(|n| n.is_element() && n.tag_name().name() == "v")
                         .and_then(|n| n.text())
                         .and_then(|raw| raw.trim().parse::<usize>().ok())
                         .and_then(|idx| shared_strings.get(idx))
-                        .cloned()
-                        .unwrap_or_default(),
-                    "inlineStr" => collect_descendant_tag_text(cell, "t"),
+                        .map(|s| std::borrow::Cow::Borrowed(s.as_str())),
+                    "inlineStr" => {
+                        let inline = collect_descendant_tag_text_bounded(
+                            cell,
+                            "t",
+                            out.remaining().saturating_add(1),
+                        );
+                        Some(std::borrow::Cow::Owned(inline))
+                    }
                     "b" => {
                         let raw = cell
                             .children()
@@ -802,37 +1163,48 @@ fn extract_xlsx_text(bytes: &[u8]) -> Result<String, String> {
                             .and_then(|n| n.text())
                             .unwrap_or("");
                         if raw.trim() == "1" {
-                            "TRUE".to_owned()
+                            Some(std::borrow::Cow::Borrowed("TRUE"))
                         } else {
-                            "FALSE".to_owned()
+                            Some(std::borrow::Cow::Borrowed("FALSE"))
                         }
                     }
                     _ => cell
                         .children()
                         .find(|n| n.is_element() && n.tag_name().name() == "v")
                         .and_then(|n| n.text())
-                        .map(str::to_owned)
-                        .unwrap_or_default(),
+                        .map(std::borrow::Cow::Borrowed),
                 };
-                if !value.is_empty() {
-                    cells.push(value);
+
+                let Some(val) = value.filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+
+                if !wrote_sheet_header {
+                    if !out.is_empty() && !out.push_str("\n\n") {
+                        break;
+                    }
+                    if !out.push_fmt(format_args!("--- Sheet: {label} ---\n")) {
+                        break;
+                    }
+                    wrote_sheet_header = true;
+                }
+                if !wrote_cell_in_row {
+                    if wrote_any_row && !out.push_char('\n') {
+                        break;
+                    }
+                    wrote_cell_in_row = true;
+                    wrote_any_row = true;
+                } else if !out.push_char('\t') {
+                    break;
+                }
+                if !out.push_str(&val) {
+                    break;
                 }
             }
-            if !cells.is_empty() {
-                rows_text.push(cells.join("\t"));
-            }
-        }
-
-        if !rows_text.is_empty() {
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            let _ = writeln!(&mut out, "--- Sheet: {label} ---");
-            out.push_str(&rows_text.join("\n"));
         }
     }
 
-    Ok(out)
+    Ok(out.finish())
 }
 
 fn parse_xlsx_shared_strings(xml: &str) -> Result<Vec<String>, String> {
@@ -842,7 +1214,11 @@ fn parse_xlsx_shared_strings(xml: &str) -> Result<Vec<String>, String> {
         .descendants()
         .filter(|n| n.is_element() && n.tag_name().name() == "si")
     {
-        strings.push(collect_descendant_tag_text(si, "t"));
+        strings.push(collect_descendant_tag_text_bounded(
+            si,
+            "t",
+            MAX_OUTPUT_TEXT_BYTES.saturating_add(1),
+        ));
     }
     Ok(strings)
 }
@@ -857,7 +1233,7 @@ fn parse_xlsx_sheet_names(xml: &str) -> Vec<String> {
         .collect()
 }
 
-fn extract_pptx_text(bytes: &[u8]) -> Result<String, String> {
+fn extract_pptx_text(bytes: &[u8]) -> Result<(String, bool), String> {
     let entries = parse_zip_central_directory(bytes)?;
     let mut budget = MAX_DECOMPRESSED_ARCHIVE_BYTES;
 
@@ -874,61 +1250,211 @@ fn extract_pptx_text(bytes: &[u8]) -> Result<String, String> {
         .collect();
     slides.sort_by_key(|(idx, _)| *idx);
 
-    let mut out = String::new();
+    let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
     for (slide_num, entry) in slides {
+        if out.is_full() {
+            out.mark_truncated();
+            break;
+        }
         let xml_bytes = read_zip_entry_bytes(bytes, entry, &mut budget)?;
         let xml = String::from_utf8_lossy(&xml_bytes);
         let doc = Document::parse(&xml).map_err(|err| format!("invalid PPTX slide XML: {err}"))?;
-
-        let mut paragraphs = Vec::new();
-        for p in doc
-            .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "p")
-        {
-            let text = collect_descendant_tag_text(p, "t");
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                paragraphs.push(trimmed.to_owned());
-            }
-        }
-
-        if !paragraphs.is_empty() {
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            let _ = writeln!(&mut out, "--- Slide {slide_num} ---");
-            out.push_str(&paragraphs.join("\n"));
-        }
+        let header = format!("--- Slide {slide_num} ---");
+        walk_ooxml_paragraphs(doc.root(), &mut out, Some(&header));
     }
 
-    Ok(out)
+    Ok(out.finish())
 }
 
-fn collect_descendant_tag_text(node: roxmltree::Node<'_, '_>, tag: &str) -> String {
-    let mut text = String::new();
+fn collect_descendant_tag_text_bounded(node: Node<'_, '_>, tag: &str, max_bytes: usize) -> String {
+    let mut out = BoundedTextBuilder::new(max_bytes);
     for desc in node.descendants() {
         if desc.is_element()
             && desc.tag_name().name() == tag
             && let Some(chunk) = desc.text()
+            && !out.push_str(chunk)
         {
-            text.push_str(chunk);
+            break;
         }
     }
-    text
+    out.finish().0
+}
+
+struct PdfStreamSlice<'a> {
+    dict: &'a [u8],
+    raw: &'a [u8],
+    is_flate: bool,
+}
+
+struct PdfIndirectObject<'a> {
+    obj_num: u32,
+    header_bytes: &'a [u8],
+    stream: Option<PdfStreamSlice<'a>>,
+}
+
+#[derive(Clone, Default)]
+struct PdfCMap {
+    map: HashMap<Vec<u8>, String>,
+    has_two_byte_keys: bool,
+    has_one_byte_keys: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfFontEncoding {
+    Default,
+    WinAnsi,
+    MacRoman,
+    UnmappedCid,
+}
+
+#[derive(Clone)]
+struct PdfFontInfo {
+    to_unicode: Option<PdfCMap>,
+    encoding: PdfFontEncoding,
+}
+
+struct PdfExtractionState {
+    remaining_budget: usize,
+    saw_oversized_stream: bool,
+    had_unmapped_cid: bool,
+    cmap_cache: HashMap<u32, PdfCMap>,
+}
+
+enum PdfDecompressOutcome {
+    Ok(Vec<u8>),
+    Oversized,
+    Corrupt,
 }
 
 fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
-    let mut remaining_budget = MAX_DECOMPRESSED_ARCHIVE_BYTES;
-    let mut streams: Vec<Vec<u8>> = Vec::new();
-    let mut cmap: HashMap<Vec<u8>, String> = HashMap::new();
+    let objects = parse_pdf_indirect_objects(bytes);
+    let mut by_num: HashMap<u32, usize> = HashMap::with_capacity(objects.len());
+    for (idx, obj) in objects.iter().enumerate() {
+        by_num.insert(obj.obj_num, idx);
+    }
+
+    let page_indices: Vec<usize> = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, obj)| is_pdf_page_dict(obj.header_bytes))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let mut state = PdfExtractionState {
+        remaining_budget: MAX_DECOMPRESSED_ARCHIVE_BYTES,
+        saw_oversized_stream: false,
+        had_unmapped_cid: false,
+        cmap_cache: HashMap::new(),
+    };
+    let mut out = BoundedTextBuilder::new(MAX_OUTPUT_TEXT_BYTES);
+
+    if !page_indices.is_empty() {
+        for page_idx in page_indices {
+            if out.is_full() {
+                out.mark_truncated();
+                break;
+            }
+            let page_dict = objects[page_idx].header_bytes;
+            let resources = resolve_page_resources(page_dict, &objects, &by_num);
+            let font_map = build_resource_font_map(resources, &objects, &by_num, &mut state);
+            let xobjects = build_resource_xobject_map(resources, &objects, &by_num);
+            let content_refs = parse_pdf_contents_refs(page_dict);
+
+            let mut visited_xobjs = HashSet::new();
+            for obj_num in content_refs {
+                if out.is_full() {
+                    out.mark_truncated();
+                    break;
+                }
+                let Some(&idx) = by_num.get(&obj_num) else {
+                    continue;
+                };
+                let Some(stream) = &objects[idx].stream else {
+                    continue;
+                };
+                let Some(decoded) = decode_pdf_stream_if_text(stream, &mut state) else {
+                    continue;
+                };
+                if !out.is_empty() && !out.ends_with('\n') && !out.push_char('\n') {
+                    break;
+                }
+                extract_text_from_pdf_content_stream(
+                    &decoded,
+                    &font_map,
+                    &[],
+                    &xobjects,
+                    &objects,
+                    &by_num,
+                    &mut state,
+                    &mut out,
+                    &mut visited_xobjs,
+                    0,
+                );
+            }
+        }
+    } else {
+        extract_pdf_fallback_streams(bytes, &mut state, &mut out);
+    }
+
+    let (raw_text, truncated) = out.finish();
+    let cleaned = raw_text.trim().to_owned();
+    let readable = !cleaned.is_empty() && is_readable_extracted_text(&cleaned);
+
+    if !readable {
+        if state.saw_oversized_stream {
+            return Err("PDF FlateDecode stream exceeded safety limit".to_owned());
+        }
+        return Ok(ExtractedAttachmentText {
+            kind: AttachmentExtractionKind::Pdf,
+            text: None,
+            image_dimensions: None,
+            note: Some(
+                "PDF contains no extractable text (it may be scanned/image-only, encrypted, or use embedded fonts without a Unicode map)."
+                    .to_owned(),
+            ),
+            truncated: false,
+        });
+    }
+
+    let note = match (truncated, state.had_unmapped_cid) {
+        (true, true) => Some(format!(
+            "{TRUNCATED_OUTPUT_NOTE} Some text uses embedded fonts without a Unicode map and could not be extracted."
+        )),
+        (true, false) => Some(TRUNCATED_OUTPUT_NOTE.to_owned()),
+        (false, true) => Some(
+            "Some text in this PDF uses embedded fonts without a Unicode map and could not be extracted."
+                .to_owned(),
+        ),
+        (false, false) => None,
+    };
+
+    Ok(ExtractedAttachmentText {
+        kind: AttachmentExtractionKind::Pdf,
+        text: Some(cleaned),
+        image_dimensions: None,
+        note,
+        truncated,
+    })
+}
+
+fn extract_pdf_fallback_streams(
+    bytes: &[u8],
+    state: &mut PdfExtractionState,
+    out: &mut BoundedTextBuilder,
+) {
+    let mut standalone_cmaps: Vec<PdfCMap> = Vec::new();
+    let mut content_streams: Vec<Vec<u8>> = Vec::new();
 
     let mut cursor = 0usize;
     while let Some(rel_stream) = find_subsequence(&bytes[cursor..], b"stream") {
+        if state.remaining_budget == 0 {
+            break;
+        }
         let stream_kw = cursor + rel_stream;
-        let dict_start = stream_kw.saturating_sub(1_024);
-        let dict_window = &bytes[dict_start..stream_kw];
-        let is_flate = find_subsequence(dict_window, b"FlateDecode").is_some();
-
+        if stream_kw >= 3 && &bytes[stream_kw - 3..stream_kw] == b"end" {
+            cursor = stream_kw + 6;
+            continue;
+        }
         let mut data_start = stream_kw + 6;
         if bytes.get(data_start..data_start + 2) == Some(b"\r\n") {
             data_start += 2;
@@ -939,84 +1465,700 @@ fn extract_pdf_text(bytes: &[u8]) -> Result<ExtractedAttachmentText, String> {
             continue;
         }
 
-        let Some(rel_end) = find_subsequence(&bytes[data_start..], b"endstream") else {
+        let dict_start = stream_kw.saturating_sub(2_048);
+        let dict_window = trim_to_last_pdf_dict(&bytes[dict_start..stream_kw]);
+        let is_flate = has_pdf_name_token(dict_window, b"FlateDecode");
+
+        let endstream_pos = locate_endstream(bytes, data_start, dict_window);
+        let Some(data_end) = endstream_pos else {
             break;
         };
-        let mut data_end = data_start + rel_end;
-        while data_end > data_start
-            && matches!(bytes[data_end - 1], b'\n' | b'\r')
-            && data_end - data_start > 0
-        {
-            if is_flate {
+
+        let stream = PdfStreamSlice {
+            dict: dict_window,
+            raw: &bytes[data_start..data_end],
+            is_flate,
+        };
+        if let Some(decoded) = decode_pdf_stream_if_text(&stream, state) {
+            if find_subsequence(&decoded, b"beginbfchar").is_some()
+                || find_subsequence(&decoded, b"beginbfrange").is_some()
+            {
+                let mut cmap = PdfCMap::default();
+                parse_tounicode_cmap(&decoded, &mut cmap);
+                if !cmap.map.is_empty() {
+                    standalone_cmaps.push(cmap);
+                }
+            } else if find_subsequence(&decoded, b"BT").is_some() {
+                content_streams.push(decoded);
+            }
+        }
+
+        cursor = data_end.saturating_add(9).min(bytes.len());
+    }
+
+    let empty_fonts = HashMap::new();
+    let empty_xobjs = HashMap::new();
+    let empty_by_num = HashMap::new();
+    let mut visited = HashSet::new();
+    for stream in &content_streams {
+        if out.is_full() {
+            out.mark_truncated();
+            break;
+        }
+        if !out.is_empty() && !out.ends_with('\n') && !out.push_char('\n') {
+            break;
+        }
+        extract_text_from_pdf_content_stream(
+            stream,
+            &empty_fonts,
+            &standalone_cmaps,
+            &empty_xobjs,
+            &[],
+            &empty_by_num,
+            state,
+            out,
+            &mut visited,
+            0,
+        );
+    }
+}
+
+fn parse_pdf_indirect_objects(bytes: &[u8]) -> Vec<PdfIndirectObject<'_>> {
+    let mut objects = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some((obj_num, body_start)) = match_indirect_obj_header(bytes, i) else {
+            if let Some(next_nl) = bytes[i..].iter().position(|&b| b == b'\n' || b == b'\r') {
+                i += next_nl + 1;
+            } else {
                 break;
             }
-            data_end -= 1;
-        }
-
-        let raw_stream = &bytes[data_start..data_end];
-        let decoded = if is_flate {
-            let trimmed_stream = trim_trailing_pdf_eol(raw_stream);
-            let cap = remaining_budget.min(MAX_SINGLE_PDF_STREAM_BYTES);
-            match decompress_pdf_flate(trimmed_stream, cap)? {
-                Some(buf) => {
-                    remaining_budget = remaining_budget.saturating_sub(buf.len());
-                    buf
-                }
-                None => {
-                    cursor = data_start + rel_end + 9;
-                    continue;
-                }
-            }
-        } else {
-            if raw_stream.len() > remaining_budget {
-                return Err("PDF content exceeds 32 MiB safety limit".to_owned());
-            }
-            remaining_budget = remaining_budget.saturating_sub(raw_stream.len());
-            raw_stream.to_vec()
+            continue;
         };
 
-        if find_subsequence(&decoded, b"beginbfchar").is_some()
-            || find_subsequence(&decoded, b"beginbfrange").is_some()
+        let next_endobj = find_keyword_token(bytes, body_start, b"endobj");
+        let next_stream = find_keyword_token(bytes, body_start, b"stream");
+
+        let (header_bytes, stream, next_cursor) = if let Some(stream_kw) = next_stream
+            && next_endobj.is_none_or(|end_pos| stream_kw < end_pos)
         {
-            parse_tounicode_cmap(&decoded, &mut cmap);
-        } else if find_subsequence(&decoded, b"BT").is_some() {
-            streams.push(decoded);
-        }
-
-        cursor = data_start + rel_end + 9;
-    }
-
-    let mut extracted = String::new();
-    for stream in &streams {
-        let piece = extract_text_from_pdf_content_stream(stream, &cmap);
-        let trimmed = piece.trim();
-        if !trimmed.is_empty() {
-            if !extracted.is_empty() {
-                extracted.push('\n');
+            let mut data_start = stream_kw + 6;
+            if bytes.get(data_start..data_start + 2) == Some(b"\r\n") {
+                data_start += 2;
+            } else if bytes.get(data_start) == Some(&b'\n') || bytes.get(data_start) == Some(&b'\r')
+            {
+                data_start += 1;
+            } else {
+                i = stream_kw + 6;
+                continue;
             }
-            extracted.push_str(trimmed);
+
+            let dict_slice = &bytes[body_start..stream_kw];
+            let Some(data_end) = locate_endstream(bytes, data_start, dict_slice) else {
+                break;
+            };
+            let after_endstream = data_end.saturating_add(9).min(bytes.len());
+            let obj_end = find_keyword_token(bytes, after_endstream, b"endobj")
+                .map_or(after_endstream, |p| p + 6);
+            let is_flate = has_pdf_name_token(dict_slice, b"FlateDecode");
+            (
+                dict_slice,
+                Some(PdfStreamSlice {
+                    dict: dict_slice,
+                    raw: &bytes[data_start..data_end],
+                    is_flate,
+                }),
+                obj_end,
+            )
+        } else if let Some(end_pos) = next_endobj {
+            (&bytes[body_start..end_pos], None, end_pos + 6)
+        } else {
+            break;
+        };
+
+        objects.push(PdfIndirectObject {
+            obj_num,
+            header_bytes,
+            stream,
+        });
+        i = next_cursor;
+    }
+    objects
+}
+
+fn match_indirect_obj_header(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let num_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == num_start || i - num_start > 10 {
+        return None;
+    }
+    let obj_num = std::str::from_utf8(&bytes[num_start..i])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    let ws1 = i;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == ws1 {
+        return None;
+    }
+    let gen_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == gen_start || i - gen_start > 6 {
+        return None;
+    }
+    let ws2 = i;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == ws2 {
+        return None;
+    }
+    if bytes.get(i..i + 3) != Some(b"obj") {
+        return None;
+    }
+    let after = i + 3;
+    if let Some(&next) = bytes.get(after)
+        && !is_pdf_delimiter_or_space(next)
+    {
+        return None;
+    }
+    Some((obj_num, after))
+}
+
+fn find_keyword_token(haystack: &[u8], from: usize, keyword: &[u8]) -> Option<usize> {
+    let mut cursor = from;
+    while cursor < haystack.len() {
+        let rel = find_subsequence(&haystack[cursor..], keyword)?;
+        let pos = cursor + rel;
+        let left_ok = pos == 0 || is_pdf_delimiter_or_space(haystack[pos - 1]);
+        let right_pos = pos + keyword.len();
+        let right_ok =
+            right_pos == haystack.len() || is_pdf_delimiter_or_space(haystack[right_pos]);
+        if left_ok && right_ok {
+            return Some(pos);
+        }
+        cursor = pos + 1;
+    }
+    None
+}
+
+fn locate_endstream(bytes: &[u8], data_start: usize, dict: &[u8]) -> Option<usize> {
+    if let Some(len) = parse_direct_pdf_length(dict)
+        && let Some(candidate) = data_start.checked_add(len)
+        && candidate <= bytes.len()
+    {
+        let mut check = candidate;
+        while check < bytes.len() && matches!(bytes[check], b'\r' | b'\n' | b' ' | b'\t') {
+            check += 1;
+        }
+        if bytes.get(check..check + 9) == Some(b"endstream") {
+            return Some(candidate);
         }
     }
+    let rel_end = find_subsequence(&bytes[data_start..], b"endstream")?;
+    Some(data_start + rel_end)
+}
 
-    let cleaned = extracted.trim().to_owned();
-    if cleaned.is_empty() {
-        Ok(ExtractedAttachmentText {
-            kind: AttachmentExtractionKind::Pdf,
-            text: None,
-            image_dimensions: None,
-            note: Some(
-                "PDF contains no extractable text (it may be scanned/image-only or encrypted)."
-                    .to_owned(),
-            ),
-        })
-    } else {
-        Ok(ExtractedAttachmentText {
-            kind: AttachmentExtractionKind::Pdf,
-            text: Some(cleaned),
-            image_dimensions: None,
-            note: None,
-        })
+fn parse_direct_pdf_length(dict: &[u8]) -> Option<usize> {
+    let value = pdf_dict_value_slice(dict, b"Length")?;
+    let mut i = 0usize;
+    while i < value.len() && value[i].is_ascii_whitespace() {
+        i += 1;
     }
+    let num_start = i;
+    while i < value.len() && value[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == num_start {
+        return None;
+    }
+    let num: usize = std::str::from_utf8(&value[num_start..i])
+        .ok()?
+        .parse()
+        .ok()?;
+    let mut j = i;
+    while j < value.len() && value[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j < value.len() && value[j].is_ascii_digit() {
+        while j < value.len() && value[j].is_ascii_digit() {
+            j += 1;
+        }
+        while j < value.len() && value[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if value.get(j) == Some(&b'R') {
+            return None;
+        }
+    }
+    Some(num)
+}
+
+fn trim_to_last_pdf_dict(window: &[u8]) -> &[u8] {
+    if let Some(pos) = window.windows(2).rposition(|w| w == b"<<") {
+        &window[pos..]
+    } else {
+        window
+    }
+}
+
+fn is_non_text_pdf_stream_dict(dict: &[u8]) -> bool {
+    if let Some(subtype) = pdf_dict_name_value(dict, b"Subtype")
+        && matches!(
+            subtype,
+            b"Image" | b"CIDFontType0C" | b"OpenType" | b"Type1C" | b"TrueType" | b"XML"
+        )
+    {
+        return true;
+    }
+    if let Some(obj_type) = pdf_dict_name_value(dict, b"Type")
+        && matches!(obj_type, b"Metadata" | b"XRef" | b"FontDescriptor")
+    {
+        return true;
+    }
+    if pdf_dict_value_slice(dict, b"Length1").is_some() {
+        return true;
+    }
+    if pdf_dict_value_slice(dict, b"Alternate").is_some()
+        && pdf_dict_value_slice(dict, b"N").is_some()
+    {
+        return true;
+    }
+    if has_pdf_name_token(dict, b"DCTDecode")
+        || has_pdf_name_token(dict, b"JPXDecode")
+        || has_pdf_name_token(dict, b"JBIG2Decode")
+        || has_pdf_name_token(dict, b"CCITTFaxDecode")
+    {
+        return true;
+    }
+    false
+}
+
+fn decode_pdf_stream_if_text(
+    stream: &PdfStreamSlice<'_>,
+    state: &mut PdfExtractionState,
+) -> Option<Vec<u8>> {
+    if is_non_text_pdf_stream_dict(stream.dict) {
+        return None;
+    }
+    if state.remaining_budget == 0 {
+        return None;
+    }
+    if stream.is_flate {
+        let trimmed = trim_trailing_pdf_eol(stream.raw);
+        let cap = state.remaining_budget.min(MAX_SINGLE_PDF_STREAM_BYTES);
+        match decompress_pdf_flate(trimmed, cap, &mut state.remaining_budget) {
+            PdfDecompressOutcome::Ok(buf) => Some(buf),
+            PdfDecompressOutcome::Oversized => {
+                state.saw_oversized_stream = true;
+                None
+            }
+            PdfDecompressOutcome::Corrupt => None,
+        }
+    } else {
+        let trimmed = trim_trailing_pdf_eol(stream.raw);
+        if trimmed.len() > MAX_SINGLE_PDF_STREAM_BYTES || trimmed.len() > state.remaining_budget {
+            state.saw_oversized_stream = true;
+            return None;
+        }
+        state.remaining_budget = state.remaining_budget.saturating_sub(trimmed.len());
+        Some(trimmed.to_vec())
+    }
+}
+
+fn is_pdf_page_dict(dict: &[u8]) -> bool {
+    pdf_dict_name_value(dict, b"Type") == Some(b"Page")
+}
+
+fn resolve_page_resources<'a>(
+    page_dict: &'a [u8],
+    objects: &'a [PdfIndirectObject<'a>],
+    by_num: &HashMap<u32, usize>,
+) -> &'a [u8] {
+    let mut current = page_dict;
+    for _ in 0..MAX_PDF_PARENT_DEPTH {
+        if let Some(res_val) = pdf_dict_value_slice(current, b"Resources") {
+            return resolve_dict_or_ref(res_val, objects, by_num);
+        }
+        let Some(parent_val) = pdf_dict_value_slice(current, b"Parent") else {
+            break;
+        };
+        let Some(parent_num) = parse_leading_indirect_ref(parent_val) else {
+            break;
+        };
+        let Some(&parent_idx) = by_num.get(&parent_num) else {
+            break;
+        };
+        current = objects[parent_idx].header_bytes;
+    }
+    b""
+}
+
+fn resolve_dict_or_ref<'a>(
+    value: &'a [u8],
+    objects: &'a [PdfIndirectObject<'a>],
+    by_num: &HashMap<u32, usize>,
+) -> &'a [u8] {
+    let trimmed = skip_pdf_ws(value);
+    if trimmed.starts_with(b"<<") {
+        extract_balanced_pdf_dict(trimmed).unwrap_or(trimmed)
+    } else if let Some(obj_num) = parse_leading_indirect_ref(trimmed)
+        && let Some(&idx) = by_num.get(&obj_num)
+    {
+        objects[idx].header_bytes
+    } else {
+        b""
+    }
+}
+
+fn build_resource_font_map(
+    resources_dict: &[u8],
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+    state: &mut PdfExtractionState,
+) -> HashMap<Vec<u8>, PdfFontInfo> {
+    let mut fonts = HashMap::new();
+    let Some(font_val) = pdf_dict_value_slice(resources_dict, b"Font") else {
+        return fonts;
+    };
+    let font_dict = resolve_dict_or_ref(font_val, objects, by_num);
+    for (name, val) in parse_pdf_dict_entries(font_dict) {
+        let resolved_font_dict = resolve_dict_or_ref(val, objects, by_num);
+        if resolved_font_dict.is_empty() {
+            continue;
+        }
+        let info = parse_pdf_font_info(resolved_font_dict, objects, by_num, state);
+        fonts.insert(name, info);
+    }
+    fonts
+}
+
+fn build_resource_xobject_map(
+    resources_dict: &[u8],
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+) -> HashMap<Vec<u8>, u32> {
+    let mut xobjects = HashMap::new();
+    let Some(xobj_val) = pdf_dict_value_slice(resources_dict, b"XObject") else {
+        return xobjects;
+    };
+    let xobj_dict = resolve_dict_or_ref(xobj_val, objects, by_num);
+    for (name, val) in parse_pdf_dict_entries(xobj_dict) {
+        if let Some(obj_num) = parse_leading_indirect_ref(val) {
+            xobjects.insert(name, obj_num);
+        }
+    }
+    xobjects
+}
+
+fn parse_pdf_font_info(
+    font_dict: &[u8],
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+    state: &mut PdfExtractionState,
+) -> PdfFontInfo {
+    let to_unicode = pdf_dict_value_slice(font_dict, b"ToUnicode")
+        .and_then(parse_leading_indirect_ref)
+        .and_then(|cmap_obj_num| {
+            if let Some(cached) = state.cmap_cache.get(&cmap_obj_num) {
+                return Some(cached.clone());
+            }
+            let &idx = by_num.get(&cmap_obj_num)?;
+            let stream = objects[idx].stream.as_ref()?;
+            let decoded = decode_pdf_stream_if_text(stream, state)?;
+            let mut cmap = PdfCMap::default();
+            parse_tounicode_cmap(&decoded, &mut cmap);
+            if cmap.map.is_empty() {
+                return None;
+            }
+            state.cmap_cache.insert(cmap_obj_num, cmap.clone());
+            Some(cmap)
+        });
+
+    let subtype = pdf_dict_name_value(font_dict, b"Subtype");
+    let encoding_name = pdf_dict_name_value(font_dict, b"Encoding").or_else(|| {
+        let enc_val = pdf_dict_value_slice(font_dict, b"Encoding")?;
+        let enc_dict = resolve_dict_or_ref(enc_val, objects, by_num);
+        pdf_dict_name_value(enc_dict, b"BaseEncoding")
+    });
+
+    let encoding = if to_unicode.is_none()
+        && (subtype == Some(b"Type0")
+            || matches!(encoding_name, Some(b"Identity-H" | b"Identity-V")))
+    {
+        PdfFontEncoding::UnmappedCid
+    } else if encoding_name == Some(b"MacRomanEncoding") {
+        PdfFontEncoding::MacRoman
+    } else if encoding_name == Some(b"WinAnsiEncoding") {
+        PdfFontEncoding::WinAnsi
+    } else {
+        PdfFontEncoding::Default
+    };
+
+    PdfFontInfo {
+        to_unicode,
+        encoding,
+    }
+}
+
+fn parse_pdf_contents_refs(page_dict: &[u8]) -> Vec<u32> {
+    let Some(val) = pdf_dict_value_slice(page_dict, b"Contents") else {
+        return Vec::new();
+    };
+    let trimmed = skip_pdf_ws(val);
+    if let Some(single) = parse_leading_indirect_ref(trimmed) {
+        return vec![single];
+    }
+    if trimmed.starts_with(b"[") {
+        let mut refs = Vec::new();
+        let mut i = 1usize;
+        while i < trimmed.len() && trimmed[i] != b']' {
+            if let Some((num, consumed)) = parse_indirect_ref_with_len(&trimmed[i..]) {
+                refs.push(num);
+                i += consumed;
+            } else {
+                i += 1;
+            }
+        }
+        return refs;
+    }
+    Vec::new()
+}
+
+fn skip_pdf_ws(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn extract_balanced_pdf_dict(slice: &[u8]) -> Option<&[u8]> {
+    let start = find_subsequence(slice, b"<<")?;
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < slice.len() {
+        if slice[i] == b'(' {
+            let (_, next_i) = parse_pdf_literal_string(slice, i);
+            i = next_i;
+            continue;
+        }
+        if slice.get(i..i + 2) == Some(b"<<") {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if slice.get(i..i + 2) == Some(b">>") {
+            depth = depth.saturating_sub(1);
+            i += 2;
+            if depth == 0 {
+                return Some(&slice[start..i]);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Some(&slice[start..])
+}
+
+fn pdf_dict_value_slice<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let inner = strip_outer_dict_delimiters(dict);
+    let mut i = 0usize;
+    let mut dict_depth = 0usize;
+    let mut arr_depth = 0usize;
+    while i < inner.len() {
+        let b = inner[i];
+        if b == b'(' {
+            let (_, next_i) = parse_pdf_literal_string(inner, i);
+            i = next_i;
+            continue;
+        }
+        if inner.get(i..i + 2) == Some(b"<<") {
+            dict_depth += 1;
+            i += 2;
+            continue;
+        }
+        if inner.get(i..i + 2) == Some(b">>") {
+            dict_depth = dict_depth.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            arr_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            arr_depth = arr_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if dict_depth == 0 && arr_depth == 0 && b == b'/' {
+            let name_start = i + 1;
+            let mut name_end = name_start;
+            while name_end < inner.len() && !is_pdf_delimiter_or_space(inner[name_end]) {
+                name_end += 1;
+            }
+            if &inner[name_start..name_end] == key {
+                return Some(&inner[name_end..]);
+            }
+            i = name_end;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_outer_dict_delimiters(dict: &[u8]) -> &[u8] {
+    let trimmed = skip_pdf_ws(dict);
+    if let Some(after_open) = trimmed.strip_prefix(b"<<") {
+        if let Some(balanced) = extract_balanced_pdf_dict(trimmed)
+            && balanced.len() >= 4
+        {
+            return &balanced[2..balanced.len() - 2];
+        }
+        return after_open;
+    }
+    trimmed
+}
+
+fn pdf_dict_name_value<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let val = skip_pdf_ws(pdf_dict_value_slice(dict, key)?);
+    let rest = val.strip_prefix(b"/")?;
+    let mut end = 0usize;
+    while end < rest.len() && !is_pdf_delimiter_or_space(rest[end]) {
+        end += 1;
+    }
+    (end > 0).then_some(&rest[..end])
+}
+
+fn has_pdf_name_token(bytes: &[u8], name: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && !is_pdf_delimiter_or_space(bytes[end]) {
+                end += 1;
+            }
+            if &bytes[start..end] == name {
+                return true;
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn parse_pdf_dict_entries(dict: &[u8]) -> Vec<(Vec<u8>, &[u8])> {
+    let inner = strip_outer_dict_delimiters(dict);
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+    while i < inner.len() {
+        while i < inner.len() && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= inner.len() || inner[i] != b'/' {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        let mut name_end = name_start;
+        while name_end < inner.len() && !is_pdf_delimiter_or_space(inner[name_end]) {
+            name_end += 1;
+        }
+        let key = inner[name_start..name_end].to_vec();
+        i = name_end;
+        while i < inner.len() && inner[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val_start = i;
+        if inner.get(i..i + 2) == Some(b"<<") {
+            if let Some(sub) = extract_balanced_pdf_dict(&inner[i..]) {
+                entries.push((key, sub));
+                i += sub.len();
+                continue;
+            }
+        } else if let Some((_, consumed)) = parse_indirect_ref_with_len(&inner[i..]) {
+            entries.push((key, &inner[val_start..val_start + consumed]));
+            i += consumed;
+            continue;
+        } else {
+            while i < inner.len() && inner[i] != b'/' {
+                i += 1;
+            }
+            entries.push((key, &inner[val_start..i]));
+            continue;
+        }
+        i += 1;
+    }
+    entries
+}
+
+fn parse_leading_indirect_ref(bytes: &[u8]) -> Option<u32> {
+    parse_indirect_ref_with_len(bytes).map(|(num, _)| num)
+}
+
+fn parse_indirect_ref_with_len(bytes: &[u8]) -> Option<(u32, usize)> {
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let num_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == num_start || i - num_start > 10 {
+        return None;
+    }
+    let obj_num = std::str::from_utf8(&bytes[num_start..i])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    let ws1 = i;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == ws1 {
+        return None;
+    }
+    let gen_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == gen_start || i - gen_start > 6 {
+        return None;
+    }
+    let ws2 = i;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == ws2 || bytes.get(i) != Some(&b'R') {
+        return None;
+    }
+    let end = i + 1;
+    if let Some(&next) = bytes.get(end)
+        && !is_pdf_delimiter_or_space(next)
+    {
+        return None;
+    }
+    Some((obj_num, end))
 }
 
 fn trim_trailing_pdf_eol(mut slice: &[u8]) -> &[u8] {
@@ -1030,119 +2172,254 @@ fn trim_trailing_pdf_eol(mut slice: &[u8]) -> &[u8] {
     slice
 }
 
-fn decompress_pdf_flate(compressed: &[u8], limit: usize) -> Result<Option<Vec<u8>>, String> {
+fn decompress_pdf_flate(
+    compressed: &[u8],
+    limit: usize,
+    remaining_budget: &mut usize,
+) -> PdfDecompressOutcome {
     let mut zlib_out = Vec::new();
     let zlib_res = ZlibDecoder::new(compressed)
         .take((limit as u64).saturating_add(1))
         .read_to_end(&mut zlib_out);
+    *remaining_budget = remaining_budget.saturating_sub(zlib_out.len());
     if zlib_out.len() > limit {
-        return Err("PDF FlateDecode stream exceeded 32 MiB safety limit".to_owned());
+        return PdfDecompressOutcome::Oversized;
     }
     if zlib_res.is_ok() {
-        return Ok(Some(zlib_out));
+        return PdfDecompressOutcome::Ok(zlib_out);
     }
 
+    if *remaining_budget == 0 {
+        return PdfDecompressOutcome::Oversized;
+    }
+
+    let raw_limit = limit.min(*remaining_budget);
     let mut raw_out = Vec::new();
     let raw_res = DeflateDecoder::new(compressed)
-        .take((limit as u64).saturating_add(1))
+        .take((raw_limit as u64).saturating_add(1))
         .read_to_end(&mut raw_out);
-    if raw_out.len() > limit {
-        return Err("PDF FlateDecode stream exceeded 32 MiB safety limit".to_owned());
+    *remaining_budget = remaining_budget.saturating_sub(raw_out.len());
+    if raw_out.len() > raw_limit {
+        return PdfDecompressOutcome::Oversized;
     }
     if raw_res.is_ok() {
-        return Ok(Some(raw_out));
+        return PdfDecompressOutcome::Ok(raw_out);
     }
 
-    Ok(None)
+    PdfDecompressOutcome::Corrupt
 }
 
-fn parse_tounicode_cmap(data: &[u8], cmap: &mut HashMap<Vec<u8>, String>) {
-    let text = String::from_utf8_lossy(data);
-    let mut in_bfchar = false;
-    let mut in_bfrange = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.ends_with("beginbfchar") {
-            in_bfchar = true;
-            continue;
-        }
-        if trimmed == "endbfchar" {
-            in_bfchar = false;
-            continue;
-        }
-        if trimmed.ends_with("beginbfrange") {
-            in_bfrange = true;
-            continue;
-        }
-        if trimmed == "endbfrange" {
-            in_bfrange = false;
-            continue;
-        }
-
-        if in_bfchar {
-            let hex_tokens = extract_hex_tokens(trimmed);
-            if hex_tokens.len() >= 2
-                && let Some(decoded) = decode_utf16be_hex(&hex_tokens[1])
-            {
-                cmap.insert(hex_tokens[0].clone(), decoded);
-            }
-        } else if in_bfrange {
-            let hex_tokens = extract_hex_tokens(trimmed);
-            if hex_tokens.len() >= 3
-                && hex_tokens[0].len() == hex_tokens[1].len()
-                && hex_tokens[0].len() <= 2
-            {
-                let start = bytes_to_u32(&hex_tokens[0]);
-                let end = bytes_to_u32(&hex_tokens[1]);
-                let dst_start = bytes_to_u32(&hex_tokens[2]);
-                if end >= start && end - start <= 1_024 {
-                    for offset in 0..=(end - start) {
-                        let code = start + offset;
-                        let key = if hex_tokens[0].len() == 1 {
-                            vec![code as u8]
-                        } else {
-                            (code as u16).to_be_bytes().to_vec()
-                        };
-                        if let Some(ch) = char::from_u32(dst_start + offset) {
-                            cmap.insert(key, ch.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
+enum CMapToken {
+    Hex(Vec<u8>),
+    ArrayStart,
+    ArrayEnd,
+    Word(String),
 }
 
-fn extract_hex_tokens(line: &str) -> Vec<Vec<u8>> {
+fn tokenize_cmap(text: &str) -> Vec<CMapToken> {
     let mut tokens = Vec::new();
-    let bytes = line.as_bytes();
-    let mut i = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'<'
-            && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>')
-        {
-            let hex_str = &line[i + 1..i + 1 + rel_end];
-            if let Some(decoded) = decode_hex_bytes(hex_str) {
-                tokens.push(decoded);
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
             }
-            i += rel_end + 2;
-        } else {
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) != Some(&b'<') {
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&c| c == b'>') {
+                let hex_str = &text[i + 1..i + 1 + rel_end];
+                if let Some(decoded) = decode_hex_bytes(hex_str) {
+                    tokens.push(CMapToken::Hex(decoded));
+                }
+                i += rel_end + 2;
+                continue;
+            }
+            break;
+        }
+        if b == b'[' {
+            tokens.push(CMapToken::ArrayStart);
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            tokens.push(CMapToken::ArrayEnd);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'<' | b'>' | b'[' | b']' | b'%')
+        {
             i += 1;
         }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        tokens.push(CMapToken::Word(text[start..i].to_owned()));
     }
     tokens
 }
 
+fn insert_cmap_entry(cmap: &mut PdfCMap, key: Vec<u8>, mut value: String) {
+    if cmap.map.len() >= MAX_CMAP_ENTRIES || key.is_empty() || value.is_empty() {
+        return;
+    }
+    if value.len() > MAX_CMAP_ENTRY_BYTES {
+        let cut = floor_char_boundary(&value, MAX_CMAP_ENTRY_BYTES);
+        value.truncate(cut);
+    }
+    if key.len() == 2 {
+        cmap.has_two_byte_keys = true;
+    } else if key.len() == 1 {
+        cmap.has_one_byte_keys = true;
+    }
+    cmap.map.insert(key, value);
+}
+
+fn parse_tounicode_cmap(data: &[u8], cmap: &mut PdfCMap) {
+    let text = String::from_utf8_lossy(data);
+    let tokens = tokenize_cmap(&text);
+    let mut i = 0usize;
+    let mut mode = 0u8;
+
+    while i < tokens.len() && cmap.map.len() < MAX_CMAP_ENTRIES {
+        match &tokens[i] {
+            CMapToken::Word(w) if w == "beginbfchar" => {
+                mode = 1;
+                i += 1;
+            }
+            CMapToken::Word(w) if w == "endbfchar" => {
+                mode = 0;
+                i += 1;
+            }
+            CMapToken::Word(w) if w == "beginbfrange" => {
+                mode = 2;
+                i += 1;
+            }
+            CMapToken::Word(w) if w == "endbfrange" => {
+                mode = 0;
+                i += 1;
+            }
+            CMapToken::Hex(src) if mode == 1 => {
+                if let Some(CMapToken::Hex(dst)) = tokens.get(i + 1) {
+                    if let Some(decoded) = decode_utf16be_hex(dst) {
+                        insert_cmap_entry(cmap, src.clone(), decoded);
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            CMapToken::Hex(low_bytes) if mode == 2 => {
+                let Some(CMapToken::Hex(high_bytes)) = tokens.get(i + 1) else {
+                    i += 1;
+                    continue;
+                };
+                if low_bytes.len() != high_bytes.len()
+                    || low_bytes.is_empty()
+                    || low_bytes.len() > 2
+                {
+                    i += 2;
+                    continue;
+                }
+                let start = bytes_to_u32(low_bytes);
+                let end = bytes_to_u32(high_bytes);
+                let key_len = low_bytes.len();
+                match tokens.get(i + 2) {
+                    Some(CMapToken::ArrayStart) => {
+                        let mut j = i + 3;
+                        let mut offset = 0u32;
+                        while j < tokens.len() {
+                            match &tokens[j] {
+                                CMapToken::ArrayEnd => {
+                                    j += 1;
+                                    break;
+                                }
+                                CMapToken::Hex(dst) => {
+                                    if let Some(code) = start.checked_add(offset)
+                                        && code <= end
+                                        && offset <= 4_096
+                                        && let Some(decoded) = decode_utf16be_hex(dst)
+                                    {
+                                        insert_cmap_entry(
+                                            cmap,
+                                            encode_cmap_key(code, key_len),
+                                            decoded,
+                                        );
+                                    }
+                                    offset = offset.saturating_add(1);
+                                    j += 1;
+                                }
+                                _ => {
+                                    j += 1;
+                                }
+                            }
+                        }
+                        i = j;
+                    }
+                    Some(CMapToken::Hex(dst_bytes)) => {
+                        if end >= start && end - start <= 4_096 {
+                            let dst_start = bytes_to_u32(dst_bytes);
+                            for offset in 0..=(end - start) {
+                                let Some(code) = start.checked_add(offset) else {
+                                    break;
+                                };
+                                let Some(dst_code) = dst_start.checked_add(offset) else {
+                                    break;
+                                };
+                                if let Some(ch) = char::from_u32(dst_code) {
+                                    insert_cmap_entry(
+                                        cmap,
+                                        encode_cmap_key(code, key_len),
+                                        ch.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        i += 3;
+                    }
+                    _ => {
+                        i += 2;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn encode_cmap_key(code: u32, key_len: usize) -> Vec<u8> {
+    if key_len == 1 {
+        vec![code as u8]
+    } else {
+        (code as u16).to_be_bytes().to_vec()
+    }
+}
+
 fn bytes_to_u32(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
+    bytes
+        .iter()
+        .take(4)
+        .fold(0u32, |acc, &b| (acc << 8) | u32::from(b))
 }
 
 fn decode_utf16be_hex(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
         return None;
     }
-    let units: Vec<u16> = bytes
+    let max_units = MAX_CMAP_ENTRY_BYTES.min(bytes.len() / 2);
+    let units: Vec<u16> = bytes[..max_units * 2]
         .as_chunks::<2>()
         .0
         .iter()
@@ -1151,13 +2428,26 @@ fn decode_utf16be_hex(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-fn extract_text_from_pdf_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
-    let mut out = String::new();
+#[allow(clippy::too_many_arguments)]
+fn extract_text_from_pdf_content_stream(
+    stream: &[u8],
+    font_map: &HashMap<Vec<u8>, PdfFontInfo>,
+    fallback_cmaps: &[PdfCMap],
+    xobjects: &HashMap<Vec<u8>, u32>,
+    objects: &[PdfIndirectObject<'_>],
+    by_num: &HashMap<u32, usize>,
+    state: &mut PdfExtractionState,
+    out: &mut BoundedTextBuilder,
+    visited_xobjs: &mut HashSet<u32>,
+    depth: usize,
+) {
     let mut in_text_object = false;
     let mut operands: Vec<PdfOperand> = Vec::new();
+    let mut current_font: Option<Vec<u8>> = None;
+    let mut fallback_font_order: Vec<Vec<u8>> = Vec::new();
     let mut i = 0usize;
 
-    while i < stream.len() {
+    while i < stream.len() && !out.is_full() {
         let b = stream[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -1196,11 +2486,12 @@ fn extract_text_from_pdf_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, S
             continue;
         }
         if b == b'/' {
-            i += 1;
+            let name_start = i + 1;
+            i = name_start;
             while i < stream.len() && !is_pdf_delimiter_or_space(stream[i]) {
                 i += 1;
             }
-            operands.clear();
+            operands.push(PdfOperand::Name(stream[name_start..i].to_vec()));
             continue;
         }
 
@@ -1226,34 +2517,115 @@ fn extract_text_from_pdf_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, S
             }
             b"ET" => {
                 if in_text_object && !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
+                    let _ = out.push_char('\n');
                 }
                 in_text_object = false;
             }
+            b"Tf" => {
+                if let Some(name) = operands.iter().rev().find_map(|op| match op {
+                    PdfOperand::Name(n) => Some(n.clone()),
+                    _ => None,
+                }) {
+                    if font_map.is_empty()
+                        && fallback_cmaps.len() > 1
+                        && !fallback_font_order.contains(&name)
+                    {
+                        fallback_font_order.push(name.clone());
+                    }
+                    current_font = Some(name);
+                }
+            }
+            b"Do" if depth < MAX_PDF_XOBJECT_DEPTH => {
+                if let Some(PdfOperand::Name(xobj_name)) = operands.last()
+                    && let Some(&obj_num) = xobjects.get(xobj_name)
+                    && visited_xobjs.insert(obj_num)
+                    && let Some(&idx) = by_num.get(&obj_num)
+                    && let Some(xobj_stream) = &objects[idx].stream
+                    && pdf_dict_name_value(xobj_stream.dict, b"Subtype") == Some(b"Form")
+                    && let Some(decoded) = decode_pdf_stream_if_text(xobj_stream, state)
+                {
+                    let form_res = pdf_dict_value_slice(xobj_stream.dict, b"Resources")
+                        .map(|val| resolve_dict_or_ref(val, objects, by_num))
+                        .unwrap_or(b"");
+                    let form_fonts = if form_res.is_empty() {
+                        font_map.clone()
+                    } else {
+                        let mut merged = font_map.clone();
+                        merged.extend(build_resource_font_map(form_res, objects, by_num, state));
+                        merged
+                    };
+                    let form_xobjs = if form_res.is_empty() {
+                        xobjects.clone()
+                    } else {
+                        let mut merged = xobjects.clone();
+                        merged.extend(build_resource_xobject_map(form_res, objects, by_num));
+                        merged
+                    };
+                    extract_text_from_pdf_content_stream(
+                        &decoded,
+                        &form_fonts,
+                        fallback_cmaps,
+                        &form_xobjs,
+                        objects,
+                        by_num,
+                        state,
+                        out,
+                        visited_xobjs,
+                        depth + 1,
+                    );
+                }
+            }
             b"Tj" if in_text_object => {
                 if let Some(PdfOperand::Bytes(raw)) = operands.last() {
-                    out.push_str(&decode_pdf_text_bytes(raw, cmap));
+                    let (font_info, fallback_cmap) = resolve_active_font(
+                        current_font.as_deref(),
+                        font_map,
+                        fallback_cmaps,
+                        &fallback_font_order,
+                    );
+                    decode_pdf_text_bytes_into(raw, font_info, fallback_cmap, state, out);
                 }
             }
             b"'" | b"\"" if in_text_object => {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
+                if !out.is_empty() && !out.ends_with('\n') && !out.push_char('\n') {
+                    break;
                 }
                 if let Some(PdfOperand::Bytes(raw)) = operands.last() {
-                    out.push_str(&decode_pdf_text_bytes(raw, cmap));
+                    let (font_info, fallback_cmap) = resolve_active_font(
+                        current_font.as_deref(),
+                        font_map,
+                        fallback_cmaps,
+                        &fallback_font_order,
+                    );
+                    decode_pdf_text_bytes_into(raw, font_info, fallback_cmap, state, out);
                 }
             }
             b"TJ" if in_text_object => {
                 if let Some(PdfOperand::Array(items)) = operands.last() {
+                    let (font_info, fallback_cmap) = resolve_active_font(
+                        current_font.as_deref(),
+                        font_map,
+                        fallback_cmaps,
+                        &fallback_font_order,
+                    );
                     for item in items {
+                        if out.is_full() {
+                            break;
+                        }
                         match item {
                             PdfOperand::Bytes(raw) => {
-                                out.push_str(&decode_pdf_text_bytes(raw, cmap));
+                                decode_pdf_text_bytes_into(
+                                    raw,
+                                    font_info,
+                                    fallback_cmap,
+                                    state,
+                                    out,
+                                );
                             }
                             PdfOperand::Number(kern)
-                                if *kern < -180.0 && !out.ends_with([' ', '\n']) =>
+                                if *kern < -180.0 && !out.ends_with_space_or_newline() =>
                             {
-                                out.push(' ');
+                                let _ = out.push_char(' ');
                             }
                             _ => {}
                         }
@@ -1262,7 +2634,7 @@ fn extract_text_from_pdf_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, S
             }
             b"T*" if in_text_object => {
                 if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
+                    let _ = out.push_char('\n');
                 }
             }
             b"Td" | b"TD" if in_text_object => {
@@ -1271,19 +2643,41 @@ fn extract_text_from_pdf_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, S
                     _ => 0.0,
                 };
                 if dy.abs() > 0.1 && !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
+                    let _ = out.push_char('\n');
                 }
             }
             _ => {}
         }
         operands.clear();
     }
+}
 
-    out
+fn resolve_active_font<'a>(
+    current_font: Option<&[u8]>,
+    font_map: &'a HashMap<Vec<u8>, PdfFontInfo>,
+    fallback_cmaps: &'a [PdfCMap],
+    fallback_font_order: &[Vec<u8>],
+) -> (Option<&'a PdfFontInfo>, Option<&'a PdfCMap>) {
+    if !font_map.is_empty() {
+        return (current_font.and_then(|name| font_map.get(name)), None);
+    }
+    if fallback_cmaps.len() == 1 {
+        return (None, Some(&fallback_cmaps[0]));
+    }
+    if fallback_cmaps.len() > 1
+        && let Some(name) = current_font
+        && let Some(pos) = fallback_font_order
+            .iter()
+            .position(|f| f.as_slice() == name)
+    {
+        return (None, fallback_cmaps.get(pos));
+    }
+    (None, None)
 }
 
 enum PdfOperand {
     Bytes(Vec<u8>),
+    Name(Vec<u8>),
     Number(f64),
     Array(Vec<PdfOperand>),
 }
@@ -1466,46 +2860,193 @@ fn parse_pdf_array(stream: &[u8], start: usize) -> (Vec<PdfOperand>, usize) {
     (items, i)
 }
 
-fn decode_pdf_text_bytes(raw: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
+fn decode_pdf_text_bytes_into(
+    raw: &[u8],
+    font_info: Option<&PdfFontInfo>,
+    fallback_cmap: Option<&PdfCMap>,
+    state: &mut PdfExtractionState,
+    out: &mut BoundedTextBuilder,
+) {
+    if raw.is_empty() || out.is_full() {
+        return;
+    }
     if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
-        let units: Vec<u16> = raw[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_be_bytes(pair))
-            .collect();
-        return String::from_utf16_lossy(&units);
+        let pairs = raw[2..].as_chunks::<2>().0;
+        for decoded in char::decode_utf16(pairs.iter().map(|&p| u16::from_be_bytes(p))) {
+            let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+            if !out.push_char(ch) {
+                break;
+            }
+        }
+        return;
     }
 
-    if !cmap.is_empty() {
-        let mut mapped = String::new();
-        let mut matched_any = false;
-        let mut i = 0;
-        while i < raw.len() {
-            if i + 2 <= raw.len()
-                && let Some(ch) = cmap.get(&raw[i..i + 2])
+    let active_cmap = font_info
+        .and_then(|f| f.to_unicode.as_ref())
+        .or(fallback_cmap);
+
+    if let Some(cmap) = active_cmap {
+        let mut i = 0usize;
+        while i < raw.len() && !out.is_full() {
+            if cmap.has_two_byte_keys
+                && i + 2 <= raw.len()
+                && let Some(ch) = cmap.map.get(&raw[i..i + 2])
             {
-                mapped.push_str(ch);
-                matched_any = true;
+                let _ = out.push_str(ch);
                 i += 2;
-            } else if let Some(ch) = cmap.get(&raw[i..i + 1]) {
-                mapped.push_str(ch);
-                matched_any = true;
+            } else if cmap.has_one_byte_keys
+                && let Some(ch) = cmap.map.get(&raw[i..i + 1])
+            {
+                let _ = out.push_str(ch);
                 i += 1;
             } else {
-                mapped.push(raw[i] as char);
+                let b = raw[i];
+                if b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\n') {
+                    let _ = out.push_char(b as char);
+                }
                 i += 1;
             }
         }
-        if matched_any {
-            return mapped;
-        }
+        return;
     }
 
-    if let Ok(utf8) = std::str::from_utf8(raw) {
-        return utf8.to_owned();
+    let encoding = font_info.map_or(PdfFontEncoding::Default, |f| f.encoding);
+    match encoding {
+        PdfFontEncoding::UnmappedCid => {
+            state.had_unmapped_cid = true;
+        }
+        PdfFontEncoding::MacRoman => {
+            for &b in raw {
+                if let Some(ch) = decode_mac_roman_byte(b)
+                    && !out.push_char(ch)
+                {
+                    break;
+                }
+            }
+        }
+        PdfFontEncoding::WinAnsi => {
+            for &b in raw {
+                if let Some(ch) = decode_win_ansi_byte(b)
+                    && !out.push_char(ch)
+                {
+                    break;
+                }
+            }
+        }
+        PdfFontEncoding::Default => {
+            if let Ok(utf8) = std::str::from_utf8(raw) {
+                for ch in utf8.chars() {
+                    if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') {
+                        let mapped = if ch == '\r' { '\n' } else { ch };
+                        if !out.push_char(mapped) {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for &b in raw {
+                    if let Some(ch) = decode_win_ansi_byte(b)
+                        && !out.push_char(ch)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
     }
-    raw.iter().map(|&b| b as char).collect()
+}
+
+fn decode_mac_roman_byte(b: u8) -> Option<char> {
+    if b < 0x80 {
+        return decode_ascii_text_byte(b);
+    }
+    const MAC_ROMAN_HIGH: [char; 128] = [
+        'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é', 'è', 'ê', 'ë',
+        'í', 'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û', 'ü', '†', '°', '¢', '£',
+        '§', '•', '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ', 'Ø', '∞', '±', '≤', '≥', '¥', 'µ',
+        '∂', '∑', '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø', '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«',
+        '»', '…', '\u{00A0}', 'À', 'Ã', 'Õ', 'Œ', 'œ', '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ',
+        'Ÿ', '⁄', '€', '‹', '›', 'ﬁ', 'ﬂ', '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í',
+        'Î', 'Ï', 'Ì', 'Ó', 'Ô', '\u{F8FF}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚',
+        '¸', '˝', '˛', 'ˇ',
+    ];
+    Some(MAC_ROMAN_HIGH[(b - 0x80) as usize])
+}
+
+fn decode_win_ansi_byte(b: u8) -> Option<char> {
+    if b < 0x80 {
+        return decode_ascii_text_byte(b);
+    }
+    if b >= 0xA0 {
+        return Some(b as char);
+    }
+    const WIN_ANSI_C1: [Option<char>; 32] = [
+        Some('€'),
+        None,
+        Some('‚'),
+        Some('ƒ'),
+        Some('„'),
+        Some('…'),
+        Some('†'),
+        Some('‡'),
+        Some('ˆ'),
+        Some('‰'),
+        Some('Š'),
+        Some('‹'),
+        Some('Œ'),
+        None,
+        Some('Ž'),
+        None,
+        None,
+        Some('‘'),
+        Some('’'),
+        Some('“'),
+        Some('”'),
+        Some('•'),
+        Some('–'),
+        Some('—'),
+        Some('˜'),
+        Some('™'),
+        Some('š'),
+        Some('›'),
+        Some('œ'),
+        None,
+        Some('ž'),
+        Some('Ÿ'),
+    ];
+    WIN_ANSI_C1[(b - 0x80) as usize]
+}
+
+fn decode_ascii_text_byte(b: u8) -> Option<char> {
+    match b {
+        0x20..=0x7E => Some(b as char),
+        b'\t' | b'\n' => Some(b as char),
+        b'\r' => Some('\n'),
+        _ => None,
+    }
+}
+
+fn is_readable_extracted_text(text: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut garbage = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        let code = ch as u32;
+        if ch == char::REPLACEMENT_CHARACTER
+            || ch.is_control()
+            || (0xE000..=0xF8FF).contains(&code)
+            || (0xF0000..=0x10FFFF).contains(&code)
+        {
+            garbage += 1;
+        }
+    }
+    if non_ws == 0 {
+        return false;
+    }
+    garbage.saturating_mul(5) < non_ws.saturating_mul(3)
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {

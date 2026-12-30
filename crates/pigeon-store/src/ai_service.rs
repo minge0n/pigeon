@@ -228,6 +228,7 @@ impl PimAiService {
 
     /// Turning AI off takes effect even when the choice cannot be saved.
     pub fn update_settings(&self, next: &AiSettings) -> StoreResult<()> {
+        let next = next.clone().normalized();
         let previous_settings = self.settings();
         if !next.enabled {
             self.credentials.set_enabled(false);
@@ -239,15 +240,15 @@ impl PimAiService {
 
         let cleanup = self.sync_custom_server_origin(&previous_settings.provider, &next.provider);
         if !next.enabled {
-            let saved = self.store.set_ai_settings(next);
+            let saved = self.store.set_ai_settings(&next);
             return saved.and(cleanup);
         }
 
         cleanup?;
-        let saved = self.store.set_ai_settings(next);
+        let saved = self.store.set_ai_settings(&next);
         if saved.is_ok() {
             self.credentials.set_enabled(true);
-            self.runtime.update_settings(next.clone());
+            self.runtime.update_settings(next);
         }
         saved
     }

@@ -3,13 +3,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{TimeZone, Utc};
 use pigeon_ai::tasks::RewriteTransform;
 use pigeon_ai::{
-    AiChatSession, AiError, AiProviderConfig, AiSettings, ChatGptOAuthCredentials, ChatTurnEvent,
-    PendingChatAction, PigeonReadToolCall, PigeonToolExecutor, SecretString,
+    AiChatSession, AiError, AiProvider, AiProviderConfig, AiProviderKind, AiRequest, AiResponse,
+    AiSettings, AiStream, ChatGptOAuthCredentials, ChatTurnEvent, PendingChatAction,
+    PigeonReadToolCall, PigeonToolExecutor, ProviderAvailability, ProviderFactory, SecretString,
+    TokenUsage,
 };
 use pigeon_core::model::{
     Account, AccountId, AccountSettings, AttachmentId, AttachmentMeta, BodyCacheState, Calendar,
@@ -2210,4 +2213,213 @@ fn reset_attempts_keychain_and_session_wipe_even_when_settings_save_errors() {
         !sessions_root.exists(),
         "ai-sessions must still be wiped when settings save fails"
     );
+}
+
+#[test]
+fn pim_store_and_service_normalize_legacy_suffixed_agy_model_settings() {
+    let dir = tempdir().expect("tempdir");
+    let vault = Arc::new(MemoryCredentialVault::new());
+    let config = StoreConfig::new(dir.path().join("pim.sqlite3"), dir.path().join("blobs"));
+    let store = PimStore::open(config, vault).expect("open store");
+
+    store
+        .set_meta(
+            pigeon_store::AI_SETTINGS_META_KEY,
+            r#"{"enabled":true,"provider":{"kind":"agy_cli","model":"gemini-4-neon-xhigh","effort":null,"timeout_secs":120}}"#,
+        )
+        .expect("seed legacy suffixed settings");
+
+    let loaded = store.get_ai_settings().expect("load normalized settings");
+    assert_eq!(
+        loaded.provider,
+        AiProviderConfig::AgyCli {
+            binary_path: None,
+            model: Some("gemini-4-neon".to_owned()),
+            effort: Some(pigeon_ai::AgyEffort::Xhigh),
+            timeout_secs: 120,
+        }
+    );
+
+    let service = PimAiService::new(store.clone()).expect("service");
+    assert_eq!(service.settings().provider, loaded.provider);
+
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: None,
+                model: Some("gemini-4-neon-xhigh".to_owned()),
+                effort: Some(pigeon_ai::AgyEffort::Low),
+                timeout_secs: 120,
+            },
+            ..AiSettings::default()
+        })
+        .expect("save explicit effort with suffixed model");
+
+    let expected_explicit = AiProviderConfig::AgyCli {
+        binary_path: None,
+        model: Some("gemini-4-neon".to_owned()),
+        effort: Some(pigeon_ai::AgyEffort::Low),
+        timeout_secs: 120,
+    };
+    assert_eq!(service.settings().provider, expected_explicit);
+    assert_eq!(
+        store.get_ai_settings().expect("reload").provider,
+        expected_explicit
+    );
+    let persisted_raw = store
+        .get_meta(pigeon_store::AI_SETTINGS_META_KEY)
+        .expect("read raw meta")
+        .expect("meta present");
+    assert!(
+        !persisted_raw.contains("gemini-4-neon-xhigh"),
+        "persisted JSON must store normalized base model: {persisted_raw}"
+    );
+
+    service
+        .update_settings(&AiSettings {
+            enabled: true,
+            provider: AiProviderConfig::AgyCli {
+                binary_path: None,
+                model: Some("gemini-pro-orchestrator-neon".to_owned()),
+                effort: None,
+                timeout_secs: 120,
+            },
+            ..AiSettings::default()
+        })
+        .expect("save non-effort orchestrator model");
+    assert_eq!(
+        service.settings().provider,
+        AiProviderConfig::AgyCli {
+            binary_path: None,
+            model: Some("gemini-pro-orchestrator-neon".to_owned()),
+            effort: None,
+            timeout_secs: 120,
+        }
+    );
+}
+
+#[tokio::test]
+async fn pim_store_persists_output_language_and_updates_summarize_prompt_immediately() {
+    let fixture = seed_fixture();
+    let store = fixture.store.clone();
+
+    store
+        .set_meta(
+            pigeon_store::AI_SETTINGS_META_KEY,
+            r#"{"enabled":true,"provider":{"kind":"anthropic","model":"claude-sonnet-5-6"}}"#,
+        )
+        .expect("seed v0.3.0 settings without output_language");
+
+    let loaded = store.get_ai_settings().expect("load legacy settings");
+    assert_eq!(loaded.output_language, pigeon_ai::AiOutputLanguage::Auto);
+
+    let captured_prompts: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let provider_prompts = Arc::clone(&captured_prompts);
+    let factory = Arc::new(PromptCapturingFactory {
+        prompts: provider_prompts,
+    });
+    let service = PimAiService::with_providers(
+        store.clone(),
+        Arc::clone(store.vault()),
+        loaded.clone(),
+        factory,
+    );
+
+    let _ = service
+        .summarize_thread(fixture.kickoff_thread_id)
+        .await
+        .expect("auto summary");
+
+    let mut updated = loaded;
+    updated.output_language = pigeon_ai::AiOutputLanguage::Korean;
+    service
+        .update_settings(&updated)
+        .expect("save Korean output language");
+    assert_eq!(
+        service.settings().output_language,
+        pigeon_ai::AiOutputLanguage::Korean
+    );
+    assert_eq!(
+        store.get_ai_settings().expect("reload").output_language,
+        pigeon_ai::AiOutputLanguage::Korean
+    );
+
+    let _ = service
+        .summarize_thread(fixture.kickoff_thread_id)
+        .await
+        .expect("korean summary");
+
+    updated.output_language = pigeon_ai::AiOutputLanguage::Japanese;
+    service
+        .update_settings(&updated)
+        .expect("save Japanese output language");
+    let _ = service
+        .summarize_thread(fixture.kickoff_thread_id)
+        .await
+        .expect("japanese summary");
+
+    let prompts = captured_prompts.lock().expect("lock").clone();
+    assert_eq!(prompts.len(), 3);
+    assert!(
+        prompts[0]
+            .as_deref()
+            .unwrap_or("")
+            .contains("primary language of the email thread")
+    );
+    assert!(prompts[1].as_deref().unwrap_or("").contains("Korean"));
+    assert!(prompts[2].as_deref().unwrap_or("").contains("Japanese"));
+}
+
+struct PromptCapturingFactory {
+    prompts: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl ProviderFactory for PromptCapturingFactory {
+    fn build(
+        &self,
+        _config: &AiProviderConfig,
+        _api_key: Option<SecretString>,
+    ) -> Result<Arc<dyn AiProvider>, AiError> {
+        Ok(Arc::new(PromptCapturingProvider {
+            prompts: Arc::clone(&self.prompts),
+        }))
+    }
+}
+
+struct PromptCapturingProvider {
+    prompts: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+#[async_trait]
+impl AiProvider for PromptCapturingProvider {
+    fn kind(&self) -> AiProviderKind {
+        AiProviderKind::Anthropic
+    }
+
+    async fn complete(&self, request: &AiRequest) -> Result<AiResponse, AiError> {
+        self.prompts
+            .lock()
+            .expect("lock")
+            .push(request.system_prompt.clone());
+        Ok(AiResponse {
+            text: r#"{"summary":"ok","decisions":[],"open_questions":[],"action_items":[]}"#
+                .to_owned(),
+            model: "mock".to_owned(),
+            usage: TokenUsage::default(),
+            finish_reason: Some("stop".to_owned()),
+        })
+    }
+
+    async fn stream(&self, _request: &AiRequest) -> Result<AiStream, AiError> {
+        Err(AiError::Cancelled)
+    }
+
+    async fn probe(&self) -> Result<ProviderAvailability, AiError> {
+        Ok(ProviderAvailability {
+            available: true,
+            authenticated: true,
+            detail: None,
+        })
+    }
 }

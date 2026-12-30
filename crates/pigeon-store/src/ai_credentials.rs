@@ -108,11 +108,13 @@ impl PimStore {
         if raw.trim().is_empty() {
             return Ok(AiSettings::default());
         }
-        Ok(serde_json::from_str(&raw)?)
+        let settings: AiSettings = serde_json::from_str(&raw)?;
+        Ok(settings.normalized())
     }
 
     pub fn set_ai_settings(&self, settings: &AiSettings) -> StoreResult<()> {
-        let encoded = serde_json::to_string(settings)?;
+        let normalized = settings.clone().normalized();
+        let encoded = serde_json::to_string(&normalized)?;
         self.set_meta(AI_SETTINGS_META_KEY, &encoded)
     }
 

@@ -406,8 +406,14 @@ impl StorePigeonToolExecutor {
             ));
         }
 
-        let extracted =
-            extract_attachment_text(&attachment.filename, &attachment.mime_type, &bytes)?;
+        let byte_size = bytes.len();
+        let filename = attachment.filename.clone();
+        let mime_type = attachment.mime_type.clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extract_attachment_text(&filename, &mime_type, &bytes)
+        })
+        .await
+        .map_err(|err| format!("attachment extraction task failed: {err}"))??;
         let dimensions = extracted.image_dimensions.map(|d| {
             json!({
                 "width": d.width,
@@ -428,7 +434,7 @@ impl StorePigeonToolExecutor {
                     "attachment_id": attachment.id.to_string(),
                     "filename": attachment.filename,
                     "mime_type": attachment.mime_type,
-                    "byte_size": bytes.len(),
+                    "byte_size": byte_size,
                     "format": extracted.kind.as_str(),
                     "content": wrapped,
                     "offset_chars": page.offset_chars,
@@ -436,6 +442,7 @@ impl StorePigeonToolExecutor {
                     "total_chars": page.total_chars,
                     "has_more": page.has_more,
                     "next_offset_chars": page.next_offset_chars,
+                    "truncated": extracted.truncated,
                     "note": extracted.note,
                 }))
             }
@@ -445,10 +452,11 @@ impl StorePigeonToolExecutor {
                 "attachment_id": attachment.id.to_string(),
                 "filename": attachment.filename,
                 "mime_type": attachment.mime_type,
-                "byte_size": bytes.len(),
+                "byte_size": byte_size,
                 "format": extracted.kind.as_str(),
                 "content": Value::Null,
                 "image_dimensions": dimensions,
+                "truncated": extracted.truncated,
                 "note": extracted.note,
             })),
         }

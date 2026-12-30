@@ -78,6 +78,8 @@ pub(crate) enum TextSource {
     Message(MessageId),
     /// What AI says about the open conversation.
     Summary,
+    /// Every question and answer of AI Chat.
+    Chat,
 }
 
 /// A part of the window that scrolls on its own. Text that is scrolled out of one can lie behind
@@ -709,7 +711,7 @@ impl SelectsText for PigeonWorkspace {
                 let text = message.map(|message| blocks_to_plain_text(&message.ast.blocks));
                 (text, "Copy Message Text", "Copied message text")
             }
-            TextSource::Summary => {
+            TextSource::Summary | TextSource::Chat => {
                 let texts = &self.reader.text.texts;
                 let text = texts.whole(source).map(|all| texts.copy(source, &all));
                 (text, "Copy Summary", "Copied summary")

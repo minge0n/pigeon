@@ -11,7 +11,7 @@ use pigeon_core::markdown_mime::ComposeMode;
 use pigeon_core::model::{EmailAddress, ThreadSummary};
 
 use crate::account_identity::{mailbox_text, visible_text};
-use crate::actions::{CTX_AI_CHAT, NextControl, PrevControl};
+use crate::actions::{CTX_AI_CHAT, InputCopy, InputSelectAll, NextControl, PrevControl};
 use crate::ai_chat::{
     AiChat, CardPlace, CardState, ChatContext, ChatEvent, ContextSubject, Ending, Exchange,
     StepState,
@@ -21,6 +21,9 @@ use crate::bridge::ComposerDraftPayload;
 use crate::chrome::{scroll_with_key, toolbar, toolbar_button, toolbar_group};
 use crate::event_prefill::EventPrefill;
 use crate::reader_body::{BodyImage, BodyRenderer};
+use crate::reader_selection::{
+    Lead, SelectionArea, TextSource, render_selection_layer, selectable_text,
+};
 use crate::thread_list_triage::conversations;
 use crate::workspace::PigeonWorkspace;
 
@@ -295,7 +298,12 @@ impl AiChat {
         let colors = cx.noon().colors;
         // An answer never makes Pigeon fetch an image, because its address could carry mail out.
         let image_for = |_: &ImageSource| BodyImage::Blocked;
-        let mut renderer = BodyRenderer::new(exchange.id, colors, &self.open_quotes, &image_for);
+        let mut renderer = BodyRenderer::new(exchange.id, colors, &self.open_quotes, &image_for)
+            .selectable(
+                TextSource::Chat,
+                self.text.texts.clone(),
+                self.text.selected_in(TextSource::Chat),
+            );
         let blocks = renderer.blocks(&exchange.blocks, cx);
         let copy = (exchange.ending != Ending::Running).then(|| {
             let button = IconButton::new(("ai-chat-copy", index), IconName::Copy)
@@ -820,6 +828,19 @@ impl AiChat {
         let cards: Vec<AnyElement> = (0..exchange.cards.len())
             .map(|card| self.render_card((index, card), exchange, cx))
             .collect();
+        let (_, question) = selectable_text(
+            &self.text.texts,
+            TextSource::Chat,
+            self.text.selected_in(TextSource::Chat).as_ref(),
+            exchange.question.clone(),
+            Lead::paragraph(),
+            colors.selection,
+        );
+        let question = div()
+            .debug_selector(move || format!("ai-chat-question-text-{index}"))
+            .min_w_0()
+            .cursor_text()
+            .child(question);
         div()
             .flex()
             .flex_col()
@@ -833,7 +854,7 @@ impl AiChat {
                     .py(px(8.0))
                     .rounded(px(Radius::LG))
                     .bg(colors.surface_2)
-                    .child(exchange.question.clone()),
+                    .child(question),
             )
             .children(self.render_steps(index, exchange, cx))
             .children(self.render_answer(index, exchange, cx))
@@ -947,6 +968,11 @@ impl AiChat {
             .py(px(12.0))
             .border_t_1()
             .border_color(colors.border)
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.text.clear() {
+                    cx.notify();
+                }
+            }))
             .children(
                 self.context
                     .as_ref()
@@ -981,33 +1007,46 @@ impl AiChat {
 impl Render for AiChat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.noon().colors;
+        self.text.texts.clear();
         let exchanges: Vec<AnyElement> = (0..self.exchanges.len())
             .map(|index| self.render_exchange(index, cx))
             .collect();
         let welcome = exchanges.is_empty().then(|| self.render_welcome(cx));
+        let area = SelectionArea {
+            scroll: self.text.scroll.clone(),
+            holds: |_| true,
+        };
         div()
             .size_full()
             .flex()
             .flex_col()
             .text_size(px(TypeScale::SM))
             .text_color(colors.text_1)
+            .capture_action(cx.listener(|this, _: &InputCopy, _, cx| this.copy_selection(cx)))
+            .capture_action(cx.listener(|this, _: &InputSelectAll, _, cx| this.select_all(cx)))
             .child(
                 div()
-                    .id("ai-chat-transcript")
-                    .role(Role::Log)
-                    .aria_label("Conversation with AI")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
+                    .child(render_selection_layer(area, cx))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(24.0))
-                            .p(px(PANEL_PADDING))
-                            .children(welcome)
-                            .children(exchanges),
+                            .id("ai-chat-transcript")
+                            .role(Role::Log)
+                            .aria_label("Conversation with AI")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.text.scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(24.0))
+                                    .p(px(PANEL_PADDING))
+                                    .children(welcome)
+                                    .children(exchanges),
+                            ),
                     ),
             )
             .children(self.render_clicked_link(cx))

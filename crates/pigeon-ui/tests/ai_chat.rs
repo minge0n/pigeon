@@ -2,165 +2,19 @@
 
 mod support;
 
-use std::sync::Arc;
-
 use chrono::{DateTime, Duration, Utc};
 use gpui::{
-    Entity, EntityInputHandler, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
-    px, size,
+    ClipboardItem, EntityInputHandler, Modifiers, MouseButton, Pixels, Point, ScrollDelta,
+    ScrollEvent, TestAppContext, point, px, size,
 };
-use pigeon_ai::{AiError, AiSettings, PersistedChatSession};
-use pigeon_core::model::{CollectionId, SystemRole, ThreadId};
-use pigeon_store::AiSessionStore;
-use pigeon_ui::ai_chat::AiChat;
-use pigeon_ui::{
-    EventEditorWindow, MailUiBackend, PigeonWorkspace, SqliteMailUiBackend, ThreadListDensity,
-};
+use noon::TypeScale;
+use pigeon_ai::{AiError, AiSettings};
+use pigeon_core::model::ThreadId;
+use pigeon_ui::{EventEditorWindow, MailUiBackend, ThreadListDensity};
 use serde_json::{Value, json};
-use support::ai::{FakeAi, Script, ai_on, says, uses};
-use support::{
-    Letter, Mailbox, click, composer, eventually, front, open_workspace, prefer_simplified_text,
-    preferences, press, settle, shows, windows_of,
-};
-
-struct Chat {
-    mailbox: Mailbox,
-    ai: FakeAi,
-    backend: Arc<SqliteMailUiBackend>,
-    kickoff: ThreadId,
-    invoice: ThreadId,
-    receipts: CollectionId,
-    workspace: Entity<PigeonWorkspace>,
-    cx: VisualTestContext,
-}
-
-impl Chat {
-    /// The main window with the newer of two conversations open, and AI Chat beside it.
-    fn open(cx: &mut TestAppContext) -> Self {
-        let mailbox = Mailbox::open();
-        mailbox.folder(&["Archive"], Some(SystemRole::Archive));
-        let receipts = mailbox.folder(&["Receipts"], None);
-        let hour_ago = Utc::now() - Duration::hours(1);
-        let invoice = mailbox.deliver(Letter {
-            subject: "Invoice 7",
-            sent_at: hour_ago,
-            ..Letter::default()
-        });
-        let kickoff = mailbox.deliver(Letter {
-            subject: "Kickoff",
-            html: "<p>Shall we meet on Tuesday?</p>",
-            ..Letter::default()
-        });
-        mailbox.add_calendar();
-        let ai = FakeAi::default();
-        let backend = ai.backend(&mailbox, ai_on(), cx);
-        prefer_simplified_text(cx);
-        let (workspace, cx) = open_workspace(backend.clone(), cx);
-        cx.simulate_resize(size(px(1500.0), px(1100.0)));
-        cx.simulate_keystrokes("secondary-j");
-        settle(cx);
-        Self {
-            mailbox,
-            ai,
-            backend,
-            kickoff,
-            invoice,
-            receipts,
-            workspace,
-            cx: cx.clone(),
-        }
-    }
-
-    /// Closes the main window and opens it again on a backend that has only the files to go by.
-    fn restart(&mut self) {
-        self.cx.update(|window, _| window.remove_window());
-        self.cx.run_until_parked();
-        self.backend = self.ai.backend(&self.mailbox, ai_on(), &mut self.cx);
-        let (workspace, cx) = open_workspace(self.backend.clone(), &mut self.cx);
-        cx.simulate_resize(size(px(1500.0), px(1100.0)));
-        cx.simulate_keystrokes("secondary-j");
-        settle(cx);
-        let cx = cx.clone();
-        self.workspace = workspace;
-        self.cx = cx;
-    }
-
-    fn saved(&self) -> Option<PersistedChatSession> {
-        let sessions = AiSessionStore::for_store(&self.mailbox.store);
-        sessions.load_latest_session().expect("read")
-    }
-
-    fn view(&self) -> Entity<AiChat> {
-        let chat = self
-            .workspace
-            .read_with(&self.cx, |it, _| it.ai_chat().cloned());
-        chat.expect("a chat")
-    }
-
-    fn shows(&mut self, selector: &str) -> bool {
-        shows(&mut self.cx, selector)
-    }
-
-    fn click(&mut self, selector: &str) {
-        click(&mut self.cx, selector);
-    }
-
-    /// Clicks the first words of the answer.
-    fn click_answer(&mut self) {
-        let text = self.cx.debug_bounds("body-text-0").expect("an answer");
-        let start = point(text.left() + px(8.0), text.center().y);
-        self.cx.simulate_click(start, gpui::Modifiers::none());
-        settle(&mut self.cx);
-    }
-
-    fn type_question(&mut self, question: &str) {
-        self.cx.simulate_input(question);
-        self.cx.simulate_keystrokes("enter");
-    }
-
-    /// Asks, and waits until the assistant is done.
-    fn ask(&mut self, question: &str, script: impl IntoIterator<Item = Script>) {
-        self.ai.will(script);
-        self.type_question(question);
-        self.wait_for_answer();
-    }
-
-    fn wait_for_answer(&mut self) {
-        let chat = self.view();
-        eventually(&mut self.cx, "the answer", |cx| {
-            (!chat.read_with(cx, |it, _| it.is_answering())).then_some(())
-        });
-    }
-
-    fn answers(&self) -> Vec<String> {
-        self.view().read_with(&self.cx, |it, _| {
-            it.answers().iter().map(ToString::to_string).collect()
-        })
-    }
-
-    fn steps(&self) -> Vec<String> {
-        self.view().read_with(&self.cx, |it, _| it.step_labels())
-    }
-
-    fn field_text(&self) -> String {
-        let input = self.view().read_with(&self.cx, |it, _| it.input().clone());
-        input.read_with(&self.cx, |input, _| input.text().to_string())
-    }
-
-    fn summary(&self, thread: ThreadId) -> pigeon_core::model::ThreadSummary {
-        self.backend.thread_summary(thread).expect("a thread")
-    }
-
-    fn events(&self) -> Vec<pigeon_ui::bridge::CalendarEventCardVm> {
-        let now = Utc::now();
-        self.backend
-            .list_calendar_occurrences(now, now + Duration::days(30), true)
-    }
-
-    fn propose(&mut self, tool: &'static str, arguments: Value) {
-        self.ask("Do it", [uses(tool, arguments), says("Please check this.")]);
-    }
-}
+use support::ai::{Script, says, uses};
+use support::chat::Chat;
+use support::{Letter, composer, eventually, front, preferences, press, settle, shows, windows_of};
 
 fn in_two_days() -> DateTime<Utc> {
     let start = Utc::now() + Duration::days(2);
@@ -880,6 +734,149 @@ fn a_link_that_is_not_a_web_page_does_nothing(cx: &mut TestAppContext) {
         assert!(!chat.shows("ai-chat-link"), "{address}");
         assert_eq!(chat.cx.opened_url(), None, "{address}");
     }
+}
+
+#[gpui::test]
+fn a_link_to_a_conversation_opens_it_at_once(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let messages = |chat: &Chat, thread| {
+        let detail = chat.backend.load_thread_detail(thread).expect("a thread");
+        detail.messages[0].message.id
+    };
+    let encoded = chat.invoice.to_string().replace('-', "%2D");
+    let invoice = chat.invoice;
+    for address in [
+        format!("pigeon://thread/{invoice}"),
+        format!(
+            "pigeon://thread/{encoded}?message={}",
+            messages(&chat, invoice)
+        ),
+    ] {
+        chat.click("ai-chat-new");
+        chat.ask("Which one?", [says(format!("[Invoice 7]({address})"))]);
+        for elsewhere in ["the list", "another folder", "the calendar"] {
+            match elsewhere {
+                "the list" => chat.click(&format!("thread-row-{}", chat.kickoff)),
+                "another folder" => chat.click("folder-Drafts"),
+                _ => chat.cx.simulate_keystrokes("escape secondary-2"),
+            }
+            assert_ne!(selected(&chat), Some(invoice));
+            chat.click_answer();
+            assert_eq!(selected(&chat), Some(invoice), "{address} from {elsewhere}");
+            assert!(chat.shows(&format!("open-thread-row-{invoice}")));
+            assert!(!chat.shows("ai-chat-link"), "nothing is asked");
+            assert_eq!(chat.cx.opened_url(), None);
+        }
+    }
+}
+
+fn selected(chat: &Chat) -> Option<ThreadId> {
+    chat.workspace.read_with(&chat.cx, |it, _| {
+        let is_mail = it.mode() == pigeon_ui::WorkspaceMode::Mail;
+        it.selected_thread_id().filter(|_| is_mail)
+    })
+}
+
+#[gpui::test]
+fn a_link_to_nothing_changes_nothing(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let before = selected(&chat);
+    let gone = ThreadId::new_v7();
+    for (address, says_so) in [
+        (format!("pigeon://thread/{gone}"), true),
+        ("pigeon://thread/not-an-id".to_string(), false),
+        (format!("pigeon://settings/{}", chat.invoice), false),
+        (format!("pigeon://thread/{}/more", chat.invoice), false),
+    ] {
+        chat.cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        chat.click("ai-chat-new");
+        chat.ask("Which one?", [says(format!("[Invoice 7]({address})"))]);
+        chat.click_answer();
+        assert_eq!(selected(&chat), before, "{address}");
+        assert_eq!(chat.cx.opened_url(), None, "{address}");
+        let toasts = chat
+            .workspace
+            .read_with(&chat.cx, |it, _| it.toast_messages());
+        assert_eq!(toasts.is_empty(), !says_so, "{address}");
+    }
+}
+
+/// The test text system draws every letter of the chat this wide.
+const LETTER: f32 = TypeScale::SM * 0.6;
+
+fn drag(chat: &mut Chat, from: Point<Pixels>, to: Point<Pixels>) {
+    let none = Modifiers::none();
+    chat.cx.simulate_mouse_down(from, MouseButton::Left, none);
+    chat.cx.simulate_mouse_move(to, MouseButton::Left, none);
+    chat.cx.simulate_mouse_up(to, MouseButton::Left, none);
+}
+
+fn letter(chat: &mut Chat, selector: &'static str, letter: usize) -> Point<Pixels> {
+    settle(&mut chat.cx);
+    let text = chat.cx.debug_bounds(selector).expect(selector);
+    text.origin + point(px(LETTER * letter as f32 + 1.0), px(8.0))
+}
+
+fn copied(chat: &mut Chat) -> String {
+    chat.cx
+        .write_to_clipboard(ClipboardItem::new_string("nothing".to_string()));
+    chat.cx.simulate_keystrokes("secondary-c");
+    let copied = chat.cx.read_from_clipboard().and_then(|item| item.text());
+    copied.unwrap_or_default()
+}
+
+#[gpui::test]
+fn the_text_of_the_chat_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask(
+        "What is open?",
+        [
+            uses("search_mail", json!({ "query": "invoice" })),
+            says("One invoice.\n\n```\nlet a = 1;\n```"),
+        ],
+    );
+    assert_eq!(copied(&mut chat), "nothing");
+    let from = letter(&mut chat, "ai-chat-question-text-0", 5);
+    let to = letter(&mut chat, "ai-chat-question-text-0", 7);
+    drag(&mut chat, from, to);
+    assert_eq!(copied(&mut chat), "is");
+    let to = letter(&mut chat, "body-text-0", 3);
+    drag(&mut chat, from, to);
+    assert_eq!(copied(&mut chat), "is open?\n\nOne");
+    chat.cx.simulate_keystrokes("secondary-a");
+    assert_eq!(
+        copied(&mut chat),
+        "What is open?\n\nOne invoice.\n\nlet a = 1;"
+    );
+
+    chat.click("ai-chat-tools-0 Used 1 tool");
+    assert!(chat.shows("ai-chat-step-0"), "the fold got its click");
+    drag(&mut chat, from, to);
+    chat.cx.simulate_input("Next");
+    assert_eq!(chat.field_text(), "Next", "the keyboard stays in the field");
+    chat.cx.simulate_keystrokes("secondary-a");
+    assert_eq!(copied(&mut chat), "Next", "and the field has its own text");
+    chat.cx.simulate_keystrokes("backspace");
+
+    let from = letter(&mut chat, "ai-chat-question-text-0", 5);
+    drag(&mut chat, from, to);
+    chat.cx.simulate_keystrokes("escape");
+    assert_eq!(copied(&mut chat), "nothing");
+}
+
+#[gpui::test]
+fn a_drag_over_a_link_in_the_chat_does_not_open_it(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask("Which one?", [says("[the invoice](https://acme.dev/7)")]);
+    let from = letter(&mut chat, "body-text-0", 4);
+    let to = letter(&mut chat, "body-text-0", 11);
+    drag(&mut chat, from, to);
+    assert!(!chat.shows("ai-chat-link"));
+    assert_eq!(copied(&mut chat), "invoice");
+    chat.click_answer();
+    assert!(chat.shows("ai-chat-link"));
 }
 
 /// A name from the mail that the assistant read cannot turn an address around, and what the card

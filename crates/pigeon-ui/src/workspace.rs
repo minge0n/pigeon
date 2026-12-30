@@ -812,7 +812,7 @@ impl PigeonWorkspace {
         }
     }
 
-    fn open_where_filed(
+    pub(crate) fn open_where_filed(
         &mut self,
         thread: &ThreadSummary,
         window: &mut Window,

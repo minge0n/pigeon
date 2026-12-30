@@ -12,7 +12,6 @@ use pigeon_ai::{
     PendingChatAction, PersistedChatSession, PigeonToolCall, PigeonToolId, parse_pigeon_tool_call,
 };
 use pigeon_core::email_ast::EmailBlock;
-use pigeon_core::markdown_mime::markdown_to_blocks;
 use pigeon_core::model::{MessageId, ThreadId, ThreadSummary};
 use pigeon_store::AiWorkspaceContext;
 
@@ -32,9 +31,11 @@ use crate::event_scope::{CalendarChange, SeriesScope};
 use crate::folder_actions::Destination;
 use crate::multiline_input::{MultilineInputEvent, MultilineTextInput};
 use crate::preferences::Preferences;
-use crate::reader_body::{MessageBodyHost, QuoteKey};
+use crate::reader_body::{MessageBodyHost, QuoteKey, is_openable_link};
+use crate::reader_selection::{ReaderText, SelectsText, TextSource};
 use crate::right_rail::RailContent;
 use crate::settings::SettingsTab;
+use crate::thread_link::{ThreadLink, answer_blocks};
 use crate::thread_list_triage::Triage;
 use crate::webview::parse_mailto_url;
 use crate::windows::show_settings;
@@ -222,7 +223,7 @@ impl Exchange {
 
     fn write(&mut self, text: &str) {
         self.answer.push_str(text);
-        self.blocks = markdown_to_blocks(&self.answer);
+        self.blocks = answer_blocks(&self.answer);
     }
 
     /// How many tools the assistant uses, or used once it is done.
@@ -249,6 +250,7 @@ pub(crate) enum ChatEvent {
     /// Escape in the chat gives the keyboard back to the mail or the calendar.
     Left,
     Compose(ComposeRequest),
+    OpenThread(ThreadLink),
     EditEvent(Box<EventPrefill>),
     CreateEvent(CardPlace, Box<EventPrefill>),
     Triage(CardPlace, Vec<ThreadId>, TriageChange),
@@ -269,7 +271,7 @@ pub struct AiChat {
     detached: Option<ContextSubject>,
     /// The answer on its way. Dropping it stops the assistant.
     running: Option<Task<()>>,
-    pub(crate) scroll: ScrollHandle,
+    pub(crate) text: ReaderText,
     pub(crate) open_quotes: HashSet<QuoteKey>,
     pub(crate) clicked_link: Option<ClickedLink>,
     _typing: Subscription,
@@ -292,10 +294,16 @@ impl AiChat {
         });
         let typing = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
             MultilineInputEvent::Submitted => this.send(window, cx),
-            MultilineInputEvent::Cancelled => cx.emit(ChatEvent::Left),
+            MultilineInputEvent::Cancelled => match this.text.clear() {
+                true => cx.notify(),
+                false => cx.emit(ChatEvent::Left),
+            },
             MultilineInputEvent::TabPressed => window.focus_next(cx),
             MultilineInputEvent::BackTabPressed => window.focus_prev(cx),
-            MultilineInputEvent::Changed => cx.notify(),
+            MultilineInputEvent::Changed => {
+                this.text.clear();
+                cx.notify();
+            }
             MultilineInputEvent::PastedFiles(_) => {}
         });
         let clearings = ai::history_clearings(cx);
@@ -314,7 +322,7 @@ impl AiChat {
             context: None,
             detached: None,
             running: None,
-            scroll: ScrollHandle::new(),
+            text: ReaderText::default(),
             open_quotes: HashSet::new(),
             clicked_link: None,
             _typing: typing,
@@ -481,7 +489,7 @@ impl AiChat {
             Err(err) => exchange.ending = Ending::Failed(ai::problem(&err, cx)),
         }
         self.exchanges.push(exchange);
-        self.scroll.scroll_to_bottom();
+        self.text.scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -521,7 +529,7 @@ impl AiChat {
                 }
             }
         }
-        self.scroll.scroll_to_bottom();
+        self.text.scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -593,6 +601,7 @@ impl AiChat {
             return;
         }
         if let Some(exchange) = self.exchanges.pop() {
+            self.text.clear();
             self.ask(exchange.question.to_string(), cx);
         }
     }
@@ -607,6 +616,7 @@ impl AiChat {
         self.running = None;
         self.session = AiChatSession::new();
         self.exchanges.clear();
+        self.text.clear();
         self.clicked_link = None;
         self.detached = None;
         if let Some(stored) = self.stored.take()
@@ -615,6 +625,23 @@ impl AiChat {
             tracing::warn!(error = %err, "the saved AI chat was not deleted");
         }
         cx.notify();
+    }
+
+    /// Copies what is selected in the chat. The field copies its own text while nothing is.
+    pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.text.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.stop_propagation();
+        }
+    }
+
+    /// Selects the whole chat when the user clicked its text last.
+    pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.text.focused().is_some() {
+            self.text.select_all(TextSource::Chat);
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     pub(crate) fn copy_answer(&self, exchange: usize, cx: &mut Context<Self>) {
@@ -650,14 +677,42 @@ impl MessageBodyHost for AiChat {
         if !self.open_quotes.remove(&key) {
             self.open_quotes.insert(key);
         }
+        self.text.clear();
         cx.notify();
     }
 
+    fn opens(href: &str) -> bool {
+        is_openable_link(href) || ThreadLink::parse(href).is_some()
+    }
+
+    fn has_marked_text(&self) -> bool {
+        self.text.has_marked_text()
+    }
+
     fn open_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match parse_mailto_url(href) {
-            Some(target) => cx.emit(ChatEvent::Compose(ComposeRequest::Mailto(target))),
-            None => self.ask_about_link(href, window, cx),
+        if let Some(link) = ThreadLink::parse(href) {
+            cx.emit(ChatEvent::OpenThread(link));
+        } else if let Some(target) = parse_mailto_url(href) {
+            cx.emit(ChatEvent::Compose(ComposeRequest::Mailto(target)));
+        } else {
+            self.ask_about_link(href, window, cx);
         }
+    }
+}
+
+impl SelectsText for AiChat {
+    fn text(&self) -> &ReaderText {
+        &self.text
+    }
+
+    fn text_mut(&mut self) -> &mut ReaderText {
+        &mut self.text
+    }
+
+    /// The keyboard stays in the field, so that the next question can be typed at once.
+    fn on_text_pressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.prevent_default();
+        self.focus_input(window, cx);
     }
 }
 
@@ -758,6 +813,10 @@ impl PigeonWorkspace {
                 self.open_composer(request, cx);
                 None
             }
+            ChatEvent::OpenThread(link) => {
+                self.open_linked_thread(link, window, cx);
+                None
+            }
             ChatEvent::EditEvent(event) => {
                 let target = EventEditorTarget::Prefilled(event);
                 open_event_editor(self.backend.clone(), target, cx);
@@ -780,6 +839,36 @@ impl PigeonWorkspace {
                 chat.focus_input(window, cx);
             });
         }
+    }
+
+    /// Opens a conversation that an answer links to, in the list that is shown when it has it.
+    fn open_linked_thread(
+        &mut self,
+        link: ThreadLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(thread) = self.backend.thread_summary(link.thread_id) else {
+            self.push_toast(
+                "This conversation is no longer in Pigeon",
+                ToastTone::Default,
+                false,
+                cx,
+            );
+            return;
+        };
+        self.set_mode(WorkspaceMode::Mail, window, cx);
+        self.clear_multi_selection(cx);
+        match self.mail.threads.iter().any(|it| it.id == thread.id) {
+            true => self.select_thread(thread.id, window, cx),
+            false => self.open_where_filed(&thread, window, cx),
+        }
+        let linked = link.message_id.filter(|id| self.message(*id).is_some());
+        if let Some(message_id) = linked {
+            self.show_message(message_id, window, cx);
+            self.scroll_to_selected(cx);
+        }
+        cx.notify();
     }
 
     fn create_proposed_event(&mut self, event: &EventPrefill, cx: &mut Context<Self>) -> bool {

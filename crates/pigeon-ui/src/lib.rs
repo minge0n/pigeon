@@ -109,6 +109,7 @@ mod sync_problem;
 mod text_editing;
 pub mod text_input;
 pub mod theme;
+mod thread_link;
 pub mod thread_list;
 mod thread_list_exit;
 mod thread_list_messages;

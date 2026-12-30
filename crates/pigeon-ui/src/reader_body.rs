@@ -18,6 +18,7 @@ use crate::reader_selection::{
     Lead, ReaderTexts, ShortenedAddress, TextPoint, TextSource, highlight_selection, part_of,
 };
 use crate::reader_table::{TableColumn, TableLayout, lay_out_table, link_addresses};
+use crate::thread_link::ThreadLink;
 
 pub type QuoteKey = (MessageId, usize);
 
@@ -40,6 +41,11 @@ pub(crate) trait MessageBodyHost: Sized + 'static {
     fn toggle_quote(&mut self, key: QuoteKey, cx: &mut Context<Self>);
 
     fn open_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>);
+
+    /// Whether a click on this link would do something.
+    fn opens(href: &str) -> bool {
+        is_openable_link(href)
+    }
 
     /// Whether the press that ends now selected text, so that it is not a click on a link.
     fn has_marked_text(&self) -> bool {
@@ -66,7 +72,7 @@ pub(crate) enum BodyImage {
     Unavailable,
 }
 
-fn is_openable_link(href: &str) -> bool {
+pub(crate) fn is_openable_link(href: &str) -> bool {
     let lower = href.trim_start().to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
 }
@@ -199,7 +205,12 @@ struct InlineText {
 }
 
 impl InlineText {
-    fn build(spans: &[InlineSpan], colors: NoonColors, mono: &SharedString) -> Self {
+    fn build(
+        spans: &[InlineSpan],
+        colors: NoonColors,
+        mono: &SharedString,
+        opens: fn(&str) -> bool,
+    ) -> Self {
         let mut inline = Self {
             text: String::new(),
             highlights: Vec::new(),
@@ -228,6 +239,9 @@ impl InlineText {
                     inline.text.push_str(short.as_deref().unwrap_or(text));
                     let range = start..inline.text.len();
                     let mut highlight = emphasis(*style, colors);
+                    if ThreadLink::parse(href).is_some() {
+                        highlight.background_color = Some(colors.surface_2);
+                    }
                     if short.is_some() {
                         highlight.background_color = Some(colors.surface_2);
                         let address = SharedString::from(text.trim().to_string());
@@ -240,7 +254,7 @@ impl InlineText {
                         wavy: false,
                     });
                     inline.highlights.push((range.clone(), highlight));
-                    if is_openable_link(href) {
+                    if opens(href) {
                         inline.link_ranges.push(range);
                         inline.link_targets.push(href.clone());
                     }
@@ -434,7 +448,7 @@ impl<'a> BodyRenderer<'a> {
         cx: &mut Context<H>,
     ) -> gpui::Div {
         let (href, menu_href) = (href.to_string(), href.to_string());
-        let openable = is_openable_link(&href);
+        let openable = H::opens(&href);
         div()
             .flex()
             .when(openable, |el| {
@@ -938,7 +952,7 @@ impl<'a> BodyRenderer<'a> {
         spans: &[InlineSpan],
         cx: &mut Context<H>,
     ) -> Option<AnyElement> {
-        let inline = InlineText::build(spans, self.colors, &cx.noon_fonts().mono);
+        let inline = InlineText::build(spans, self.colors, &cx.noon_fonts().mono, H::opens);
         if inline.text.trim().is_empty() {
             return None;
         }
@@ -978,6 +992,9 @@ impl<'a> BodyRenderer<'a> {
             })
             .tooltip(move |index, _, cx| {
                 let target = tooltip_link_at(index)?;
+                if ThreadLink::parse(&target).is_some() {
+                    return Some(noon::tooltip_view("Open conversation", None, cx));
+                }
                 let mut label: String = target.chars().take(LINK_TOOLTIP_MAX_CHARS).collect();
                 if label.len() < target.len() {
                     label.push('…');

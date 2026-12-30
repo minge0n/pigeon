@@ -33,6 +33,7 @@ use pigeon_ui::{
 use tempfile::TempDir;
 
 pub mod ai;
+pub mod chat;
 pub mod keys;
 pub mod names;
 pub mod origin;

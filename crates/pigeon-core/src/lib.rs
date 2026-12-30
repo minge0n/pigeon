@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app_identity;
+pub mod attachment_text;
 pub mod dotenv;
 pub mod email_ast;
 pub mod error;

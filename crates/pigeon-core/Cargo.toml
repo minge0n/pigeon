@@ -16,11 +16,13 @@ calcard-next.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 html5ever.workspace = true
 lol_html.workspace = true
 mail-builder.workspace = true
 mail-parser = { workspace = true, features = ["full_encoding"] }
 pulldown-cmark.workspace = true
+roxmltree.workspace = true
 rrule.workspace = true
 serde.workspace = true
 sha2.workspace = true

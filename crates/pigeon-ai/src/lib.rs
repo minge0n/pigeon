@@ -49,7 +49,8 @@ pub use settings::{
 };
 pub use tools::{
     PendingChatAction, PigeonReadToolCall, PigeonToolCall, PigeonToolCatalog, PigeonToolExecutor,
-    PigeonToolId, PigeonToolOutput, TriageAction, parse_pigeon_tool_call,
+    PigeonToolId, PigeonToolOutput, READ_ATTACHMENT_TOOL_NAME, TriageAction,
+    parse_pigeon_tool_call,
 };
 pub use types::{
     AiMessage, AiModelInfo, AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent,

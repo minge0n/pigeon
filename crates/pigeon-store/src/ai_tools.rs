@@ -1,15 +1,21 @@
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Days, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use pigeon_ai::{PigeonReadToolCall, PigeonToolExecutor};
+use pigeon_ai::{PigeonReadToolCall, PigeonToolExecutor, wrap_untrusted_mail_data};
+use pigeon_core::attachment_text::{
+    DEFAULT_ATTACHMENT_MAX_CHARS, MAX_ATTACHMENT_PAGE_CHARS, MAX_ATTACHMENT_RAW_BYTES,
+    extract_attachment_text, paginate_extracted_text,
+};
 use pigeon_core::email_ast::html_to_plain_text;
 use pigeon_core::ical::expand_events_in_window;
+use pigeon_core::mime::parse_mime_message;
 use pigeon_core::model::{
-    AccountId, CalendarEvent, CalendarId, EmailAddress, EventId, EventStatus, Message, RsvpStatus,
-    ThreadId, WorkSchedule,
+    AccountId, AttachmentId, AttachmentMeta, CalendarEvent, CalendarId, EmailAddress, EventId,
+    EventStatus, Message, RsvpStatus, ThreadId, WorkSchedule, normalize_filename_nfc,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,10 +53,20 @@ pub struct ComputedFreeSlot {
     pub duration_minutes: i64,
 }
 
+#[async_trait]
+pub trait AttachmentByteLoader: Send + Sync {
+    async fn load_attachment_bytes(
+        &self,
+        account_id: AccountId,
+        attachment: &AttachmentMeta,
+    ) -> Result<Vec<u8>, String>;
+}
+
 #[derive(Clone)]
 pub struct StorePigeonToolExecutor {
     store: PimStore,
     workspace_context: AiWorkspaceContext,
+    attachment_loader: Option<Arc<dyn AttachmentByteLoader>>,
 }
 
 impl StorePigeonToolExecutor {
@@ -58,7 +74,13 @@ impl StorePigeonToolExecutor {
         Self {
             store,
             workspace_context,
+            attachment_loader: None,
         }
+    }
+
+    pub fn with_attachment_loader(mut self, loader: Arc<dyn AttachmentByteLoader>) -> Self {
+        self.attachment_loader = Some(loader);
+        self
     }
 
     fn execute_get_workspace_context(&self) -> Result<Value, String> {
@@ -294,17 +316,26 @@ impl StorePigeonToolExecutor {
             return Err(format!("thread not found: {thread_id_raw}"));
         };
 
+        let raw_eml_by_msg: HashMap<_, _> = detail
+            .messages
+            .iter()
+            .map(|msg| (msg.id, msg.raw_eml_relpath.as_deref()))
+            .collect();
+
         let attachments: Vec<Value> = detail
             .attachments
             .into_iter()
             .filter(|att| !att.is_inline)
             .map(|att| {
+                let raw_eml = raw_eml_by_msg.get(&att.message_id).copied().flatten();
+                let is_cached_locally = self.attachment_has_local_bytes(&att, raw_eml);
                 json!({
                     "attachment_id": att.id.to_string(),
                     "message_id": att.message_id.to_string(),
                     "filename": att.filename,
                     "mime_type": att.mime_type,
                     "byte_size": att.byte_size,
+                    "is_cached_locally": is_cached_locally,
                 })
             })
             .collect();
@@ -313,6 +344,158 @@ impl StorePigeonToolExecutor {
             "thread_id": thread_id.to_string(),
             "attachments": attachments,
         }))
+    }
+
+    fn attachment_has_local_bytes(&self, att: &AttachmentMeta, raw_eml: Option<&str>) -> bool {
+        let cached_file_exists = att
+            .local_cache_relpath
+            .as_deref()
+            .and_then(|relpath| self.store.blobs().resolve_path(relpath).ok())
+            .is_some_and(|path| path.is_file());
+        if cached_file_exists {
+            return true;
+        }
+        raw_eml
+            .and_then(|relpath| self.store.blobs().resolve_path(relpath).ok())
+            .is_some_and(|path| path.is_file())
+    }
+
+    async fn execute_read_attachment(
+        &self,
+        thread_id_raw: &str,
+        attachment_id_raw: Option<&str>,
+        filename_raw: Option<&str>,
+        offset_chars: Option<usize>,
+        max_chars: Option<usize>,
+    ) -> Result<Value, String> {
+        let thread_id = ThreadId::from_str(thread_id_raw.trim())
+            .map_err(|_| format!("invalid thread_id: {thread_id_raw}"))?;
+        let Some(detail) = self
+            .store
+            .get_thread_detail(thread_id)
+            .map_err(|err| err.to_string())?
+        else {
+            return Err(format!("thread not found: {thread_id_raw}"));
+        };
+
+        let attachment =
+            resolve_thread_attachment(&detail.attachments, attachment_id_raw, filename_raw)?;
+
+        if attachment.byte_size > MAX_ATTACHMENT_RAW_BYTES as u64 {
+            return Err(format!(
+                "attachment '{}' exceeds the 25 MiB size limit ({} bytes)",
+                attachment.filename, attachment.byte_size
+            ));
+        }
+
+        let raw_eml_relpath = detail
+            .messages
+            .iter()
+            .find(|msg| msg.id == attachment.message_id)
+            .and_then(|msg| msg.raw_eml_relpath.as_deref());
+
+        let bytes = self
+            .load_attachment_bytes(detail.thread.account_id, attachment, raw_eml_relpath)
+            .await?;
+
+        if bytes.len() > MAX_ATTACHMENT_RAW_BYTES {
+            return Err(format!(
+                "attachment '{}' exceeds the 25 MiB size limit ({} bytes)",
+                attachment.filename,
+                bytes.len()
+            ));
+        }
+
+        let extracted =
+            extract_attachment_text(&attachment.filename, &attachment.mime_type, &bytes)?;
+        let dimensions = extracted.image_dimensions.map(|d| {
+            json!({
+                "width": d.width,
+                "height": d.height,
+            })
+        });
+
+        match extracted.text {
+            Some(full_text) => {
+                let page_max = max_chars
+                    .unwrap_or(DEFAULT_ATTACHMENT_MAX_CHARS)
+                    .clamp(1, MAX_ATTACHMENT_PAGE_CHARS);
+                let page = paginate_extracted_text(&full_text, offset_chars.unwrap_or(0), page_max);
+                let wrapped = wrap_untrusted_mail_data(&page.slice);
+                Ok(json!({
+                    "thread_id": thread_id.to_string(),
+                    "message_id": attachment.message_id.to_string(),
+                    "attachment_id": attachment.id.to_string(),
+                    "filename": attachment.filename,
+                    "mime_type": attachment.mime_type,
+                    "byte_size": bytes.len(),
+                    "format": extracted.kind.as_str(),
+                    "content": wrapped,
+                    "offset_chars": page.offset_chars,
+                    "returned_chars": page.returned_chars,
+                    "total_chars": page.total_chars,
+                    "has_more": page.has_more,
+                    "next_offset_chars": page.next_offset_chars,
+                    "note": extracted.note,
+                }))
+            }
+            None => Ok(json!({
+                "thread_id": thread_id.to_string(),
+                "message_id": attachment.message_id.to_string(),
+                "attachment_id": attachment.id.to_string(),
+                "filename": attachment.filename,
+                "mime_type": attachment.mime_type,
+                "byte_size": bytes.len(),
+                "format": extracted.kind.as_str(),
+                "content": Value::Null,
+                "image_dimensions": dimensions,
+                "note": extracted.note,
+            })),
+        }
+    }
+
+    async fn load_attachment_bytes(
+        &self,
+        account_id: AccountId,
+        attachment: &AttachmentMeta,
+        raw_eml_relpath: Option<&str>,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(relpath) = attachment.local_cache_relpath.as_deref()
+            && let Ok(path) = self.store.blobs().resolve_path(relpath)
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
+            if meta.len() > MAX_ATTACHMENT_RAW_BYTES as u64 {
+                return Err(format!(
+                    "attachment '{}' exceeds the 25 MiB size limit ({} bytes)",
+                    attachment.filename,
+                    meta.len()
+                ));
+            }
+            return self
+                .store
+                .blobs()
+                .read_attachment(relpath, attachment.sha256_hex.as_deref())
+                .map_err(|err| format!("failed to read cached attachment: {err}"));
+        }
+
+        if let Some(relpath) = raw_eml_relpath
+            && let Ok(raw) = self.store.blobs().read_raw_eml(relpath, None)
+            && let Ok(parsed) = parse_mime_message(&raw)
+            && let Some(found) =
+                parsed.find_attachment(&attachment.remote_part_id, &attachment.filename)
+        {
+            return Ok(found.bytes.clone());
+        }
+
+        if let Some(loader) = &self.attachment_loader {
+            return loader.load_attachment_bytes(account_id, attachment).await;
+        }
+
+        Err(format!(
+            "Attachment bytes are not downloaded locally yet (attachment_id: {}, filename: {})",
+            attachment.id, attachment.filename
+        ))
     }
 
     fn execute_list_calendars(&self) -> Result<Value, String> {
@@ -557,6 +740,22 @@ impl PigeonToolExecutor for StorePigeonToolExecutor {
             } => self.execute_read_thread(&thread_id, max_messages),
             PigeonReadToolCall::ListThreadAttachments { thread_id } => {
                 self.execute_list_thread_attachments(&thread_id)
+            }
+            PigeonReadToolCall::ReadAttachment {
+                thread_id,
+                attachment_id,
+                filename,
+                offset_chars,
+                max_chars,
+            } => {
+                self.execute_read_attachment(
+                    &thread_id,
+                    attachment_id.as_deref(),
+                    filename.as_deref(),
+                    offset_chars,
+                    max_chars,
+                )
+                .await
             }
             PigeonReadToolCall::ListCalendars => self.execute_list_calendars(),
             PigeonReadToolCall::ListCalendarEvents {
@@ -868,6 +1067,50 @@ fn format_address(addr: &EmailAddress) -> String {
 
 fn format_addresses(addrs: &[EmailAddress]) -> Vec<String> {
     addrs.iter().map(format_address).collect()
+}
+
+fn resolve_thread_attachment<'a>(
+    attachments: &'a [AttachmentMeta],
+    attachment_id_raw: Option<&str>,
+    filename_raw: Option<&str>,
+) -> Result<&'a AttachmentMeta, String> {
+    if let Some(raw_id) = attachment_id_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = AttachmentId::from_str(raw_id)
+            .map_err(|_| format!("invalid attachment_id: {raw_id}"))?;
+        return attachments
+            .iter()
+            .find(|att| att.id == parsed)
+            .ok_or_else(|| format!("attachment not found in thread: {raw_id}"));
+    }
+
+    let Some(raw_name) = filename_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err("either attachment_id or filename must be provided".to_owned());
+    };
+    let target = normalize_filename_nfc(raw_name).to_ascii_lowercase();
+
+    let mut matches: Vec<&AttachmentMeta> = attachments
+        .iter()
+        .filter(|att| !att.is_inline)
+        .filter(|att| normalize_filename_nfc(&att.filename).to_ascii_lowercase() == target)
+        .collect();
+    if matches.is_empty() {
+        matches = attachments
+            .iter()
+            .filter(|att| normalize_filename_nfc(&att.filename).to_ascii_lowercase() == target)
+            .collect();
+    }
+
+    match matches.as_slice() {
+        [] => Err(format!("attachment not found in thread: {raw_name}")),
+        [single] => Ok(single),
+        many => {
+            let ids: Vec<String> = many.iter().map(|att| att.id.to_string()).collect();
+            Err(format!(
+                "multiple attachments named '{raw_name}' exist in this thread; specify attachment_id (matches: {})",
+                ids.join(", ")
+            ))
+        }
+    }
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

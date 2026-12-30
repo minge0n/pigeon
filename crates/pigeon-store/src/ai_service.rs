@@ -32,8 +32,8 @@ use crate::ai_credentials::{
 };
 use crate::ai_sessions::{AiSessionStore, ChatSessionSummary};
 use crate::ai_tools::{
-    AiWorkspaceContext, MAX_MESSAGE_BODY_CHARS, StorePigeonToolExecutor, compute_free_slots,
-    extract_message_plain_text,
+    AiWorkspaceContext, AttachmentByteLoader, MAX_MESSAGE_BODY_CHARS, StorePigeonToolExecutor,
+    compute_free_slots, extract_message_plain_text,
 };
 use crate::error::StoreResult;
 use crate::keychain::CredentialVault;
@@ -130,6 +130,7 @@ pub struct PimAiService {
     runtime: Arc<AiRuntime>,
     sessions: AiSessionStore,
     active_tasks: Arc<Mutex<Vec<AbortHandle>>>,
+    attachment_loader: Option<Arc<dyn AttachmentByteLoader>>,
 }
 
 impl PimAiService {
@@ -172,7 +173,13 @@ impl PimAiService {
             runtime: Arc::new(runtime),
             sessions,
             active_tasks: Arc::new(Mutex::new(Vec::new())),
+            attachment_loader: None,
         }
+    }
+
+    pub fn with_attachment_loader(mut self, loader: Arc<dyn AttachmentByteLoader>) -> Self {
+        self.attachment_loader = Some(loader);
+        self
     }
 
     fn track_active_task(&self, handle: AbortHandle) {
@@ -450,10 +457,11 @@ impl PimAiService {
         }
 
         let runtime = Arc::clone(&self.runtime);
-        let executor = Arc::new(StorePigeonToolExecutor::new(
-            self.store.clone(),
-            workspace_context,
-        ));
+        let mut executor = StorePigeonToolExecutor::new(self.store.clone(), workspace_context);
+        if let Some(loader) = &self.attachment_loader {
+            executor = executor.with_attachment_loader(Arc::clone(loader));
+        }
+        let executor = Arc::new(executor);
         let (tx, rx) = mpsc::channel(64);
 
         let join = tokio::spawn(async move {

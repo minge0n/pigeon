@@ -6,6 +6,8 @@ use crate::types::{ToolCallRequest, ToolDefinition, ToolResultMessage, ToolSafet
 
 pub type PigeonToolOutput = ToolResultMessage;
 
+pub const READ_ATTACHMENT_TOOL_NAME: &str = "read_attachment";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PigeonToolId {
@@ -128,6 +130,17 @@ pub enum PigeonReadToolCall {
     },
     ListThreadAttachments {
         thread_id: String,
+    },
+    ReadAttachment {
+        thread_id: String,
+        #[serde(default)]
+        attachment_id: Option<String>,
+        #[serde(default)]
+        filename: Option<String>,
+        #[serde(default)]
+        offset_chars: Option<usize>,
+        #[serde(default)]
+        max_chars: Option<usize>,
     },
     ListCalendars,
     ListCalendarEvents {
@@ -271,11 +284,28 @@ impl PigeonToolCatalog {
             },
             ToolDefinition {
                 name: PigeonToolId::ListThreadAttachments.as_str().to_owned(),
-                description: "List attachment filenames, MIME types, and sizes on a thread.".to_owned(),
+                description: "List attachments on a thread with attachment_id, message_id, filename, mime_type, byte_size, and whether bytes are cached locally for read_attachment.".to_owned(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "thread_id": { "type": "string" }
+                    },
+                    "required": ["thread_id"],
+                    "additionalProperties": false
+                }),
+                safety: ToolSafety::ReadOnly,
+            },
+            ToolDefinition {
+                name: READ_ATTACHMENT_TOOL_NAME.to_owned(),
+                description: "Read extracted text or metadata from an attachment in a mail thread by thread_id and attachment_id (or unique filename). Supports paging large documents with offset_chars and max_chars.".to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "thread_id": { "type": "string" },
+                        "attachment_id": { "type": "string" },
+                        "filename": { "type": "string" },
+                        "offset_chars": { "type": "integer", "minimum": 0 },
+                        "max_chars": { "type": "integer", "minimum": 1, "maximum": 24000 }
                     },
                     "required": ["thread_id"],
                     "additionalProperties": false
@@ -443,6 +473,47 @@ impl PigeonToolCatalog {
 }
 
 pub fn parse_pigeon_tool_call(call: &ToolCallRequest) -> Result<PigeonToolCall, String> {
+    if call.name == READ_ATTACHMENT_TOOL_NAME {
+        #[derive(Deserialize)]
+        struct Args {
+            thread_id: String,
+            #[serde(default)]
+            attachment_id: Option<String>,
+            #[serde(default)]
+            filename: Option<String>,
+            #[serde(default)]
+            offset_chars: Option<usize>,
+            #[serde(default)]
+            max_chars: Option<usize>,
+        }
+        let parsed: Args =
+            serde_json::from_value(call.arguments.clone()).map_err(|e| e.to_string())?;
+        if parsed.thread_id.trim().is_empty() {
+            return Err("thread_id must not be empty".to_owned());
+        }
+        let attachment_id = parsed
+            .attachment_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let filename = parsed
+            .filename
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if attachment_id.is_none() && filename.is_none() {
+            return Err("either attachment_id or filename must be provided".to_owned());
+        }
+        if parsed.max_chars == Some(0) {
+            return Err("max_chars must be greater than 0".to_owned());
+        }
+        return Ok(PigeonToolCall::Read(PigeonReadToolCall::ReadAttachment {
+            thread_id: parsed.thread_id,
+            attachment_id,
+            filename,
+            offset_chars: parsed.offset_chars,
+            max_chars: parsed.max_chars,
+        }));
+    }
+
     let tool_id = PigeonToolId::from_name(&call.name)
         .ok_or_else(|| format!("unknown Pigeon tool: {}", call.name))?;
     let args = call.arguments.clone();

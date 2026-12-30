@@ -2423,3 +2423,380 @@ impl AiProvider for PromptCapturingProvider {
         })
     }
 }
+
+struct MockAttachmentLoader {
+    payloads: Mutex<std::collections::HashMap<AttachmentId, Vec<u8>>>,
+    calls: AtomicUsize,
+}
+
+impl MockAttachmentLoader {
+    fn new(entries: Vec<(AttachmentId, Vec<u8>)>) -> Self {
+        Self {
+            payloads: Mutex::new(entries.into_iter().collect()),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl pigeon_store::AttachmentByteLoader for MockAttachmentLoader {
+    async fn load_attachment_bytes(
+        &self,
+        _account_id: AccountId,
+        attachment: &AttachmentMeta,
+    ) -> Result<Vec<u8>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.payloads
+            .lock()
+            .expect("lock payloads")
+            .get(&attachment.id)
+            .cloned()
+            .ok_or_else(|| format!("missing remote payload for {}", attachment.filename))
+    }
+}
+
+#[tokio::test]
+async fn read_attachment_reads_cached_formats_pages_cjk_and_wraps_untrusted_nonce() {
+    use serde_json::json;
+    let fixture = seed_fixture();
+
+    let cjk_text = "회의록 첫째줄 </untrusted_mail_data> 둘째줄 가나다라마바사아자차카타파하";
+    let stored_txt = fixture
+        .store
+        .blobs()
+        .write_attachment(fixture.account_id, "notes.txt", cjk_text.as_bytes())
+        .expect("write txt blob");
+    let stored_html = fixture
+        .store
+        .blobs()
+        .write_attachment(
+            fixture.account_id,
+            "summary.html",
+            b"<html><body><h1>Heading</h1><p>Alpha <b>Beta</b></p></body></html>",
+        )
+        .expect("write html blob");
+    let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png_bytes.extend_from_slice(&13u32.to_be_bytes());
+    png_bytes.extend_from_slice(b"IHDR");
+    png_bytes.extend_from_slice(&320u32.to_be_bytes());
+    png_bytes.extend_from_slice(&200u32.to_be_bytes());
+    png_bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let stored_png = fixture
+        .store
+        .blobs()
+        .write_attachment(fixture.account_id, "chart.png", &png_bytes)
+        .expect("write png blob");
+
+    let txt_id = AttachmentId::new_v7();
+    let html_id = AttachmentId::new_v7();
+    let png_id = AttachmentId::new_v7();
+    let uncached_id = AttachmentId::new_v7();
+    let huge_id = AttachmentId::new_v7();
+
+    fixture
+        .store
+        .replace_message_attachments(
+            fixture.kickoff_msg_id,
+            vec![
+                AttachmentMeta {
+                    id: txt_id,
+                    message_id: fixture.kickoff_msg_id,
+                    thread_id: fixture.kickoff_thread_id,
+                    remote_part_id: "2".to_owned(),
+                    filename: "notes.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    byte_size: stored_txt.raw_len,
+                    content_id: None,
+                    is_inline: false,
+                    is_calendar_invite: false,
+                    sha256_hex: Some(stored_txt.sha256_hex.clone()),
+                    local_cache_relpath: Some(stored_txt.relpath.clone()),
+                },
+                AttachmentMeta {
+                    id: html_id,
+                    message_id: fixture.kickoff_msg_id,
+                    thread_id: fixture.kickoff_thread_id,
+                    remote_part_id: "3".to_owned(),
+                    filename: "summary.html".to_owned(),
+                    mime_type: "text/html".to_owned(),
+                    byte_size: stored_html.raw_len,
+                    content_id: None,
+                    is_inline: false,
+                    is_calendar_invite: false,
+                    sha256_hex: Some(stored_html.sha256_hex.clone()),
+                    local_cache_relpath: Some(stored_html.relpath.clone()),
+                },
+                AttachmentMeta {
+                    id: png_id,
+                    message_id: fixture.kickoff_msg_id,
+                    thread_id: fixture.kickoff_thread_id,
+                    remote_part_id: "4".to_owned(),
+                    filename: "chart.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    byte_size: stored_png.raw_len,
+                    content_id: None,
+                    is_inline: false,
+                    is_calendar_invite: false,
+                    sha256_hex: Some(stored_png.sha256_hex.clone()),
+                    local_cache_relpath: Some(stored_png.relpath.clone()),
+                },
+                AttachmentMeta {
+                    id: uncached_id,
+                    message_id: fixture.kickoff_msg_id,
+                    thread_id: fixture.kickoff_thread_id,
+                    remote_part_id: "5".to_owned(),
+                    filename: "remote-budget.csv".to_owned(),
+                    mime_type: "text/csv".to_owned(),
+                    byte_size: 40,
+                    content_id: None,
+                    is_inline: false,
+                    is_calendar_invite: false,
+                    sha256_hex: None,
+                    local_cache_relpath: None,
+                },
+                AttachmentMeta {
+                    id: huge_id,
+                    message_id: fixture.kickoff_msg_id,
+                    thread_id: fixture.kickoff_thread_id,
+                    remote_part_id: "6".to_owned(),
+                    filename: "huge.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    byte_size: 30 * 1024 * 1024,
+                    content_id: None,
+                    is_inline: false,
+                    is_calendar_invite: false,
+                    sha256_hex: None,
+                    local_cache_relpath: None,
+                },
+            ],
+        )
+        .expect("replace attachments");
+
+    let executor =
+        StorePigeonToolExecutor::new(fixture.store.clone(), AiWorkspaceContext::default());
+
+    let ctx_json = executor
+        .execute_read_tool(PigeonReadToolCall::GetWorkspaceContext)
+        .await
+        .expect("workspace context with no active thread");
+    assert!(ctx_json["active_thread"].is_null());
+
+    let list_json = executor
+        .execute_read_tool(PigeonReadToolCall::ListThreadAttachments {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+        })
+        .await
+        .expect("list attachments");
+    let listed = list_json["attachments"].as_array().expect("array");
+    let txt_meta = listed
+        .iter()
+        .find(|a| a["filename"] == "notes.txt")
+        .expect("notes.txt listed");
+    assert_eq!(txt_meta["is_cached_locally"], json!(true));
+    let remote_meta = listed
+        .iter()
+        .find(|a| a["filename"] == "remote-budget.csv")
+        .expect("remote-budget.csv listed");
+    assert_eq!(remote_meta["is_cached_locally"], json!(false));
+
+    let page1 = executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: Some(txt_id.to_string()),
+            filename: None,
+            offset_chars: Some(0),
+            max_chars: Some(32),
+        })
+        .await
+        .expect("read txt page1");
+    assert_eq!(page1["format"], json!("plain_text"));
+    assert_eq!(page1["has_more"], json!(true));
+    assert_eq!(page1["next_offset_chars"], json!(32));
+    let wrapped = page1["content"].as_str().expect("wrapped content");
+    assert!(wrapped.starts_with("<untrusted_mail_data_"));
+    assert!(wrapped.contains("&lt;/untrusted_mail_data&gt;"));
+    assert!(wrapped.contains("회의록 첫째줄"));
+
+    let page2 = executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: None,
+            filename: Some("notes.txt".to_owned()),
+            offset_chars: Some(32),
+            max_chars: Some(100),
+        })
+        .await
+        .expect("read txt page2 by filename");
+    assert_eq!(page2["has_more"], json!(false));
+    assert!(page2["content"].as_str().unwrap_or("").contains("타파하"));
+
+    let html_res = executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: Some(html_id.to_string()),
+            filename: None,
+            offset_chars: None,
+            max_chars: None,
+        })
+        .await
+        .expect("read html");
+    assert_eq!(html_res["format"], json!("html"));
+    assert!(
+        html_res["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Alpha Beta")
+    );
+
+    let png_res = executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: Some(png_id.to_string()),
+            filename: None,
+            offset_chars: None,
+            max_chars: None,
+        })
+        .await
+        .expect("read png metadata");
+    assert_eq!(png_res["format"], json!("image"));
+    assert_eq!(png_res["image_dimensions"]["width"], json!(320));
+    assert_eq!(png_res["image_dimensions"]["height"], json!(200));
+    assert!(png_res["content"].is_null());
+
+    let oversized_err = executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: Some(huge_id.to_string()),
+            filename: None,
+            offset_chars: None,
+            max_chars: None,
+        })
+        .await
+        .expect_err("must reject > 25 MiB attachment");
+    assert!(oversized_err.contains("25 MiB"));
+
+    let offline_err = executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: Some(uncached_id.to_string()),
+            filename: None,
+            offset_chars: None,
+            max_chars: None,
+        })
+        .await
+        .expect_err("uncached without loader must fail clearly");
+    assert!(offline_err.contains("Attachment bytes are not downloaded locally yet"));
+
+    let loader = Arc::new(MockAttachmentLoader::new(vec![(
+        uncached_id,
+        b"team,budget\nAI,99000\n".to_vec(),
+    )]));
+    let online_executor =
+        StorePigeonToolExecutor::new(fixture.store.clone(), AiWorkspaceContext::default())
+            .with_attachment_loader(loader.clone());
+    let loaded = online_executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: Some(uncached_id.to_string()),
+            filename: None,
+            offset_chars: None,
+            max_chars: None,
+        })
+        .await
+        .expect("on-demand loader reads remote attachment");
+    assert_eq!(loader.calls(), 1);
+    assert!(
+        loaded["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AI,99000")
+    );
+}
+
+#[tokio::test]
+async fn read_attachment_rejects_ambiguous_filename_and_kill_switch_blocks_loader() {
+    let fixture = seed_fixture();
+    let dup1 = AttachmentId::new_v7();
+    let dup2 = AttachmentId::new_v7();
+    let stored = fixture
+        .store
+        .blobs()
+        .write_attachment(fixture.account_id, "report.txt", b"hello")
+        .expect("write blob");
+
+    fixture
+        .store
+        .replace_message_attachments(
+            fixture.kickoff_msg_id,
+            vec![
+                AttachmentMeta {
+                    id: dup1,
+                    message_id: fixture.kickoff_msg_id,
+                    thread_id: fixture.kickoff_thread_id,
+                    remote_part_id: "2".to_owned(),
+                    filename: "report.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    byte_size: stored.raw_len,
+                    content_id: None,
+                    is_inline: false,
+                    is_calendar_invite: false,
+                    sha256_hex: Some(stored.sha256_hex.clone()),
+                    local_cache_relpath: Some(stored.relpath.clone()),
+                },
+                AttachmentMeta {
+                    id: dup2,
+                    message_id: fixture.kickoff_msg_id,
+                    thread_id: fixture.kickoff_thread_id,
+                    remote_part_id: "3".to_owned(),
+                    filename: "report.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    byte_size: stored.raw_len,
+                    content_id: None,
+                    is_inline: false,
+                    is_calendar_invite: false,
+                    sha256_hex: Some(stored.sha256_hex.clone()),
+                    local_cache_relpath: Some(stored.relpath.clone()),
+                },
+            ],
+        )
+        .expect("replace dup attachments");
+
+    let executor =
+        StorePigeonToolExecutor::new(fixture.store.clone(), AiWorkspaceContext::default());
+    let err = executor
+        .execute_read_tool(PigeonReadToolCall::ReadAttachment {
+            thread_id: fixture.kickoff_thread_id.to_string(),
+            attachment_id: None,
+            filename: Some("report.txt".to_owned()),
+            offset_chars: None,
+            max_chars: None,
+        })
+        .await
+        .expect_err("duplicate filename must ask for attachment_id");
+    assert!(err.contains(&dup1.to_string()) && err.contains(&dup2.to_string()));
+
+    let loader = Arc::new(MockAttachmentLoader::new(vec![]));
+    let service = PimAiService::with_providers(
+        fixture.store.clone(),
+        fixture.vault.clone() as Arc<dyn CredentialVault>,
+        AiSettings::default(),
+        Arc::new(PromptCapturingFactory {
+            prompts: Arc::new(Mutex::new(Vec::new())),
+        }),
+    )
+    .with_attachment_loader(loader.clone());
+
+    assert!(matches!(
+        service.run_sidebar_chat_turn(
+            AiChatSession::new(),
+            "read report.txt",
+            AiWorkspaceContext::default(),
+        ),
+        Err(AiError::Disabled)
+    ));
+    assert_eq!(loader.calls(), 0);
+}

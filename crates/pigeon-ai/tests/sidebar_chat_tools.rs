@@ -71,9 +71,9 @@ impl PigeonToolExecutor for RecordingExecutor {
 }
 
 #[test]
-fn tool_catalog_declares_all_13_pigeon_tools_with_expected_safety_levels() {
+fn tool_catalog_declares_all_14_pigeon_tools_with_expected_safety_levels() {
     let defs = PigeonToolCatalog::definitions();
-    assert_eq!(defs.len(), 13);
+    assert_eq!(defs.len(), 14);
 
     let read_only: Vec<&str> = defs
         .iter()
@@ -87,6 +87,7 @@ fn tool_catalog_declares_all_13_pigeon_tools_with_expected_safety_levels() {
             "search_mail",
             "read_thread",
             "list_thread_attachments",
+            "read_attachment",
             "list_calendars",
             "list_calendar_events",
             "find_free_slots",
@@ -111,9 +112,58 @@ fn tool_catalog_declares_all_13_pigeon_tools_with_expected_safety_levels() {
     );
 
     for def in &defs {
-        assert!(PigeonToolId::from_name(&def.name).is_some());
+        assert!(
+            def.name == pigeon_ai::READ_ATTACHMENT_TOOL_NAME
+                || PigeonToolId::from_name(&def.name).is_some(),
+            "unexpected tool name: {}",
+            def.name
+        );
         assert_eq!(def.parameters["type"], "object");
     }
+
+    let parsed = pigeon_ai::parse_pigeon_tool_call(&pigeon_ai::ToolCallRequest {
+        call_id: "c-att".to_owned(),
+        name: "read_attachment".to_owned(),
+        arguments: json!({
+            "thread_id": "thr-1",
+            "attachment_id": "att-1",
+            "offset_chars": 100,
+            "max_chars": 4000
+        }),
+        thought_signature: None,
+    })
+    .expect("parse read_attachment");
+    assert_eq!(
+        parsed,
+        pigeon_ai::PigeonToolCall::Read(PigeonReadToolCall::ReadAttachment {
+            thread_id: "thr-1".to_owned(),
+            attachment_id: Some("att-1".to_owned()),
+            filename: None,
+            offset_chars: Some(100),
+            max_chars: Some(4000),
+        })
+    );
+
+    assert!(
+        pigeon_ai::parse_pigeon_tool_call(&pigeon_ai::ToolCallRequest {
+            call_id: "c-bad".to_owned(),
+            name: "read_attachment".to_owned(),
+            arguments: json!({ "thread_id": "thr-1" }),
+            thought_signature: None,
+        })
+        .is_err(),
+        "must require attachment_id or filename"
+    );
+    assert!(
+        pigeon_ai::parse_pigeon_tool_call(&pigeon_ai::ToolCallRequest {
+            call_id: "c-zero".to_owned(),
+            name: "read_attachment".to_owned(),
+            arguments: json!({ "thread_id": "thr-1", "filename": "a.txt", "max_chars": 0 }),
+            thought_signature: None,
+        })
+        .is_err(),
+        "must reject max_chars == 0"
+    );
 }
 
 #[tokio::test]

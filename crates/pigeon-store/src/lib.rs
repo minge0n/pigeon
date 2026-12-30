@@ -29,8 +29,8 @@ pub use ai_credentials::{
 pub use ai_service::{ChatGptAccountStatus, ChatTurnStream, PendingChatGptSignIn, PimAiService};
 pub use ai_sessions::{AI_SESSIONS_DIR_NAME, AiSessionStore, ChatSessionSummary};
 pub use ai_tools::{
-    AiWorkspaceContext, ComputedFreeSlot, MAX_CALENDAR_EVENTS_RETURNED, MAX_CALENDAR_QUERY_DAYS,
-    StorePigeonToolExecutor,
+    AiWorkspaceContext, AttachmentByteLoader, ComputedFreeSlot, MAX_CALENDAR_EVENTS_RETURNED,
+    MAX_CALENDAR_QUERY_DAYS, StorePigeonToolExecutor,
 };
 pub use blobs::{BlobStore, RenderedHtmlKind, StoredBlob, mark_downloaded_file_untrusted};
 pub use cal_queries::{

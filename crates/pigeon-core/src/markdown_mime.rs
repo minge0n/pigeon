@@ -231,17 +231,12 @@ pub fn compile_markdown_to_mime(
         references.push(reply_id.clone());
     }
 
-    let reply_recipients = OriginalRecipients {
-        to: (!req.from.email.trim().is_empty()).then_some(&req.from),
-        cc: &req.cc,
-    };
     let text_plain = build_plain_body(
         req.mode,
         &req.markdown_body,
         req.html_body.as_deref(),
         req.signature_html.as_deref(),
         req.quoted_context.as_ref(),
-        reply_recipients,
     );
     let text_html = build_html_body(
         req.mode,
@@ -249,7 +244,6 @@ pub fn compile_markdown_to_mime(
         req.html_body.as_deref(),
         req.signature_html.as_deref(),
         req.quoted_context.as_ref(),
-        reply_recipients,
     );
 
     let normalized_attachments: Vec<OutgoingAttachment> = req
@@ -309,12 +303,6 @@ pub fn markdown_to_blocks(markdown: &str) -> Vec<EmailBlock> {
     .blocks
 }
 
-#[derive(Clone, Copy, Default)]
-struct OriginalRecipients<'a> {
-    to: Option<&'a EmailAddress>,
-    cc: &'a [EmailAddress],
-}
-
 /// Takes the quote that [`compile_markdown_to_mime`] added back off a plain-text body. `None`
 /// means the body does not end with that quote.
 pub fn strip_quoted_plain_body(
@@ -329,14 +317,7 @@ pub fn strip_quoted_plain_body(
     let body = normalize_text_nfc(text_plain).replace("\r\n", "\n");
     let trimmed_body = body.trim_end();
 
-    let quote = build_plain_body(
-        mode,
-        "",
-        None,
-        None,
-        Some(&included),
-        OriginalRecipients::default(),
-    );
+    let quote = build_plain_body(mode, "", None, None, Some(&included));
     if let Some(stripped) = trimmed_body.strip_suffix(quote.trim_end()) {
         return Some(stripped.trim_end().to_string());
     }
@@ -485,7 +466,6 @@ fn build_plain_body(
     html_body: Option<&str>,
     signature_html: Option<&str>,
     quoted: Option<&QuotedReplyContext>,
-    recipients: OriginalRecipients<'_>,
 ) -> String {
     let mut out = if markdown_body.trim().is_empty()
         && let Some(raw_html) = html_body.filter(|h| !h.trim().is_empty())
@@ -527,29 +507,18 @@ fn build_plain_body(
                 ctx.original_subject,
                 ctx.original_plain.trim_end()
             );
-        } else {
-            if !has_leading_original_message_metadata(&ctx.original_plain) {
-                let _ = writeln!(out, "-----Original Message-----");
-                let _ = writeln!(out, "From: {sender_display}");
-                let _ = writeln!(out, "Date: {date_display}");
-                if let Some(to_addr) = recipients.to {
-                    let _ = writeln!(out, "To: {}", format_sender_attribution(to_addr));
-                }
-                if !recipients.cc.is_empty() {
-                    let cc_list = format_address_list(recipients.cc);
-                    if !cc_list.is_empty() {
-                        let _ = writeln!(out, "Cc: {cc_list}");
-                    }
-                }
-                let _ = write!(out, "Subject: {}", ctx.original_subject);
-                let quoted_lines = quote_plain_lines(&ctx.original_plain);
-                if !quoted_lines.is_empty() {
-                    out.push_str("\n\n");
-                    out.push_str(&quoted_lines);
-                }
-            } else {
-                out.push_str(&quote_plain_lines(&ctx.original_plain));
+        } else if !has_leading_original_message_metadata(&ctx.original_plain) {
+            let _ = writeln!(out, "-----Original Message-----");
+            let _ = writeln!(out, "From: {sender_display}");
+            let _ = writeln!(out, "Date: {date_display}");
+            let _ = write!(out, "Subject: {}", ctx.original_subject);
+            let quoted_lines = quote_plain_lines(&ctx.original_plain);
+            if !quoted_lines.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(&quoted_lines);
             }
+        } else {
+            out.push_str(&quote_plain_lines(&ctx.original_plain));
         }
     }
 
@@ -562,7 +531,6 @@ fn build_html_body(
     html_body: Option<&str>,
     signature_html: Option<&str>,
     quoted: Option<&QuotedReplyContext>,
-    recipients: OriginalRecipients<'_>,
 ) -> String {
     let mut out = String::from(
         "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Apple SD Gothic Neo','Malgun Gothic',sans-serif;font-size:14px;line-height:1.55;color:#1f2937;\">",
@@ -611,21 +579,10 @@ fn build_html_body(
                 dedup_source.as_deref().unwrap_or(&ctx.original_plain),
             );
             if !already_headed {
-                let mut header = format!(
-                    "<div style=\"margin-bottom:8px;font-size:12px;color:#64748b;\"><strong>-----Original Message-----</strong><br>From: {sender_display}<br>Date: {date_display}"
+                let _ = write!(
+                    out,
+                    "<div style=\"margin-bottom:8px;font-size:12px;color:#64748b;\"><strong>-----Original Message-----</strong><br>From: {sender_display}<br>Date: {date_display}<br>Subject: {subj}</div>"
                 );
-                if let Some(to_addr) = recipients.to {
-                    let to_display = escape_html(&format_sender_attribution(to_addr));
-                    let _ = write!(header, "<br>To: {to_display}");
-                }
-                if !recipients.cc.is_empty() {
-                    let cc_list = format_address_list(recipients.cc);
-                    if !cc_list.is_empty() {
-                        let _ = write!(header, "<br>Cc: {}", escape_html(&cc_list));
-                    }
-                }
-                let _ = write!(header, "<br>Subject: {subj}</div>");
-                out.push_str(&header);
             }
         }
 
@@ -888,15 +845,6 @@ fn format_sender_attribution(sender: &EmailAddress) -> String {
         Some(name) if !name.trim().is_empty() => format!("{} <{}>", name.trim(), sender.email),
         _ => sender.email.clone(),
     }
-}
-
-fn format_address_list(addrs: &[EmailAddress]) -> String {
-    addrs
-        .iter()
-        .filter(|addr| !addr.email.trim().is_empty())
-        .map(format_sender_attribution)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn escape_html(input: &str) -> String {

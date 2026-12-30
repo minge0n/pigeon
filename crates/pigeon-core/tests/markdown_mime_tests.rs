@@ -418,12 +418,14 @@ fn compile_markdown_to_mime_normalizes_subject_names_body_signature_quote_and_at
 }
 
 #[test]
-fn reply_include_original_prepends_original_message_metadata_header_and_avoids_duplication() {
+fn reply_include_original_prepends_metadata_without_fabricating_recipients_and_avoids_duplication()
+{
     use pigeon_core::markdown_mime::strip_quoted_plain_body;
 
     let alice = EmailAddress::new(Some("Alice <Eng> & Co"), "alice@acme.dev");
     let me = EmailAddress::new(Some("Min"), "min@acme.dev");
     let bob = EmailAddress::new(Some("Bob"), "bob@acme.dev");
+    let new_cc = EmailAddress::new(Some("New Cc"), "newcc@acme.dev");
 
     let reply_all_quote = QuotedReplyContext {
         sender: alice.clone(),
@@ -438,8 +440,8 @@ fn reply_include_original_prepends_original_message_metadata_header_and_avoids_d
         mode: ComposeMode::ReplyAll,
         message_id: Some("<reply-meta-all@acme.dev>".to_string()),
         from: me.clone(),
-        to: vec![alice.clone()],
-        cc: vec![bob.clone()],
+        to: vec![alice.clone(), bob.clone()],
+        cc: vec![new_cc.clone()],
         bcc: Vec::new(),
         reply_to: Vec::new(),
         subject: build_reply_subject(ComposeMode::ReplyAll, "Q3 Budget & <Risk>"),
@@ -467,8 +469,6 @@ fn reply_include_original_prepends_original_message_metadata_header_and_avoids_d
         "-----Original Message-----",
         "From: Alice <Eng> & Co <alice@acme.dev>",
         "Date: 2026-12-21 09:30 UTC",
-        "To: Min <min@acme.dev>",
-        "Cc: Bob <bob@acme.dev>",
         "Subject: Q3 Budget & <Risk>",
         "> Please review Q3 numbers.",
     ] {
@@ -477,6 +477,17 @@ fn reply_include_original_prepends_original_message_metadata_header_and_avoids_d
             "missing `{expected}` in:\n{plain_all}"
         );
     }
+    assert!(
+        !plain_all.contains("\nTo:"),
+        "unexpected To in:\n{plain_all}"
+    );
+    assert!(
+        !plain_all.contains("\nCc:"),
+        "unexpected Cc in:\n{plain_all}"
+    );
+    assert!(!plain_all.contains("min@acme.dev"), "{plain_all}");
+    assert!(!plain_all.contains("newcc@acme.dev"), "{plain_all}");
+
     let meta_pos = plain_all
         .find("-----Original Message-----")
         .expect("header");
@@ -496,63 +507,43 @@ fn reply_include_original_prepends_original_message_metadata_header_and_avoids_d
         "{html_all}"
     );
     assert!(
-        html_all.contains("To: Min &lt;min@acme.dev&gt;"),
-        "{html_all}"
-    );
-    assert!(
-        html_all.contains("Cc: Bob &lt;bob@acme.dev&gt;"),
-        "{html_all}"
-    );
-    assert!(
         html_all.contains("Subject: Q3 Budget &amp; &lt;Risk&gt;"),
         "{html_all}"
     );
+    assert!(!html_all.contains("To:"), "unexpected To in:\n{html_all}");
+    assert!(!html_all.contains("Cc:"), "unexpected Cc in:\n{html_all}");
+    assert!(!html_all.contains("min@acme.dev"), "{html_all}");
+    assert!(!html_all.contains("newcc@acme.dev"), "{html_all}");
 
     assert_eq!(
         strip_quoted_plain_body(ComposeMode::ReplyAll, &plain_all, &reply_all_quote).as_deref(),
         Some("Looks good to me.")
     );
 
-    let compiled_reply = compile_markdown_to_mime(&MarkdownComposeRequest {
-        mode: ComposeMode::Reply,
-        message_id: Some("<reply-meta-one@acme.dev>".to_string()),
+    let pre_headed_plain = concat!(
+        "-----Original Message-----\n",
+        "From: Alice <alice@acme.dev>\n",
+        "Date: 2026-12-21 09:30 UTC\n",
+        "To: Bo <bo@acme.dev>, min@acme.dev\n",
+        "Cc: Cy <cy@acme.dev>\n",
+        "Subject: Q3 Budget\n\n",
+        "Body line"
+    );
+    let pre_headed_html = concat!(
+        "<p>-----Original Message-----<br>",
+        "From: Alice &lt;alice@acme.dev&gt;<br>",
+        "Date: 2026-12-21 09:30 UTC<br>",
+        "To: Bo &lt;bo@acme.dev&gt;, min@acme.dev<br>",
+        "Cc: Cy &lt;cy@acme.dev&gt;<br>",
+        "Subject: Q3 Budget</p>",
+        "<p>Body line</p>"
+    );
+    let compiled_dedup = compile_markdown_to_mime(&MarkdownComposeRequest {
+        mode: ComposeMode::ReplyAll,
+        message_id: Some("<reply-dedup@acme.dev>".to_string()),
         from: me.clone(),
         to: vec![alice.clone()],
-        cc: Vec::new(),
-        bcc: Vec::new(),
-        reply_to: Vec::new(),
-        subject: build_reply_subject(ComposeMode::Reply, "Q3 Budget"),
-        date: Some(fixed_time()),
-        in_reply_to: Some("<orig-1@acme.dev>".to_string()),
-        references: vec!["<orig-1@acme.dev>".to_string()],
-        markdown_body: "Thanks!".to_string(),
-        html_body: None,
-        signature_html: None,
-        quoted_context: Some(QuotedReplyContext {
-            sender: alice.clone(),
-            sent_at: Some(fixed_time()),
-            original_subject: "Q3 Budget".to_string(),
-            original_plain: "Body line".to_string(),
-            original_html: None,
-            include_in_send: true,
-        }),
-        inline_resources: Vec::new(),
-        attachments: Vec::new(),
-    })
-    .expect("compile single reply");
-    assert!(compiled_reply.text_plain.contains("To: Min <min@acme.dev>"));
-    assert!(!compiled_reply.text_plain.contains("\nCc:"));
-    assert!(!compiled_reply.text_html.contains("Cc:"));
-
-    let pre_headed_plain = "-----Original Message-----\nFrom: Alice <alice@acme.dev>\nDate: 2026-12-21 09:30 UTC\nSubject: Q3 Budget\n\nBody line";
-    let pre_headed_html =
-        "<div>From: Alice &lt;alice@acme.dev&gt;<br>Subject: Q3 Budget</div><p>Body line</p>";
-    let compiled_dedup = compile_markdown_to_mime(&MarkdownComposeRequest {
-        mode: ComposeMode::Reply,
-        message_id: Some("<reply-dedup@acme.dev>".to_string()),
-        from: me,
-        to: vec![alice.clone()],
-        cc: Vec::new(),
+        cc: vec![new_cc],
         bcc: Vec::new(),
         reply_to: Vec::new(),
         subject: "Re: Q3 Budget".to_string(),
@@ -563,7 +554,7 @@ fn reply_include_original_prepends_original_message_metadata_header_and_avoids_d
         html_body: None,
         signature_html: None,
         quoted_context: Some(QuotedReplyContext {
-            sender: alice,
+            sender: alice.clone(),
             sent_at: Some(fixed_time()),
             original_subject: "Q3 Budget".to_string(),
             original_plain: pre_headed_plain.to_string(),
@@ -574,8 +565,87 @@ fn reply_include_original_prepends_original_message_metadata_header_and_avoids_d
         attachments: Vec::new(),
     })
     .expect("compile dedup reply");
+    assert_eq!(
+        compiled_dedup
+            .text_plain
+            .matches("-----Original Message-----")
+            .count(),
+        1
+    );
     assert_eq!(compiled_dedup.text_plain.matches("From:").count(), 1);
+    assert_eq!(compiled_dedup.text_plain.matches("To:").count(), 1);
+    assert_eq!(compiled_dedup.text_plain.matches("Cc:").count(), 1);
     assert_eq!(compiled_dedup.text_plain.matches("Subject:").count(), 1);
+    assert!(
+        compiled_dedup
+            .text_plain
+            .contains("> To: Bo <bo@acme.dev>, min@acme.dev")
+    );
+    assert!(compiled_dedup.text_plain.contains("> Cc: Cy <cy@acme.dev>"));
+    assert!(!compiled_dedup.text_plain.contains("newcc@acme.dev"));
+
+    assert_eq!(
+        compiled_dedup
+            .text_html
+            .matches("-----Original Message-----")
+            .count(),
+        1
+    );
     assert_eq!(compiled_dedup.text_html.matches("From:").count(), 1);
+    assert_eq!(compiled_dedup.text_html.matches("To:").count(), 1);
+    assert_eq!(compiled_dedup.text_html.matches("Cc:").count(), 1);
     assert_eq!(compiled_dedup.text_html.matches("Subject:").count(), 1);
+    assert!(
+        compiled_dedup
+            .text_html
+            .contains("To: Bo &lt;bo@acme.dev&gt;, min@acme.dev")
+    );
+    assert!(
+        compiled_dedup
+            .text_html
+            .contains("Cc: Cy &lt;cy@acme.dev&gt;")
+    );
+    assert!(!compiled_dedup.text_html.contains("newcc@acme.dev"));
+
+    let compiled_plain_only_dedup = compile_markdown_to_mime(&MarkdownComposeRequest {
+        mode: ComposeMode::Reply,
+        message_id: Some("<reply-dedup-plain@acme.dev>".to_string()),
+        from: me,
+        to: vec![alice.clone()],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        subject: "Re: Q3 Budget".to_string(),
+        date: Some(fixed_time()),
+        in_reply_to: Some("<orig-1@acme.dev>".to_string()),
+        references: vec!["<orig-1@acme.dev>".to_string()],
+        markdown_body: "Plain noted.".to_string(),
+        html_body: None,
+        signature_html: None,
+        quoted_context: Some(QuotedReplyContext {
+            sender: alice,
+            sent_at: Some(fixed_time()),
+            original_subject: "Q3 Budget".to_string(),
+            original_plain: pre_headed_plain.to_string(),
+            original_html: None,
+            include_in_send: true,
+        }),
+        inline_resources: Vec::new(),
+        attachments: Vec::new(),
+    })
+    .expect("compile plain-only dedup reply");
+    assert_eq!(
+        compiled_plain_only_dedup
+            .text_plain
+            .matches("-----Original Message-----")
+            .count(),
+        1
+    );
+    assert_eq!(
+        compiled_plain_only_dedup
+            .text_html
+            .matches("-----Original Message-----")
+            .count(),
+        1
+    );
 }

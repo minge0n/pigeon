@@ -168,10 +168,87 @@ impl AiChat {
             .into_any_element()
     }
 
-    fn render_steps(&self, exchange: &Exchange, cx: &App) -> Option<AnyElement> {
+    /// What the assistant looked at, folded into one line. What it proposes is not a part of this,
+    /// so nothing that waits for the user can be hidden.
+    fn render_steps(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if exchange.steps.is_empty() {
             return None;
         }
+        let colors = cx.noon().colors;
+        let steps = exchange
+            .shows_steps
+            .then(|| self.render_step_list(exchange, cx));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
+                .min_w_0()
+                .text_size(px(TypeScale::XS))
+                .text_color(colors.text_3)
+                .child(self.render_steps_header(index, exchange, cx))
+                .children(steps)
+                .into_any_element(),
+        )
+    }
+
+    fn render_steps_header(
+        &self,
+        index: usize,
+        exchange: &Exchange,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.noon().colors;
+        let focus_ring = cx.noon().shadows.focus_ring;
+        let label = SharedString::from(exchange.steps_label());
+        let selector = format!("ai-chat-tools-{index} {label}");
+        let is_open = exchange.shows_steps;
+        let mut steps = exchange.steps.iter();
+        let is_running = steps.any(|step| step.state == StepState::Running);
+        let chevron = div().size(px(12.0)).flex_shrink_0().spring_to(
+            SharedString::from(format!("ai-chat-tools-chevron-{}", exchange.id)),
+            if is_open { 90.0 } else { 0.0 },
+            move |el, degrees| {
+                el.child(
+                    Icon::new(IconName::ChevronRight)
+                        .size(12.0)
+                        .color(colors.text_3)
+                        .rotate(degrees),
+                )
+            },
+        );
+        div()
+            .id(("ai-chat-tools", index))
+            .debug_selector(move || selector)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(is_open)
+            .h(px(22.0))
+            .ml(px(-4.0))
+            .pl(px(4.0))
+            .pr(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(Radius::XS))
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(move |style| style.shadow(focus_ring))
+            .hover(|style| style.bg(colors.surface_2).text_color(colors.text_1))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_steps(index, cx)))
+            .child(chevron)
+            .child(label)
+            .children(is_running.then(|| Spinner::new().size(12.0)))
+            .into_any_element()
+    }
+
+    fn render_step_list(&self, exchange: &Exchange, cx: &App) -> AnyElement {
         let colors = cx.noon().colors;
         let steps = exchange.steps.iter().enumerate().map(|(index, step)| {
             let mark = match step.state {
@@ -194,18 +271,16 @@ impl AiChat {
                 .child(div().flex_shrink_0().pt(px(3.0)).child(mark))
                 .child(div().flex_1().min_w_0().child(step.label()))
         });
-        Some(
-            div()
-                .id(SharedString::from(format!("ai-chat-steps-{}", exchange.id)))
-                .role(Role::Status)
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .text_size(px(TypeScale::XS))
-                .text_color(colors.text_3)
-                .children(steps)
-                .into_any_element(),
-        )
+        div()
+            .id(SharedString::from(format!("ai-chat-steps-{}", exchange.id)))
+            .role(Role::Status)
+            .pl(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .min_w_0()
+            .children(steps)
+            .into_any_element()
     }
 
     fn render_answer(
@@ -760,7 +835,7 @@ impl AiChat {
                     .bg(colors.surface_2)
                     .child(exchange.question.clone()),
             )
-            .children(self.render_steps(exchange, cx))
+            .children(self.render_steps(index, exchange, cx))
             .children(self.render_answer(index, exchange, cx))
             .children(cards)
             .children(self.render_ending(index, exchange, cx))

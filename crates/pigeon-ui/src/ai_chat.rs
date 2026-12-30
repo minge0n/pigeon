@@ -196,6 +196,8 @@ pub(crate) enum Ending {
 pub(crate) struct Exchange {
     pub(crate) question: SharedString,
     pub(crate) steps: Vec<ToolStep>,
+    /// Whether the user unfolded the steps.
+    pub(crate) shows_steps: bool,
     answer: String,
     pub(crate) blocks: Vec<EmailBlock>,
     /// Names the answer for the text renderer.
@@ -209,6 +211,7 @@ impl Exchange {
         Self {
             question: question.into(),
             steps: Vec::new(),
+            shows_steps: false,
             answer: String::new(),
             blocks: Vec::new(),
             id: MessageId::new_v7(),
@@ -220,6 +223,16 @@ impl Exchange {
     fn write(&mut self, text: &str) {
         self.answer.push_str(text);
         self.blocks = markdown_to_blocks(&self.answer);
+    }
+
+    /// How many tools the assistant uses, or used once it is done.
+    pub(crate) fn steps_label(&self) -> String {
+        let count = self.steps.len();
+        let tools = if count == 1 { "tool" } else { "tools" };
+        match self.ending {
+            Ending::Running => format!("Using {count} {tools}…"),
+            _ => format!("Used {count} {tools}"),
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -607,6 +620,13 @@ impl AiChat {
     pub(crate) fn copy_answer(&self, exchange: usize, cx: &mut Context<Self>) {
         if let Some(exchange) = self.exchanges.get(exchange) {
             cx.write_to_clipboard(ClipboardItem::new_string(exchange.answer.clone()));
+        }
+    }
+
+    pub(crate) fn toggle_steps(&mut self, exchange: usize, cx: &mut Context<Self>) {
+        if let Some(exchange) = self.exchanges.get_mut(exchange) {
+            exchange.shows_steps = !exchange.shows_steps;
+            cx.notify();
         }
     }
 

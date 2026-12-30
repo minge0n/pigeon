@@ -207,6 +207,70 @@ fn an_answer_comes_with_the_steps_that_led_to_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_steps_are_folded_until_the_user_wants_them(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.ask(
+        "One step",
+        [
+            uses("search_mail", json!({ "query": "invoice" })),
+            says("Found it."),
+        ],
+    );
+    chat.ask(
+        "Two steps",
+        [
+            uses("search_mail", json!({ "query": "invoice" })),
+            uses("read_thread", json!({ "thread_id": "gone" })),
+            says("Read it."),
+        ],
+    );
+    let (one, two) = (
+        "ai-chat-tools-0 Used 1 tool",
+        "ai-chat-tools-1 Used 2 tools",
+    );
+    assert!(chat.shows(one) && chat.shows(two));
+    assert!(!chat.shows("ai-chat-step-0"), "nothing is unfolded yet");
+
+    chat.click(two);
+    assert!(chat.shows("ai-chat-step-0") && chat.shows("ai-chat-step-1"));
+    chat.click(two);
+    assert!(!chat.shows("ai-chat-step-0"));
+    chat.click(one);
+    assert!(chat.shows("ai-chat-step-0") && !chat.shows("ai-chat-step-1"));
+}
+
+#[gpui::test]
+fn the_folded_steps_count_while_the_assistant_works(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    let search = || uses("search_mail", json!({ "query": "invoice" }));
+    chat.ai.will([search(), search()]);
+    let gate = chat.ai.will_say_later("Done.");
+    chat.type_question("Think");
+    let mut window = chat.cx.clone();
+    eventually(&mut chat.cx, "both steps", |_| {
+        shows(&mut window, "ai-chat-tools-0 Using 2 tools…").then_some(())
+    });
+    assert!(!chat.shows("ai-chat-step-0"));
+    gate.open();
+    chat.wait_for_answer();
+    assert!(chat.shows("ai-chat-tools-0 Used 2 tools"));
+}
+
+/// What waits for the user is never folded away.
+#[gpui::test]
+fn a_proposal_stays_in_view_beside_folded_steps(cx: &mut TestAppContext) {
+    let mut chat = Chat::open(cx);
+    chat.propose("propose_calendar_event", proposed_event(in_two_days()));
+    let steps = "ai-chat-tools-0 Used 1 tool";
+    for _ in 0..2 {
+        assert!(chat.shows("ai-card-create-event-0-0"));
+        chat.click(steps);
+    }
+    chat.click("ai-card-create-event-0-0");
+    assert_eq!(chat.events().len(), 1);
+}
+
+#[gpui::test]
 fn return_sends_and_shift_return_starts_a_line(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx);
     chat.cx.simulate_keystrokes("enter");

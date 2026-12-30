@@ -26,7 +26,7 @@ When you open Pigeon without an account, the onboarding window asks for your ema
 
 ### Google
 
-Sign in with Google uses desktop loopback PKCE OAuth2 (RFC 8252) directly from your Mac, with tokens stored in the macOS Keychain. Mail runs over the native Gmail REST API v1 (`history.list` delta sync, Gmail labels, and send deduplication). Calendar runs over the native Google Calendar API v3 (`syncToken` delta sync, `RRULE` recurrence, Google Meet links, and native RSVP).
+Sign in with Google uses desktop loopback PKCE OAuth2 (RFC 8252) directly from your device, with tokens stored in your OS credential store. Mail runs over the native Gmail REST API v1 (`history.list` delta sync, Gmail labels, and send deduplication). Calendar runs over the native Google Calendar API v3 (`syncToken` delta sync, `RRULE` recurrence, Google Meet links, and native RSVP).
 
 You can toggle `Gmail` and `Google Calendar` independently per account. An App Password fallback remains available for IMAP/SMTP mail, with optional one-click Google Calendar sign-in.
 
@@ -81,7 +81,7 @@ Pigeon supports four appearance modes: `Light`, `Dark` (`#17171C`), `True Black`
 
 ## Workspace, windows, and calendar
 
-Pigeon opens dedicated native macOS windows for the Composer, Event Editor, Mail Conversation Viewer, Calendar Event Viewer, and Software Update so you can reference conversations, events, and release notes side by side. `New Mail` (`Cmd+N`) and `New Event` (`Cmd+Shift+N`) sit at the top of the sidebar above the `Mail / Calendar` switcher.
+Pigeon opens dedicated native windows for the Composer, Event Editor, Mail Conversation Viewer, Calendar Event Viewer, and Software Update so you can reference conversations, events, and release notes side by side. `New Mail` (`Cmd+N`) and `New Event` (`Cmd+Shift+N`) sit at the top of the sidebar above the `Mail / Calendar` switcher.
 
 - Settings uses a two-pane layout with a left sidebar (`General`, `Accounts`, `Mail`, `Calendar`, `Notifications`, `Signatures`, `AI`, `Privacy`, `Shortcuts`, `Advanced`, plus `Developer` on alpha builds).
 - **Optional AI assistant (`Settings -> AI`)**: Disabled by default. Turning on the master AI toggle in `Settings -> AI` unlocks optional thread summaries, natural-language search, and an in-app AI chat panel that requires explicit confirmation before performing any state-changing mail or calendar action. Pigeon supports Sign in with ChatGPT, Claude Code CLI, Google Antigravity (`agy` CLI), Anthropic API keys, OpenAI-compatible APIs (including local Ollama and LM Studio), and Google Gemini API keys. When AI is turned off, Pigeon makes zero AI network requests or CLI calls.
@@ -234,8 +234,8 @@ Pigeon checks [GitHub Releases](https://github.com/minge0n/pigeon/releases) 15 s
 
 | Channel | Trigger and version format | Feed and asset storage |
 |---|---|---|
-| Stable | `v*` git tag (for example `v0.3.0` for Stable version `0.3.0`) | `releases/latest/download/latest.json` with `macos-aarch64` (`.dmg` + `.zip`), `linux-x86_64` (`.tar.gz`), and `windows-x86_64` (`.zip`) |
-| Alpha | Every verified push to `main` (for example `0.3.1-alpha.380`) | Rolling `alpha` prerelease hosts `latest.json` pointing to permanent `alpha-<version>` prereleases that keep all platform assets forever |
+| Stable | `v*` git tag (for example `v0.3.0` for Stable version `0.3.0`) | `releases/latest/download/latest.json` with `Pigeon-0.3.0-macos-aarch64.dmg`, `Pigeon-0.3.0-macos-aarch64.zip`, `Pigeon-0.3.0-linux-x86_64.tar.gz`, and `Pigeon-0.3.0-windows-x86_64.zip` |
+| Alpha | Every verified push to `main` (for example `0.3.1-alpha.440`) | Rolling `alpha` prerelease hosts `latest.json` pointing to permanent `alpha-<version>` prereleases that keep all platform assets forever |
 
 An update installs only after every check passes:
 
@@ -272,8 +272,8 @@ No environment variable is required to build or run Pigeon. Pigeon reads variabl
 
 | Variable | Purpose |
 |---|---|
-| `PIGEON_DATA_DIR` | Override the default data folder (`~/Library/Application Support/me.mingeon.pigeon/`) |
-| `PIGEON_MEMORY_VAULT` | Set to `1` to keep credentials in memory instead of the macOS Keychain |
+| `PIGEON_DATA_DIR` | Override the default data folder (`~/Library/Application Support/me.mingeon.pigeon/` on macOS, `%LOCALAPPDATA%\me.mingeon.pigeon\` on Windows, `~/.local/share/me.mingeon.pigeon/` on Linux) |
+| `PIGEON_MEMORY_VAULT` | Set to `1` to keep credentials in memory instead of the OS credential store |
 | `PIGEON_QA_BACKGROUND` | Set to `1` (or pass `--qa-background`) to launch windows hidden without stealing focus |
 | `PIGEON_QA_SCREENSHOT` | Set to `1` with `PIGEON_QA_BACKGROUND=1` to show windows on a secondary display without focus |
 | `RUST_LOG` | Log filter (default: `info`) |

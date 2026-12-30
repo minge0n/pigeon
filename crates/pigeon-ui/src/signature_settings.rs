@@ -256,7 +256,9 @@ impl SettingsWindow {
                 }
             }
             MultilineInputEvent::TabPressed => window.focus_next(cx),
-            MultilineInputEvent::PastedFiles(_) | MultilineInputEvent::Submitted => {}
+            MultilineInputEvent::PastedFiles(_)
+            | MultilineInputEvent::Submitted
+            | MultilineInputEvent::SelectionChanged => {}
         }
     }
 

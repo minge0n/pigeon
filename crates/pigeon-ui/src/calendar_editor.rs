@@ -579,7 +579,9 @@ impl EventEditor {
             MultilineInputEvent::Cancelled => self.request_close(window, cx),
             MultilineInputEvent::TabPressed => self.focus_neighbor(1, window, cx),
             MultilineInputEvent::BackTabPressed => self.focus_neighbor(-1, window, cx),
-            MultilineInputEvent::PastedFiles(_) | MultilineInputEvent::Submitted => {}
+            MultilineInputEvent::PastedFiles(_)
+            | MultilineInputEvent::Submitted
+            | MultilineInputEvent::SelectionChanged => {}
         }
     }
 

@@ -301,6 +301,7 @@ pub struct AiChat {
     pub(crate) clicked_link: Option<ClickedLink>,
     _typing: Subscription,
     _history: Subscription,
+    _keyboard_left: Subscription,
 }
 
 impl EventEmitter<ChatEvent> for AiChat {}
@@ -330,8 +331,19 @@ impl AiChat {
                 this.follow_typing(window, cx);
                 cx.notify();
             }
+            MultilineInputEvent::SelectionChanged => {
+                if this.text.clear() {
+                    cx.notify();
+                }
+            }
             MultilineInputEvent::PastedFiles(item) => {
                 this.add_images(pasted_images(item.clone()), cx)
+            }
+        });
+        let input_focus = input.focus_handle(cx);
+        let keyboard_left = cx.on_blur(&input_focus, window, |this, window, cx| {
+            if window.is_window_active() && this.text.clear() {
+                cx.notify();
             }
         });
         let clearings = ai::history_clearings(cx);
@@ -361,6 +373,7 @@ impl AiChat {
             clicked_link: None,
             _typing: typing,
             _history: history,
+            _keyboard_left: keyboard_left,
         };
         match chat.backend.latest_ai_chat() {
             Ok(Some(saved)) => chat.restore(saved, cx),

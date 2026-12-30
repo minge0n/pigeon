@@ -36,6 +36,8 @@ pub type NewlineRule = fn(&str, usize) -> Option<TextEdit>;
 #[derive(Debug, Clone)]
 pub enum MultilineInputEvent {
     Changed,
+    /// The caret or the selection moved, and the text stayed the same.
+    SelectionChanged,
     Cancelled,
     TabPressed,
     BackTabPressed,
@@ -511,10 +513,11 @@ impl TextField for MultilineTextInput {
         cx.emit(MultilineInputEvent::Changed);
     }
 
-    fn on_selection_changed(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn on_selection_changed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.preferred_x = None;
         self.affinity = CaretAffinity::NextRow;
         self.reveal_caret = true;
+        cx.emit(MultilineInputEvent::SelectionChanged);
     }
 
     fn normalize_pasted(&self, text: &str) -> String {

@@ -506,7 +506,7 @@ impl Composer {
                 }
             }
             MultilineInputEvent::PastedFiles(item) => self.attach_pasted(item.clone(), window, cx),
-            MultilineInputEvent::Submitted => {}
+            MultilineInputEvent::Submitted | MultilineInputEvent::SelectionChanged => {}
         }
     }
 

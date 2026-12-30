@@ -23,7 +23,8 @@ use crate::settings::{
 };
 use crate::tools::PigeonToolExecutor;
 use crate::types::{
-    AiModelInfo, AiRequest, AiResponse, AiStream, ProviderAvailability, StructuredAiResponse,
+    AiModelInfo, AiRequest, AiResponse, AiStream, ChatImageAttachment, ProviderAvailability,
+    StructuredAiResponse,
 };
 
 #[async_trait]
@@ -354,12 +355,25 @@ impl AiRuntime {
         executor: Arc<dyn PigeonToolExecutor>,
         event_tx: Option<mpsc::Sender<ChatTurnEvent>>,
     ) -> Result<ChatTurnOutcome, AiError> {
+        self.run_chat_turn_with_images(session, user_message, Vec::new(), executor, event_tx)
+            .await
+    }
+
+    pub async fn run_chat_turn_with_images(
+        &self,
+        session: &mut AiChatSession,
+        user_message: impl Into<String>,
+        images: Vec<ChatImageAttachment>,
+        executor: Arc<dyn PigeonToolExecutor>,
+        event_tx: Option<mpsc::Sender<ChatTurnEvent>>,
+    ) -> Result<ChatTurnOutcome, AiError> {
         let (provider, output_language) =
             self.resolve_provider_for(AiCapability::SidebarChat).await?;
         run_chat_turn_with_provider(
             provider.as_ref(),
             session,
             user_message.into(),
+            images,
             executor,
             event_tx,
             output_language,

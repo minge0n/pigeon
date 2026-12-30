@@ -398,6 +398,12 @@ impl AiProvider for AgyCliProvider {
         &self,
         request: &ProviderToolTurnRequest,
     ) -> Result<ProviderToolTurnResponse, AiError> {
+        if request.has_images() {
+            return Err(AiError::InvalidRequest(
+                "agy CLI text mode does not support image attachments yet; switch to Claude CLI, Anthropic, OpenAI, Gemini, or ChatGPT to send images."
+                    .to_owned(),
+            ));
+        }
         complete_cli_react_tool_turn(self, request).await
     }
 }

@@ -1,9 +1,141 @@
+use std::collections::BTreeMap;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::error::AiError;
 use crate::settings::AiCapability;
+
+pub const MAX_CHAT_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_CHAT_IMAGES_PER_TURN: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatImageAttachment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+impl ChatImageAttachment {
+    pub fn from_bytes(
+        filename: Option<String>,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<Self, AiError> {
+        let normalized_mime = validate_image_bytes(media_type, bytes)?;
+        let clean_name = filename
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        Ok(Self {
+            filename: clean_name,
+            media_type: normalized_mime.to_owned(),
+            data_base64: BASE64_STANDARD.encode(bytes),
+        })
+    }
+
+    pub fn validate(&self) -> Result<usize, AiError> {
+        let normalized_mime = normalize_supported_image_mime(&self.media_type)?;
+        let max_b64_len = MAX_CHAT_IMAGE_BYTES.div_ceil(3) * 4 + 4;
+        if self.data_base64.is_empty() || self.data_base64.len() > max_b64_len {
+            return Err(AiError::InvalidRequest(format!(
+                "image attachment exceeds the {} MiB limit or is empty",
+                MAX_CHAT_IMAGE_BYTES / (1024 * 1024)
+            )));
+        }
+        let decoded = BASE64_STANDARD
+            .decode(self.data_base64.as_bytes())
+            .map_err(|err| {
+                AiError::InvalidRequest(format!("invalid base64 image attachment: {err}"))
+            })?;
+        validate_image_bytes(normalized_mime, &decoded)?;
+        Ok(decoded.len())
+    }
+
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data_base64)
+    }
+}
+
+pub fn validate_chat_images(images: &[ChatImageAttachment]) -> Result<(), AiError> {
+    if images.len() > MAX_CHAT_IMAGES_PER_TURN {
+        return Err(AiError::InvalidRequest(format!(
+            "at most {MAX_CHAT_IMAGES_PER_TURN} images can be attached per message (got {})",
+            images.len()
+        )));
+    }
+    for image in images {
+        image.validate()?;
+    }
+    Ok(())
+}
+
+fn normalize_supported_image_mime(raw: &str) -> Result<&'static str, AiError> {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => Ok("image/png"),
+        "image/jpeg" | "image/jpg" => Ok("image/jpeg"),
+        "image/webp" => Ok("image/webp"),
+        "image/gif" => Ok("image/gif"),
+        "image/svg+xml" | "image/svg" => Err(AiError::InvalidRequest(
+            "SVG images are not supported; attach PNG, JPEG, WebP, or GIF".to_owned(),
+        )),
+        other => Err(AiError::InvalidRequest(format!(
+            "unsupported image media type '{other}'; attach PNG, JPEG, WebP, or GIF"
+        ))),
+    }
+}
+
+fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn validate_image_bytes(media_type: &str, bytes: &[u8]) -> Result<&'static str, AiError> {
+    if bytes.is_empty() {
+        return Err(AiError::InvalidRequest(
+            "image attachment must not be empty".to_owned(),
+        ));
+    }
+    if bytes.len() > MAX_CHAT_IMAGE_BYTES {
+        return Err(AiError::InvalidRequest(format!(
+            "image attachment exceeds the {} MiB limit ({} bytes)",
+            MAX_CHAT_IMAGE_BYTES / (1024 * 1024),
+            bytes.len()
+        )));
+    }
+    let expected_mime = normalize_supported_image_mime(media_type)?;
+    let Some(detected_mime) = detect_raster_image_mime(bytes) else {
+        return Err(AiError::InvalidRequest(
+            "image bytes do not match a valid PNG, JPEG, WebP, or GIF header".to_owned(),
+        ));
+    };
+    if detected_mime != expected_mime {
+        return Err(AiError::InvalidRequest(format!(
+            "image media type '{expected_mime}' does not match detected format '{detected_mime}'"
+        )));
+    }
+    Ok(detected_mime)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -232,10 +364,24 @@ pub struct ProviderToolTurnRequest {
     pub capability: AiCapability,
     pub system_prompt: Option<String>,
     pub messages: Vec<ChatTranscriptMessage>,
+    pub message_images: BTreeMap<usize, Vec<ChatImageAttachment>>,
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub timeout_ms: Option<u64>,
+}
+
+impl ProviderToolTurnRequest {
+    pub fn images_for_message(&self, idx: usize) -> &[ChatImageAttachment] {
+        self.message_images
+            .get(&idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn has_images(&self) -> bool {
+        self.message_images.values().any(|imgs| !imgs.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

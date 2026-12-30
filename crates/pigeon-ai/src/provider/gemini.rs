@@ -126,13 +126,26 @@ impl GeminiProvider {
             }
         };
 
-        for msg in &request.messages {
+        for (idx, msg) in request.messages.iter().enumerate() {
             match msg {
                 ChatTranscriptMessage::User { content } => {
                     flush_responses(&mut contents, &mut pending_responses);
+                    let images = request.images_for_message(idx);
+                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    if !content.is_empty() || images.is_empty() {
+                        parts.push(json!({ "text": content }));
+                    }
+                    for img in images {
+                        parts.push(json!({
+                            "inlineData": {
+                                "mimeType": img.media_type,
+                                "data": img.data_base64,
+                            }
+                        }));
+                    }
                     contents.push(json!({
                         "role": "user",
-                        "parts": [{ "text": content }],
+                        "parts": parts,
                     }));
                 }
                 ChatTranscriptMessage::Assistant { text, tool_calls } => {

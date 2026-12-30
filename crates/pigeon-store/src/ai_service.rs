@@ -16,10 +16,10 @@ use pigeon_ai::tasks::{
 };
 use pigeon_ai::{
     AiCapability, AiChatSession, AiError, AiModelInfo, AiProviderConfig, AiProviderKind, AiRuntime,
-    AiSettings, ChatTurnEvent, ChatTurnOutcome, DEFAULT_CHATGPT_API_BASE_URL,
+    AiSettings, ChatImageAttachment, ChatTurnEvent, ChatTurnOutcome, DEFAULT_CHATGPT_API_BASE_URL,
     DEFAULT_CHATGPT_AUTH_BASE_URL, DefaultProviderFactory, PersistedChatSession,
     ProviderAvailability, ProviderFactory, SecretString, SiwcAuthConfig, SiwcAuthFlow,
-    resolve_siwc_client_id_from_lookup,
+    resolve_siwc_client_id_from_lookup, validate_chat_images,
 };
 use pigeon_core::model::{EmailAddress, Message, MessageId, ThreadId};
 use tokio::sync::mpsc;
@@ -444,13 +444,26 @@ impl PimAiService {
 
     pub fn run_sidebar_chat_turn(
         &self,
-        mut session: AiChatSession,
+        session: AiChatSession,
         user_message: impl Into<String>,
         workspace_context: AiWorkspaceContext,
     ) -> Result<ChatTurnStream, AiError> {
+        self.run_sidebar_chat_turn_with_images(session, user_message, Vec::new(), workspace_context)
+    }
+
+    pub fn run_sidebar_chat_turn_with_images(
+        &self,
+        mut session: AiChatSession,
+        user_message: impl Into<String>,
+        images: Vec<ChatImageAttachment>,
+        workspace_context: AiWorkspaceContext,
+    ) -> Result<ChatTurnStream, AiError> {
         self.ensure_capability(AiCapability::SidebarChat)?;
+        if !images.is_empty() {
+            validate_chat_images(&images)?;
+        }
         let message = user_message.into();
-        if message.trim().is_empty() {
+        if message.trim().is_empty() && images.is_empty() {
             return Err(AiError::InvalidRequest(
                 "chat user message must not be empty".to_owned(),
             ));
@@ -466,7 +479,7 @@ impl PimAiService {
 
         let join = tokio::spawn(async move {
             let outcome = runtime
-                .run_chat_turn(&mut session, message, executor, Some(tx))
+                .run_chat_turn_with_images(&mut session, message, images, executor, Some(tx))
                 .await?;
             Ok((session, outcome))
         });

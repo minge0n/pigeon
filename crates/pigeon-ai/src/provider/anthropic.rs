@@ -127,11 +127,30 @@ impl AnthropicProvider {
                 }
             };
 
-        for msg in &request.messages {
+        for (idx, msg) in request.messages.iter().enumerate() {
             match msg {
                 ChatTranscriptMessage::User { content } => {
                     flush_tool_results(&mut messages, &mut pending_tool_results);
-                    messages.push(json!({ "role": "user", "content": content }));
+                    let images = request.images_for_message(idx);
+                    if images.is_empty() {
+                        messages.push(json!({ "role": "user", "content": content }));
+                    } else {
+                        let mut blocks = Vec::with_capacity(images.len() + 1);
+                        for img in images {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": img.media_type,
+                                    "data": img.data_base64,
+                                }
+                            }));
+                        }
+                        if !content.is_empty() {
+                            blocks.push(json!({ "type": "text", "text": content }));
+                        }
+                        messages.push(json!({ "role": "user", "content": blocks }));
+                    }
                 }
                 ChatTranscriptMessage::Assistant { text, tool_calls } => {
                     flush_tool_results(&mut messages, &mut pending_tool_results);

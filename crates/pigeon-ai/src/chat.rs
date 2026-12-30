@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,8 @@ use crate::tools::{
     parse_pigeon_tool_call,
 };
 use crate::types::{
-    ChatTranscriptMessage, ProviderToolTurnRequest, TokenUsage, ToolDefinition, ToolResultMessage,
+    ChatImageAttachment, ChatTranscriptMessage, ProviderToolTurnRequest, TokenUsage,
+    ToolDefinition, ToolResultMessage, validate_chat_images,
 };
 
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 8;
@@ -55,6 +57,8 @@ pub struct PersistedChatSession {
     pub messages: Vec<ChatTranscriptMessage>,
     #[serde(default)]
     pub pending_actions: Vec<PendingChatAction>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub message_images: BTreeMap<usize, Vec<ChatImageAttachment>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,6 +66,7 @@ pub struct AiChatSession {
     config: ChatTurnConfig,
     messages: Vec<ChatTranscriptMessage>,
     pending_actions: Vec<PendingChatAction>,
+    message_images: BTreeMap<usize, Vec<ChatImageAttachment>>,
 }
 
 impl AiChatSession {
@@ -74,6 +79,7 @@ impl AiChatSession {
             config,
             messages: Vec::new(),
             pending_actions: Vec::new(),
+            message_images: BTreeMap::new(),
         }
     }
 
@@ -91,6 +97,7 @@ impl AiChatSession {
             updated_at_ms,
             messages: self.messages.clone(),
             pending_actions: self.pending_actions.clone(),
+            message_images: self.message_images.clone(),
         }
     }
 
@@ -106,6 +113,7 @@ impl AiChatSession {
             config,
             messages: persisted.messages,
             pending_actions: persisted.pending_actions,
+            message_images: persisted.message_images,
         }
     }
 
@@ -119,6 +127,17 @@ impl AiChatSession {
 
     pub fn messages(&self) -> &[ChatTranscriptMessage] {
         &self.messages
+    }
+
+    pub fn message_images(&self, message_index: usize) -> &[ChatImageAttachment] {
+        self.message_images
+            .get(&message_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn all_message_images(&self) -> &BTreeMap<usize, Vec<ChatImageAttachment>> {
+        &self.message_images
     }
 
     pub fn pending_actions(&self) -> &[PendingChatAction] {
@@ -161,11 +180,15 @@ pub(crate) async fn run_chat_turn_with_provider(
     provider: &dyn AiProvider,
     session: &mut AiChatSession,
     user_message: String,
+    user_images: Vec<ChatImageAttachment>,
     executor: Arc<dyn PigeonToolExecutor>,
     event_tx: Option<mpsc::Sender<ChatTurnEvent>>,
     output_language: AiOutputLanguage,
 ) -> Result<ChatTurnOutcome, AiError> {
-    if user_message.trim().is_empty() {
+    if !user_images.is_empty() {
+        validate_chat_images(&user_images)?;
+    }
+    if user_message.trim().is_empty() && user_images.is_empty() {
         return Err(AiError::InvalidRequest(
             "chat user message must not be empty".to_owned(),
         ));
@@ -173,9 +196,14 @@ pub(crate) async fn run_chat_turn_with_provider(
 
     let max_rounds = session.config.max_tool_rounds;
     let mut working_messages = session.messages.clone();
+    let mut working_images = session.message_images.clone();
+    let new_user_idx = working_messages.len();
     working_messages.push(ChatTranscriptMessage::User {
         content: user_message,
     });
+    if !user_images.is_empty() {
+        working_images.insert(new_user_idx, user_images);
+    }
 
     let mut turn_actions = Vec::new();
     let mut total_usage = TokenUsage::default();
@@ -185,8 +213,11 @@ pub(crate) async fn run_chat_turn_with_provider(
     let mut hit_max_tool_rounds = false;
 
     loop {
-        let bounded_messages =
-            bounded_history_for_provider(&working_messages, MAX_CHAT_HISTORY_CHARS);
+        let (bounded_messages, bounded_images) = bounded_history_with_images_for_provider(
+            &working_messages,
+            &working_images,
+            MAX_CHAT_HISTORY_CHARS,
+        );
         let turn_req = ProviderToolTurnRequest {
             capability: AiCapability::SidebarChat,
             system_prompt: append_output_language_directive(
@@ -195,6 +226,7 @@ pub(crate) async fn run_chat_turn_with_provider(
                 output_language,
             ),
             messages: bounded_messages,
+            message_images: bounded_images,
             tools: session.config.tools.clone(),
             max_tokens: session.config.max_tokens,
             temperature: session.config.temperature,
@@ -352,6 +384,7 @@ pub(crate) async fn run_chat_turn_with_provider(
     }
 
     session.messages = working_messages;
+    session.message_images = working_images;
     session.pending_actions.extend(turn_actions.iter().cloned());
 
     let outcome = ChatTurnOutcome {
@@ -392,51 +425,91 @@ fn fallback_empty_assistant_text(hit_step_limit: bool, has_pending_actions: bool
     }
 }
 
-fn bounded_history_for_provider(
+fn bounded_history_with_images_for_provider(
     messages: &[ChatTranscriptMessage],
+    message_images: &BTreeMap<usize, Vec<ChatImageAttachment>>,
     max_chars: usize,
-) -> Vec<ChatTranscriptMessage> {
-    let turns = split_user_led_turns(messages);
-    let Some((active_slice, older_turns)) = turns.split_last() else {
-        return Vec::new();
+) -> (
+    Vec<ChatTranscriptMessage>,
+    BTreeMap<usize, Vec<ChatImageAttachment>>,
+) {
+    let turns = split_user_led_turn_ranges(messages);
+    let Some((&active_range, older_ranges)) = turns.split_last() else {
+        return (Vec::new(), BTreeMap::new());
     };
 
-    let active_turn = fit_active_turn_to_budget(active_slice, max_chars);
+    let active_turn =
+        fit_active_turn_to_budget(&messages[active_range.0..active_range.1], max_chars);
     let mut used_chars: usize = active_turn.iter().map(estimate_message_chars).sum();
-    let mut selected_older: Vec<&[ChatTranscriptMessage]> = Vec::new();
+    let mut selected_older: Vec<(usize, usize)> = Vec::new();
 
-    for turn in older_turns.iter().rev() {
-        let turn_chars: usize = turn.iter().map(estimate_message_chars).sum();
+    for &(start, end) in older_ranges.iter().rev() {
+        let turn_chars: usize = messages[start..end]
+            .iter()
+            .enumerate()
+            .map(|(rel, msg)| {
+                let image_weight = message_images
+                    .get(&(start + rel))
+                    .map_or(0, |imgs| imgs.len().saturating_mul(1_000));
+                estimate_message_chars(msg).saturating_add(image_weight)
+            })
+            .sum();
         if used_chars.saturating_add(turn_chars) > max_chars {
             break;
         }
-        selected_older.push(turn);
+        selected_older.push((start, end));
         used_chars = used_chars.saturating_add(turn_chars);
     }
 
     selected_older.reverse();
     let mut out = Vec::new();
-    for turn in selected_older {
-        out.extend(turn.iter().cloned());
+    let mut remapped_images = BTreeMap::new();
+    for (start, end) in selected_older {
+        for (orig_idx, msg) in messages.iter().enumerate().take(end).skip(start) {
+            let new_idx = out.len();
+            out.push(msg.clone());
+            if let Some(imgs) = message_images.get(&orig_idx)
+                && !imgs.is_empty()
+            {
+                remapped_images.insert(new_idx, imgs.clone());
+            }
+        }
     }
-    out.extend(active_turn);
-    out
+    for (rel, msg) in active_turn.into_iter().enumerate() {
+        let orig_idx = active_range.0 + rel;
+        let new_idx = out.len();
+        out.push(msg);
+        if let Some(imgs) = message_images.get(&orig_idx)
+            && !imgs.is_empty()
+        {
+            remapped_images.insert(new_idx, imgs.clone());
+        }
+    }
+    (out, remapped_images)
 }
 
-fn split_user_led_turns(messages: &[ChatTranscriptMessage]) -> Vec<&[ChatTranscriptMessage]> {
+#[cfg(test)]
+fn bounded_history_for_provider(
+    messages: &[ChatTranscriptMessage],
+    max_chars: usize,
+) -> Vec<ChatTranscriptMessage> {
+    bounded_history_with_images_for_provider(messages, &BTreeMap::new(), max_chars).0
+}
+
+fn split_user_led_turn_ranges(messages: &[ChatTranscriptMessage]) -> Vec<(usize, usize)> {
     let mut turns = Vec::new();
     let mut start: Option<usize> = None;
 
     for (idx, msg) in messages.iter().enumerate() {
         if matches!(msg, ChatTranscriptMessage::User { .. }) {
             if let Some(prev_start) = start {
-                turns.push(&messages[prev_start..idx]);
+                turns.push((prev_start, idx));
             }
             start = Some(idx);
         }
     }
     if let Some(last_start) = start {
-        turns.push(&messages[last_start..]);
+        turns.push((last_start, messages.len()));
     }
     turns
 }

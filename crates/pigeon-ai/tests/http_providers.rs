@@ -612,6 +612,7 @@ async fn gemini_uses_response_and_parameters_json_schema_fields() {
         messages: vec![pigeon_ai::ChatTranscriptMessage::User {
             content: "search".to_owned(),
         }],
+        message_images: Default::default(),
         tools: vec![pigeon_ai::ToolDefinition {
             name: "search_mail".to_owned(),
             description: "Search".to_owned(),
@@ -772,6 +773,7 @@ async fn anthropic_max_tokens_stop_reason_fails_on_truncated_structured_or_empty
         messages: vec![pigeon_ai::ChatTranscriptMessage::User {
             content: "Check mail".to_owned(),
         }],
+        message_images: Default::default(),
         tools: vec![],
         max_tokens: None,
         temperature: None,
@@ -849,6 +851,7 @@ async fn gemini_preserves_and_echoes_thought_signature_on_tool_calls() {
         messages: vec![pigeon_ai::ChatTranscriptMessage::User {
             content: "Find my invoice".to_owned(),
         }],
+        message_images: Default::default(),
         tools: vec![],
         max_tokens: None,
         temperature: None,
@@ -887,6 +890,7 @@ async fn gemini_preserves_and_echoes_thought_signature_on_tool_calls() {
                 is_error: false,
             }),
         ],
+        message_images: Default::default(),
         tools: vec![],
         max_tokens: None,
         temperature: None,
@@ -941,6 +945,7 @@ async fn gemini_consecutive_tool_turns_emit_distinct_synthetic_call_ids() {
         messages: vec![pigeon_ai::ChatTranscriptMessage::User {
             content: "Search".to_owned(),
         }],
+        message_images: Default::default(),
         tools: vec![],
         max_tokens: None,
         temperature: None,

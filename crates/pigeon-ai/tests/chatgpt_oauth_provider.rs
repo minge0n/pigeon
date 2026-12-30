@@ -451,6 +451,7 @@ async fn chatgpt_oauth_provider_refresh_models_responses_stream_structured_and_t
                     is_error: false,
                 }),
             ],
+            message_images: Default::default(),
             tools: vec![ToolDefinition {
                 name: "search_mail".to_owned(),
                 description: "Search emails".to_owned(),
@@ -1057,6 +1058,7 @@ async fn siwc_enforces_all_four_wire_invariants_across_responses_and_reauth() {
             messages: vec![ChatTranscriptMessage::User {
                 content: "Find receipt".to_owned(),
             }],
+            message_images: Default::default(),
             tools: vec![ToolDefinition {
                 name: "search_mail".to_owned(),
                 description: "Search mail".to_owned(),
@@ -1244,6 +1246,7 @@ async fn chatgpt_oauth_rejects_truncated_sse_and_malformed_function_call_argumen
             messages: vec![ChatTranscriptMessage::User {
                 content: "trigger bad tool args".to_owned(),
             }],
+            message_images: Default::default(),
             tools: vec![ToolDefinition {
                 name: "search_mail".to_owned(),
                 description: "Search mail".to_owned(),

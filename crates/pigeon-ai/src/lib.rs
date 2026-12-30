@@ -54,7 +54,8 @@ pub use tools::{
 };
 pub use types::{
     AiMessage, AiModelInfo, AiRequest, AiResponse, AiRole, AiStream, AiStreamEvent,
-    ChatTranscriptMessage, JsonSchemaSpec, ProviderAvailability, ProviderToolTurnRequest,
+    ChatImageAttachment, ChatTranscriptMessage, JsonSchemaSpec, MAX_CHAT_IMAGE_BYTES,
+    MAX_CHAT_IMAGES_PER_TURN, ProviderAvailability, ProviderToolTurnRequest,
     ProviderToolTurnResponse, StructuredAiResponse, TokenUsage, ToolCallRequest, ToolDefinition,
-    ToolResultMessage, ToolSafety,
+    ToolResultMessage, ToolSafety, validate_chat_images,
 };

@@ -100,10 +100,27 @@ impl OpenAiCompatibleProvider {
         {
             messages.push(json!({ "role": "system", "content": sys }));
         }
-        for msg in &request.messages {
+        for (idx, msg) in request.messages.iter().enumerate() {
             match msg {
                 ChatTranscriptMessage::User { content } => {
-                    messages.push(json!({ "role": "user", "content": content }));
+                    let images = request.images_for_message(idx);
+                    if images.is_empty() {
+                        messages.push(json!({ "role": "user", "content": content }));
+                    } else {
+                        let mut parts = Vec::with_capacity(images.len() + 1);
+                        if !content.is_empty() {
+                            parts.push(json!({ "type": "text", "text": content }));
+                        }
+                        for img in images {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": img.data_url(),
+                                }
+                            }));
+                        }
+                        messages.push(json!({ "role": "user", "content": parts }));
+                    }
                 }
                 ChatTranscriptMessage::Assistant { text, tool_calls } => {
                     if tool_calls.is_empty() {

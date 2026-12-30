@@ -339,6 +339,7 @@ mod tests {
             updated_at_ms: 1,
             messages: vec![],
             pending_actions: vec![],
+            message_images: Default::default(),
         };
         assert!(store.save_session(&bad).is_err());
 
@@ -351,6 +352,7 @@ mod tests {
                 content: "First".to_owned(),
             }],
             pending_actions: vec![],
+            message_images: Default::default(),
         };
         let s2 = PersistedChatSession {
             id: "chat-2".to_owned(),
@@ -361,6 +363,7 @@ mod tests {
                 content: "Second".to_owned(),
             }],
             pending_actions: vec![],
+            message_images: Default::default(),
         };
 
         store.save_session(&s1).expect("save s1");
@@ -420,6 +423,7 @@ mod tests {
                 content: "First".to_owned(),
             }],
             pending_actions: vec![],
+            message_images: Default::default(),
         };
         let newer = PersistedChatSession {
             id: "chat-2".to_owned(),
@@ -430,6 +434,7 @@ mod tests {
                 content: "Second".to_owned(),
             }],
             pending_actions: vec![],
+            message_images: Default::default(),
         };
         store.save_session(&older).expect("save older");
         store.save_session(&newer).expect("save newer");
@@ -460,6 +465,7 @@ mod tests {
                 content: "Third".to_owned(),
             }],
             pending_actions: vec![],
+            message_images: Default::default(),
         };
         store.save_session(&third).expect("save heals index");
         assert_eq!(

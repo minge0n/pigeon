@@ -761,13 +761,34 @@ impl ChatGptOAuthProvider {
 
     fn build_tool_turn_payload(&self, request: &ProviderToolTurnRequest) -> serde_json::Value {
         let mut input = Vec::new();
-        for msg in &request.messages {
+        for (idx, msg) in request.messages.iter().enumerate() {
             match msg {
                 ChatTranscriptMessage::User { content } => {
-                    input.push(json!({
-                        "role": "user",
-                        "content": content,
-                    }));
+                    let images = request.images_for_message(idx);
+                    if images.is_empty() {
+                        input.push(json!({
+                            "role": "user",
+                            "content": content,
+                        }));
+                    } else {
+                        let mut parts = Vec::with_capacity(images.len() + 1);
+                        if !content.is_empty() {
+                            parts.push(json!({
+                                "type": "input_text",
+                                "text": content,
+                            }));
+                        }
+                        for img in images {
+                            parts.push(json!({
+                                "type": "input_image",
+                                "image_url": img.data_url(),
+                            }));
+                        }
+                        input.push(json!({
+                            "role": "user",
+                            "content": parts,
+                        }));
+                    }
                 }
                 ChatTranscriptMessage::Assistant { text, tool_calls } => {
                     if !text.is_empty() {

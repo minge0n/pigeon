@@ -1007,10 +1007,7 @@ struct CliUsage {
     output_tokens: Option<u64>,
 }
 
-pub async fn complete_cli_react_tool_turn(
-    provider: &dyn AiProvider,
-    request: &ProviderToolTurnRequest,
-) -> Result<ProviderToolTurnResponse, AiError> {
+pub fn build_cli_react_request(request: &ProviderToolTurnRequest) -> Result<AiRequest, AiError> {
     let schema = JsonSchemaSpec::new(
         "pigeon_react_step",
         serde_json::json!({
@@ -1092,8 +1089,10 @@ pub async fn complete_cli_react_tool_turn(
     ai_req.max_tokens = request.max_tokens;
     ai_req.temperature = request.temperature;
     ai_req.timeout_ms = request.timeout_ms;
+    Ok(ai_req)
+}
 
-    let raw = provider.complete(&ai_req).await?;
+pub fn parse_cli_react_response(raw: AiResponse) -> Result<ProviderToolTurnResponse, AiError> {
     let envelope: ReactStepEnvelope = parse_structured_json(&raw.text)?;
 
     let tool_calls = if envelope.step_type == "call_tools" {
@@ -1132,6 +1131,15 @@ pub async fn complete_cli_react_tool_turn(
         usage: raw.usage,
         finish_reason: raw.finish_reason,
     })
+}
+
+pub async fn complete_cli_react_tool_turn(
+    provider: &dyn AiProvider,
+    request: &ProviderToolTurnRequest,
+) -> Result<ProviderToolTurnResponse, AiError> {
+    let ai_req = build_cli_react_request(request)?;
+    let raw = provider.complete(&ai_req).await?;
+    parse_cli_react_response(raw)
 }
 
 #[derive(Deserialize)]

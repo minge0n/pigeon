@@ -2,17 +2,23 @@ schema = 1
 id = "API-185"
 type = "interface"
 title = "Desktop UI Refinements after 0.3.0"
-description = "ai_provider_settings.rs reads models for ready providers by itself and stays quiet when that fails. ai_settings.rs has the response language. env_file.rs treats the Google Calendar names as legacy names of the Google client keys. thread_list_messages.rs closes other conversations at the one place that notices a new selection. reader_selection.rs selects in messages and in the summary, and each selection layer knows which text and which scroll area it covers. pane_divider.rs is the divider that thread_list_width.rs and right_rail.rs share. ai_chat_view.rs folds the steps of an answer."
+description = "ai_provider_settings.rs reads models for ready providers by itself and stays quiet when that fails. ai_settings.rs has the response language. env_file.rs treats the Google Calendar names as legacy names of the Google client keys. thread_list_messages.rs closes other conversations at the one place that notices a new selection. reader_selection.rs selects in messages and in the summary, and each selection layer knows which text and which scroll area it covers. pane_divider.rs is the divider that thread_list_width.rs and right_rail.rs share. ai_chat_view.rs folds the steps of an answer. thread_link.rs reads and writes pigeon://thread addresses. ai_chat_mentions.rs finds conversations for a question, and ai_chat_images.rs checks images and makes their previews. MailUiBackend::ask_ai takes a ChatQuestion with its images."
 status = "active"
 created_at = 2026-12-30T19:00:00+09:00
-updated_at = 2026-12-30T19:00:00+09:00
+updated_at = 2026-12-30T20:00:00+09:00
 
 [metadata]
 paths = [
   "crates/pigeon-ui/src/advanced_settings.rs",
   "crates/pigeon-ui/src/ai.rs",
   "crates/pigeon-ui/src/ai_chat.rs",
+  "crates/pigeon-ui/src/ai_chat_images.rs",
+  "crates/pigeon-ui/src/ai_chat_mentions.rs",
   "crates/pigeon-ui/src/ai_chat_view.rs",
+  "crates/pigeon-ui/src/bridge.rs",
+  "crates/pigeon-ui/src/multiline_input.rs",
+  "crates/pigeon-ui/src/sqlite_backend.rs",
+  "crates/pigeon-ui/src/thread_link.rs",
   "crates/pigeon-ui/src/ai_provider_settings.rs",
   "crates/pigeon-ui/src/ai_settings.rs",
   "crates/pigeon-ui/src/chrome.rs",

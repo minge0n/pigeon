@@ -2,10 +2,10 @@ schema = 1
 id = "TSK-063"
 type = "task"
 title = "Dynamic AI model discovery, AI output language, and desktop UI refinements after 0.3.0"
-description = "Deduplicate agy models output and resolve/clamp (model, effort) cleanly with legacy setting normalization; implement dynamic Claude Code CLI model listing via stream-json initialize; filter ChatGPT OAuth /v1/models to chat/responses-capable models with zero static fallback; and add configurable AiOutputLanguage persisted in AiSettings and injected across AI prompts without corrupting structured schemas or search queries. Then bring it to the desktop: model menus that read themselves, a response language, one row for each Google client value, a list that closes the conversation the user left, a selectable AI summary, a resizable right rail, and folded tool steps in AI Chat."
+description = "Deduplicate agy models output and resolve/clamp (model, effort) cleanly with legacy setting normalization; implement dynamic Claude Code CLI model listing via stream-json initialize; filter ChatGPT OAuth /v1/models to chat/responses-capable models with zero static fallback; and add configurable AiOutputLanguage persisted in AiSettings and injected across AI prompts without corrupting structured schemas or search queries. Then bring it to the desktop: model menus that read themselves, a response language, one row for each Google client value, a list that closes the conversation the user left, a selectable AI summary, a resizable right rail, and an AI Chat with folded steps, linked conversations, images, and text that can be selected."
 status = "active"
 created_at = 2026-12-30T17:30:00+09:00
-updated_at = 2026-12-30T19:00:00+09:00
+updated_at = 2026-12-30T20:00:00+09:00
 
 [metadata]
 acceptance = [
@@ -22,6 +22,11 @@ acceptance = [
   "The AI summary can be selected with the pointer and copied in both views of the reader.",
   "The right rail follows a divider within bounds, saves its width, returns to its default on a double click, and never overlaps the page.",
   "AI Chat folds its steps into Used 1 tool or Used N tools, and proposed actions stay outside of the fold.",
+  "AI Chat never takes the open mail by itself, and a question carries only the conversations that the user linked to it.",
+  "A pigeon://thread link in an answer opens the conversation without a question, web links still ask, and other schemes stay closed.",
+  "Questions, answers and code in AI Chat can be selected and copied without taking clicks from links and buttons.",
+  "The field of AI Chat has a divider for its height, and a double click restores the automatic height.",
+  "AI Chat attaches, previews, removes and refuses images, and hands them to MailUiBackend::ask_ai.",
   "AiRuntime injects output_language directives for SidebarChat, ThreadSummary, ComposeAssist, and EventExtraction while leaving NaturalLanguageSearch and JSON/tool schemas untranslated.",
 ]
 instructions = [
@@ -55,7 +60,10 @@ references = [
   "crates/pigeon-store/tests/ai_service_integration.rs",
   "crates/pigeon-ui/src/advanced_settings.rs",
   "crates/pigeon-ui/src/ai.rs",
+  "crates/pigeon-ui/src/ai_chat_images.rs",
+  "crates/pigeon-ui/src/ai_chat_mentions.rs",
   "crates/pigeon-ui/src/ai_chat_view.rs",
+  "crates/pigeon-ui/src/thread_link.rs",
   "crates/pigeon-ui/src/ai_provider_settings.rs",
   "crates/pigeon-ui/src/ai_settings.rs",
   "crates/pigeon-ui/src/conversation_summary.rs",

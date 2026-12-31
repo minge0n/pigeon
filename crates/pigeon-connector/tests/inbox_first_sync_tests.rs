@@ -4061,3 +4061,110 @@ async fn backfill_permit_does_not_drop_peer_phase2_and_stays_serialized() {
     j_a.await.expect("join A");
     j_b.await.expect("join B");
 }
+
+#[tokio::test]
+async fn push_account_switches_to_short_poll_interval_during_backfill() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = open_store_in(&dir);
+    let tracker = SyncTracker::new();
+
+    let server = MailServer::start_with(ServerOptions {
+        has_idle: false,
+        ..ServerOptions::default()
+    })
+    .await;
+    server.deliver("INBOX", mail("push-short-seed", "Push Short Seed"));
+    for index in 1..=4 {
+        server.deliver(
+            "Archive",
+            mail(
+                &format!("push-short-arch-{index}"),
+                &format!("Push Short Archive {index:02}"),
+            ),
+        );
+    }
+    let acc = upsert_account(
+        &store,
+        ProviderKind::ImapSmtpCalDav,
+        "pushshort@example.com",
+    );
+    let mut imap = imap_config(&server);
+    imap.eager_body_messages = 1;
+    let push = ManualPush::new();
+    let cfg = CoordinatorConfig {
+        focused_poll_interval: Duration::from_millis(250),
+        focused_status_interval: Duration::from_secs(5),
+        backfill_window_messages: 1,
+        backfill_pause: Duration::from_millis(1),
+        ..quiet_config()
+    };
+    let (dirty_tx, dirty_rx) = async_channel::unbounded();
+    let (handle, join) = AccountCoordinator::spawn(
+        acc.id,
+        Box::new(
+            ObservingDriver::new(
+                "push_short",
+                ImapSmtpConnector::new(imap, auth()),
+                Arc::clone(&tracker),
+            )
+            .with_manual_push(push)
+            .with_backfill_delay(Duration::from_millis(250)),
+        ),
+        Arc::new(PimStoreMailAdapter::new(store.clone())),
+        dirty_tx,
+        cfg,
+    );
+    handle.sync_now().await.expect("initial push sync");
+    wait_for_all_idle(&dirty_rx, &[acc.id]).await;
+
+    let initial_archive = store
+        .list_threads(&ThreadListQuery {
+            account_id: Some(acc.id),
+            filter_mode: InboxFilterMode::DoneOnly,
+            limit: 100,
+            cursor: None,
+        })
+        .expect("initial archive")
+        .items;
+    assert!(
+        initial_archive.len() < 4,
+        "initial sync should leave Archive backfill pending: {initial_archive:?}"
+    );
+    wait_until(
+        "Archive backfill window starts",
+        Duration::from_secs(5),
+        || (tracker.backfill_calls("push_short") >= 1).then_some(()),
+    )
+    .await;
+
+    let delivered_at = tokio::time::Instant::now();
+    server.deliver("INBOX", mail("push-short-new", "Push Short Arrived"));
+    wait_until(
+        "new INBOX message arrives on the short focused poll interval",
+        Duration::from_millis(1200),
+        || {
+            let inbox = store
+                .list_threads(&ThreadListQuery {
+                    account_id: Some(acc.id),
+                    filter_mode: InboxFilterMode::ActiveOnly,
+                    limit: 100,
+                    cursor: None,
+                })
+                .expect("push short inbox")
+                .items;
+            inbox
+                .iter()
+                .any(|thread| thread.subject == "Push Short Arrived")
+                .then_some(())
+        },
+    )
+    .await;
+    let elapsed = delivered_at.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "new INBOX message waited for the long status interval: {elapsed:?}"
+    );
+
+    handle.shutdown().await.expect("shutdown push short");
+    join.await.expect("join push short");
+}

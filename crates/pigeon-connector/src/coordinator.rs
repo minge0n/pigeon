@@ -499,7 +499,7 @@ impl MailboxSyncScheduler {
                 if peer == key || !state.is_current(peer) {
                     return None;
                 }
-                let window = (interval / 4).min(Duration::from_secs(2));
+                let window = interval.min(Duration::from_secs(2));
                 (deadline <= now + window).then_some(peer)
             })
             .collect();
@@ -2182,7 +2182,12 @@ impl AccountCoordinator {
                 }
                 self.emit_sync_state(finished_state).await;
                 self.set_pending_phase2(None);
-                self.anchor_periodic_poll();
+                let needs_periodic_anchor = self
+                    .next_poll_deadline
+                    .is_none_or(|deadline| deadline <= Instant::now());
+                if needs_periodic_anchor {
+                    self.anchor_periodic_poll();
+                }
                 Ok(PullResult::Complete {
                     deferred_phase2: None,
                 })

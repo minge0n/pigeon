@@ -2182,11 +2182,12 @@ impl AccountCoordinator {
                 }
                 self.emit_sync_state(finished_state).await;
                 self.set_pending_phase2(None);
-                let needs_periodic_anchor = self
-                    .next_poll_deadline
-                    .is_none_or(|deadline| deadline <= Instant::now());
-                if needs_periodic_anchor {
+                if self.next_poll_deadline.is_none()
+                    || self.last_poll_anchor + self.poll_interval() <= Instant::now()
+                {
                     self.anchor_periodic_poll();
+                } else {
+                    self.reschedule_periodic_poll();
                 }
                 Ok(PullResult::Complete {
                     deferred_phase2: None,

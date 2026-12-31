@@ -2047,7 +2047,7 @@ async fn periodic_poll_wave_and_single_account_sync_preserve_inbox_first_and_out
     let acc2 = upsert_account(&store, ProviderKind::ImapSmtpCalDav, "poll2@example.com");
 
     let poll_cfg = CoordinatorConfig {
-        focused_poll_interval: Duration::from_millis(60),
+        focused_poll_interval: Duration::from_millis(200),
         ..quiet_config()
     };
     let (dirty_tx, dirty_rx) = async_channel::unbounded();
@@ -2694,6 +2694,10 @@ async fn inbox_pushes_never_starve_non_inbox_phase2_poll_or_gmail_deferred_histo
 
     let pushed_at = tokio::time::Instant::now();
     push_g.trigger();
+    let expected_cursor = SyncCursor::Gmail {
+        history_id: Some("110".to_string()),
+        backfill_page_token: None,
+    };
     wait_until(
         "Gmail deferred non-Inbox history drains right after an Inbox push",
         Duration::from_secs(1),
@@ -2716,9 +2720,14 @@ async fn inbox_pushes_never_starve_non_inbox_phase2_poll_or_gmail_deferred_histo
                 })
                 .expect("Gmail inbox")
                 .items;
+            let cursor_saved = store_g
+                .get_account(acc_g.id)
+                .expect("read gmail account")
+                .is_some_and(|account| account.mail_sync_cursor == expected_cursor);
             (sent.iter().any(|t| t.subject == "Gmail Push Sent")
-                && inbox.iter().any(|t| t.subject == "Gmail Push Inbox"))
-            .then_some(())
+                && inbox.iter().any(|t| t.subject == "Gmail Push Inbox")
+                && cursor_saved)
+                .then_some(())
         },
     )
     .await;
@@ -2726,17 +2735,6 @@ async fn inbox_pushes_never_starve_non_inbox_phase2_poll_or_gmail_deferred_histo
         pushed_at.elapsed() < Duration::from_secs(1),
         "Gmail deferred history took {:?}",
         pushed_at.elapsed()
-    );
-    assert_eq!(
-        store_g
-            .get_account(acc_g.id)
-            .expect("read gmail account")
-            .expect("gmail account exists")
-            .mail_sync_cursor,
-        SyncCursor::Gmail {
-            history_id: Some("110".to_string()),
-            backfill_page_token: None,
-        }
     );
 
     h_g.shutdown().await.expect("shutdown Gmail account");

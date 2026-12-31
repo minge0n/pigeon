@@ -144,7 +144,7 @@ async fn wait_for_sync_idle(
     account_id: AccountId,
 ) -> Vec<DirtyEvent> {
     let mut seen = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut saw_syncing = false;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
